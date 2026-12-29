@@ -655,7 +655,7 @@ export interface BootstrapAutomationRouteOptions {
   promptListMemory?: { value?: PromptListMemory };
   attention?: CaseAttentionOptions;
   /** D-419 — the owner's goals. Absent ⇒ the page has none. */
-  goals?: Pick<GoalsOptions, 'call' | 'beginWork'>;
+  goals?: Pick<GoalsOptions, 'call' | 'beginWork' | 'say'>;
   rehearsalCall?: Conn<ServerRpcRegistry>;
   beginRehearsalWork?(): () => void;
   document?: Document;

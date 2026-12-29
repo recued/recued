@@ -15,6 +15,8 @@
  *  buttons).
  *  Inbound: `parseInboundReply` decodes an already-authenticated vendor
  *  callback payload into an `InboundReply` for the block's `submitAnswer`.
+ *  2026-12-26: a tap that would last is no answer yet, and the block has the
+ *  channel ask again (`confirmAnswer`). Slack's app asks by itself.
  *
  *  Leaf posture (mirrors P0 / P1): the block is a leaf and cannot reach
  *  the connection store or the D-148 P9 webhook port. The BYO credential
@@ -37,8 +39,10 @@
  *  Spec: D-158 § P2 / A.4 / I-9.
  */
 
+import { askConfirmLabel } from '@recued/contracts';
 import type {
   InteractiveTransport,
+  OutboundPrompt,
   Transport,
   ParsedInbound,
   TransportSendResult,
@@ -50,8 +54,9 @@ import type {
   ChannelName,
   InboundReply,
   NotificationMessage,
+  OfferedOption,
 } from '../types.js';
-import { forChatChannel, forTextChannel, isChannelName, type AskOption } from '../types.js';
+import { forChatChannel, forTextChannel, isChannelName } from '../types.js';
 import { receivesOnly, type AskDeliveryDestination, type AskDeliveryEnvelope, type AskDeliveryOutcome, type AskDeliveryReceipt } from '../ask-delivery-store.js';
 
 /** The BYO credential a remote channel sends with — resolved fresh per
@@ -180,6 +185,8 @@ export interface RemoteNoticeHook {
   prepare(input: {
     readonly vendor: string;
     readonly recipient: string;
+    /** The connection's enrolled owner (D-238), when it names one. */
+    readonly expected_sender?: string;
     readonly token: string;
     readonly message: NotificationMessage;
   }): Promise<RemoteNoticeDecoration | undefined>;
@@ -199,7 +206,9 @@ export interface RemoteNoticeDecoration {
 export interface RemotePromptRecord {
   readonly vendor_message_id: string;
   readonly close_text: string;
-  readonly options: readonly AskOption[];
+  /** The title `close_text` begins with, so an edit can show it as the title it was (2026-12-26). */
+  readonly title?: string;
+  readonly options: readonly OfferedOption[];
   readonly expected_sender?: string;
 }
 
@@ -216,6 +225,10 @@ const composeCloseText = (message: NotificationMessage): string =>
   message.title !== undefined
     ? `${message.title}\n\n${message.text}`
     : message.text;
+
+/** 2026-12-26 — two taps on one spot are one act, and the question whether an answer is meant puts "Confirm" where the first
+ *  button was. So one that comes this soon after the question counts as another first tap: nobody reads it in less. */
+const SECOND_TAP_MS = 1_000;
 
 /** Create a transport-backed remote channel. */
 export const createRemoteChannel = (
@@ -259,10 +272,14 @@ export const createRemoteChannel = (
     {
       vendor_message_id: string;
       close_text: string;
+      title?: string;
+      /** When the question whether an answer is meant was last shown here (`performance.now`: a clock set back would
+       *  hold every second tap for as long). */
+      asked_at?: number;
       /** D-238 — what a TYPED reply is matched against. Held per ask because
        *  the matcher must never see options from an ask this channel did not
        *  deliver. */
-      options: readonly AskOption[];
+      options: readonly OfferedOption[];
       /** Answered or closed elsewhere. ⛔ Kept rather than deleting the entry:
        *  the delivery record still suppresses a re-delivery, but a late typed
        *  reply must NOT answer a settled ask. */
@@ -300,6 +317,7 @@ export const createRemoteChannel = (
         delivered.set(ask_id, {
           vendor_message_id: value.vendor_message_id,
           close_text: value.close_text,
+          ...(value.title !== undefined ? { title: value.title } : {}),
           options: value.options,
           closed: false,
           expected_sender: value.expected_sender,
@@ -313,6 +331,7 @@ export const createRemoteChannel = (
       await deps.promptRecords.set(recordKey(ask_id), {
         vendor_message_id: entry.vendor_message_id,
         close_text: entry.close_text,
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
         options: entry.options,
         ...(entry.expected_sender !== undefined ? { expected_sender: entry.expected_sender } : {}),
       });
@@ -327,6 +346,10 @@ export const createRemoteChannel = (
       // A record left behind only stops a re-delivery of an ask already closed.
     }
   };
+
+  /** An ask's answers as buttons, each with what to ask before it is taken (`OutboundPromptOption.confirm`). */
+  const promptOptions = (options: readonly OfferedOption[]): OutboundPrompt['options'] =>
+    options.map(({ id, label, confirm }) => ({ id, label, ...(confirm !== undefined ? { confirm } : {}) }));
 
   const credentialOrThrow = async (
     op: string,
@@ -423,12 +446,12 @@ export const createRemoteChannel = (
     owns_llm_egress: false,
 
     async deliverNotify(message) {
-      const { token, recipient } = await credentialOrThrow('deliverNotify');
+      const { token, recipient, expected_sender } = await credentialOrThrow('deliverNotify');
       // D-338 — the host turns it into a notice when this messenger is a chat with
       // Recued. A hook that fails costs the notice, never the notification.
       let notice: RemoteNoticeDecoration | undefined;
       try {
-        notice = await deps.notices?.prepare({ vendor: name, recipient, token, message });
+        notice = await deps.notices?.prepare({ vendor: name, recipient, ...(expected_sender !== undefined ? { expected_sender } : {}), token, message });
       } catch {
         notice = undefined;
       }
@@ -513,10 +536,7 @@ export const createRemoteChannel = (
         // The ask_id IS the transport correlation token — it round-
         // trips through the vendor callback and comes back on the press.
         correlation_id: ask_id,
-        options: options.map((option) => ({
-          id: option.id,
-          label: option.label,
-        })),
+        options: promptOptions(options),
       });
       throwOnFailure(result, 'deliverAsk');
       // result.ok holds past throwOnFailure. Record the vendor message
@@ -529,6 +549,7 @@ export const createRemoteChannel = (
             ? result.vendor_message_id
             : '',
         close_text: composeCloseText(message),
+        ...(message.title !== undefined ? { title: message.title } : {}),
         options,
         closed: false,
         // Unused on an interactive channel: a button press is authenticated by
@@ -537,6 +558,40 @@ export const createRemoteChannel = (
         ...typed_secret,
       });
       await keep(ask_id);
+    },
+
+    async confirmAnswer(ask_id, options, chosen) {
+      const { token, recipient } = await credentialOrThrow('confirmAnswer');
+      if (!isInteractive(transport)) {
+        // Nothing to tap here, "Back" neither: a number was typed.
+        if (chosen !== undefined) throwOnFailure(await transport.send({ recipient, token,
+          text: `${chosen.confirm}\n\nTo confirm, type: ${chosen.label}` }), 'confirmAnswer');
+        return;
+      }
+      await loaded;
+      const entry = delivered.get(ask_id);
+      if (entry === undefined) throw new Error(`${name} channel: confirmAnswer — no message of this ask is known`);
+      // What the ask said stays above the question, as its message showed it.
+      const text = entry.title === undefined ? entry.close_text : entry.close_text.slice(entry.title.length).trimStart();
+      const prompt: OutboundPrompt = {
+        recipient, token, correlation_id: ask_id,
+        ...(entry.title !== undefined ? { title: entry.title } : {}),
+        text: chosen === undefined ? text : `${text}\n\nYou chose "${chosen.label}". ${chosen.confirm}`,
+        options: chosen === undefined ? promptOptions(options) : [
+          { id: chosen.id, label: askConfirmLabel(chosen.label), short_label: 'Confirm', press: 'confirmed' },
+          { id: 'back', label: 'Back', press: 'back' },
+        ],
+      };
+      // A message that can no longer be edited is asked again beneath: that one is the ask's message from then on.
+      const edited = entry.vendor_message_id === '' ? undefined
+        : await transport.updatePrompt?.({ ...prompt, vendor_message_id: entry.vendor_message_id });
+      if (edited?.ok !== true) {
+        const sent = await transport.sendPrompt(prompt);
+        throwOnFailure(sent, 'confirmAnswer');
+        entry.vendor_message_id = sent.ok && sent.vendor_message_id !== undefined ? sent.vendor_message_id : '';
+        await keep(ask_id);
+      }
+      if (chosen !== undefined) entry.asked_at = performance.now();
     },
 
     async closeAsk(ask_id, note, close) {
@@ -580,14 +635,14 @@ export const createRemoteChannel = (
       try { credential = await pinnedCredential(envelope.destination); }
       catch { return { outcome: 'not_delivered', error: 'The pinned notification credential is unavailable' }; }
       if (!credential) return { outcome: 'not_delivered', error: 'The pinned notification connection is unavailable or changed', permanent: true };
-      const { token, recipient } = credential;
+      const { token, recipient, expected_sender } = credential;
       // D-340 slice 3 — inside a stream, the stream's message: the owner's chat makes it a notice, as the
       // stream is, so a reply quoting it reaches the conversation. A hook that fails costs the notice,
       // never the send; what was sent is kept for the edits that withdraw answered items' buttons.
       let notice: RemoteNoticeDecoration | undefined;
       if (envelope.lead) {
         try {
-          notice = await deps.notices?.prepare({ vendor: name, recipient, token,
+          notice = await deps.notices?.prepare({ vendor: name, recipient, ...(expected_sender !== undefined ? { expected_sender } : {}), token,
             message: { title: envelope.lead.title, text: deliveryBody(envelope) } });
         } catch { notice = undefined; }
       }
@@ -713,6 +768,7 @@ export const createRemoteChannel = (
         const outcome = matchTextAnswer(parsed.text, open);
         if (outcome.kind !== 'answer') return null;
         return { ask_id: outcome.ask_id, option: outcome.option, via: name,
+          ...(outcome.in_words ? { press: 'confirmed' as const } : {}),
           ...(connection && recipient ? { origin: { connection_name: connection.name,
             connection_enrolled_at: connection.enrolled_at, recipient, sender } } : {}) };
       }
@@ -721,10 +777,13 @@ export const createRemoteChannel = (
       // correlation_id IS the ask_id (deliverAsk set it); option_id IS
       // the chosen AskOption.id. The block's `submitAnswer` re-validates
       // the option against the persisted ask and dedups.
+      const tooSoon = choice.press === 'confirmed'
+        && performance.now() - (delivered.get(choice.correlation_id)?.asked_at ?? Number.NEGATIVE_INFINITY) < SECOND_TAP_MS;
       return {
         ask_id: choice.correlation_id,
         option: choice.option_id,
         via: name,
+        ...(choice.press === undefined || tooSoon ? {} : { press: choice.press }),
         ...(connection && transport.parseCallbackConversationId(payload) ? { origin: {
           connection_name: connection.name, connection_enrolled_at: connection.enrolled_at,
           recipient: transport.parseCallbackConversationId(payload)!, sender: choice.from,

@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { RpcError, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftUpdate, parseMailDraftDelete,
-  parseMailDraftGet, parseMailDraftList, normalizeMailReplyMessageId, type MailDraft, type MailDraftSummary } from '@recued/contracts';
+  parseMailDraftGet, parseMailDraftList, normalizeMailReplyMessageId, canonicalizeEmail, parseAddress,
+  type MailDraft, type MailDraftSource, type MailDraftSummary } from '@recued/contracts';
 import type { PreapprovalCodec } from './preapproval-codec.js';
 import { initializePreapprovalLifecycle, synchronizePreapprovalIdentity } from './preapproval-lifecycle.js';
 import { preapprovalHash } from '../preapproval-invocations.js';
@@ -29,6 +30,19 @@ interface Row {
    *  A and then re-pointed at B would otherwise hand A's id to B, where it can
    *  name an unrelated message. Stored and compared, never assumed. */
   mailbox_copy_instance: string | null;
+  /** When an email written from this draft last went out, and the revision it was written from. NULL = never. */
+  sent_at: number | null; sent_revision: number | null;
+  /** The run last started to send it, and the revision that email is written from. A run keeps its id while it waits
+   *  for the owner's yes and through a restart, so its email finds this draft whenever it goes out. */
+  send_run_id: string | null; send_revision: number | null;
+}
+/** An email that has gone out, as far as a draft can be told by it. */
+export interface SentDraftEmail {
+  /** Everybody it went to: To, Cc and Bcc. */
+  recipients: readonly string[];
+  /** The hash of a draft that holds exactly this email, or null when no draft could. */
+  content_hash: string | null;
+  sent_at: number;
 }
 const missing = (): never => { throw new RpcError('mail_draft_not_found', 'The saved draft is unavailable.', 404); };
 const stale = (): never => { throw new RpcError('mail_draft_stale', 'The draft changed. Reload before saving or scheduling.', 409); };
@@ -47,11 +61,9 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
   {
     const columns = (db.prepare('PRAGMA table_info(mail_drafts)').all() as Array<{ name: string }>)
       .map((column) => column.name);
-    if (!columns.includes('mailbox_copy_id')) {
-      db.exec('ALTER TABLE mail_drafts ADD COLUMN mailbox_copy_id TEXT');
-    }
-    if (!columns.includes('mailbox_copy_instance')) {
-      db.exec('ALTER TABLE mail_drafts ADD COLUMN mailbox_copy_instance TEXT');
+    for (const [name, type] of [['mailbox_copy_id', 'TEXT'], ['mailbox_copy_instance', 'TEXT'],
+      ['sent_at', 'INTEGER'], ['sent_revision', 'INTEGER'], ['send_run_id', 'TEXT'], ['send_revision', 'INTEGER']] as const) {
+      if (!columns.includes(name)) db.exec(`ALTER TABLE mail_drafts ADD COLUMN ${name} ${type}`);
     }
   }
   const principalKey = (principal: Pick<MailDraftPrincipal, 'owner_id' | 'contract_id'>): string => preapprovalHash([principal.owner_id, principal.contract_id]);
@@ -75,7 +87,7 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
       owner_id: ownerId, contract_id: contractId, principal: principalKey({ owner_id: ownerId, contract_id: contractId }),
       idempotency_key: key, request_hash: hash, content_hash: hash, ciphertext,
       created_at: timestamp, updated_at: timestamp, deleted_at: null,
-      mailbox_copy_id: null, mailbox_copy_instance: null };
+      mailbox_copy_id: null, mailbox_copy_instance: null, sent_at: null, sent_revision: null, send_run_id: null, send_revision: null };
     db.prepare(`INSERT INTO mail_drafts (draft_id,incarnation,revision,owner_id,contract_id,principal,
       idempotency_key,request_hash,content_hash,ciphertext,created_at,updated_at,deleted_at,mailbox_copy_id,mailbox_copy_instance)
       VALUES(@draft_id,@incarnation,@revision,@owner_id,@contract_id,@principal,
@@ -92,6 +104,7 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
     const source = /^mail-follow-up:(mfw_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(row.idempotency_key);
     const replacement = /^mail-follow-up-replacement:(mfw_[0-9a-f-]{36}):[0-9a-f-]{36}$/.exec(row.idempotency_key);
     return { draft_id, incarnation: row.incarnation, revision: row.revision, content,
+      sent: fresh.sent_at === null ? null : { at: new Date(fresh.sent_at).toISOString(), revision: fresh.sent_revision! },
       ...(replacement ? { reply_watch_id: replacement[1]!, delivery_replacement: true as const } : {}), ...(source ? { reply_watch_id: source[1]! } : {}),
       origin_contract_id: row.contract_id, created_at: row.created_at, updated_at: row.updated_at };
   };
@@ -145,6 +158,32 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
             WHERE draft_id=? AND mailbox_copy_id=? AND mailbox_copy_instance=?`)
           .run(sourceId, instance, now(), row.draft_id, expected, instance);
       return { recorded: result.changes > 0 };
+    },
+    /** Host only, before a run starts that sends an email written from this draft.
+     *  ⛔ Like the mailbox copy above, neither this nor `markSent` touches `revision` or `content_hash`: the message did
+     *  not change, so a review of it stands. Nor `updated_at`, which the owner reads as "Edited". */
+    bindSend(runId: string, source: MailDraftSource, ownerId: string): void {
+      db.prepare('UPDATE mail_drafts SET send_run_id=?, send_revision=? WHERE draft_id=? AND owner_id=? AND deleted_at IS NULL')
+        .run(runId, source.revision, source.draft_id, ownerId);
+    },
+    /** Host only, once an email has gone out: marks the draft it was written from, and any draft that holds exactly this
+     *  email, whoever sent it.
+     *  ⛔ A draft counts as sent only when the email went to everyone its To names. The owner can open the draft to Tom,
+     *  put Dana in its place and send that: "Sent" on the draft would say that Tom has it. */
+    async markSent(email: SentDraftEmail, from: { run_id?: string; source?: MailDraftSource }, ownerId: string): Promise<void> {
+      codec.assertUnlocked();
+      const rows = db.prepare(`SELECT * FROM mail_drafts WHERE owner_id=? AND deleted_at IS NULL
+        AND (content_hash=? OR draft_id=? OR send_run_id=?)`)
+        .all(ownerId, email.content_hash, from.source?.draft_id ?? null, from.run_id ?? null) as Row[];
+      const address = (raw: string): string => canonicalizeEmail(parseAddress(raw)?.email ?? '');
+      const reached = new Set(email.recipients.map(address).filter(Boolean));
+      for (const row of rows) {
+        const whole = row.content_hash === email.content_hash;
+        if (!whole && !readStoredMailDraftContent(await codec.open(row.ciphertext!)).to.every(to => reached.has(address(to)))) continue;
+        const revision = whole ? row.revision : row.draft_id === from.source?.draft_id ? from.source.revision : row.send_revision;
+        db.prepare(`UPDATE mail_drafts SET sent_at=?, sent_revision=?, send_run_id=NULL, send_revision=NULL
+          WHERE draft_id=? AND deleted_at IS NULL`).run(email.sent_at, revision, row.draft_id);
+      }
     },
     assertRevision(draftId: string, revision: number, principal: MailDraftPrincipal): PreapprovalDependency {
       const row = read(draftId, principal); if (row.revision !== revision) stale();

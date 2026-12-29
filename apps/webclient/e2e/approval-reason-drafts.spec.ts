@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import type { ChatPlanRecord, ServerPendingApproval, ServerPendingAsk } from '@recued/contracts';
 import { build } from 'esbuild';
 import { readFile } from 'node:fs/promises';
+import { untilRead } from './helpers/second-click.js';
 
 declare global { interface Window {
   __approvalDrafts: { invalidate(): Promise<void>; refresh(): Promise<void>; remount(): Promise<void>; dispose(): void };
@@ -184,6 +185,7 @@ test('triage keeps a destructive confirmation armed across hiding and live updat
   await filter(page, 'ask').click(); await invalidate(page); await expect(filter(page, 'ask')).toBeFocused();
   await filter(page, 'gate').click(); await expect(danger.locator('[data-recued-approval-action="confirm"]')).toBeVisible();
   expect(f.decisions).toEqual([]); expect(f.submissions).toEqual([]);
+  await untilRead(page);
   await danger.locator('[data-recued-approval-action="confirm"]').click();
   await expect(summary(page)).toHaveText('Showing 0 of 2 pending decisions.');
   expect(f.decisions).toEqual([{ method: 'approval.resolve', args: { approval_id: 'danger', decision: 'approve' } }]);
@@ -257,6 +259,7 @@ test('a failed answer keeps its reason available for an exact retry without dupl
     await approve(page).dispatchEvent('click'); expect(f.submissions).toHaveLength(1);
     release(false); await expect(card(page).locator('[data-recued-ask-error]')).toBeVisible();
     await expect(note(page)).toHaveValue(reason); await expect(approve(page)).toBeFocused();
+    await untilRead(page);
     await approve(page).press('Enter'); await expect(card(page)).toHaveCount(0);
     expect(f.submissions).toEqual([{ ask_id: 'a', option_id: 'yes', note: reason }, { ask_id: 'a', option_id: 'yes', note: reason }]);
   } finally { release(false); }

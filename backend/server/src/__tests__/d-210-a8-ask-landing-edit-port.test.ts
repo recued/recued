@@ -174,7 +174,7 @@ describe('D-210 A.8 3d-2c — /ask POST routing', () => {
       via: 'telegram', 'edit.start_at': 'not a date',
     });
     expect(res.statusCode).toBe(200);
-    expect(h.submitAnswer).toHaveBeenCalledExactlyOnceWith({ ask_id: 'ask-1', option: 'deny', via: 'telegram' });
+    expect(h.submitAnswer).toHaveBeenCalledExactlyOnceWith({ ask_id: 'ask-1', option: 'deny', via: 'telegram', landing_capability: true });
     expect(h.submitEditedApproval).not.toHaveBeenCalled();
     const replay = await post(h, { form_nonce: nonce, ask_id: 'ask-1', option: 'deny' });
     expect(replay.statusCode).toBe(403);
@@ -413,7 +413,7 @@ describe('D-210 finding 6b — the EDIT window closes before the link does', () 
     expect(retryNonce).toBeTruthy();
     expect(retryNonce).not.toBe(originalNonce);
     await post(h, { form_nonce: retryNonce!, ask_id: 'ask-1', option: 'approve', via: 'telegram' });
-    expect(h.submitAnswer).toHaveBeenCalledExactlyOnceWith({ ask_id: 'ask-1', option: 'approve', via: 'telegram' });
+    expect(h.submitAnswer).toHaveBeenCalledExactlyOnceWith({ ask_id: 'ask-1', option: 'approve', via: 'telegram', landing_capability: true });
     expect(h.submitEditedApproval).not.toHaveBeenCalled();
     const replay = await post(h, { form_nonce: originalNonce, ask_id: 'ask-1', option: 'approve' });
     expect(replay.statusCode).toBe(403);

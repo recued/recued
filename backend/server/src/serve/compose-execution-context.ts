@@ -510,6 +510,8 @@ export const composeExecutionContext = async (
           readsPursuits: source => collection.scheduledSituations!.readsPursuits(source),
           // D-343 slice 4 — a reply to the evening notice lists the pursuits it asked about.
           eveningPursuits: () => collection.scheduledSituations!.eveningPursuits(),
+          // 2026-12-27 (D-343 §10.67) — and until it asks, the day of the morning's notice goes on.
+          closeDayAt: () => collection.scheduledSituations!.closeDayAt(),
           // 2026-11-30 — and every pursuit still worked toward, with its progress, for a record to cite.
           closingPursuits: (day) => collection.scheduledSituations!.closingPursuits(day),
           // 2026-12-07 (D-343 §10.43) — and the owner's open tasks that are not the day's, for a record of one done early.

@@ -2,7 +2,7 @@
  * Functions injected below are deliberately self-contained. They do not
  * capture extension variables across Chrome's serialization boundary. */
 import { BRIDGE_REVIEW_DOCUMENT_LIMIT, isBridgeDocumentIdentity, isBrowserClickRefusal, readBrowserClickPoint, readBrowserClickModifiers, readBrowserAuxiliaryButton,
-  type BridgeAction, type BridgeDocumentIdentity } from '@recued/contracts';
+  isBridgeFormObservation, type BridgeAction, type BridgeDocumentIdentity } from '@recued/contracts';
 import type { ActionExecutorOutcome } from '../queue/dispatcher.js';
 import { clickPageElement, fillPageField, readNavigationGuard, readPageField } from './page-fields.js';
 import { preparePageScrollbars } from './page-scrollbars.js';
@@ -201,6 +201,7 @@ export const executeReviewedBridgeDocument = async (
       && Object.keys(value.outputs).every(key =>
         key === 'clicked' || key === 'sent' && sent === true
         || key === 'submit_attempted' && attempted === true
+        || key === 'form_observation' && (attempted === true || sent === true) && isBridgeFormObservation(value.outputs!.form_observation)
         || key === 'form_dialog_closed' && closed === true
         || key === 'form_outcome_watch' && sent === true && typeof watch === 'number' && Number.isSafeInteger(watch) && watch > 0
         || key === 'form_destination' && sent === true && isFormDestination(value.outputs!.form_destination)

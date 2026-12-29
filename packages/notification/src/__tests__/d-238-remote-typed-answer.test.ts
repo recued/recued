@@ -108,7 +108,7 @@ describe('a landing-page channel answers by typing', () => {
 
   it('turns the option label into an answer for the ask it delivered', async () => {
     await expect(deliverThen('Approve')).resolves.toEqual({
-      ask_id: 'ask-1', option: 'approve', via: 'teams',
+      ask_id: 'ask-1', option: 'approve', via: 'teams', press: 'confirmed',
     });
   });
 
@@ -174,7 +174,7 @@ describe('only the enrolled principal may settle an ask by typing', () => {
     // …and the owner's identical answer still works, so the refusal is about
     // WHO sent it rather than the message being unparseable.
     expect(channel.parseInboundReply({ text: 'Approve', from: OWNER })).toEqual({
-      ask_id: 'ask-1', option: 'approve', via: 'teams',
+      ask_id: 'ask-1', option: 'approve', via: 'teams', press: 'confirmed',
     });
   });
 

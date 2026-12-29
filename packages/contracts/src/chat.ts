@@ -48,7 +48,8 @@ const SITUATION_CHAT_QUERY_SCHEMA = { ...SITUATION_QUERY_SCHEMA, properties: { .
   close: { type: 'boolean', description: 'With one day as `time`: the user wants to close that day. Adds the evening\'s pursuits and `how_to_close`.' } } } as const;
 import { ASSET_SEARCH_TERMS } from './asset-search-terms.js';
 import { MEMORY_RELATION_GROUPS, type MemorySaveConflict } from './memory-relations.js';
-import { PURSUIT_DAYS, PURSUIT_HOW_OFTEN_CHOICES } from './yours.js';
+import { PURSUIT_DAYS } from './yours.js';
+import { PURSUIT_CHAT_RHYTHMS } from './pursuit-chat.js';
 import { CALENDAR_REPEAT_MAX_MONTHS, CALENDAR_REPEAT_MAX_WEEKS } from './calendar-repeat.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -2753,10 +2754,11 @@ const ASSET_KEYWORD_ARG_SCHEMA = {
  *  a pursuit's How often (`settings.how_often`), which the chat sets as Yours does, only on the owner's own yes, when it
  *  creates one (`work.create`) or after (`work.update`). ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
 // 2026-12-08 (D-342 §50; the owner: "go with the chat slice") — or `off`: never, the pursuit kept (§47).
-const PURSUIT_HOW_OFTEN_ARG = 'Pursuits only — how often Recued brings it up, in the morning suggestions and in the evening: `daily`, `weekly` or '
-  + '`monthly`, or `off` for never while the pursuit is kept. Set it when the user says how often they want it ("only ask me about Spanish once '
-  + 'a week" is `weekly`, "stop suggesting piano" is `off`); one day they skip is not How often, and a stop until a day ("until January", '
-  + '"for two weeks") is not Off but a no with that day, `episode.record`\'s `until`. Left unset, it is weekly.';
+const PURSUIT_HOW_OFTEN_ARG = 'Pursuits only — how often Recued brings it up in the morning and evening. Set only when asked. '
+  + '`slowly` means every other week, more as a date gets close. `weekly` means every week ("only ask me about Spanish once a week"). '
+  + '`daily` means as much as possible, every day there is room for it or each of the chosen `days`. `monthly` means once a month. '
+  + '`off` keeps it but stops suggestions ("stop suggesting piano"). For a skip today leave How often alone. For a pause '
+  + '("until January", "for two weeks") use `episode.record` with a no and `until`. A new pursuit starts weekly if omitted.';
 /** 2026-12-02 (the owner: "go ahead with all those still open items") — a pursuit's Ask me in the evening (`settings.evening`),
  *  set from the chat as How often is, on the owner's own yes. ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
 /** 2026-12-08 (D-342 §50) — a pursuit's Milestone ideas (`settings.milestone_ideas`, §47), set from the chat as Ask me in the
@@ -2770,15 +2772,17 @@ const PURSUIT_MILESTONE_IDEAS_ARG = 'Pursuits only — Milestone ideas: `false` 
 const PURSUIT_END_PAUSE_ARG = 'Pursuits only — `true` brings back now a pursuit the user paused with a no until a day (`episode.record`\'s '
   + '`until`), when they say they are back before that day ("I\'m done moving, you can suggest Spanish again"): from then on it comes '
   + 'up as its How often says. It records no session: record one only when they say they did one.';
+// 2026-12-26 (D-342 §109) — "every evening is too much, once a month will do" took the evening question away altogether.
 const PURSUIT_EVENING_ARG = 'Pursuits only — Ask me in the evening: `true` puts it in the evening notice, which asks how it went (as often as '
-  + 'its How often), `false` takes it out. Set it when the user asks to be asked about it in the evening, or not to be.';
+  + 'its How often), `false` takes it out for good. Set it when the user asks to be asked about it in the evening, or never to be. '
+  + '"Not every evening" is no `false`: it is How often, and `evening` stays out of the call.';
 /** 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat? so there's no concern of
  *  weekend or every x day?") — a pursuit's Days of week (`settings.days`), set from the chat as How often is, on the
  *  owner's own yes: once its How often has passed, it comes up on the next of these days. ⚠ Model-facing —
  *  `chat-prompt-optimization-log.md`. */
 const PURSUIT_DAYS_ARG = 'Pursuits only — the days of the week Recued brings it up on, beside its How often: ["sat","sun"] for weekends, '
-  + '["mon","tue","wed","thu","fri"] for weekdays, ["tue","thu"] for Tuesdays and Thursdays. Set it when the user says which days '
-  + '("only on weekends"); all seven, or left unset, is every day.';
+  + '["mon","tue","wed","thu","fri"] for weekdays. For "Tuesdays and Thursdays" send ["tue","thu"] and `how_often` `daily` '
+  + 'to ask on both days. Leave unchanged fields out. All seven days remove the restriction.';
 /** The schema of `days`, for `work.create` and `work.update`. */
 const PURSUIT_DAYS_SCHEMA = { type: 'array', minItems: 1, maxItems: 7, items: { type: 'string', enum: [...PURSUIT_DAYS] }, description: PURSUIT_DAYS_ARG };
 
@@ -3388,7 +3392,7 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         belongs_to: { type: 'string', description: 'Assets only — the id, from `work.search`, of the thing it is part of or covers, such as the car a policy covers. It is kept where that is, and follows it when it is sold or retired.' },
         readings: { type: 'object', description: 'Assets only — readings by its type\'s names: {"odometer": {"value": 12400, "unit": "km"}}; add `as_of` (YYYY-MM-DD, or a time with its offset) unless read just now.' },
         // 2026-12-01 — a pursuit the chat creates, at the How often the user asked for (`PURSUIT_HOW_OFTEN_ARG`).
-        how_often: { type: 'string', enum: [...PURSUIT_HOW_OFTEN_CHOICES], description: PURSUIT_HOW_OFTEN_ARG },
+        how_often: { type: 'string', enum: Object.keys(PURSUIT_CHAT_RHYTHMS), description: PURSUIT_HOW_OFTEN_ARG },
         // 2026-12-05 — and on the days of the week the user asked for (`PURSUIT_DAYS_ARG`).
         days: PURSUIT_DAYS_SCHEMA,
         // 2026-12-02 — and whether the evening asks about it (`PURSUIT_EVENING_ARG`).
@@ -3520,13 +3524,14 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         returned: { type: 'boolean', description: 'Assets only — `true` records that a thing the user lent out is back with them ("Ben brought the drill back"), and ends its loan. Send it alone.' },
         // 2026-11-30 (the owner: "allow the pursuit to be ended on owner's request in chat too") — "Let Spanish go for
         // now" could only be pointed to Yours. ⚠ Model-facing — `chat-prompt-optimization-log.md`.
-        ended_as: { type: 'string', enum: ['reached', 'let_go'], description: 'Pursuits only — ends it, when the user says so: `reached` when they are done with it, having reached what it worked toward, `let_go` when they are letting it go. Reaching a target alone does not end a pursuit. Send it alone; the pursuits under it end with it.' },
+        // 2026-12-27 (D-343 §10.60) — a milestone called reached ends too, as the evening check-in has it (D-342 §107).
+        ended_as: { type: 'string', enum: ['reached', 'let_go'], description: 'Pursuits only — ends it, when the user says so: `reached` when they are done with it, having reached what it worked toward, `let_go` when they are letting it go. Reaching a target alone does not end a pursuit. A milestone the user says they reached, or calls done, ends this way too, by its own id, even before its date: the pursuit it is part of goes on, and recording the day does not end it. Send it alone; the pursuits under it end with it.' },
         // 2026-12-11 (D-342 §52) — a pause ended before its day (`PURSUIT_END_PAUSE_ARG`).
         end_pause: { type: 'boolean', description: PURSUIT_END_PAUSE_ARG },
         // 2026-12-01 (the owner: "can pursuits be created via chat? if it can then the how often should be able to change")
         // — the chat test's "only ask me about Spanish once a week" could only be pointed to Yours. ⚠ Model-facing —
         // `chat-prompt-optimization-log.md`.
-        how_often: { type: 'string', enum: [...PURSUIT_HOW_OFTEN_CHOICES], description: PURSUIT_HOW_OFTEN_ARG },
+        how_often: { type: 'string', enum: Object.keys(PURSUIT_CHAT_RHYTHMS), description: PURSUIT_HOW_OFTEN_ARG },
         // 2026-12-05 — and the days of the week it comes up on (`PURSUIT_DAYS_ARG`).
         days: PURSUIT_DAYS_SCHEMA,
         // 2026-12-02 — and whether the evening asks about it (`PURSUIT_EVENING_ARG`).
@@ -3562,7 +3567,10 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
             type: 'object',
             required: ['title', 'outcome'],
             properties: {
-              title: { type: 'string', description: 'What they did, in their words.' },
+              // 2026-12-27 (D-343 §10.67) — "walked 20 min, knee hurts a bit" kept the walk and lost the knee (11 of 60 kept how
+              //   it felt), so the next morning suggested the usual walk. "For something done": with "their words, with how it
+              //   felt" for all of it, a skip read "no walk". ⚠ Model-facing — `chat-prompt-optimization-log.md`.
+              title: { type: 'string', description: 'What they did, in their words. For something done, how it felt or what hurt, if they said, goes with it.' },
               outcome: { type: 'string', enum: ['done', 'skipped', 'said_no'],
                 // 2026-12-21 (the owner: "fix the holiday pause too") — and a pursuit put aside until a day: the pursuits demo's
                 //   case 1 (deepseek-flash) kept "no walks in the park until we're back on Sunday the 8th of August" as a skip,
@@ -3578,10 +3586,21 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
               //   behind you"; nothing held it off, and it came the next morning it was due. Replayed, "without it, a no or a skip
               //   is for that day" put `until` on a skip (which this tool refuses) in 2 of 6 holiday closes (as it was: 0 of 6);
               //   "only a no with `until`" in 1 of 6.
+              // 2026-12-26 — and none for a part of it: "hurt my knee, no running for two weeks" held off all of "Get back in
+              //   shape", its walks too, for two weeks (9 of 9 replayed, and "no gym until the 15th" 3 of 6; with "it holds off the
+              //   whole pursuit" 0 of 24, and a no to all of one still does, 18 of 18). 2026-12-27 — and "no gym until the 12th, shoulder
+              //   hurts" held off "Run a half marathon" 10 of 16 times. With "stops every step", the swimming, and the same said in
+              //   the close's record step: 1 of 26, six such noes together 2 of 100, and a no to all of one 74 of 74. "The very thing
+              //   it is about" is for Claude Haiku: "nothing for it" alone kept "Run a half marathon" on beside "no running for two
+              //   weeks", as its gentle walk was still possible (5 of 5; with it 0 of 3).
               until: { type: 'string', format: 'date', description: 'For `said_no` to one of their pursuits, given as `pursuit`, when they say not '
                 + 'until a day: the first day it may come up again, YYYY-MM-DD, after the day it is recorded on ("no piano until January" said in '
                 + 'December is the first of January of the next year; "a two-week break" is two weeks on). Until then nothing suggests it or asks '
-                + 'about it. Leave it out of a no for today or for one kind of step ("not today", "I hated the drills"). Only a no with `until` '
+                + 'about it. It stops every step of the pursuit until then, so send it only when they can or want to do nothing for it, or turn '
+                + 'down the very thing it is about ("no running for two weeks" where the pursuit is to run a race). A no for today, to one kind '
+                + 'of step or to a part of the pursuit has none, also one with an end ("not today", "I hated the drills", "no running for two '
+                + 'weeks" where it is to get fit, "no swimming until May" where it is to run): the title then says what is off and until when, '
+                + 'and the rest goes on. Only a no with `until` '
                 + 'holds a pursuit off: anything else recorded of it is for that day, and it comes up again as usual, so never tell them you will '
                 + 'leave it alone. When they name an end that is not a day ("not until the launch is over"), offer to pause it: ask the first day '
                 + 'it may come up again.' },

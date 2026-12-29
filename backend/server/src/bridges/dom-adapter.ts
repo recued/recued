@@ -84,6 +84,12 @@ import {
   BRIDGE_CLICK_OUTPUT_KEYS,
   BRIDGE_GENERATED_DOWNLOAD_KEY,
   BRIDGE_GENERATED_DOWNLOADS_KEY,
+  BRIDGE_FRAME_WAIT_KEY,
+  BRIDGE_FORM_OBSERVATION_KEY,
+  isBridgeFormObservation,
+  type BrowserSubmission,
+  isBridgeFrameWait,
+  type BridgeFrameWait,
   BRIDGE_COMMAND_MAX_TIMEOUT_MS,
   BRIDGE_SHORT_WAIT_MAX_MS,
   BRIDGE_FILL_OUTPUT_KEYS,
@@ -182,7 +188,6 @@ import {
   isBridgeTargetGone,
   isPatternWithinGrantedOrigins,
   readBridgeLandingOrigin,
-  type ApprovalValueLabels,
   type HeldBrowserTarget,
   type HeldBrowserStep,
   type HeldBrowserTab,
@@ -236,6 +241,7 @@ import type {
   DispatchOutcome,
   DispatchRequest,
 } from './dispatcher.js';
+import { singleHeldRead, type HeldBrowserRead } from './held-browser-reads.js';
 import { controlsSaid, findControl, OUTLINE_CONTROLLED_REGIONS, OUTLINE_WITH_READ_HINTS, outlineForPreview, PAGE_COVER_NOTE_START, PAGE_OUTLINE_LINE_CHARS, PAGE_OUTLINE_PART_CHARS, PAGE_PART_MAX_CHARS, pageCoveredByAd,
   pageReads as processPageReads, parseInspectHtml, scopedSelectedText,
   type ControlPosition, type OutlineControl,
@@ -269,6 +275,7 @@ import { browserDataHint } from './browser-data-hints.js';
 import { readBrowserSitemap } from './browser-sitemap.js';
 import { browserRetainedData } from './browser-retained-data.js';
 import { limitBrowserFailureDetails } from './browser-failure-budget.js';
+import { submissionStop } from './browser-submission.js';
 import { completedBrowserFiles } from '@recued/contracts';
 import { browserEntryView, type BrowserReadRange } from './browser-entry-view.js';
 import { browserRouting, browserBridgeId, browserCallRouting, browserPageOwner, browserTabKey } from './browser-routing.js';
@@ -3129,7 +3136,7 @@ interface BatchTab {
   rowSchemaRejectedAt?: number;
   lastAction?: { step: number; before_page: string; before_url?: string; ref?: string; target?: BrowserPostActionState['target'];
     status: BrowserPostActionState['action_status']; boundary: boolean; filledChoice?: true; changedChoice?: true;
-    file_links_absent_before?: true; submissionRequested?: true };
+    file_links_absent_before?: true; submissionRequested?: true; submission?: BrowserSubmission };
   freshRead?: Record<string, unknown>;
   postAction?: BrowserPostActionState;
   lastCheck?: { step: number; status: 'passed' | 'failed' | 'unknown' };
@@ -3880,13 +3887,22 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (action === 'scroll' && readBridgeScrollAmount(args.percent, args.viewports, args.to)) expectsOutputKeys.push('scroll_position');
     if (capturesDownload) expectsOutputKeys.push(BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY);
     const inlineCheck = action === 'click' || action === 'press' || action === 'submit' ? elementCheckFor(steps[n - 1]) : undefined;
+    if (inlineCheck && currentPreapprovalIo() === undefined) {
+      if (args.ref !== undefined) expectsOutputKeys.push(BRIDGE_FRAME_WAIT_KEY);
+      expectsOutputKeys.push(BRIDGE_FORM_OBSERVATION_KEY);
+    }
+    if (action === 'wait_for_element' && args[BRIDGE_FRAME_WAIT_KEY]) expectsOutputKeys.push('frame_ready');
     const choice = on?.lastAction;
     // A presence wait can see the old table before the selected state settles.
     const settleTable = action === 'read_table' && args.table_walk === undefined && choice?.changedChoice
       && choice.step < n && choice.before_page === args.page && currentPreapprovalIo() === undefined
       && steps.slice(choice.step, n - 1).every(step => step.do === 'wait' || step.do === 'data');
+    const uploadPermit = (action === 'upload_file' || action === 'upload_files') ? resolved.stepMeta?.browser_upload : undefined;
     const request: DispatchRequest = {
       browser_routing: true,
+      // The dispatcher intersects this narrower destination with the recipe
+      // allowlist. The Bridge enforces it on the actual document.
+      ...(uploadPermit ? { target_domain_pattern: uploadPermit.site + '/*' } : {}),
       ...(batchBridge ? { bridge_id: batchBridge } : {}),
       recipe_run_id,
       step_id: commandStep,
@@ -3940,6 +3956,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       if (!READ_ACTIONS.has(action) && on?.lastAction?.step === n && error instanceof IngredientError
         && ['value_not_applied', 'selector_not_found', 'selector_missing', 'site_not_allowed'].includes(String(error.details?.bridge_error_code))) {
         on.lastAction.status = 'refused';
+        if (action === 'submit' && error.details?.bridge_error_code === 'value_not_applied'
+          && error.message.startsWith('The form was not sent: ')) {
+          on.lastAction.submission = { status: 'rejected', reason: 'native_validation', automatic_retry: false };
+        }
       }
       if (on && error instanceof IngredientError && error.code === 'ACTION_DELIVERY_UNCERTAIN') uncertainPage(on.page);
       throw error;
@@ -3947,9 +3967,14 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (!READ_ACTIONS.has(action)) effect!.acknowledged += 1;
     if (on?.lastAction?.step === n && !READ_ACTIONS.has(action)) {
       on.lastAction.status = 'acknowledged';
-      if ((translated?.submit_attempted === true || translated?.submitted === true || translated?.sent === true)
+      if (translated?.[BRIDGE_FORM_OBSERVATION_KEY] === 'native_validation' && typeof translated.problem === 'string') {
+        on.lastAction.submission = { status: 'rejected', reason: 'native_validation', automatic_retry: false };
+      } else if ((translated?.submit_attempted === true || translated?.submitted === true || translated?.sent === true)
         && translated.form_dialog_closed !== true && translated.form_navigation_local !== true) {
         on.lastAction.submissionRequested = true;
+        const observation = translated[BRIDGE_FORM_OBSERVATION_KEY];
+        on.lastAction.submission = { status: 'unverified', reason: 'check_incomplete', automatic_retry: false,
+          ...(isBridgeFormObservation(observation) ? { observation } : {}) };
       }
       if (action === 'fill' && translated?.filled === true && secret === undefined) {
         const acted = readBridgeActedOn(translated[BRIDGE_ACTED_ON_KEY]);
@@ -4069,7 +4094,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const fileHint = savedFile
       ? ` The download at step ${savedFile.step} is already saved as ${savedFile.file_ref}. Reuse this file to continue. If the task calls for closing its source tab, close page ${savedFile.source_page} before uploading on the attachment page.`
       : downloads.length ? ' Generated files are already saved. Continue with the file refs in completed_files.' : '';
-    throw browserFailure(new IngredientError(code, `Stopped at step ${n} of ${steps.length}: ${reason}.${fileHint} ${sofar}${readHint}${where(unconfirmed)}`,
+    const submission = current?.lastAction?.step === n ? current.lastAction.submission : undefined;
+    // A still-loading page can be read later. Preserve its recovery instructions.
+    const warning = submission && submission.reason !== 'check_incomplete' && submissionStop(submission);
+    throw browserFailure(new IngredientError(code, `Stopped at step ${n} of ${steps.length}: ${reason}.${warning ? ' ' + warning : ''}${fileHint} ${sofar}${readHint}${where(unconfirmed)}`,
       { slug, step: n, done: done.length, ...(current !== undefined ? { page: current.page } : {}), ...more,
         ...(pageUnavailable ? { document_unavailable: true } : {}) }), slug,
       { batch_progress, ...completed, ...completedBrowserFiles(completedFiles),
@@ -4295,6 +4323,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   };
   const problemSaid = (problem: string) => `the page shows an error message: “${problem}”`;
   const stopForActionProblem = (n: number, on: BatchTab, problem: string): never => {
+    if (on.lastAction?.step === n && on.lastAction.submission && on.lastAction.submission.reason !== 'native_validation') {
+      on.lastAction.submission = { ...on.lastAction.submission, status: 'unverified', reason: 'page_problem' };
+    }
     if (/\b(?:rows?|cells?|columns?|JSON)\b/iu.test(problem) && /\b(?:schema|format|shape|layout)\b/iu.test(problem)) {
       on.rowSchemaRejectedAt = n;
     }
@@ -4302,18 +4333,26 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   };
   const checkFailUrl = (n: number, on: BatchTab, fail: BrowserActFailure | undefined) => {
     if (fail?.url_includes !== undefined && on.url !== undefined && on.url.includes(fail.url_includes)) {
+      rejectSubmission(n, on);
       stop(n, `the step's fail_when holds: the address is ${on.url}, which contains “${fail.url_includes}”`);
+    }
+  };
+  const rejectSubmission = (n: number, on: BatchTab) => {
+    if (on.lastAction?.step === n && on.lastAction.submission) {
+      on.lastAction.submission = { ...on.lastAction.submission, status: 'rejected', reason: 'failure_condition' };
     }
   };
   /** Waits in the page until `selector` shows (or goes), holding `text` when given; with `fail`, as
    *  long as that does not show first, and with `problems`, as long as no error message does. */
   const waitFor = async (n: number, phase: number, on: BatchTab, check: { selector: string; until: 'shown' | 'gone'; text?: string },
     seconds: number, fail: { selector: string; text?: string } | undefined, problems: boolean, capture = false,
+    frame?: BridgeFrameWait,
   ): Promise<Record<string, unknown>> => {
     on.lastCheck = { step: n, status: 'unknown' };
     const begun = performance.now();
     const out = await send(n, phase, 'wait_for_element',
     { page: on.page, selector: check.selector, until: check.until, ...(check.text !== undefined ? { text: check.text } : {}),
+      ...(frame ? { [BRIDGE_FRAME_WAIT_KEY]: frame } : {}),
       timeout_ms: seconds * 1000, ...(fail !== undefined ? { fail } : {}), ...(problems ? { problems: true } : {}),
       ...(capture ? { capture_read: { ...PAGE_OUTLINE_READ, ...(on.url ? { expected_url: on.url } : {}) } } : {}) },
     check.selector, Math.min(BRIDGE_COMMAND_MAX_TIMEOUT_MS, seconds * 1000 + 10_000), on).catch((error: unknown) => failed(n, error));
@@ -4470,6 +4509,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         : failedStep !== undefined && on.failedWholeRead === failedStep ? 'read_failed' : undefined);
     const state = (unobserved = false): Omit<BrowserPostActionState, 'view' | 'view_status' | 'reason'> => ({
       after_step: action.step, action_status: action.status,
+      ...(action.submission ? { submission: action.submission } : {}),
       ...(action.target ? { target: action.target } : {}),
       check_status: checked,
       application_outcome: 'unverified', before_page: action.before_page,
@@ -5466,10 +5506,26 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       refusesRef(n, on, step.ref);
       const element = await elementOf(n, on, step);
       const selection = step.files ?? [step.file!];
+      const permit = resolved.stepMeta?.browser_upload;
+      const recheck = () => {
+        if (!permit) return;
+        if (on.page !== permit.page || selection.length !== permit.files.length
+          || selection.some((ref, i) => ref !== permit.files[i]?.ref) || !permit.stillAllowed()) {
+          stop(n, 'the upload permission, file selection or destination has changed. Review the upload again', 'ROLE_RESTRICTION');
+        }
+      };
+      recheck();
       const files: Awaited<ReturnType<typeof readFile>>[] = [];
       let total = 0;
       for (const ref of selection) {
         const file = await readFile(ref).catch((error: unknown) => failed(n, error));
+        if (permit) {
+          const approved = permit.files[files.length]!;
+          if (file.filename !== approved.filename || file.mime_type !== approved.mime_type || file.bytes.length !== approved.size
+            || createHash('sha256').update(file.bytes).digest('hex') !== approved.hash) {
+            stop(n, 'a file changed before the upload. Review the upload again', 'ROLE_RESTRICTION');
+          }
+        }
         files.push(file);
         total += file.bytes.length;
         if (total > BRIDGE_FILE_MAX_BYTES) break;
@@ -5482,6 +5538,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       const delivery = step.delivery === 'drop' ? { delivery: 'drop' as const } : {};
       await askTrial(n, on, { action: 'upload', ...delivery, ...(step.files === undefined ? { file: names[0] } : { files: names }) },
         trialAsk !== undefined ? await describedOn(n, on, element) : undefined);
+      recheck();
       on.seen = 'changed';
       const payload = files.map(file => ({ filename: file.filename, mime_type: file.mime_type, data: file.bytes.toString('base64') }));
       const out = await send(n, 0, step.files === undefined ? 'upload_file' : 'upload_files', { page: on.page, ...element, ...delivery,
@@ -6072,7 +6129,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       stop(n, `the page now shows a ${out.challenge} CAPTCHA that nobody has solved: the owner can solve it in `
         + 'their browser, then ask again');
     }
-    if (out.failed === true) stop(n, failSaw(step.fail_when!, out.problem));
+    if (out.failed === true) {
+      rejectSubmission(n, on);
+      stop(n, failSaw(step.fail_when!, out.problem));
+    }
     checkFailUrl(n, on, step.fail_when);
     const pageOk = success?.page_changes === undefined || success.page_changes === moved;
     const urlOk = success?.url_includes === undefined || (on.url ?? '').includes(success.url_includes);
@@ -6105,19 +6165,42 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       continue;
     }
     if (!urlOk) stop(n, `the address is ${on.url ?? 'unknown'}, which does not contain “${success!.url_includes}”`);
+    // A positive check belongs to this submission only. A click, an old
+    // banner, a navigation alone or a later wait cannot confirm acceptance.
+    const formAction = on.lastAction?.step === n ? on.lastAction : undefined;
+    const confirmSubmission = (frameConfirmed: boolean) => {
+      const submission = formAction?.submission;
+      if (formAction && submission && check?.until === 'shown'
+        && (frameConfirmed || submission.observation?.check_was_unmet || moved && on.page !== before)) {
+        formAction.submission = { ...submission, status: 'confirmed', reason: 'confirmation_observed' };
+      }
+    };
     if (!check || out.frame_ready === true) {
+      confirmSubmission(out.frame_ready === true);
       if (on.lastCheck?.step === n) on.lastCheck.status = 'passed';
       await readAfter(n, on, step.then_read, step.then_read_form, controlled);
       continue;
     }
     // The step's own check, racing its failure and (after a click or a send) an error message.
     const seconds = browserActStepCheckSeconds(step);
-    const checked = await waitFor(n, 1, on, check, seconds, failOnPage(step.fail_when), action !== 'fill' && on.noted);
-    if (checked.failed === true) stop(n, failSaw(step.fail_when!, checked.problem));
+    // Only the immediately preceding, unmoved action can extend this check
+    // to its frame. A standalone wait or a later step has no such binding.
+    const pendingFrame = out[BRIDGE_FRAME_WAIT_KEY];
+    const frame = !moved && currentPreapprovalIo() === undefined && element.ref !== undefined
+      && isBridgeFrameWait(pendingFrame) && pendingFrame.owner_url === on.url ? pendingFrame : undefined;
+    const checked = await waitFor(n, 1, on, check, seconds, failOnPage(step.fail_when), action !== 'fill' && on.noted, false, frame);
+    if (checked.failed === true) {
+      rejectSubmission(n, on);
+      stop(n, failSaw(step.fail_when!, checked.problem));
+    }
     if (checked.found !== true) {
       if (typeof checked.problem === 'string') stopForActionProblem(n, on, checked.problem);
+      if (formAction?.submission) {
+        formAction.submission = { ...formAction.submission, status: 'unverified', reason: 'confirmation_missing' };
+      }
       stop(n, check.selector === 'body' ? `within ${seconds} seconds the text “${check.text!}” did not show` : waitedFor(check, seconds));
     }
+    confirmSubmission(frame !== undefined && checked.frame_ready === true);
     await readAfter(n, on, step.then_read, step.then_read_form, controlled);
   }
   // A page still loading at the end has no handle yet: the model lists the tabs for it.
@@ -6355,6 +6438,7 @@ export const HELD_BROWSER_DESCRIBE_TIMEOUT_MS = 3_000;
  *  why it could not be read otherwise, in the ask's words. */
 const readHeldPage = async (options: {
   dispatcher: BridgeDispatcher | undefined;
+  listRead?: HeldBrowserRead;
   manifests: DomBridgeManifestSource;
   run_id: string;
   step_id: string;
@@ -6370,16 +6454,11 @@ const readHeldPage = async (options: {
   }
   const entry = call.entries[0]!;
   const timeoutMs = options.timeoutMs ?? HELD_BROWSER_DESCRIBE_TIMEOUT_MS;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<'late'>(resolve => {
-    timer = setTimeout(() => resolve('late'), timeoutMs);
-    timer.unref?.();
-  });
   try {
-    const outcome = await Promise.race([options.dispatcher.dispatch({ recipe_run_id: options.run_id,
+    const outcome = await (options.listRead ?? singleHeldRead)(options.dispatcher, { recipe_run_id: options.run_id,
       step_id: `${options.step_id}:find`, ingredient: call.ingredient, action: 'inspect', args: entry.args,
       expects_output_keys: entry.expects_output_keys, idempotency_key: `${options.run_id}:find:${randomUUID()}`,
-      browser_routing: true, timeout_ms: timeoutMs, target_domain_pattern: target }), late]);
+      browser_routing: true, timeout_ms: timeoutMs, target_domain_pattern: target });
     const out = outcome === 'late' || outcome.kind !== 'completed' || outcome.result.status !== 'ok' ? undefined : outcome.result.outputs;
     if (out === undefined || typeof out.html !== 'string') return 'the Browser Bridge could not read the page';
     processPageReads.outline(page, { url: typeof out.url === 'string' ? out.url : '', title: typeof out.title === 'string' ? out.title : '',
@@ -6387,8 +6466,6 @@ const readHeldPage = async (options: {
     return undefined;
   } catch {
     return 'the Browser Bridge could not be asked';
-  } finally {
-    clearTimeout(timer);
   }
 };
 
@@ -6426,6 +6503,7 @@ const heldRefByText = async (options: Parameters<typeof readHeldPage>[0] & {
  *  the ask says so. */
 export const describeHeldBrowserTarget = async (options: {
   dispatcher: BridgeDispatcher | undefined;
+  listRead?: HeldBrowserRead;
   manifests: DomBridgeManifestSource;
   slug: string | undefined;
   input: unknown;
@@ -6484,18 +6562,11 @@ export const describeHeldBrowserTarget = async (options: {
     timeout_ms: timeoutMs,
     target_domain_pattern: target,
   };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<'late'>(resolve => {
-    timer = setTimeout(() => resolve('late'), timeoutMs);
-    timer.unref?.();
-  });
   let outcome: DispatchOutcome | 'late';
   try {
-    outcome = await Promise.race([options.dispatcher.dispatch(request), late]);
+    outcome = await (options.listRead ?? singleHeldRead)(options.dispatcher, request);
   } catch {
     return { site, unread: 'the Browser Bridge could not be asked' };
-  } finally {
-    clearTimeout(timer);
   }
   if (outcome === 'late' || outcome.kind === 'timeout') return { site, unread: 'the Browser Bridge did not answer in time' };
   if (outcome.kind !== 'completed') {
@@ -6531,6 +6602,7 @@ export const describeHeldBrowserTarget = async (options: {
 export const listHeldBrowserTabs = async (options: {
   bridge_id?: string;
   dispatcher: BridgeDispatcher | undefined;
+  listRead?: HeldBrowserRead;
   manifests: DomBridgeManifestSource;
   target: string;
   run_id: string;
@@ -6560,13 +6632,8 @@ export const listHeldBrowserTabs = async (options: {
     timeout_ms: timeoutMs,
     target_domain_pattern: options.target,
   };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<'late'>(resolve => {
-    timer = setTimeout(() => resolve('late'), timeoutMs);
-    timer.unref?.();
-  });
   try {
-    const outcome = await Promise.race([options.dispatcher.dispatch(request), late]);
+    const outcome = await (options.listRead ?? singleHeldRead)(options.dispatcher, request);
     if (outcome === 'late' || outcome.kind !== 'completed' || outcome.result.status !== 'ok') return undefined;
     const tabs = outcome.result.outputs?.tabs;
     return Array.isArray(tabs) ? tabs.filter((tab): tab is { page: string; url: string; title: string } =>
@@ -6574,8 +6641,6 @@ export const listHeldBrowserTabs = async (options: {
       && typeof (tab as Record<string, unknown>).url === 'string' && typeof (tab as Record<string, unknown>).title === 'string') : undefined;
   } catch {
     return undefined;
-  } finally {
-    clearTimeout(timer);
   }
 };
 
@@ -6650,6 +6715,7 @@ export const browserBatchReadsOnly = async (options: {
  *  a tab: one site's pass could not stand in for its ask. */
 const describeHeldBrowserSteps = async (options: {
   dispatcher: BridgeDispatcher | undefined;
+  listRead?: HeldBrowserRead;
   manifests: DomBridgeManifestSource;
   input: unknown;
   run_id: string;
@@ -6717,8 +6783,7 @@ const describeHeldBrowserSteps = async (options: {
     }
     return { read: element, page: tab.page };
   });
-  // All read at once, as a held click by ref or selector is: a Bridge that does not answer costs
-  // one wait, not one a step.
+  // The steps share one wait. In a loop's list the commands also share its slots and deadline.
   // Slice Y — a page its steps name elements on by their text is read once for all of them.
   const reading = new Map<string, Promise<string | undefined>>();
   const describe = (plan: { page: string }, element: Record<string, string | readonly string[]>, id: string) =>
@@ -6819,24 +6884,7 @@ export const heldBrowserTargetRefusal = (
     : undefined;
 };
 
-/** D-335 slice B — how a held browser call's arguments read on the approval's
- *  rows: the page handle as the page's title and site, the ref or selector as
- *  the element, and the text for a password, sign-in code or card field as
- *  not shown. Undefined when the element could not be read. */
-export const heldBrowserValueLabels = (
-  target: HeldBrowserTarget | undefined,
-  input: unknown,
-): ApprovalValueLabels | undefined => {
-  if (target === undefined || 'unread' in target || input === null || typeof input !== 'object') return undefined;
-  const args = input as Record<string, unknown>;
-  const labels: Record<string, Record<string, string>> = {};
-  const element = target.label !== '' ? `${target.role} “${target.label}”` : target.role;
-  if (typeof args.page === 'string') labels.page = { [args.page]: target.title !== '' ? `“${target.title}” (${target.site})` : target.site };
-  if (typeof args.ref === 'string') labels.ref = { [args.ref]: element };
-  if (typeof args.selector === 'string') labels.selector = { [args.selector]: element };
-  if (target.protected && typeof args.value === 'string') labels.value = { [args.value]: 'Not shown: the field is for a password, a sign-in code or a card' };
-  return Object.keys(labels).length > 0 ? labels : undefined;
-};
+export { heldBrowserValueLabels } from '../held-browser-approval.js';
 
 /** Classify a single output entry into the BridgeAction the bridge SW
  *  executes for it. Pure — no input lookups. Trigger entries are

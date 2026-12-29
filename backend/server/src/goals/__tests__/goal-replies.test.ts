@@ -1,11 +1,11 @@
 /** D-419 §5.4 — what came back to an email a goal sent, read from the mail as each kind of mailbox stores it. */
-import type { CollectionRecord, MailSendClaim } from '@recued/contracts';
+import type { CollectionHealth, CollectionRecord, MailSendClaim } from '@recued/contracts';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
 import { mailRecordIdForSource } from '../../collections/mail/mail-collection.js';
 import { createCollectionTable } from '../../collections/table.js';
-import { createGoalAnswers, createGoalReplies, type GoalRepliesDeps } from '../goal-replies.js';
+import { createGoalAnswers, createGoalReplies, createGoalSilence, type GoalRepliesDeps } from '../goal-replies.js';
 
 const SENT_AT = Date.UTC(2027, 0, 4, 10); const HOUR = 3_600_000; const DAY = 24 * HOUR;
 const TO = 'billing@acme.example'; const ME = 'me@studio.example';
@@ -18,7 +18,9 @@ const IMAP = { sent: mail('7@Sent', { from: ME, to: [TO], direction: 'outbound',
 const report = (action: string, address = TO, original = '18c0@mail.gmail.com'): Hot => ({ from: 'mailer-daemon@googlemail.com', subject: 'Delivery Status Notification', reply_automation: 'v1:unknown',
   delivery_report_original_id: original, delivery_report: { version: 1, original_message_id: original, original_from: ME, original_recipients: [address], recipients: [{ address, action, status: '5.1.1' }] } });
 
-interface Mailbox { readonly of?: typeof GMAIL; readonly claim?: Partial<MailSendClaim> | null; readonly other?: readonly CollectionRecord[]; readonly now?: number }
+interface Mailbox { readonly of?: typeof GMAIL; readonly claim?: Partial<MailSendClaim> | null; readonly other?: readonly CollectionRecord[]; readonly now?: number;
+  /** How the mailbox it was sent from stands, where that is not read a minute ago; and whether it only sends. */
+  readonly health?: Partial<CollectionHealth> | 'broken'; readonly only_sends?: true }
 /** What is asked of the owner's mailboxes, about the email the goal sent to `TO`. */
 const read = <Out>(rows: readonly CollectionRecord[], over: Mailbox, ask: (deps: GoalRepliesDeps, sent: { to: string; reconciliation_id: string; at: number }) => Out): Out => {
   const db = new Database(':memory:');
@@ -26,7 +28,13 @@ const read = <Out>(rows: readonly CollectionRecord[], over: Mailbox, ask: (deps:
     const table = createCollectionTable({ db, platform: 'mail', slug });
     table.ensureAddressIndex('from'); table.ensureHotFieldIndex('rfc_message_id');
     for (const row of stored) table.upsert(row);
-    return { slug, accountEmail, get: table.get, list: table.list, inThreads: table.inThreads, newestFrom: (email: string) => table.newestByAddress('from', email),
+    const health = (): CollectionHealth => {
+      if (slug === 'work' && over.health === 'broken') throw new Error('No health.');
+      // The other mailbox has not been read for weeks: nobody is asked about it.
+      return { state: 'idle', auth_state: 'healthy', last_indexed_at: (over.now ?? SENT_AT + DAY) - 60_000, pending_queue_size: 0, error_count_24h: 0,
+        ...(slug === 'work' ? over.health as Partial<CollectionHealth> | undefined : { last_indexed_at: 1 }) } as CollectionHealth;
+    };
+    return { slug, accountEmail, health, receiveCapable: over.only_sends !== true, get: table.get, list: table.list, inThreads: table.inThreads, newestFrom: (email: string) => table.newestByAddress('from', email),
       findReplyOriginal: (id: string) => table.findByHotFieldIn('rfc_message_id', [id])[0] ?? null };
   };
   const of = over.of ?? GMAIL; const boxes = [box('work', ME, [of.sent, ...rows]), box('home', 'me@home.example', over.other ?? [])];
@@ -144,5 +152,42 @@ describe('whether an email is the goal\'s to answer', () => {
     expect(goals([other], 'r')).toBe(false); expect(back([other])).toBeUndefined();
     // Its own copy is not here yet, so nothing says which email it is about.
     expect(goals([mail('r', { ...report('failed', TO, 'made@studio.example'), thread_id: 'made@studio.example' })], 'r', { of: { sent: mail('old', {}, 1), id: IMAP.id } })).toBe(true);
+  });
+});
+
+describe('since when an email a goal sent has had no answer', () => {
+  const silent = (rows: readonly CollectionRecord[], over: Mailbox = {}): number | undefined => {
+    const since = read(rows, { now: SENT_AT + 9 * DAY, ...over }, (deps, sent) => createGoalSilence(deps)(sent));
+    return since === undefined ? undefined : (since - SENT_AT) / DAY;
+  };
+  const ours = (id: string, days: number, hot: Hot = {}): CollectionRecord => mail(id, { from: ME, to: [TO], direction: 'outbound', ...hot }, SENT_AT + days * DAY);
+
+  it('is when it went, or when the owner\'s side last wrote to them: a reminder of an automation\'s in a conversation of its own, or from another mailbox', () => {
+    expect(silent([])).toBe(0);
+    expect(silent([ours('a', 2), ours('b', 4)])).toBe(4);
+    expect(silent([ours('a', 4, { to: ['ana@else.example'], cc: ['Acme Billing <Billing@acme.example>'] })])).toBe(4);
+    expect(silent([], { other: [ours('b', 6, { from: 'me@home.example' })] })).toBe(6);
+    // Not one to somebody else, one still being written, one from before, or one that only says it is from the owner.
+    expect(silent([ours('a', 2, { to: ['ana@else.example'] }), ours('b', 3, { direction: 'draft' }), ours('c', -1), ours('d', 5, { came_in: true })])).toBe(0);
+  });
+
+  it('⛔ is nothing once anything came from there: an answer, a report, an automatic reply or a newsletter', () => {
+    expect(silent([mail('a', { thread_id: 'T1' })])).toBeUndefined();
+    expect(silent([mail('a', report('failed'))], { now: SENT_AT + 4 * DAY })).toBeUndefined();
+    expect(silent([mail('a', { reply_automation: 'v1:automatic' })])).toBeUndefined();
+    expect(silent([], { other: [mail('b', { to: ['me@home.example'], reply_automation: 'v1:unknown' })] })).toBeUndefined();
+    // An office that answers for them, from another address in the same conversation.
+    expect(silent([mail('a', { thread_id: 'T1', from: 'office@acme.example', reply_automation: 'v1:automatic' })])).toBeUndefined();
+    // What they had written before it is no answer.
+    expect(silent([mail('a', {}, SENT_AT - HOUR)])).toBe(0);
+  });
+
+  it('⛔ is not known while the mailbox it went from is not being read: an answer may be waiting there', () => {
+    const hours = (ago: number) => ({ health: { last_indexed_at: SENT_AT + 9 * DAY - ago * HOUR } });
+    expect(silent([], hours(5))).toBe(0); expect(silent([], hours(7))).toBeUndefined();
+    expect(silent([], { health: { auth_state: 'expired' as never } })).toBeUndefined(); expect(silent([], { health: { last_indexed_at: 0 } })).toBeUndefined();
+    expect(silent([], { health: { pending_queue_size: 3 } })).toBeUndefined(); expect(silent([], { health: 'broken' })).toBeUndefined();
+    // One that only sends gets no answer, and of one that is gone nothing is known.
+    expect(silent([], { only_sends: true })).toBeUndefined(); expect(silent([], { claim: null })).toBeUndefined(); expect(silent([], { claim: { sender_slug: 'gone' } })).toBeUndefined();
   });
 });

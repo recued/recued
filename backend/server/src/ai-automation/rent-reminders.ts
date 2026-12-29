@@ -130,6 +130,8 @@ export interface AiAutomationRentReminders {
   readonly answer: (payload: Record<string, unknown>, option: string) => Promise<void>;
   /** Every live tenancy gets its case, and every open case follows its tenancy. */
   readonly sweep: () => Promise<void>;
+  /** The cases whose reminder waits for the owner's yes follow their tenancy: one that owes nothing now is taken back. */
+  readonly followWaiting: () => Promise<void>;
   /** D-410 slice 12e, its fifth part — what an automation's tenants' setting offers (`ai_automation.tenant_requests.offers`):
    *  Rental Book's state, the mailboxes its reminders may go from, and the automation that chases rent when it is another.
    *  Null: no such automation. */
@@ -645,16 +647,28 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
     await stepCase(case_id, { kind: 'rent', at: now(), fact: 'not_owing' }, read);
   };
 
-  const sweep = async (): Promise<void> => {
-    let live: readonly AiAutomationLiveTenancy[] | null | undefined;
+  /** The live tenancies by their contract; undefined when Rental Book could not be read, or holds more than rent reads. */
+  const liveByContract = async (): Promise<ReadonlyMap<string, AiAutomationLiveTenancy> | undefined> => {
+    let live: readonly AiAutomationLiveTenancy[] | null;
     try {
       live = await deps.book.live(today());
     } catch (error) {
       log('ai automation: Rental Book was not read for rent', { error: error instanceof Error ? error.name : 'error' });
-      live = undefined;
+      return undefined;
     }
     if (live === null) log('ai automation: Rental Book holds more contracts than rent reads');
-    const byContract = live === null || live === undefined ? undefined : new Map(live.map((one) => [one.contract_id, one]));
+    return live === null ? undefined : new Map(live.map((one) => [one.contract_id, one]));
+  };
+
+  const followWaiting = async (): Promise<void> => {
+    const waiting = deps.store.openRentCases().filter((open) => deps.store.waitingAsks(open.case_id).length > 0);
+    if (waiting.length === 0) return;
+    const byContract = await liveByContract();
+    for (const open of waiting) await inLane(open.case_id, () => followOne(open.case_id, byContract), undefined);
+  };
+
+  const sweep = async (): Promise<void> => {
+    const byContract = await liveByContract();
     for (const open of deps.store.openRentCases()) await inLane(open.case_id, () => followOne(open.case_id, byContract), undefined);
     const chosen = chasing();
     if (chosen === undefined || byContract === undefined) return;
@@ -717,6 +731,7 @@ export const createAiAutomationRentReminders = (deps: RentRemindersDeps): AiAuto
       if (payload !== null) await inLane(payload.case_id, () => answerNow(payload, option), undefined);
     },
     sweep,
+    followWaiting,
   };
 };
 

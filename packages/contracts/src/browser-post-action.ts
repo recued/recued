@@ -85,7 +85,47 @@ export const isBrowserActionTarget = (value: unknown): value is BrowserActionTar
         && !url.username && !url.password && !url.search && !url.hash; } catch { return false; }
     })());
 };
+/** Facts collected during browser-generated submit events on the target form.
+ * No field values, page exception text, stack traces or page-authored labels. */
+export interface BridgeFormObservation {
+  submit_events: number;
+  script_error?: true;
+  /** Native required controls participating in constraint validation, at the
+   * first submit event. Custom application requirements are outside this count. */
+  required_controls?: { total: number; missing: number };
+  check_was_unmet?: true;
+}
+export const BRIDGE_FORM_OBSERVATION_KEY = 'form_observation';
+export const isBridgeFormObservation = (v: unknown): v is BridgeFormObservation => {
+  if (!object(v) || !keys(v, ['submit_events', 'script_error', 'required_controls', 'check_was_unmet'])
+    || !Number.isSafeInteger(v.submit_events) || Number(v.submit_events) < 1
+    || v.script_error !== undefined && v.script_error !== true
+    || v.check_was_unmet !== undefined && v.check_was_unmet !== true) return false;
+  const counts = v.required_controls;
+  return counts === undefined || object(counts) && keys(counts, ['total', 'missing'])
+    && Number.isSafeInteger(counts.total) && Number(counts.total) > 0
+    && Number.isSafeInteger(counts.missing) && Number(counts.missing) >= 0 && Number(counts.missing) <= Number(counts.total);
+};
+
+/** Outcome of the submitting step's own check. Even a new, matching UI
+ * confirmation does not prove a durable write at the remote service. */
+export type BrowserSubmission = { automatic_retry: false; observation?: BridgeFormObservation } & (
+  | { status: 'confirmed'; reason: 'confirmation_observed' }
+  | { status: 'rejected'; reason: 'native_validation' | 'failure_condition' }
+  | { status: 'unverified'; reason: 'confirmation_missing' | 'page_problem' | 'check_incomplete' }
+);
+const submissionValid = (v: unknown, action: unknown): boolean => {
+  if (!object(v) || !keys(v, ['status', 'reason', 'automatic_retry', 'observation']) || v.automatic_retry !== false
+    || v.observation !== undefined && !isBridgeFormObservation(v.observation)) return false;
+  if (v.reason === 'native_validation') return v.status === 'rejected' && v.observation === undefined
+    && (action === 'refused' || action === 'acknowledged');
+  if (action !== 'acknowledged') return false;
+  if (v.status === 'confirmed') return v.reason === 'confirmation_observed';
+  if (v.status === 'rejected') return v.reason === 'failure_condition';
+  return v.status === 'unverified' && (v.reason === 'confirmation_missing' || v.reason === 'page_problem' || v.reason === 'check_incomplete');
+};
 export interface BrowserPostActionState {
+  submission?: BrowserSubmission;
   target?: BrowserActionTarget;
   /** One visible region controlled by the acknowledged target on this document. */
   controlled_region_ref?: string;
@@ -157,7 +197,8 @@ export const isBrowserFailureObservation = (v: unknown): v is BrowserFailureObse
     : v.view_status === 'unavailable' && v.view === undefined && ['read_failed', 'not_fresh', 'cancelled'].includes(String(v.reason)))
   && JSON.stringify(v).length <= BROWSER_POST_ACTION_CHARS;
 export const isBrowserPostActionState = (v: unknown): v is BrowserPostActionState => {
-  if (!object(v) || !keys(v, ['target', 'controlled_region_ref', 'after_step', 'view_after_reads', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason', 'file_links_absent_before'])
+  if (!object(v) || !keys(v, ['target', 'controlled_region_ref', 'after_step', 'view_after_reads', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason', 'file_links_absent_before', 'submission'])
+    || v.submission !== undefined && !submissionValid(v.submission, v.action_status)
     || v.target !== undefined && !isBrowserActionTarget(v.target)
     || !Number.isSafeInteger(v.after_step) || Number(v.after_step) < 1 || Number(v.after_step) > BROWSER_ACT_MAX_STEPS
     || v.view_after_reads !== undefined && (v.view_after_reads !== true || v.view_status !== 'fresh'

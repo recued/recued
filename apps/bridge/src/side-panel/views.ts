@@ -1569,11 +1569,37 @@ export const renderNotificationsSection = (
 // Section 4 — Approvals (P1: empty state)
 // ════════════════════════════════════════════════════════════════
 
+/** "To answer here, turn on Approvals for this Bridge", the words leading to the switch. They name the way as well: the page
+ *  that opens is the server's own web app, which this browser may not be paired with. */
+const answerHereHint = (doc: Document, serverUrl: string | null): HTMLElement => {
+  const hint = doc.createElement('p');
+  hint.className = 'answer-here';
+  const say = (text: string): void => {
+    const words = doc.createElement('span');
+    words.textContent = text;
+    hint.appendChild(words);
+  };
+  const what = 'turn on Approvals for this Bridge';
+  const route = resolveClickRoute({ kind: 'open_webclient', path: '/#settings/notifications/find/notification-channels' },
+    { server_url: serverUrl });
+  say('To answer here, ');
+  if (route.url) {
+    const link = doc.createElement('a');
+    link.setAttribute('href', route.url);
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+    link.textContent = what;
+    hint.appendChild(link);
+  } else say(what);
+  say(' in Settings → Approval & notifications.');
+  return hint;
+};
+
 export const renderApprovalsSection = (
   doc: Document,
   frame: SidePanelStoreState['approvals'],
   now: number,
-  opts?: { onAnswer?: ApprovalAnswerHandler; serverUrl?: string | null },
+  opts?: { onAnswer?: ApprovalAnswerHandler; serverUrl?: string | null; switchedOff?: boolean; answerNote?: string },
 ): HTMLElement => {
   const { section, heading, body } = buildSectionShell(doc, 'approvals', 'Approvals');
   // 2026-11-04 — how many wait, beside the title, now that approvals lead the panel.
@@ -1600,6 +1626,10 @@ export const renderApprovalsSection = (
     link.textContent = 'Read and decide';
     card.appendChild(link);
   };
+  // The longest waiting first and a new one at the end, as on the Approvals page (2026-08-20). The buffer keeps them the
+  // other way round, and drawn like that a new approval came up under the pointer of someone about to answer the old one.
+  // Turned round rather than sorted: a live row has this browser's time, an older one the server's.
+  const waiting = [...frame.items].reverse();
   const approvals = approvalsBody({
     error: frame.error,
     itemCount: frame.items.length,
@@ -1610,15 +1640,12 @@ export const renderApprovalsSection = (
     body.appendChild(emptyCard(doc, `Could not load: ${frame.error}`, 'danger'));
   } else if (approvals === 'empty') {
     body.appendChild(emptyCard(doc, 'No pending approvals.'));
-  } else if (approvals === 'loading' || approvals === 'empty-opt-in') {
-    body.appendChild(
-      emptyCard(
-        doc,
-        approvals === 'loading'
-          ? 'Loading approvals…'
-          : 'No pending approvals. Enable Approval mode in Settings → Notifications to opt in.',
-      ),
-    );
+  } else if (approvals === 'loading') {
+    body.appendChild(emptyCard(doc, 'Loading approvals…'));
+  } else if (approvals === 'empty-opt-in') {
+    const card = emptyCard(doc, 'No pending approvals.');
+    if (opts?.switchedOff) card.appendChild(answerHereHint(doc, opts.serverUrl ?? null));
+    body.appendChild(card);
   } else if (approvals === 'interactive' && opts?.onAnswer) {
     // D-169 P2 Slice 3 — interactive approval cards. Each open ask renders
     // via the shared `@recued/ui-shared` approval card (I-12 — the same
@@ -1629,7 +1656,15 @@ export const renderApprovalsSection = (
     // out on the next `notification.ask_closed` bus frame + history
     // re-fetch (the mount rebuilds on every store change).
     const onAnswer = opts.onAnswer;
-    for (const item of frame.items) {
+    // D-177 N.10 — the last answer given here changed nothing: said above the approval that asks again.
+    if (opts.answerNote !== undefined) {
+      const note = doc.createElement('p');
+      note.className = 'answer-here';
+      note.setAttribute('role', 'status');
+      note.textContent = `Your answer did not count. ${opts.answerNote}`;
+      body.appendChild(note);
+    }
+    for (const item of waiting) {
       if (item.owner_review) {
         const card = doc.createElement('div');
         card.className = 'card';
@@ -1667,7 +1702,11 @@ export const renderApprovalsSection = (
     // context (per-bridge mode gating is Slice 4).
     const card = doc.createElement('div');
     card.className = 'card';
-    for (const item of frame.items) {
+    // First, so that it is in view with many waiting. A review is read and decided in Recued, switch or no switch.
+    if (opts?.switchedOff && frame.items.some((item) => !item.owner_review)) {
+      card.appendChild(answerHereHint(doc, opts.serverUrl ?? null));
+    }
+    for (const item of waiting) {
       if (item.owner_review) { appendReview(card, item); continue; }
       const title = nonBlankTitle(item.title);
       const primary = title ?? item.text;

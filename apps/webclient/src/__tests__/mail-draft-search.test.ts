@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { MailDraftSummary } from '@recued/contracts';
-import { createMailDraftSearch, readMailDraftPage, type MailDraftListCaller } from '../mail/mail-draft-search.js';
+import { formatClientDateTime } from '@recued/ui-shared';
+import { createMailDraftSearch, mailDraftIsSent, mailDraftSentNotice, mailDraftSentText, readMailDraftPage, type MailDraftListCaller } from '../mail/mail-draft-search.js';
 
 const id = (n: number): string => `mad_00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const row = (n: number): MailDraftSummary => ({ draft_id: id(n), incarnation: 'test', revision: 1,
@@ -8,6 +9,23 @@ const row = (n: number): MailDraftSummary => ({ draft_id: id(n), incarnation: 't
   origin_contract_id: null, created_at: 1, updated_at: 1 });
 type Page = Awaited<ReturnType<MailDraftListCaller>>;
 const deferred = () => { let resolve!: (value: Page) => void; const promise = new Promise<Page>(done => { resolve = done; }); return { promise, resolve }; };
+
+describe('what a saved draft says about its email', () => {
+  const at = '2026-12-26T14:05:00.000Z', when = formatClientDateTime(at, { includeSeconds: false });
+  it('says when it was sent, and whether it was changed since', () => {
+    const sent = { sent: { at, revision: 2 }, revision: 2 }, changed = { ...sent, revision: 3 };
+    expect([mailDraftIsSent(sent), mailDraftSentText(sent)]).toEqual([true, `Sent ${when}`]);
+    expect([mailDraftIsSent(changed), mailDraftSentText(changed)]).toEqual([false, `Sent ${when}, changed since`]);
+    for (const draft of [sent, changed]) {
+      expect(mailDraftSentNotice(draft)).toBe(`An email from this draft was sent on ${when}. Sending it again sends another one.`);
+    }
+  });
+  it('says nothing when no email went out, or when an older server does not know', () => {
+    for (const draft of [{ sent: null, revision: 1 }, { revision: 1 }]) {
+      expect([mailDraftIsSent(draft), mailDraftSentText(draft), mailDraftSentNotice(draft)]).toEqual([false, '', '']);
+    }
+  });
+});
 
 describe('saved draft search paging', () => {
   it('continues empty encrypted scan pages with the same query and sender before declaring a result', async () => {

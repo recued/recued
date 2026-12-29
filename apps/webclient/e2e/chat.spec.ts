@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { clickActionGlyph } from './helpers/action-glyph.js';
 import { readFile } from 'node:fs/promises';
 import { openChatHistory } from './helpers/chat-history.js';
+import { untilRead } from './helpers/second-click.js';
 import {
   CHAT_ACTIVATION, CHAT_ACTIVATION_ACTION, CHAT_COMPOSER_ACTION,
   CHAT_HISTORY_LANDING, CHAT_INPUT, CHAT_MESSAGE, CHAT_SEND, CHAT_SESSION_ROW,
@@ -2107,17 +2108,28 @@ for (const width of [280, 1280]) {
     await expect(card.locator('.chat-plan-card-action-note')).toContainText('stops asking about this write');
     await expect(card).not.toContainText('carry on in Chat');
     // Its words fit the card: no button runs past it, and the page does not scroll sideways.
-    const fits = await card.evaluate((el, attr) => {
-      const box = el.getBoundingClientRect();
-      return [...el.querySelectorAll('[' + attr + '] ~ button, [' + attr + ']')].every((button) => {
-        const b = button.getBoundingClientRect();
-        return b.left >= box.left - 0.5 && b.right <= box.right + 0.5;
-      });
-    }, CHAT_PLAN_ALWAYS);
-    expect(fits).toBe(true);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    const expectFits = async () => {
+      expect(await card.evaluate((el, attr) => {
+        const box = el.getBoundingClientRect();
+        return [...el.querySelectorAll('[' + attr + '] ~ button, [' + attr + ']')].every((button) => {
+          const b = button.getBoundingClientRect();
+          return b.left >= box.left - 0.5 && b.right <= box.right + 0.5;
+        });
+      }, CHAT_PLAN_ALWAYS)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    };
+    await expectFits();
+    // It allows more than this one time, so it asks for a second click. A double click is none.
+    await (width === 280 ? always.click() : always.dblclick());
+    await expect(always).toHaveText('Confirm: Always allow for this scheduled prompt');
+    await expect(always).toBeFocused();
+    await expect(always).toBeInViewport({ ratio: 0.9 });
+    await expectFits();
+    await untilRead(page);
     await always.click();
     await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('chat.plan.approve.always_allow'))).toBe(1);
+    expect(await page.evaluate(() => window.__app.rpcCallCount('chat.plan.approve'))).toBe(1);
+    expect(await page.evaluate(() => window.__app.rpcCallCount('chat.plan.cancel'))).toBe(0);
     await expect(card).toHaveAttribute('data-status', 'approved');
     await expect(card.locator('[' + CHAT_PLAN_ALWAYS + ']')).toHaveCount(0);
   });

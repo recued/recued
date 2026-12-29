@@ -519,6 +519,38 @@ export const browserActBindingRefusal = (tool: ToolEntry | null | undefined, arg
   }
 };
 
+/** Identity of a possible form action within this turn. Changing the timeout,
+ * dropping earlier fills or asking for different evidence is still the same
+ * action on the same page. Reads and unrelated controls remain available. */
+export function browserSubmissionActions(tool: ToolEntry | null | undefined, args: unknown) {
+  const input = browserInput(tool, args);
+  if (!input) return [];
+  const parsed = parseBrowserActSteps(input.steps, { page: input.page });
+  if (!parsed.ok) return [];
+  let page = input.page;
+  return parsed.steps.flatMap((step, index) => {
+    page = step.page ?? step.url ?? page;
+    if (step.do !== 'submit' && step.do !== 'click' && step.do !== 'press' && !(step.do === 'type' && step.submit)) return [];
+    const { page: _page, url: _url, success_when, fail_when, then_read, then_read_form, ...action } = step;
+    return [{ step: index + 1, page, action }];
+  });
+}
+
+/** Only the host's validated result for the submitting step can close a retry.
+ * Untrusted page text and unrelated failed checks cannot create a guard. */
+export function stoppedBrowserSubmission(result: ChatDispatchResult) {
+  if (!result.ok || !result.run_failed || !result.result || typeof result.result !== 'object') return;
+  const run = result.result as Record<string, unknown>;
+  if (run.recipe_id !== 'act-on-web-page' || run.success !== false || !Array.isArray(run.errors)) return;
+  for (const error of run.errors) {
+    if (error?.source?.ingredient_slug !== 'dom-act') continue;
+    const details = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details;
+    const post = details?.post_action;
+    if (post?.submission && post.after_step === details?.batch_progress?.failed_step
+      && post.action_status === 'acknowledged' && post.submission.status !== 'confirmed') return post;
+  }
+}
+
 /** Only close projection attempts whose prefix can recompute the same rows
  * from pinned captures. Earlier browser actions or other computations can
  * change the input and must remain eligible for retry. */

@@ -33,6 +33,17 @@ export const matchesPattern = (pattern: string, path: string): boolean => {
   return matchSegments(pParts, qParts, 0, 0);
 };
 
+/** Whether one event can match both patterns: what two rules both start on (D-432). */
+export const patternsMeet = (a: string, b: string): boolean => {
+  const meet = (p: readonly string[], q: readonly string[]): boolean => {
+    if (p[0] === '**') return meet(p.slice(1), q) || (q.length > 0 && meet(p, q.slice(1)));
+    if (q[0] === '**') return meet(p, q.slice(1)) || (p.length > 0 && meet(p.slice(1), q));
+    if (p.length === 0 || q.length === 0) return p.length === q.length;
+    return (p[0] === '*' || q[0] === '*' || p[0] === q[0]) && meet(p.slice(1), q.slice(1));
+  };
+  return meet(a.split('.'), b.split('.'));
+};
+
 /** Returns true when `pattern` parses as a valid subscribe expression.
  *  A valid pattern is a non-empty, dot-delimited set of segments where
  *  each segment is either a `*` / `**` wildcard or a non-empty literal

@@ -1,6 +1,7 @@
 import { BROWSER_DATA_REF, BRIDGE_PAGE_CHANGED_MESSAGE, BRIDGE_PAGE_GONE_MESSAGE, bridgeElementChangedMessage, isBrowserReadState, isBrowserSourceIssues, isBrowserPostActionState, isBrowserExtractionTargets, parseBrowserActSteps, readBrowserFailure,
   type BrowserPostActionState, type BrowserConditionFailure, type BrowserReadinessFailure, type BrowserFailureObservation, type BrowserControlCorrection, type BrowserFailureDetails, BROWSER_TOOLKIT_RECIPE_SLUGS } from '@recued/contracts';
 import { browserAgentGuidance } from './browser-agent-guidance.js';
+import { submissionStop } from './bridges/browser-submission.js';
 import { collectionSourceCounts } from './bridges/browser-data-store.js';
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -89,6 +90,7 @@ const clearPageProbe = { selector: 'dialog, [role="dialog"], [role="alertdialog"
 function browserCheckMessage(message: string, details: BrowserFailureDetails): string | undefined {
   const { batch_progress: batch, check_failure: check, click_obstruction: obstruction, post_action: post } = details;
   if (!batch) return;
+  if (post?.submission && post.after_step === batch.failed_step) return;
   const prefix = `Stopped at step ${batch.failed_step} of ${batch.total_steps}: `;
   if (!message.startsWith(prefix)) return;
   const effect = batch.effects.find(item => item.step === post?.after_step);
@@ -333,6 +335,13 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
       }
       if (binding) attention.note = 'Document refs are scoped to browser_binding.page. The requested URL is recorded separately. No planned step ran; browser_observation is diagnostic evidence.';
       if (navigation) attention.note = 'The batch entered a new document before the pending form steps were observed. Those steps did not run. browser_state records the new view without claiming application acceptance.';
+      if (state?.submission && state.after_step === progress.failed_step && state.submission.status !== 'confirmed'
+        && state.submission.reason !== 'check_incomplete') {
+        attention.note = submissionStop(state.submission);
+        // Do not follow a terminal submit receipt with generic check retries.
+        // Input validation can still carry specific field correction guidance.
+        if (state.submission.status === 'unverified') guidance = undefined;
+      }
       const issues = failure?.details.data_failure?.source_issues ?? failure?.details.completed_data?.flatMap(data => data.source_issues ?? []);
       if (issues?.length) attention.source_issues = issues.slice(0, 1).map(({ read_step: _read, restart_url: _url, ...issue }) => issue);
       break;
@@ -478,7 +487,8 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
   if (!attention && !guidance && !state && !check && !readyCheck && !observation && !control && !binding && !navigation) return result;
   // The first field survives bounded previews; any existing lookalike is
   // overwritten with the freshly validated host projection.
-  const header = { ...(binding ? { browser_binding: binding } : {}), ...(navigation ? { browser_navigation: navigation } : {}),
+  const header = { ...(state?.submission ? { browser_submission: { step: state.after_step, ...state.submission } } : {}),
+    ...(binding ? { browser_binding: binding } : {}), ...(navigation ? { browser_navigation: navigation } : {}),
     ...(control ? { control_correction: control } : {}), ...(check ? { browser_check: check } : {}), ...(observation ? { browser_observation: observation } : {}),
     ...(readyCheck ? { browser_ready_check: readyCheck } : {}),
     ...(state ? { browser_state: state } : {}), ...(attention ? { browser_attention: attention } : {}), ...(guidance ? { browser_guidance: guidance } : {}) };

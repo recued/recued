@@ -639,6 +639,25 @@ describe('D-160 messenger turn composer - happy paths', () => {
     }
   });
 
+  it('D-343 §10.68 — says whether only the owner can have typed it: the enrolled one, or whoever writes in a chat of two', async () => {
+    const telegram = (chatId: number, fromId: number) => telegramMessagePayload({ chatId, fromId });
+    const cases: Array<['slack' | 'telegram', ConnectionRow, unknown, true | undefined]> = [
+      ['telegram', telegramRow({ chat_id: 99, principal_id: '99' }), telegram(99, 99), true],
+      ['telegram', telegramRow({ chat_id: 99, principal_id: '99' }), telegram(99, 77), undefined],
+      ['telegram', telegramRow({ chat_id: 99 }), telegram(99, 99), true],
+      ['telegram', telegramRow({ chat_id: -99 }), telegram(-99, 77), undefined],
+      ['slack', slackRow({ channel_id: 'D123' }), slackMessagePayload({ channel: 'D123' }), true],
+      ['slack', slackRow({ channel_id: 'C123' }), slackMessagePayload({ channel: 'C123' }), undefined],
+      ['slack', slackRow({ channel_id: 'C123', principal_id: 'U1' }), slackMessagePayload({ channel: 'C123' }), true],
+    ];
+    for (const [vendor, row, payload, mine] of cases) {
+      const { ingest, runMessengerTurn } = composeIngest({ row, fetchImpl: vendor === 'slack' ? slackFetch() : telegramFetch() });
+      await expect(ingest(vendor, vendor, payload)).resolves.toBe(true);
+      await vi.waitFor(() => expect(runMessengerTurn).toHaveBeenCalledTimes(1));
+      expect(firstRunInput(runMessengerTurn).from_owner, row.config_json).toBe(mine);
+    }
+  });
+
   it('coerces a numeric Telegram chat_id into the session id and sendMessage payload', async () => {
     const fetchImpl = telegramFetch();
     const { ingest, runMessengerTurn, sessionStore } = composeIngest({

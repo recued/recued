@@ -125,7 +125,7 @@ const askText = async (checkpoints: readonly Checkpoint[]): Promise<string> => {
       notify: vi.fn(async () => undefined),
     },
     listUnresolvedAsks: async () => [],
-    cancelAsk: async () => 'cancelled',
+    cancelAsk: async () => 'cancelled', replaceAsk: async (_id, take) => (await take() ? 'replaced' : 'kept'),
   });
   for (const [i, checkpoint] of checkpoints.entries()) {
     await coordinator.registerHold({

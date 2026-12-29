@@ -42,6 +42,7 @@
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buttonWords } from './button-words.js';
 import { decodeChoice, encodeChoice } from './callback.js';
 import {
   DEFAULT_TIMEOUT_MS,
@@ -400,18 +401,19 @@ export const createWhatsAppTransport = (
     for (const opt of prompt.options) {
       // NEVER truncate a label: these are approvals, and a clipped label can
       // change what the owner believes they are agreeing to.
-      if (opt.label.length > WHATSAPP_BUTTON_LABEL_MAX) {
+      const title = buttonWords(opt, WHATSAPP_BUTTON_LABEL_MAX);
+      if (title.length > WHATSAPP_BUTTON_LABEL_MAX) {
         return {
           ok: false,
           error: {
             kind: 'invalid_request',
             detail:
-              `WhatsApp: option "${opt.id}" label is ${opt.label.length} chars, cap `
+              `WhatsApp: option "${opt.id}" label is ${title.length} chars, cap `
               + `${WHATSAPP_BUTTON_LABEL_MAX} — shorten it rather than have it truncated`,
           },
         };
       }
-      const id = encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id);
+      const id = encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id, opt.press);
       if (id.length > WHATSAPP_BUTTON_ID_MAX) {
         return {
           ok: false,
@@ -423,7 +425,7 @@ export const createWhatsAppTransport = (
           },
         };
       }
-      buttons.push({ type: 'reply', reply: { id, title: opt.label } });
+      buttons.push({ type: 'reply', reply: { id, title } });
     }
     return postMessage(prompt.recipient, prompt.token, () => ({
       type: 'interactive',
@@ -543,11 +545,7 @@ export const createWhatsAppTransport = (
     if (choice === null) return null;
     const from = message.from;
     if (typeof from !== 'string' || from.length === 0) return null;
-    const result: ParsedInboundChoice = {
-      correlation_id: choice.correlation_id,
-      option_id: choice.option_id,
-      from: normalizeWaId(from),
-    };
+    const result: ParsedInboundChoice = { ...choice, from: normalizeWaId(from) };
     // The prompt the press answers — WhatsApp echoes it as `context.id`.
     const context = message.context;
     if (context !== null && typeof context === 'object') {

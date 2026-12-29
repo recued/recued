@@ -318,6 +318,26 @@ describe('D-169 P2 Slice 3 — SW submit-answer responder', () => {
     await handle.stop();
   });
 
+  it('D-177 N.10 — hands the panel what the owner is told when their answer changed nothing, and nothing otherwise', async () => {
+    const handle = await bootPaired();
+    await drainRpcs();
+    const answered = async (result: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      factory.transport!.sent.length = 0;
+      const sendResponse = vi.fn();
+      runtime.handlers[0]!({ type: SUBMIT, ask_id: 'ask-9', option_id: 'send' }, {}, sendResponse);
+      await flushMicrotasks();
+      factory.fireMessage(JSON.stringify({ type: 'rpc_result', request_id: findSubmitFrame()!.request_id, result }));
+      await flushMicrotasks();
+      await drainRpcs();
+      await flushMicrotasks();
+      return sendResponse.mock.calls[0]![0] as Record<string, unknown>;
+    };
+    expect(await answered({ ok: true, changed_nothing: 'A newer approval asks for this too.' }))
+      .toMatchObject({ ok: true, approvals: [], changed_nothing: 'A newer approval asks for this too.' });
+    expect(await answered({ ok: true })).not.toHaveProperty('changed_nothing');
+    await handle.stop();
+  });
+
   it('returns bridge_not_paired without issuing an rpc when unpaired', async () => {
     const handle = await bootBridgeServiceWorker(
       baseDeps({ chromeRuntimeOnMessage: runtime, wsTransportFactory: factory }),

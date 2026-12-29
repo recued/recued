@@ -118,7 +118,7 @@ import { mountCountryChoice } from './country-choice.js';
 import { renderAssetComparisons } from './asset-comparisons.js';
 import { ASSET_STATUS_WORDS } from './asset-status.js';
 import { readSearchAssetReturn } from '../shell/search-asset-return.js';
-import { PURSUIT_FACTS, endedPursuits, isPursuit, pursuitActive, pursuitEndingWords, pursuitFacts, pursuitTotal, pursuitTree, schedulePausable, schedulePausedUntil } from './pursuits.js';
+import { PURSUIT_FACTS, changedPursuitPatch, pursuitSaver, endedPursuits, isPursuit, pursuitActive, pursuitEndingWords, pursuitFacts, pursuitTotal, pursuitTree, schedulePausable, schedulePausedUntil } from './pursuits.js';
 import { mountPursuitEditor } from './pursuit-editor.js';
 import { PURSUIT_MESSAGES_LEFT_OFF, pursuitMessagesForm, pursuitMessagesOnText, type PursuitMessages } from './pursuit-messages.js';
 import { hasPursuitDraft, mountPursuitComposer, pursuitWork, pursuitWorkOwner, PURSUIT_TASK_PAGE_SIZE, type PursuitWork } from './pursuit-composer.js';
@@ -2221,11 +2221,11 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       formActions(node); return;
     }
     if (value.type === 'pursuit') {
-      const own = value.asset; let fields: ReturnType<typeof mountPursuitEditor>;
+      const own = value.asset; let fields: ReturnType<typeof mountPursuitEditor>; const saveEdit = own && pursuitSaver(own);
       const creationKey = own ? undefined : value.creation_key ??= `yours:${globalThis.crypto.randomUUID()}`;
       const node = form(own ? `Edit ${own.name}` : 'Add pursuit', async () => {
         const patch = fields.read(Date.now());
-        if (!own) {
+        if (!own || !saveEdit) {
           let added: string | undefined;
           await write(async () => {
             const result = await options.change({ action: 'asset.create', class_id: PURSUIT_CLASS_ID, input: { ...patch, name: patch.name!, idempotency_key: creationKey } });
@@ -2234,15 +2234,26 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           if (added) void askAboutMessages(added);
           return;
         }
-        // An edit sends only what changed (`changedAssetPatch`), so an untouched fact keeps its source.
-        const changed = changedAssetPatch(patch, own);
-        if (Object.keys(changed).length) { await change({ action: 'asset.update', id: own.id, patch: changed }); return; }
+        const changed = changedPursuitPatch(patch, own);
+        if (Object.keys(changed).length) {
+          let meanwhile: string | undefined;
+          await write(async () => {
+            const result = await saveEdit(changed, options.change);
+            if (!('meanwhile' in result)) return result;
+            meanwhile = result.meanwhile; return undefined;
+          });
+          // Said once the fields can take focus again. The form stays, with what they typed.
+          if (meanwhile) fields.refuseProgress(meanwhile);
+          return;
+        }
         editorIntent++; const target = editorReturnFocus; editor = undefined; editorReturnFocus = undefined; dirty = false;
         message = 'No changes to save.'; render(); restoreEditorFocus(target);
       });
       const parentName = own?.belongs_to ? [...value.pursuits, ...(snapshot?.related_assets ?? [])].find(row => row.id === own.belongs_to)?.name : undefined;
       // 2026-12-05 — Days of week only for a server that goes by them (`pursuit_days`); an older one would store them unread.
       fields = mountPursuitEditor(node, own, value.pursuits, { ...(value.part_of ? { partOf: value.part_of } : {}), ...(parentName ? { parentName } : {}),
+        rhythms: snapshot?.pursuit_rhythms === true, closeDayOn: snapshot?.close_day_on === true,
+        ...(snapshot?.pursuit_rhythms ? { today: serverDay() ?? localDay(new Date()) } : {}),
         days: snapshot?.pursuit_days === true, off: snapshot?.pursuit_off === true, kinds: snapshot?.pursuit_target_kinds === true, changed: () => { dirty = true; } });
       formActions(node, own ? 'Save' : 'Add pursuit'); return;
     }
@@ -4900,7 +4911,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const about = pursuitAbout; about.dataset.yoursPursuitFacts = '';
         // D-339 slice 15 — a goal on a Body: where it stands, from the Body's reading.
         const goalProgress = snapshot.goal_progress?.find(row => row.pursuit_id === asset.id);
-        const rows: Array<[string, string, string?]> = [...pursuitFacts(asset, 'page', goalProgress, snapshot.pursuit_schedule, snapshot.pursuit_outline), ...(pursuitActive(asset) ? [] : [['Ended', pursuitEndingWords(asset)] as [string, string]])];
+        const rows: Array<[string, string, string?]> = [...pursuitFacts(asset, 'page', goalProgress, snapshot.pursuit_schedule, snapshot.pursuit_outline,
+          snapshot.pursuit_rhythms === true), ...(pursuitActive(asset) ? [] : [['Ended', pursuitEndingWords(asset)] as [string, string]])];
         if (!rows.length) el('p', 'Edit it to add its horizon, why it matters and where you are with it.', about).className = 'yours-muted';
         else { const facts = el('dl', undefined, about); facts.className = 'yours-facts';
           for (const [name, value, path] of rows) {

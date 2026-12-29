@@ -25,23 +25,20 @@
 
 import {
   DAY_MS,
+  HIDDEN_SECRET_VALUE,
   KNOWN_FIELD_NAMES,
   allDayEventDays,
   dueDayIso,
   getKernelOp,
   kernelOpBackingSlug,
   kernelOpForBackingSlug,
+  isRetryKey,
   mailHtmlWords,
+  withoutSecretsOf,
   type ArgEditField,
   type MetaFieldType,
 } from '@recued/contracts';
 
-import {
-  HIDDEN_SECRET_VALUE,
-  isRetryKey,
-  isSecretShapedKey,
-  reviewField,
-} from './ask-card-default-details.js';
 import { KERNEL_MANIFESTS } from './kernel-manifests.js';
 
 const KERNEL_INPUTS_BY_SLUG: ReadonlyMap<string, readonly string[]> = new Map(
@@ -179,19 +176,21 @@ export const withoutPassedOver = (operation_id: string, args: Record<string, unk
 export const kernelReviewDetails = (
   operation_id: string,
   args: Record<string, unknown>,
+  listedBrowserSteps = false,
 ): { readonly fields: ArgEditField[]; readonly args: Record<string, unknown> } | null => {
   const slug = kernelSlugOf(operation_id);
   if (slug === null) return null;
   const opId = getKernelOp(operation_id) !== undefined ? operation_id : kernelOpForBackingSlug(slug);
   const entity = opId === undefined ? undefined : getKernelOp(opId)?.entity;
+  const hide = withoutSecretsOf(args, operation_id);
 
   const rows: Row[] = [];
   const source = mailSourceOf(operation_id, args);
   for (const key of KERNEL_INPUTS_BY_SLUG.get(slug)!) {
     if (isRetryKey(key) || !Object.hasOwn(args, key)) continue;
-    const value = key === 'body' && source !== undefined ? mailHtmlWords(source) : args[key];
+    const value = key === 'body' && source !== undefined ? mailHtmlWords(hide(key, source) as string) : args[key];
     if (value === undefined) continue;
-    const summary = SUMMARIZED[slug]?.[key];
+    const summary = listedBrowserSteps && key === 'steps' ? undefined : SUMMARIZED[slug]?.[key];
     if (summary !== undefined) {
       rows.push({ key, value: summary(value), prefix: null });
       continue;
@@ -220,7 +219,8 @@ export const kernelReviewDetails = (
     const leaf = leafOf(row.key);
     const days = allDayText(args, row) ?? dueDayText(row);
     const instant = days === undefined ? asInstant(leaf, row.value) : undefined;
-    const secret = isSecretShapedKey(row.key);
+    const value = hide(row.key, row.value);
+    const secret = value === HIDDEN_SECRET_VALUE;
     // "Remind", not "Remind at": the row's value already says when.
     const base = (instant !== undefined || days !== undefined) && leaf.endsWith('_at') ? leaf.slice(0, -3) : leaf;
     // An expanded leaf drops its container's name where the container is
@@ -239,10 +239,7 @@ export const kernelReviewDetails = (
       label = row.prefix === null ? row.key : `${row.prefix}.${base}`;
     }
     labelled.set(label, row.value);
-    // A secret inside a list or a group is hidden too, as a pack action's rows hide it. ⛔ A text stays as it is, also one
-    // that holds JSON: what is typed into a field for a password is known by its exact text.
-    shown[row.key] = secret ? HIDDEN_SECRET_VALUE
-      : days ?? instant ?? (typeof row.value === 'string' ? row.value : reviewField(row.key, row.value, 'json').value);
+    shown[row.key] = secret ? value : days ?? instant ?? value;
     fields.push({
       key: row.key,
       type: secret || days !== undefined ? 'string' : instant !== undefined ? 'datetime' : typeOf(row.value),

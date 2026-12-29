@@ -30,6 +30,121 @@ const captureAssetChatCalls = (page: Page) => page.evaluate(() => {
 
 installFullAppHooks();
 
+test('Pursuit rhythm on a phone includes the two choices in More and reveals an incomplete count', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&pursuit_rhythms=1&close_day_on=1#yours/pursuits`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Add pursuit', exact: true }).click();
+  const form = route.locator('[data-yours-pursuit-editor]');
+  await form.getByLabel('What you are working toward').fill('Play the piano again');
+  const group = form.getByRole('radiogroup', { name: 'How would you like to go about it?' });
+  const more = form.getByText('More: a count, a date, exact days, who can see it', { exact: true });
+  await expect(group.getByRole('radio')).toHaveCount(3);
+  await expect(group.getByRole('radio', { name: 'Slowly' })).toHaveAccessibleDescription('Every other week, and every week as a date gets close.');
+  await expect(group.getByRole('radio', { name: 'Steadily' })).toBeChecked();
+  await expect(form.locator('[name=pursuit-how-often]')).toHaveCount(0);
+  await expect(form.getByLabel('Progress (optional)')).toBeHidden();
+  expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await group.getByRole('radio', { name: 'Steadily' }).press('ArrowDown');
+  const daily = group.getByRole('radio', { name: 'As much as possible' });
+  await expect(daily).toBeChecked();
+  await daily.press('ArrowDown');
+  const monthly = form.getByRole('radio', { name: 'Once a month' });
+  await expect(monthly).toBeFocused();
+  // The last two radios belong to the same group in the accessibility tree, even across More.
+  expect(await group.ariaSnapshot()).toContain('radio "Once a month"');
+  expect(await group.ariaSnapshot()).toContain('radio "Off"');
+  await expect(monthly).toBeChecked();
+  await expect(daily).not.toBeChecked();
+  const evening = form.getByLabel('Ask me in the evening');
+  await expect(evening).toBeChecked();
+  await evening.uncheck();
+  await monthly.press('ArrowDown');
+  await expect(form.getByRole('radio', { name: 'Off', exact: true })).toBeChecked();
+  await group.getByRole('radio', { name: 'Slowly' }).check();
+  await more.click();
+  await group.getByRole('radio', { name: 'Slowly' }).press('ArrowUp');
+  await expect(form.getByRole('radio', { name: 'Off', exact: true })).toBeFocused();
+  await expect(form.locator('input[type=radio]:checked')).toHaveCount(1);
+  await form.getByLabel('Progress (optional)').fill('3');
+  await more.click();
+  const add = form.getByRole('button', { name: 'Add pursuit' });
+  await add.click();
+  const unit = form.getByLabel('Counted in');
+  await expect(unit).toBeFocused();
+  await unit.fill('songs');
+  await monthly.check();
+  expect(await form.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await add.click();
+  await route.getByRole('button', { name: 'Play the piano again', exact: true }).click();
+  await route.getByRole('button', { name: 'Edit Play the piano again' }).click();
+  await expect(monthly).toBeVisible();
+  await expect(monthly).toBeChecked();
+  await expect(evening).not.toBeChecked();
+});
+
+test('Pursuit rhythm on desktop keeps a former Daily and its days through validation and a failed save', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&pursuit_daily=1&pursuit_rhythms=1&close_day_on=1&yours_fail_once=1#yours/asset/read-books`);
+  const route = page.locator('[data-recued-yours]');
+  const frequency = route.locator('[data-yours-fact="settings.how_often"]');
+  await expect(frequency).toContainText('Slowly, only on Sat: a step after five of those days without it');
+  await route.getByRole('button', { name: 'Edit pursuit', exact: true }).click();
+  const form = route.locator('[data-yours-pursuit-editor]');
+  await expect(form.getByRole('radio', { name: 'Slowly' })).toBeChecked();
+  await expect(form.getByText('Every fifth day, at least every two weeks, and every day as a date gets close.')).toBeVisible();
+  await expect(form.getByRole('checkbox', { name: 'Saturday' })).toBeChecked();
+  await expect(form.getByRole('group', { name: 'Days of week' })).not.toContainText('Daily');
+  await expect(form.getByLabel('Ask me in the evening')).not.toBeChecked();
+  const progress = form.getByLabel('Progress (optional)');
+  await progress.press('e'); // an unfinished number, refused by the browser itself
+  await form.locator('summary').click();
+  const save = form.getByRole('button', { name: 'Save', exact: true });
+  await save.click();
+  await expect(progress).toBeFocused();
+  await progress.fill('');
+  const steady = form.getByRole('radio', { name: 'Steadily' });
+  await steady.check();
+  await save.click();
+  await expect(route.getByRole('alert')).toContainText('fixture write is unavailable');
+  await expect(steady).toBeChecked();
+  await save.click();
+  await expect(frequency).toHaveText('Steadily, only on Sat: a step every week');
+  await expect(route.getByText('Every time', { exact: true })).toHaveCount(0);
+  // Only the interval changes, but the final request must still carry both settings.
+  await route.getByRole('button', { name: 'Edit pursuit', exact: true }).click();
+  await form.getByRole('radio', { name: 'As much as possible' }).check();
+  await save.click();
+  await expect(frequency).toHaveText('As much as possible, only on Sat: a step every day you have room for it');
+  expect(await page.evaluate(() => window.__assetFactWrites.at(-1))).toMatchObject({
+    action: 'asset.update', patch: { settings: { how_often: 'daily', every_time: true } },
+  });
+});
+
+// 2026-12-27 — what the server compares and what each case says are unit tests (`d-342-pursuit-form-save.test.ts`,
+// `d-342-pursuits.test.ts`). This is that the page keeps the form, says it at Progress, and saves on the second press.
+test('a Progress saved while its form was open is said at the field, and the next Save puts the owner’s in its place', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 700 });
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_progress_meanwhile=1#yours/asset/read-books`);
+  const route = page.locator('[data-recued-yours]');
+  await route.getByRole('button', { name: 'Edit pursuit', exact: true }).click();
+  const form = route.locator('[data-yours-pursuit-editor]');
+  const progress = form.getByLabel('Progress (optional)', { exact: true });
+  const save = form.getByRole('button', { name: 'Save', exact: true });
+  await progress.fill('6');
+  await form.getByLabel('Counted in', { exact: true }).fill('books');
+  await form.getByLabel('Why (optional)').fill('For the quiet');
+  await save.click();
+  await expect(progress).toBeFocused();
+  await expect(progress).toHaveAccessibleErrorMessage('Progress is now 5 books, saved while this form was open. Save again to put yours in its place.');
+  await expect(progress).toHaveValue('6');
+  await expect(form.getByLabel('Why (optional)')).toHaveValue('For the quiet');
+  await save.click();
+  await expect(form).toHaveCount(0);
+  await expect(route).toContainText('6 books');
+  await expect(route).toContainText('For the quiet');
+});
+
 test('Yours links a service appointment and follows the exact saved Calendar event', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 550 });
   await installCalendarEventFixture(page);

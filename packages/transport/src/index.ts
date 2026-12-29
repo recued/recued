@@ -33,6 +33,7 @@ export type {
   FetchedMedia,
   OutboundPrompt,
   OutboundPromptOption,
+  PromptPress,
   ParsedInboundChoice,
   ClosePrompt,
   ConversationMessage,

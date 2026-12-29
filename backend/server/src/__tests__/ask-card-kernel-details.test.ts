@@ -172,6 +172,10 @@ describe('the card resolver reaches a held kernel op', () => {
       { label: 'Body, exactly as it is sent (HTML)', value: body, detail: true },
     ]);
     expect((await send({ to, subject: 'News', body, body_format: 'text' }))?.map((row) => row.value)).toEqual(['News', 'ada@example.test', body, 'text']);
+    // ⛔ 2026-12-26 — nor does its source show a secret that its words hide.
+    const kept = JSON.stringify(await send({ to, subject: 'News', body: '{"password":"sesame-1","text":"<p>Hello <b>Ada</b></p>"}', body_format: 'html' }));
+    expect(kept).not.toContain('sesame');
+    expect(kept).toContain('<b>Ada</b>');
   });
 
   it('⛔ hides a secret inside a list too, and leaves a text as it is', async () => {
@@ -180,6 +184,10 @@ describe('the card resolver reaches a held kernel op', () => {
     expect(rows?.map(({ value }) => value)).toEqual(expect.arrayContaining(['Shop', '{ "id": 9007199254740993 }']));
     expect(JSON.stringify(rows)).toContain('sam');
     expect(JSON.stringify(rows)).not.toMatch(/LIVE|hunter2/u);
+    // 2026-12-26 — and one that the name beside it says is a secret.
+    const pairs = await resolver('UTC', { key: 'data.shared.site', value: { fields: [{ name: 'Door password', value: 'made-up-1' }, { name: 'City', value: 'Rome' }], name: 'Alarm code password', value: 'made-up-2' } }, 'shared-write')(ask);
+    expect(JSON.stringify(pairs)).not.toContain('made-up');
+    for (const said of ['Door password', 'Rome', 'Alarm code password']) expect(JSON.stringify(pairs)).toContain(said);
   });
 
   it('renders the slot in a NAMED zone', async () => {
@@ -192,6 +200,8 @@ describe('the card resolver reaches a held kernel op', () => {
       // What the recipe keeps with it, which the action declares no input for (2026-12-23), under the technical bits (2026-12-25).
       { label: 'The workflow’s own notes', detail: true, value: JSON.stringify(BOOKING.source_extension_blob) },
     ]);
+    const noted = await resolver('UTC', { ...BOOKING, source_extension_blob: { ...BOOKING.source_extension_blob, api_key: 'made-up-key-1' } })(ask);
+    expect(noted?.at(-1)?.value).toBe(JSON.stringify({ ...BOOKING.source_extension_blob, api_key: 'Hidden: this looks like a secret' }));
   });
 
   it("reads the owner's zone per ask, so a changed setting applies without a restart", async () => {

@@ -191,13 +191,14 @@ import {
   PURSUIT_CLASS_ID,
   PURSUIT_ENDINGS,
   pursuitIsMilestone,
-  PURSUIT_HOW_OFTEN,
-  PURSUIT_HOW_OFTEN_CHOICES,
+  PURSUIT_CHAT_RHYTHMS,
+  PURSUIT_HOW_OFTEN_WORDS,
+  pursuitChatHowOften,
+  pursuitRhythmSettings,
   PURSUIT_OFF,
   type PursuitEnding,
   type PursuitNoun,
-  type PursuitHowOften,
-  type PursuitHowOftenChoice,
+  type PursuitChatHowOften,
   pursuitHowOften,
   isPursuitDays,
   PURSUIT_DAYS,
@@ -1891,8 +1892,10 @@ const collectionSearchSpellingHint = (
   const parts = [returnedRows
     ? `No ${noun.one} holds ${quoted(absent)}, so the results below match only the other words in the query.`
     : `No ${noun.one} holds ${quoted(absent)}.`];
-  if (returnedRows && corrections.length === 0) {
-    parts.push(`Do not answer as if they were about ${quoted(absent)}.`);
+  // A word with nothing close is still missing beside one that has it: "car insurance renewal" was read as "renewed" alone.
+  const missing = absent.filter((word) => !corrections.some(({ typed }) => typed === word));
+  if (returnedRows && missing.length > 0) {
+    parts.push(`Do not answer as if they were about ${quoted(missing)}.`);
   }
   for (const c of corrections) {
     parts.push(`"${c.word}" is in ${c.records} ${c.records === 1 ? noun.one : noun.many}.`);
@@ -2265,6 +2268,12 @@ const createMailSearchHandler =
         : undefined;
       const dateHint = outside === undefined ? undefined
         : `No match within these dates. Emails match outside them, the best one from ${withWeekdays(outside.slice(0, 10))}. The dates may be wrong.`;
+      // 2026-12-26 — every word is in some email, and none has them all: until then only the mark `partial_match` said it.
+      // ⛔ Read from every row found, not from the page: a full match cut off by the limit makes the sentence false.
+      const someWords = query && /\S\s+\S/u.test(query) && slug === undefined && hint === undefined && aggregated.some((m) => m.partial_match === true)
+        && aggregated.every((m) => m.partial_match === true || m.thread_context === true)
+        ? `No email${since !== undefined || until !== undefined ? ' within these dates' : ''} holds all of these words; each result holds only some. ${HOLDS_SOME_WORDS}`
+        : undefined;
       // D-237 P1 — the verdict rides out with the records it qualifies, exactly
       // as D-236 made it ride `collection.list`. An empty `matches` here is an
       // ABSENCE, and an absence is only a fact once you know the source was
@@ -2278,7 +2287,7 @@ const createMailSearchHandler =
           mailbox_addresses: mailboxAddresses(collections),
           source_freshness: mailFreshness(collections),
           ...namingFoundMail(truncated, ctx.channel),
-          ...(dateHint || hint ? { hint: [dateHint, hint].filter(Boolean).join(' ') } : {}),
+          ...(dateHint || hint || someWords ? { hint: [dateHint, hint, someWords].filter(Boolean).join(' ') } : {}),
           ...(query && (truncated.length === 0 || hint !== undefined) ? searchLanguageHint(query, 'emails', () => mailLanguages(collections)) : {}),
         },
       };
@@ -3815,7 +3824,9 @@ export const memoryAskLabels = async (
   ctx: ChatDispatchContext,
 ): Promise<ApprovalValueLabels | undefined> => {
   const claim = asObject(asObject(raw)?.claim);
-  const facts = await savedFactLabels(deps, raw);
+  const about = aboutLabels(deps, raw);
+  const saved = await savedFactLabels(deps, raw);
+  const facts = about === undefined ? saved : { ...saved, provenance_entity_ids: about };
   if (!claim) return facts;
   const records = claimRecords(deps, ctx);
   const names: Record<string, string> = {};
@@ -3831,6 +3842,19 @@ export const memoryAskLabels = async (
     }
   }
   return Object.keys(names).length > 0 ? { ...facts, claim: names } : facts;
+};
+/** 2026-12-27 — what a fact to save is about, by name: "sunday is a good day for it" was put to the owner with "Provenance entity
+ *  ids: asset-idempotent-7965…", which was the pursuit "Write my book". One nothing here knows stays as it was sent. */
+const ABOUT_KINDS = ['asset', 'project', 'task', 'commitment', 'booking'] as const satisfies readonly WorkEntityKind[];
+const aboutLabels = (deps: ChatToolHandlerDeps, raw: unknown): Record<string, string> | undefined => {
+  const ids = asObject(raw)?.provenance_entity_ids; const crud = deps.getWorkEntityCrudDeps?.();
+  const names = (Array.isArray(ids) ? ids : []).flatMap((id): Array<[string, string]> => {
+    if (typeof id !== 'string' || id.trim() === '') return [];
+    const name = id.includes('@') ? deps.getContactStore()?.get(id)?.name?.trim()
+      : crud === undefined ? undefined : ABOUT_KINDS.map((kind) => workRowName(crud, kind, id)).find((found) => found !== undefined);
+    return name === undefined || name === '' ? [] : [[id, name]];
+  });
+  return names.length > 0 ? Object.fromEntries(names) : undefined;
 };
 /** 2026-12-23 — the saved facts a call names, each by its words: an approval to forget one read "Memory id: 5f3c1a2b-…", so nobody
  *  could tell which it was. */
@@ -7162,13 +7186,13 @@ const isPursuitEnding = (value: unknown): value is PursuitEnding => (PURSUIT_END
  *  How often as Yours names its choices. The chat proposes a pursuit (D-342 slice 4), so it sets How often too: when it
  *  creates one, and after, on the owner's own yes (`aiWriteSource`), as it ends one. */
 // 2026-12-08 (D-342 §50; the owner: "go with the chat slice") — and Off (§47), which the chat sets too, on the owner's yes.
-const PURSUIT_HOW_OFTEN_WORDS: Readonly<Record<PursuitHowOftenChoice, string>> = { daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly', off: 'Off' };
-const isPursuitHowOften = (value: unknown): value is PursuitHowOftenChoice => (PURSUIT_HOW_OFTEN_CHOICES as readonly unknown[]).includes(value);
+const isPursuitHowOften = (value: unknown): value is PursuitChatHowOften =>
+  typeof value === 'string' && Object.hasOwn(PURSUIT_CHAT_RHYTHMS, value);
 /** Why a call may not set a pursuit's How often, if it may not: a value that is not a choice, or a call the owner does not
  *  answer themselves (a chat under a contract, whose approvals are its own). A check asks whose call it is; a run, whether
  *  the owner said yes. */
 const howOftenRefusal = (tool: string, value: unknown, ctx: ChatDispatchContext, check: boolean): string | undefined => {
-  if (!isPursuitHowOften(value)) return `${tool}: \`how_often\` is \`daily\`, \`weekly\`, \`monthly\` or \`off\``;
+  if (!isPursuitHowOften(value)) return `${tool}: \`how_often\` is \`slowly\`, \`weekly\`, \`daily\`, \`monthly\` or \`off\``;
   if (check ? !ownersCall(ctx) : !ownerApproved(ctx)) {
     return `${tool}: only the user sets how often a pursuit comes up, with their own yes, and this conversation's approvals are its own. `
       + 'Leave `how_often` out, and tell the user they can set How often on the pursuit in Yours';
@@ -7483,6 +7507,12 @@ const assetWriteRefusal = (tool: string, error: unknown, ctx: ChatDispatchContex
   return null;
 };
 
+// D-342 §109. Say what the saved pursuit will do, including the default, without adding
+// a field to the owner's request. An ended pursuit no longer comes up.
+const pursuitFrequencyResult = (asset: Asset) =>
+  asset.class_id === PURSUIT_CLASS_ID && (asset.status === 'active' || asset.status === 'lent')
+    ? { how_often: pursuitChatHowOften(asset.settings) } : {};
+
 /** D-325 (2026-10-24) — `work.create` of an `asset`, at the AI's own rank
  *  (`extracted`): the user said it and the model wrote it down. It goes through
  *  the create every extracted writer uses, which keeps a typed asset to its type's
@@ -7544,7 +7574,7 @@ const createAssetFromChat = async (
     if (refused !== undefined) return invalidArgs(refused);
     switches[PURSUIT_SWITCHES[name].setting] = args[name] as boolean;
   }
-  const settings = { ...(howOften !== undefined ? { how_often: howOften } : {}), ...(days !== undefined ? { days } : {}), ...switches };
+  const settings = { ...(howOften !== undefined ? pursuitRhythmSettings(PURSUIT_CHAT_RHYTHMS[howOften]) : {}), ...(days !== undefined ? { days } : {}), ...switches };
   const dates: Record<string, string> = {};
   if (args.dates !== undefined) {
     if (args.dates === null || typeof args.dates !== 'object' || Array.isArray(args.dates)) {
@@ -7633,6 +7663,7 @@ const createAssetFromChat = async (
         kind: 'asset',
         id: asset.id,
         ...(type ? { type: type.id } : {}),
+        ...pursuitFrequencyResult(asset),
         fields,
         reminders: on.map((rule) => rule.title),
         // A clock with no date yet sends nothing until the date is entered.
@@ -7844,13 +7875,18 @@ const updateAssetFromChat = async (
       if (prior.class_id !== PURSUIT_CLASS_ID) throw new AssetArgRefusal(`work.update: \`how_often\` is for a pursuit, and \`${prior.name}\` is not one`);
       const refused = howOftenRefusal('work.update', args.how_often, ctx, check);
       if (refused !== undefined) throw new AssetArgRefusal(refused);
-      const howOften = args.how_often as PursuitHowOftenChoice;
-      if (pursuitHowOften(prior.settings) === howOften) {
+      const howOften = args.how_often as PursuitChatHowOften;
+      const same = pursuitChatHowOften(prior.settings) === howOften;
+      // D-342 §109 — sent again beside its days ("Tuesdays and Thursdays" of one that comes up every day), it is no change
+      // of its own: the days are.
+      if (same && args.days === undefined) {
         throw new AssetArgRefusal(`work.update: \`${prior.name}\` ${howOften === PURSUIT_OFF ? 'is already Off'
-          : `already comes up ${PURSUIT_HOW_OFTEN_WORDS[howOften].toLowerCase()}`}`);
+          : `already comes up ${howOften}`}`);
       }
-      patch.settings = { how_often: howOften };
-      fields.push('how_often');
+      if (!same) {
+        patch.settings = pursuitRhythmSettings(PURSUIT_CHAT_RHYTHMS[howOften]);
+        fields.push('how_often');
+      }
     }
     // 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat?") — the days of the week it
     //   comes up on, set as Yours sets them, on the owner's own yes (`daysRefusal`). All seven is every day, saved as none;
@@ -7861,11 +7897,15 @@ const updateAssetFromChat = async (
       if (refused !== undefined) throw new AssetArgRefusal(refused);
       const days = savedDays(args.days as readonly PursuitDay[]);
       const before = pursuitDays(prior.settings);
-      if (pursuitDaysWords(before) === pursuitDaysWords(days ?? PURSUIT_DAYS)) {
+      const same = pursuitDaysWords(before) === pursuitDaysWords(days ?? PURSUIT_DAYS);
+      // D-342 §109 — sent again beside a new `how_often` ("ask on both days"), they are no change of their own: that is.
+      if (same && !fields.includes('how_often')) {
         throw new AssetArgRefusal(`work.update: \`${prior.name}\` already comes up ${days === undefined ? 'every day' : `on ${pursuitDaysWords(before)}`}`);
       }
-      patch.settings = { ...patch.settings, days: days ?? null };
-      fields.push('days');
+      if (!same) {
+        patch.settings = { ...patch.settings, days: days ?? null };
+        fields.push('days');
+      }
     }
     // 2026-12-02 (the owner: "go ahead with all those still open items") — Ask me in the evening and Private, set as
     //   Yours sets them, on the owner's own yes (`pursuitSwitchRefusal`). Never to what it already is.
@@ -7951,6 +7991,7 @@ const updateAssetFromChat = async (
     //   only trace of it was this result's id, said ""Learn piano" has been marked as reached" when Spanish was (the year on
     //   D-343 §10.40, 1 of 7 endings). A private one as a close names it, as `episode.record`'s `counts_toward` does.
     return { ok: true, result: { updated: true, kind: 'asset', id,
+      ...pursuitFrequencyResult(asset),
       ...(args.ended_as !== undefined ? { name: prior.settings.sensitive === true ? 'Pursuit in Yours' : prior.name } : {}),
       fields, ...(paused.length > 0 ? { note: `A device or recipe reported `
       + `${listedNames(paused)}. The user's entry now stands, and pauses it until they allow its automatic updates in Yours. Say so.` } : {}),
@@ -8399,9 +8440,12 @@ const EMPTY_RESULT_CONTAINERS = [
  *  questions fourteen were wrong or half wrong, nine of them a plain "Yes"; with these words seven of 90, three a "Yes".
  *  ⚠ THE FIRST SENTENCE IS NOT DECORATION. Without it the AI took the rest as "do not look further": where the right email
  *  says the thing in other words it found 9 of 25, with both sentences 64 of 94 (`chat-prompt-optimization-log.md`). */
-const FOUND_IN_OTHER_WORDS = 'The email may use other words: search for those as well. But one found that way is not the answer '
-  + 'just because it is the only one. If it does not say that it is what was asked about, begin your reply with what you did '
-  + "not find, then name that email, its sender's address and what it leaves open.";
+const NOT_THE_ANSWER_YET = 'is not the answer just because it is the only one. If it does not say that it is what was asked about, begin your '
+  + "reply with what you did not find, then name that email, its sender's address and what it leaves open.";
+const FOUND_IN_OTHER_WORDS = `The email may use other words: search for those as well. But one found that way ${NOT_THE_ANSWER_YET}`;
+/** The same where each word is in some email and none holds them all: "tax refund" gave a shirt shop's refund, marked
+ *  `partial_match` and nothing more, and the answer was "Yes". */
+const HOLDS_SOME_WORDS = `One of them ${NOT_THE_ANSWER_YET}`;
 /** ⛔ Only a search by words can be made again in others: one by sender or by date found what there is. */
 const searchedMailByWords = (tool: string, args: unknown): boolean => {
   const query = tool === 'mail.search' ? asObject(args)?.query : undefined;
@@ -8920,14 +8964,22 @@ export const buildChatTier1Handlers = (
       // 2026-12-25 — a close asks about the items of a day the owner has lived: what the read covered is not its question,
       //   and it has the pursuits it asks about, and how one whose date has come went, by its own list.
       const { day: _day, looked_at: _lookedAt, calendars: _calendars, note: _note, target_days: _targetDays, ...items } = whole;
-      const native = closing ? items : whole;
+      const { closingItemBefore, closingItemDue, closingToolSteps } = await import('./chat-closing-day.js');
+      // 2026-12-27 (D-343 §10.67) — nor is what is due another day: asked about with the day's own, the passport due the day
+      //   before came up at every close they typed (20 of 20), as one of "two things from today". Listed apart, for a record
+      //   of one they did all the same to cite.
+      const closed = { title: '', from: query.time as string, to: query.time as string }; const zone = ctx.time_zone ?? 'UTC';
+      const apart = closing ? whole.clusters.flatMap((cluster) => cluster.items)
+        .filter((item) => !closingItemDue(item, closed, zone) || closingItemBefore(item, closed, zone)) : [];
+      const native = !closing ? whole : apart.length === 0 ? items : { ...items, clusters: items.clusters
+        .map((cluster) => ({ ...cluster, items: cluster.items.filter((item) => !apart.includes(item)) }))
+        .filter((cluster) => cluster.items.length > 0 || cluster.omitted > 0) };
       // D-338 — each item says when it happens on that clock (`when_text`), as `calendar.search`
       // does (given only epoch ms, a model put meetings an hour early), and which ones the owner's
       // notifications call only "a reminder in Yours".
       const read = { ok: true as const, ...situationSourceCitations(native, situationModelProjection(native, situationPersonName(deps.getContactStore?.()),
         { zone: ctx.time_zone, isPrivate: access.isPrivate }), ctx.channel) };
       if (!closing || ctx.execution_source === undefined) return read;
-      const { closingToolSteps } = await import('./chat-closing-day.js');
       const pursuits = (access.eveningPursuits?.(ctx.execution_source) ?? [])
         .map((pursuit) => ({ title: pursuit.private ? 'Pursuit in Yours' : pursuit.title, ref: pursuit.ref }));
       const result = read.result !== null && typeof read.result === 'object' ? read.result as Record<string, unknown> : {};
@@ -8937,7 +8989,10 @@ export const buildChatTier1Handlers = (
       const already_recorded = recorded.map((record) => ({ title: record.title, outcome: record.outcome, ...(record.ref ? { ref: record.ref } : {}) }));
       return { ...read, result: { ...result, ...(pursuits.length > 0 ? { pursuits } : {}),
         ...(already_recorded.length > 0 ? { already_recorded } : {}),
-        how_to_close: closingToolSteps(query.time as string, already_recorded.length > 0) } };
+        ...(apart.length > 0 ? { not_asked_about: apart.map((item) => ({ title: item.what.value ?? item.kind, ref: item.ref,
+          ...(item.when_day !== undefined ? { due: item.when_day } : {}), ...(access.isPrivate(item) ? { private: true } : {}) })) } : {}),
+        how_to_close: closingToolSteps(query.time as string, already_recorded.length > 0,
+          apart.length > 0 ? { pursuits: pursuits.length > 0 } : undefined) } };
     } catch (error) {
       const { SituationAccessError } = await import('./situations/access.js');
       if (error instanceof SituationAccessError) return { ok: true, result: { refused: true, hint: error.message } };
@@ -9645,11 +9700,15 @@ export const buildChatToolRegistryInputs = (deps: ChatToolHandlerDeps) => ({
       // 2026-12-24 (D-343 §10.61) — and the bills, bookings and other commitments its yes closes, with its tasks ("Ticks off").
       //   §10.63 — and what it opens again, a done the day kept that they take back ("Opens again").
       const toward = Object.fromEntries((ask?.counts_toward ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
+      // 2026-12-26 — and those it only skips something of ("Pursuit"): nothing counts toward them that day.
+      const skipsOf = Object.fromEntries((ask?.skips_of ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
+      const pauses = Object.fromEntries((ask?.pauses ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
       const leftOut = Object.fromEntries((ask?.left_out ?? []).map((pursuit) => [pursuit.id, pursuit.name]));
       const closes = Object.fromEntries((ask?.closes ?? []).map((item) => [item.id, item.name]));
       const reopens = Object.fromEntries((ask?.reopens ?? []).map((item) => [item.id, item.name]));
       const labels = { ...(Object.keys(named).length > 0 ? { item: named } : {}), ...(Object.keys(earlier).length > 0 ? { recorded_before: earlier } : {}),
-        ...(Object.keys(toward).length > 0 ? { counts_toward: toward } : {}), ...(Object.keys(leftOut).length > 0 ? { left_out: leftOut } : {}),
+        ...(Object.keys(toward).length > 0 ? { counts_toward: toward } : {}), ...(Object.keys(skipsOf).length > 0 ? { skips_of: skipsOf } : {}),
+        ...(Object.keys(pauses).length > 0 ? { pauses } : {}), ...(Object.keys(leftOut).length > 0 ? { left_out: leftOut } : {}),
         ...(Object.keys(closes).length > 0 ? { closes } : {}), ...(Object.keys(reopens).length > 0 ? { reopens } : {}),
         ...(Object.keys(removes).length > 0 ? { takes_off: removes } : {}) };
       return Object.keys(labels).length > 0 ? labels : undefined;

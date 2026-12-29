@@ -107,6 +107,7 @@ import {
   type StoredPairVersion,
 } from './stored-pair-state.js';
 import { cleanConsumedPairEntryUrl } from './secure-access-resume.js';
+import { mountMarketplaceContinuation } from './marketplace-continuation.js';
 import {
   mountStartupFailureTriage,
   type MountedStartupFailureTriage,
@@ -2518,14 +2519,21 @@ export const runBootstrapWithPairFallback = async (
         throw err;
       }
       const serverReturn = mountServerReturn();
-      if (serverReturn !== null) {
+      const marketplace = splashSlot !== null && deps.reauthRecovery === undefined
+        && pairAgainArrival === null && serverReturn === null
+        ? mountMarketplaceContinuation(
+            splashSlot, deps.deeplinkSeed !== undefined, hash => restoreHash(hash, deps),
+          )
+        : null;
+      if (serverReturn !== null || marketplace !== null) {
         const pairForm = codeHandle;
         // One lifetime: every path that retires the form — paired, restore
         // started, a sibling tab's pair adopted — takes the way out with it.
         codeHandle = {
           ...pairForm,
           dispose: () => {
-            serverReturn.dispose();
+            serverReturn?.dispose();
+            marketplace?.dispose();
             pairForm.dispose();
           },
         };

@@ -12,6 +12,7 @@ import {
 import type { AutomationMonitor, MonitorCommand, MonitorSelection } from '@recued/contracts';
 import { chooseMeeting, newMonitor, monitorInput, monitorNames, monitorTime, showMonitor, monitorResult, changeMonitor, showPayments, type PaymentList } from './monitor-review.js';
 import { e, counted } from '@recued/ui-shared';
+import { openGithub } from './github-conversations.js';
 import { openGrowth } from './growth-dialog.js';
 import type { FlowCall } from './flow-model.js';
 
@@ -881,7 +882,24 @@ export const createPrivateChecks = (
               }
             });
           },!!growth.ready)) : '';
-      const body = growthCard + (place === 'automation' && data.can_preview && !needsOnly
+      const github = data.github;
+      const githubCard = github && ((place==='automation' && !needsOnly) || github.ready)
+        ? card('GitHub Conversations',
+          (github.installed ? '' : 'Pack unavailable. Saved conversations remain here. ') +
+          github.ready+' to review · '+github.total+' tracked',
+          bind('Review GitHub conversations',trigger=>{
+            if (activeDialog) return;
+            const finish=beginWork?.();
+            activeDialog=openGithub(doc,call,data.zone,data.now,()=>{
+              activeDialog=undefined;
+              finish?.();
+              if (!disposed) {
+                trigger.focus();
+                void refresh();
+              }
+            });
+          },!!github.ready)) : '';
+      const body = githubCard + growthCard + (place === 'automation' && data.can_preview && !needsOnly
         ? bind('Check tasks for me', b => open(b)) : '')
         + (place === 'automation' && !needsOnly ? data.reviews.map(r =>
           card(r.needs_schedule_review?'Check schedule':'Ready for review', schedule(r.request.timing), bind('Review', b => open(b, r)))).join('') : '')

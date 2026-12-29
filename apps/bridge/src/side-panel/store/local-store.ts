@@ -143,6 +143,8 @@ const copyDiagnostic = (frame: SidePanelDiagnosticFrame): SidePanelDiagnosticFra
 export interface SidePanelBridgeMode {
   notification: boolean;
   approval: boolean;
+  /** The server said so. Absent while it has not been read, or could not be: off then only means "not known to be on". */
+  read?: true;
 }
 
 export const DEFAULT_BRIDGE_MODE: SidePanelBridgeMode = {
@@ -305,6 +307,9 @@ export interface SidePanelStoreState {
     typed_from?: import('@recued/contracts').TypedFrom;
     email_code?: string;
   }>;
+  /** D-177 N.10 (2026-12-27) — what the last answer given here is told when it changed nothing, as when a newer approval
+   *  had just taken its place. Shown above what waits, until the next answer. */
+  answer_note?: string;
   diagnostic: SidePanelDiagnosticFrame;
   /** Local feedback for copying diagnostics; polling does not overwrite it. */
   diagnostic_copy: DiagnosticSummaryCopyState;
@@ -372,6 +377,8 @@ export interface SidePanelStore {
     },
     meta: { fetched_at: number | null; error: string | null },
   ): void;
+  /** What the answer just given is told, or nothing (`answer_note`). */
+  applyAnswerNote(words: string | undefined): void;
   /** D-169 P2 Slice 4 — apply this bridge's own mode flags (fetched from
    *  the self-scoped `notifications.my_bridge_mode` rpc on mount + each
    *  periodic refresh). Re-renders so an approval-mode toggle made in
@@ -537,6 +544,11 @@ export const createSidePanelStore = (
       state = freezeState({ ...state, disconnect: { ...next } });
       notify();
     },
+    applyAnswerNote(words) {
+      if (state.answer_note === words) return;
+      state = freezeState({ ...state, answer_note: words });
+      notify();
+    },
     applyBusFrames(frames, meta) {
       state = freezeState({
         ...state,
@@ -555,6 +567,8 @@ export const createSidePanelStore = (
           fetched_at: meta.fetched_at,
           error: meta.error,
         },
+        // What it asked for was answered, here or elsewhere: it must not stand above the next approval.
+        ...(frames.approvals.length === 0 ? { answer_note: undefined } : {}),
       });
       notify();
     },

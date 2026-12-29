@@ -89,6 +89,7 @@ import {
   getMessengerVendorDeclaration,
 } from '@recued/contracts';
 
+import { readOnEvent } from '../realtime/read-on-event.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -263,7 +264,9 @@ export interface MountNotificationsPanelOptions {
    *  its self-scoped mode. Unsubscribes on dispose. Optional: omitting it
    *  (or omitting `runDescribeBridges`, since there'd be no rows to
    *  update) keeps the panel on the mount + retry + post-toggle-refresh
-   *  cadence — used by the read-only test paths + pre-D-169 layouts. */
+   *  cadence — used by the read-only test paths + pre-D-169 layouts.
+   *  `pair.list_changed` as well (2026-12-26): a Bridge removed from Chrome
+   *  went on reading "Online" here. */
   subscribe?: BroadcastSubscriber['on'];
 }
 
@@ -684,6 +687,34 @@ export const mountNotificationsPanel = (
         }
       }
     })();
+  };
+
+  /** A device came or went, or was paired, renamed or revoked: is each Bridge still "Online", and called what it was? The
+   *  rows stay up while this is read, since "Loading devices…" for every phone that reconnects would take the switches
+   *  away under a hand. Only the two are taken from the answer, so a switch saved meanwhile keeps its place. */
+  const rereadBridgePresence = async (): Promise<void> => {
+    const run = opts.runDescribeBridges;
+    if (disposed || !run) return;
+    const gen = bridgeLoadGeneration;
+    // A read begun before this event may say what was, and an error on show wants its own answer.
+    if (bridgeLoading || bridgeRowErrors.has('')) return reloadBridgeRows();
+    let fresh: Map<string, NotificationBridgeRow>;
+    try {
+      fresh = new Map((await run()).rows.map((row) => [row.client_token_id, row]));
+    } catch {
+      return reloadBridgeRows();
+    }
+    if (disposed || gen !== bridgeLoadGeneration) return;
+    if (fresh.size !== bridgeRows.length || bridgeRows.some((row) => !fresh.has(row.client_token_id))) {
+      return reloadBridgeRows();
+    }
+    const next = bridgeRows.map((row) => {
+      const { connected, label } = fresh.get(row.client_token_id)!;
+      return connected === row.connected && label === row.label ? row : { ...row, connected, label };
+    });
+    if (next.every((row, i) => row === bridgeRows[i])) return;
+    bridgeRows = next;
+    repaintBridgeRows();
   };
 
   /** D-169 P1 — drive one bridge row's mode toggle. Idempotent
@@ -1755,6 +1786,8 @@ export const mountNotificationsPanel = (
         // the refetch would leave the per-bridge row silently stale.
         void reloadBridgeRows();
       }),
+      // "Online" beside each Bridge, as on Settings → Devices.
+      opts.subscribe('pair.list_changed', readOnEvent(rereadBridgePresence)),
     );
   }
 

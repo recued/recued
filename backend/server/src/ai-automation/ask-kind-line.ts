@@ -2,7 +2,7 @@
  *  Approvals: "2 more like this wait in Approvals." The owner first chose a link to their selection (2026-12-17: "a link
  *  to the selection, not a button"), then kept D-336 the same day ("Name only"): a messenger's ask sends no address and
  *  no id through Telegram or Slack, so the line names the page and links nothing. It needs no public address, then, and
- *  shows whenever others of its kind wait. The messenger keeps only its one-tap answers; approving every ask of one kind
+ *  shows whenever others of its kind wait. The messenger keeps only this ask's own answers; approving every ask of one kind
  *  stays the Approvals page's selection in the paired app, so a press in a group approves nothing.
  *
  *  The kind is the one its card shows (`createAskKindReader`): the automation, the action's term and the case's rank. */

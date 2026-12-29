@@ -104,7 +104,7 @@ export const createMailScheduledFollowUpFixture = async (options: { tasks?: bool
     const scheduled = io?.scheduledMailFollowUp?.(input as unknown as Record<string, unknown>);
     attempts.push({ input: structuredClone(input), scheduled: structuredClone(scheduled) });
     const dispatch = () => dispatchMailWithReplyWatch(input, send, guard =>
-      handleCollectionMailSend({ registry }, input, guard ? { before_dispatch: guard } : undefined));
+      handleCollectionMailSend({ registry }, input, guard ? { before_dispatch: guard } : undefined), undefined, execution.mailDraftSends);
     if (!io || !beforeProvider) return dispatch();
     return withPreapprovalIo({ ...io, async beforeMailProvider(instance, args) {
       await io.beforeMailProvider(instance, args);

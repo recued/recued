@@ -28,6 +28,7 @@ import {
   approvalsBody,
   bridgeModeFlags,
   notificationsBody,
+  approvalsSwitchedOff,
 } from '../side-panel/mode-gates.js';
 
 /** The four mode combinations a paired bridge can be in. `[notification, approval]` */
@@ -81,12 +82,18 @@ describe('the per-bridge mode matrix — what a reviewer sees', () => {
     });
 
     it('empty-with-mode-off names the remedy rather than showing a blank', () => {
-      // The copy at the call site is "No pending approvals. Enable Approval mode
-      // in Settings → Notifications to opt in." — which is why a reviewer with
-      // the mode off is not left guessing, and why the review notes matter less
-      // than the second wrong answer implied.
+      // The copy at the call site is "No pending approvals. To answer here, turn on
+      // Approvals for this Bridge in Settings → Approval & notifications." — which is
+      // why a reviewer with the mode off is not left guessing, and why the review notes
+      // matter less than the second wrong answer implied.
       expect(approvalsBody({ error: null, itemCount: 0, loading: false, canAnswer: false }))
         .toBe('empty-opt-in');
+    });
+
+    it('says "turn on Approvals" only of a switch the server has said is off', () => {
+      expect(approvalsSwitchedOff({ approval: false, read: true })).toBe(true);
+      expect(approvalsSwitchedOff({ approval: true, read: true })).toBe(false);
+      expect(approvalsSwitchedOff({ approval: false })).toBe(false);
     });
 
     it('distinguishes loading from empty, so "nothing yet" is not read as "none"', () => {

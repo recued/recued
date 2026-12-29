@@ -20,6 +20,7 @@ describe('ACTIVITY_LABELS', () => {
       'approval_deny',
       // D-410 slice 10, part 3 — a held batch answered Hold.
       'approval_hold',
+      'question_answer',
       'schedule_create',
       'schedule_update',
       'schedule_delete',

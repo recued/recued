@@ -1256,14 +1256,17 @@ export type ServerEvent =
        *  live WS presence) stays authoritative. The WS `intent: 'replace'`
        *  registration (atomic revoke-old + add-new) fans a single `op:
        *  'added'` — its headline; the re-fetched roster reflects both deltas.
-       *  Deliberately NOT emitted on the WS `register` reconnect-upsert (a
-       *  reconnect is a `connected`-flag change, not a roster-membership
-       *  change) nor on the no-caller `revokeAllActive` store path. Best-
+       *  Not emitted on the no-caller `revokeAllActive` store path. Best-
        *  effort like every emit: a fan-out failure never aborts the pair /
-       *  revoke / replace it follows. */
+       *  revoke / replace it follows.
+       *
+       *  2026-12-26 — and when a device comes or goes (`presence`), which was left out on purpose: the list was the same,
+       *  only its `connected` was not. But the open page says "Online now" from that flag. It went on saying so of a
+       *  Bridge removed from Chrome, and "Offline" of one that had just been paired: its `added` comes before it connects. */
       kind: 'pair.list_changed';
-      /** `renamed`: the owner renamed a device (`pair.rename`). */
-      op: 'added' | 'revoked' | 'renamed';
+      /** `renamed`: the owner renamed a device (`pair.rename`). `presence`: its first connection opened or its last one
+       *  closed; the tabs of one browser are one device. */
+      op: 'added' | 'revoked' | 'renamed' | 'presence';
       cursor: number;
     }
   | {

@@ -26,8 +26,11 @@ import {
 } from '@recued/storage';
 
 import { ensureMemorySchema, getOrCreateRecipeInsight } from '../memory-schema.js';
+import { ownerAnswerDecisions } from '../composition/bin/wire-notification-block.js';
+import { createPreflightResumer } from '../preflight-resumer.js';
 import { createRpcDispatcher } from '../rpc-dispatcher.js';
 import { createSQLiteCollection } from '../sqlite-collection.js';
+import { createRunDecisionStore } from '../storage/run-decision-store.js';
 import type { WsClient } from '../ws-server.js';
 import {
   handleExecutionGet,
@@ -36,6 +39,7 @@ import {
   makeExecutionFeedHandlers,
   type ExecutionFeedRpcDeps,
 } from '../execution-feed-handler.js';
+import { projectRunOutcomeSummary } from '../../../../apps/webclient/src/logs/bootstrap-logs-route.js';
 
 let db: Database.Database;
 let auditLog: AuditLogStore;
@@ -562,7 +566,6 @@ describe('D-174 execution.get', () => {
     await append('detail-run', 500, {
       commit_status: 'failed',
       config_snapshot: { api_key: 'sk-secret-value' },
-      output_string: 'approval:deny rejected',
       execution_source: mcpSource,
       contract_snapshot: {
         contract_id: 'contract-a',
@@ -617,7 +620,6 @@ describe('D-174 execution.get', () => {
     expect(out.run.approvals).toMatchObject({
       ask_id: 'ask-1',
       checkpoint_id: 'cp-1',
-      outcome: 'deny',
       checkpoints: [
         {
           checkpoint_id: 'cp-1',
@@ -659,6 +661,49 @@ describe('D-174 execution.get', () => {
     expect(serialized).not.toContain('mcp-secret-token-id');
     expect(serialized).not.toContain('commit-secret-arg');
     expect(serialized).not.toContain('commit-secret-output');
+  });
+
+  // 2026-12-27 — the answer was read from a text nothing writes, and the tests wrote it there themselves. Here each answer
+  // is written by what writes it on a server: a No by the resumer, and both by the decision kept of the owner's answer.
+  describe('the owner\'s answer to a step an app\'s run held', () => {
+    const outcome = async (run_id: string) => (await handleExecutionGet(deps, { run_id })).run;
+    const answer = (run_id: string, option: 'approve' | 'deny') => {
+      for (const decision of ownerAnswerDecisions({ ask_id: `ask-${run_id}`, handler_kind: 'gateway.preflight', option,
+        answered_at: 600, answered_via: 'ui', handler_payload: { run_id, gated_step_id: 'send' } })) deps.runDecisions = record(decision);
+    };
+    const record = (decision: Parameters<ReturnType<typeof createRunDecisionStore>['record']>[0]) => {
+      const store = createRunDecisionStore(db, { now: () => 700 });
+      store.record(decision);
+      return store;
+    };
+    const refuse = () => createPreflightResumer({ auditLog, getExecuteDeps: () => undefined }).denyRun(
+      { checkpoint_id: 'cp-1', run_id: 'held', recipe_id: 'recipe-a', gated_step_id: 'send', step_state: {}, created_at: 501 },
+      { recipe_id: 'recipe-a', gated_step_id: 'send', tool_slug: 'mail-send', risk_tier: 'write', reason: 'asks first' });
+
+    it('a No is the owner\'s on the page, not their contract\'s, with or without the kept answer', async () => {
+      await append('held', 500, { commit_status: 'awaiting_approval', execution_source: mcpSource, checkpoint_id: 'cp-1' });
+      expect((await outcome('held')).approvals.outcome).toBeUndefined();
+      await refuse();
+      for (const kept of [false, true]) {
+        if (kept) answer('held', 'deny');
+        const run = await outcome('held');
+        expect(run.approvals.outcome).toBe('deny');
+        const page = projectRunOutcomeSummary(run);
+        expect(page).toMatchObject({ title: 'Permission was denied' });
+        expect(`${page.detail} ${page.nextStep}`).not.toMatch(/contract/iu);
+      }
+    });
+
+    it('a Yes is one too, and a run that asked nothing has no answer', async () => {
+      await append('sent', 500, { execution_source: mcpSource });
+      await append('unasked', 500, { execution_source: mcpSource });
+      answer('sent', 'approve');
+      expect((await outcome('sent')).approvals.outcome).toBe('allow');
+      expect((await outcome('unasked')).approvals.outcome).toBeUndefined();
+      // Held again further on: the earlier Yes is no answer to what it asks now.
+      await append('sent', 500, { commit_status: 'awaiting_approval', execution_source: mcpSource, checkpoint_id: 'cp-2' });
+      expect((await outcome('sent')).approvals.outcome).toBeUndefined();
+    });
   });
 
   it('carries the D-181 §12 error_category onto the run-detail audit summary', async () => {

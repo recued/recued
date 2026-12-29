@@ -25,6 +25,7 @@ import {
 import type { PreflightNotifier } from '@recued/gateway';
 import { createAuditLogStore, createInMemoryCollection, type ActivityEntry, type AuditEntry, type CheckpointStore } from '@recued/storage';
 import { _testing } from '../mcp-server.js';
+import { heldCheckpointDetails } from '../ask-card-held-op-details.js';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
 import { createGatedActionStore, type GatedActionRecord } from '../gated-action-store.js';
@@ -85,6 +86,7 @@ const harness = (granted: (op: string) => boolean = () => true) => {
     recipeStore: createRecipeStore('/nonexistent'), executorConfig: { manifests: createManifestRegistry('/nonexistent') }, baseVault: {},
     internalRegistry: registry, tier1Registry: () => registry, ownerAdmitAll: true, mcpTokenId: TOKEN,
     checkpointStore, preflightNotifier, gatedActionStore, mcpActionStore,
+    heldCallDetails: (cp: Checkpoint) => heldCheckpointDetails({ resolveArgEditSchema: () => { throw new Error('expected a tool'); } }, 'UTC', cp),
     approvalResumeAuthority: { resolve: ({ execution_source }: { execution_source: ExecutionSource }) => ({ admitted: true, execution_source }) },
     opAdmissionGate: gate, newId: () => `id-${(seq += 1)}`, now: () => NOW, approvalAskChannels: async () => ['ui'],
   };
@@ -105,6 +107,21 @@ const harness = (granted: (op: string) => boolean = () => true) => {
 const finishedUnit5 = (id: string) => ({ kind: 'asset', id, attributes: { where_i_am: 'Finished unit 5' } });
 
 describe('D-342 ruling 11 — an AI app keeps a pursuit’s Where I am when its contract grants the tool', () => {
+  it.each(['weekly', 'daily'])('resumes a pending %s call with just the choice that was on the card', async how_often => {
+    const f = harness();
+    const held = await f.call({ kind: 'asset', id: f.spanish.id, how_often });
+    expect(held.structuredContent).toMatchObject({ status: 'awaiting_approval', tool: 'work.update' });
+    expect(f.store.readAsset(f.spanish.id)).toEqual(f.spanish);
+    const checkpoint = [...f.checkpoints.values()][0]!;
+    const words = how_often === 'weekly' ? 'Every week' : 'Every day there is room for it';
+    expect(checkpoint.preflight_context?.held_details).toContainEqual({ label: 'How often', value: words });
+    expect(f.asks[0]!.text).toContain('How often: ' + words);
+    expect(JSON.stringify(checkpoint)).not.toContain('every_time');
+    await f.resumer.resumeRun(checkpoint, {});
+    const after = f.store.readAsset(f.spanish.id)!;
+    expect(after.settings).toEqual({ how_often, every_time: true });
+    expect(after.field_sources['settings.every_time']).toMatchObject({ kind: 'owner', ref: `mcp:${TOKEN}` });
+  });
   it('puts the change to the owner, and their yes keeps it, the app as its source', async () => {
     const f = harness();
     const held = await f.call(finishedUnit5(f.spanish.id));

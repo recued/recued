@@ -210,6 +210,8 @@ export interface GoalWorkStanding {
   /** When its next turn starts, when that is not at once: one that failed is tried again later. */
   readonly next_at?: number;
   readonly pointer?: GoalPointer;
+  /** Its owner answered something since its last turn, with nothing in it to decide at once: by when its next one takes that up. */
+  readonly takes_up_by?: number;
   readonly turns_today: number;
   /** How many it has today: its quota, once more for each time the owner let it go on. */
   readonly turns_allowed: number;

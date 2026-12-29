@@ -1006,9 +1006,13 @@ export const chromePageTabs = (tabs: PageTabsChrome, scripting: PageTabsScriptin
     }
     if (frame !== null && !frameMoved(frame) && watched === before && before.inline_owner && before.page !== undefined) {
       if (await inlineOwnerIsCurrent()) {
-        // The verified inline document can answer checks. Its surrounding page remains the readable view.
+        // A frame receipt cannot override an explicit failure or a challenge
+        // on the containing page, which remains the readable view.
         const found = Object.keys(trouble).length > 0 || !watching ? trouble : await troubleOn(scripting, before.page, checks);
-        return { moved: false, ...found };
+        const owner = formatPageHandle({ tab_id, document_id: before.inline_owner.document_id });
+        const outside = checks.fail || checks.challenge
+          ? await troubleOn(scripting, owner, { fail: checks.fail, challenge: checks.challenge }) : {};
+        return { moved: false, ...found, ...outside };
       }
       if (frame_id === undefined || await inFrame(frame_id) !== null) return { moved: true };
       frame = null;

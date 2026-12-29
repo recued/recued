@@ -54,11 +54,14 @@ const mailbox = () => {
     boxes: [{ slug: 'work', address: 'me@studio.example', sends: true }], emails: {} as Record<string, GoalStoredEmail>, newest: {} as Record<string, GoalReceivedEmail>,
     /** What came back, by whom the email went to. */
     back: {} as Record<string, GoalCameBack>, sent: [] as MailSendInput[],
+    /** Since when nobody answered the last email to an address. */
+    silent: {} as Record<string, number>,
     unsure: [] as string[], breaks: undefined as { readonly after: MailSendClaimStatus | null; readonly message: string } | undefined, claims,
   };
   const mail: GoalMail = {
     mailboxes: () => box.boxes, email: ({ slug, record_id }) => box.emails[`${slug}/${record_id}`], newestFrom: (address) => box.newest[address],
     // Only of an email that was sent: the mailbox knows it by its claim.
+    silentSince: ({ to }) => box.silent[to],
     cameBack: ({ to, reconciliation_id }) => (claims.get(reconciliation_id) === 'sent' ? box.back[to] : undefined), nameOf: () => undefined,
     answers: ({ to, reconciliation_id }, { slug, record_id }) => claims.get(reconciliation_id) === 'sent' && box.back[to]?.slug === slug && box.back[to]?.record_id === record_id,
     send: async (_slug, input) => {
@@ -136,7 +139,7 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
       close: async () => { if (state.questions.length > 0) { state.questions = []; state.closed += 1; } },
     },
     work: {
-      reads, web,
+      reads, web, silentSince: mail.silentSince,
       runTurn: async (turn) => {
         const turn_id = `turn_${String(state.turns.length + 1)}`;
         state.turns.push(turn); turn.begun(turn_id); state.seen = [];

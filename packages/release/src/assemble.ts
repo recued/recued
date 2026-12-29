@@ -55,13 +55,18 @@ import {
 } from './manifest.js';
 import { webclientArtifactTrustedComment } from './webclient-archive.js';
 
+/** Where "Release notes" leads when a channel names no page: GitHub's newest release. A release's own page appears only at
+ *  the end of a cut, after servers are offered it. This one always exists, and shows the release before until then. */
+const LATEST_RELEASE_NOTES_URL = 'https://github.com/recued/recued/releases/latest';
+
 export interface ChannelInput {
   version: string;
   released_at: string;
   min_supported: string;
   migration: boolean;
   rollout_pct: number;
-  notes_url: string;
+  /** The page that the update offer links to as "Release notes". Left out: `LATEST_RELEASE_NOTES_URL`. Empty: no link. */
+  notes_url?: string;
   /** Per-platform downloadable binaries — each already sha256'd + signed. */
   binaries: Partial<Record<Platform, BinaryArtifact>>;
   /** D-178 S1 rev 2 item 2 — the per-triple native sidecar, keyed `lib-<triple>`
@@ -104,7 +109,7 @@ export const assembleManifest = (input: ManifestInput): ReleaseManifest => {
       min_supported: ch.min_supported,
       migration: ch.migration,
       rollout_pct: ch.rollout_pct,
-      notes_url: ch.notes_url,
+      notes_url: ch.notes_url ?? LATEST_RELEASE_NOTES_URL,
       artifacts,
     };
   }

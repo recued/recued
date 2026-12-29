@@ -320,6 +320,27 @@ test('a phone shows the planned branches and the actual recorded run, including 
   await expect.poll(() => details.evaluate(el => el.previousElementSibling?.getAttribute('aria-pressed'))).toBe('true');
 });
 
+test('a phone shows what another automation does on the step it is about, and leads to that automation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const server = await fixture(page);
+  const others = [{ dish_id: 'dsh_receipt', name: 'Customer receipts' }];
+  server.overrides.set('dishes.conflicts', ({ dish_id }) => ({ automations: dish_id !== 'dsh_order' ? [] : [{ dish_id, name: 'New orders', conflicts: [
+    { kind: 'gives_way', text: '“Shop inbox” takes new emails to shop@example.org first. One it takes does not start this automation.', others: [{ dish_id: 'dsh_mail', name: 'Shop inbox' }] },
+    { kind: 'same_field', step_id: 'create_invoice', text: '“Customer receipts” also sets the status of the same invoice. Both start at the same time, and the last one to finish decides.', others },
+  ] }] }));
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/flow/dishes/dsh_order`);
+  const step = page.locator('.af-node').filter({ hasText: 'Create invoice' });
+  await expect(step).toContainText('“Customer receipts” also sets the status of the same invoice.');
+  await expect(page.locator('.af-node').first()).toContainText('“Shop inbox” takes new emails to shop@example.org first.');
+  await expect(page.locator('.af-meets')).toHaveCount(2);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  await step.click();
+  await page.locator('#af-inspect').getByRole('link', { name: 'View “Customer receipts”' }).click();
+  await expect(page).toHaveURL(/#automation\/flow\/dishes\/dsh_receipt$/);
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('Customer receipts');
+  await expect(page.locator('.af-meets')).toHaveCount(0);
+});
+
 test('a rule shows its own runs only when the server confirms the rule filter', async ({ page }) => {
   await fixture(page);
   await page.goto(`${HARNESS_URL}?automation=rules#automation/flow/triggers/tr_1`);

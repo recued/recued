@@ -51,6 +51,7 @@ export const MAIL_COMPOSE_STYLES = `
 }
 
 .mail-compose-close {
+  flex: none;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;

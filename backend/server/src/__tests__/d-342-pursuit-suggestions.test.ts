@@ -720,6 +720,19 @@ describe('2026-11-30 — a step is offered on one pursuit a morning, a week afte
   // 2026-11-30 (the owner: "or should there be a spanish (last lesson 1d ago)?") — the mark says why the step is due.
   // 2026-12-16 (D-342 §84; the owner: "maybe we can simplify to without needing a day count") — and no longer how many
   //   days ago: the model is not given the number.
+  it('gives the same rhythm in the morning step and its details, keeping the stored pair private', async () => {
+    for (const [settings, expected] of [[{}, 'slowly'], [{ how_often: 'weekly', every_time: true }, 'weekly'],
+      [{ how_often: 'daily', every_time: true }, 'daily']] as const) {
+      const f = await fixture();
+      f.work.writeAsset({ id: f.run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' },
+        settings: { ...settings, evening: true } } as never, NOW);
+      clock.at = Date.parse('2026-11-02T06:00:00Z');
+      const item = (await f.read(runOf(f.managed.schedule_id))).find(row => row.ref.id === f.run.id);
+      expect(item).toMatchObject({ suggest_step: { how_often: expected }, details: { settings: { how_often: expected, evening: true } } });
+      expect(JSON.stringify(item)).not.toContain('every_time');
+    }
+  });
+
   it('says the How often the owner chose and the day it was last done, never how many days ago; for one never done, its How often', async () => {
     const f = await fixture();
     const marks = (items: Awaited<ReturnType<typeof f.read>>) => items.flatMap(item => item.suggest_step ? [[item.what.value, item.suggest_step]] : []);
@@ -728,18 +741,18 @@ describe('2026-11-30 — a step is offered on one pursuit a morning, a week afte
     f.work.writeAsset({ id: f.run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' },
       readings: { progress: { value: 7, unit: 'km', as_of: Date.parse('2026-10-19T22:00:00Z'), evidence: [] } } } as never, NOW);
     clock.at = Date.parse('2026-11-02T06:00:00Z');
-    expect(marks(await f.read(runOf(f.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'weekly', last_done: 'Mon 2026-10-19' }]]);
+    expect(marks(await f.read(runOf(f.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'slowly', last_done: 'Mon 2026-10-19' }]]);
     // Spanish, never done, to a run that names private items: its How often alone.
     const naming = createSituationAccess({ contracts: createContractStore(f.db), query: f.query, now: () => clock.at, isVaultUnlocked: () => true,
       isPrivate: item => f.scheduled.isPrivateItem(item), readsPursuits: source => f.scheduled.readsPursuits(source), showsWithheldValues: () => true });
     clock.at += STEP_OFFER_HOLD_MS;
     expect(marks((await naming.read({ time: TOMORROW }, runOf(f.managed.schedule_id), undefined, 'UTC')).clusters.flatMap(cluster => cluster.items)))
-      .toEqual([['Learn Spanish', { how_often: 'weekly' }]]);
+      .toEqual([['Learn Spanish', { how_often: 'slowly' }]]);
     // A daily one, its date four and a half months off, so on every fourth of its days for now (D-342 §84): four days since.
     const daily = await fixture();
     daily.work.writeAsset({ id: daily.run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, settings: { how_often: 'daily' } } as never, NOW);
     clock.at = NOW + 4 * DAY;
-    expect(marks(await daily.read(runOf(daily.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'daily', last_done: 'Mon 2026-10-19' }]]);
+    expect(marks(await daily.read(runOf(daily.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'every fifth day', last_done: 'Mon 2026-10-19' }]]);
   });
 
   // 2026-12-16 (D-342 §84; the owner: "we probably need a better restart policy in this case") — a break: no session for
@@ -758,14 +771,14 @@ describe('2026-11-30 — a step is offered on one pursuit a morning, a week afte
     ranOn(f, '2026-10-19T22:00:00Z');
     clock.at = Date.parse('2026-11-03T06:00:00Z');
     expect(marks(await f.read(runOf(f.managed.schedule_id))))
-      .toEqual([['Run a 10k', { how_often: 'weekly', last_done: 'Mon 2026-10-19' }]]);
+      .toEqual([['Run a 10k', { how_often: 'slowly', last_done: 'Mon 2026-10-19' }]]);
     clock.at = Date.parse('2026-11-17T06:00:00Z');
-    expect(marks(await f.read(runOf(f.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'weekly', last_done: 'Mon 2026-10-19', after_break: true }]]);
+    expect(marks(await f.read(runOf(f.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'slowly', last_done: 'Mon 2026-10-19', after_break: true }]]);
     // Run that evening: two weeks on, no break.
     clock.at = Date.parse('2026-11-17T19:00:00Z'); ranOn(f, '2026-11-17T18:00:00Z');
     clock.at = Date.parse('2026-12-01T06:00:00Z');
     expect(marks(await f.read(runOf(f.managed.schedule_id))))
-      .toEqual([['Run a 10k', { how_often: 'weekly', last_done: 'Tue 2026-11-17' }]]);
+      .toEqual([['Run a 10k', { how_often: 'slowly', last_done: 'Tue 2026-11-17' }]]);
     // Paused until 17 November by a no on the 20th: its first step back, four weeks and a day after the last run, is a
     //   return too (three weeks was one until 2026-12-21).
     const paused = await fixture();
@@ -776,7 +789,7 @@ describe('2026-11-30 — a step is offered on one pursuit a morning, a week afte
       assembly_rule: 'owner_record.v1', storage_reason: 'owner_record', sensitive: [], outcome: 'skipped', declined: true, reason: 'too busy',
       until: '2026-11-17' } as never, said + 3_600_000);
     clock.at = Date.parse('2026-11-17T06:00:00Z');
-    expect(marks(await paused.read(runOf(paused.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'weekly', last_done: 'Mon 2026-10-19', after_break: true }]]);
+    expect(marks(await paused.read(runOf(paused.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'slowly', last_done: 'Mon 2026-10-19', after_break: true }]]);
     // Monthly: twice its How often, sixty days, is no break; sixty-one is.
     for (const [days, mark] of [[60, {}], [61, { after_break: true }]] as const) {
       const monthly = await fixture();
@@ -1379,12 +1392,12 @@ describe('2026-12-05 — up to two pursuits a morning, the ones left longest fir
     const naming = createSituationAccess({ contracts: createContractStore(f.db), query: f.query, now: () => clock.at, isVaultUnlocked: () => true,
       isPrivate: item => f.scheduled.isPrivateItem(item), readsPursuits: source => f.scheduled.readsPursuits(source), showsWithheldValues: () => true });
     expect(marks((await naming.read({ time: TOMORROW }, runOf(f.managed.schedule_id), undefined, 'UTC')).clusters.flatMap(cluster => cluster.items)))
-      .toEqual([['Learn Spanish', { how_often: 'weekly' }], ['Run a 10k', { how_often: 'weekly', last_done: 'Mon 2026-10-19' }]]);
+      .toEqual([['Learn Spanish', { how_often: 'slowly' }], ['Run a 10k', { how_often: 'slowly', last_done: 'Mon 2026-10-19' }]]);
     // One alone: the same.
     const alone = await fixture();
     alone.work.writeAsset({ id: alone.run.id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' },
       readings: { progress: { value: 7, unit: 'km', as_of: Date.parse('2026-10-19T22:00:00Z'), evidence: [] } } } as never, NOW);
-    expect(marks(await alone.read(runOf(alone.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'weekly', last_done: 'Mon 2026-10-19' }]]);
+    expect(marks(await alone.read(runOf(alone.managed.schedule_id)))).toEqual([['Run a 10k', { how_often: 'slowly', last_done: 'Mon 2026-10-19' }]]);
   });
 });
 
@@ -1437,7 +1450,7 @@ describe('2026-12-05 — work on a part counts for the pursuits above it, and th
     // Practice on Monday the 5th at 18:00, and a skipped one on Sunday the 18th: two weeks on, the lawyer is due (weekly,
     // every other week with no date, D-342 §84), the club is not (monthly).
     session(f, club, Date.parse('2026-10-05T18:00:00Z')); session(f, club, Date.parse('2026-10-18T18:00:00Z'), 'skipped');
-    expect(ours(await f.read(runOf(f.managed.schedule_id)))).toEqual([['Become a lawyer', { how_often: 'weekly', last_done: 'Mon 2026-10-05' }]]);
+    expect(ours(await f.read(runOf(f.managed.schedule_id)))).toEqual([['Become a lawyer', { how_often: 'slowly', last_done: 'Mon 2026-10-05' }]]);
     // A progress entered on a part is a session on it, as on the pursuit itself.
     const g = await fixture();
     const other = await pursuit(g, 'Become a lawyer'); const team = await pursuit(g, 'Debate club', other, { settings: { how_often: 'monthly' } });
@@ -1530,7 +1543,9 @@ describe('2026-12-05 — work on a part counts for the pursuits above it, and th
     // 2026-12-08 (D-342 §44) — after the step's purpose, which follows the step sentence. 2026-12-16 (D-342 §84) — its
     //   example with no day count.
     expect(prompt).toContain('less after a bad night or on a return after a break, more only by its pace. '
-      + 'A marked pursuit with part_of is part of those bigger pursuits, the nearest first: its '
+      // 2026-12-26 — and after how much a day I was ill asks for.
+      + 'After a day I skipped because I am ill or hurt, a small, gentle one, only if I feel up to it; once I am back, start from what I did '
+      + 'last and go up a little at a time. A marked pursuit with part_of is part of those bigger pursuits, the nearest first: its '
       + 'line also says in a few words which one it works toward (for example "- Debate practice at 16:30: …, toward '
       // 2026-12-07 (D-342 §42 slice 2) — followed by what a marked pursuit's pace does to its line.
       + 'becoming a lawyer"). A marked pursuit with pace');
@@ -1582,7 +1597,7 @@ describe('2026-12-06 — a task done for a pursuit is a session on it (D-342 §3
     const g = await fixture();
     const lawyer = await pursuit(g, 'Become a lawyer'); const team = await pursuit(g, 'Debate club', lawyer, { settings: { how_often: 'monthly' } });
     await task(g, 'Prepare the motion', team, Date.parse('2026-10-05T18:00:00Z'));
-    expect(marks(await g.read(runOf(g.managed.schedule_id)), names)).toEqual([['Become a lawyer', { how_often: 'weekly', last_done: 'Mon 2026-10-05' }]]);
+    expect(marks(await g.read(runOf(g.managed.schedule_id)), names)).toEqual([['Become a lawyer', { how_often: 'slowly', last_done: 'Mon 2026-10-05' }]]);
     // A task for the lawyer itself, done two days ago: neither is due (a fresh morning: one offered holds for its day).
     const h = await fixture();
     const own = await pursuit(h, 'Become a lawyer'); const its = await pursuit(h, 'Debate club', own, { settings: { how_often: 'monthly' } });
@@ -2071,7 +2086,7 @@ describe('2026-12-07 — a pursuit offered a step reads where it stands against 
   it('gives the pace with the step, and far behind an offer of a smaller goal: held through the run, then not again for that target and date', async () => {
     const f = await fixture();
     const piano = practice(f);
-    expect(await itemOf(f, piano.id)).toMatchObject({ suggest_step: { how_often: 'daily' }, pace: { ...FAR, offer_smaller: true } });
+    expect(await itemOf(f, piano.id)).toMatchObject({ suggest_step: { how_often: 'every fifth day' }, pace: { ...FAR, offer_smaller: true } });
     // A second read of the same run: the same offer.
     clock.at = NOW + 10 * 60_000;
     expect((await itemOf(f, piano.id))?.pace).toEqual({ ...FAR, offer_smaller: true });
@@ -2177,6 +2192,9 @@ describe('2026-12-07 — a pursuit offered a step reads where it stands against 
       + 'With best, the number is my best so far, not a total: with next_best, make the step one try at that next '
       + 'best, the way the target counts it, named in its unit ("<next_best> <its unit>"), and say in a few words what is '
       + 'left and the days left. '
+      // 2026-12-26 (D-342 §109) — a best tried once a week, the days between easier.
+      + 'With easier, I try for a new best once a week and today is not that day: make the step an easier one of about that '
+      + 'size or less, named in its unit, not a new best, and say nothing of what is left. '
       // 2026-12-23 (D-342 §98) — a long race's peak, held once reached, the easing off, and a long run's hours.
       // 2026-12-24 (D-342 §100) — the long run's own size, and the coming back from a very long one; no "race day" here.
       + 'With peak, it is a long distance to run on its date: the longest run before that day is the peak, reached by '
@@ -2204,8 +2222,9 @@ describe('2026-12-07 — a pursuit offered a step reads where it stands against 
       + 'rather aim for less by then, or a later date?", for me to decide. With later_date, and only then, that line is '
       + '"- <the pursuit>: after your weeks off, <its day> comes too soon; would you rather make it <later_date>?", each day '
       + 'in words ("5 May"). Pace never adds a step, and after a '
-      // 2026-12-16 (D-342 §84) — nor on a return after a break: an easy one, with no catching up.
-      + 'bad night or on a return after a break it changes nothing: one gentle step, with no bigger step and no offer.';
+      // 2026-12-16 (D-342 §84) — nor on a return after a break: an easy one, with no catching up. 2026-12-26 — nor to one who is ill:
+      //   behind on 100 km, the morning after "sick" gave a bigger step 9 of 10.
+      + 'bad night, on a return after a break or after a day I was ill or hurt it changes nothing: one gentle step, with no bigger step and no offer.';
     expect(prompt).toContain(words);
     // After what a part says it works toward, and before the noes: what the marked pursuit's own line holds.
     expect(prompt.indexOf(words)).toBeGreaterThan(prompt.indexOf('toward becoming a lawyer"). '));
@@ -2225,7 +2244,7 @@ describe('2026-12-07 — a pursuit offered a step reads where it stands against 
     // 2026-12-16 (D-342 §84 slice 3) — and a session ten days ago: three weeks of it, as a first idea waits for.
     sessionsOn(f, books.id, NOW - 10 * DAY);
     const first = await itemOf(f, books.id);
-    expect(first).toMatchObject({ review_milestone: true, suggest_step: { how_often: 'daily' } });
+    expect(first).toMatchObject({ review_milestone: true, suggest_step: { how_often: 'every fifth day' } });
     expect(first).not.toHaveProperty('pace');
     // Its next step, three of its days on.
     clock.at = NOW + 3 * DAY;
@@ -2334,6 +2353,10 @@ describe('2026-12-08 — a step is shaped by why I do it, with no case named (D-
   const PURPOSE = 'Shape each step from what I recorded and why I do it, as a good coach would for me today, so that I am likely to do it '
     + 'and it moves me toward why I do it: what to do, not only when, and as much as I usually do, less after a bad night or on a return after '
     + 'a break, more only by its pace. ';
+  // 2026-12-26 — what comes after it: a day I was ill or hurt, and the first ones back. Replayed, "sick" brought the usual 30 minutes
+  //   the next morning; no example of a step, as above.
+  const ILL = 'After a day I skipped because I am ill or hurt, a small, gentle one, only if I feel up to it; once I am back, start '
+    + 'from what I did last and go up a little at a time. ';
   const promptOf = () => agendaSuggestionsPrompt({ enabled: true, time: '07:00', day: 'today', frequency: 'daily', weekday: 1, suggestions: true } as never);
 
   // 2026-12-22 (D-342 §39 amended a third time) — after a last day's step too, as replayed.
@@ -2345,7 +2368,7 @@ describe('2026-12-08 — a step is shaped by why I do it, with no case named (D-
     const due = 'with nothing new and no catching up. With last_day in its suggest_step, its own date is today or '
       + 'tomorrow: the step gets it done by then, even after a bad night or a break, as the least that still does it. ';
     expect(prompt.slice(at - due.length, at)).toBe(due);
-    expect(prompt.slice(at + PURPOSE.length).startsWith('A marked pursuit with part_of')).toBe(true);
+    expect(prompt.slice(at + PURPOSE.length).startsWith(`${ILL}A marked pursuit with part_of`)).toBe(true);
   });
 
   it('names no case and no answer for one, which the model would give back in its words', () => {
@@ -2487,6 +2510,12 @@ describe('2026-12-08 — a pursuit the owner said no to until a day comes up aga
     expect(pursuitSchedule({ ...base, asset: asset({ how_often: 'daily', evening: true }), milestone: { at: Date.parse('2026-11-12T00:00:00Z') } as never }))
       .toMatchObject({ step: { from: '2026-12-01', paused_until: '2026-12-01' }, evening: { from: '2026-12-01', paused_until: '2026-12-01' },
         milestone: { from: '2026-12-01' } });
+    // 2026-12-26 — on Saturdays only, paused until a Tuesday: it comes that Saturday, the 5th, by day and in the evening.
+    expect(pursuitSchedule({ ...base, asset: asset({ how_often: 'weekly', evening: true, days: ['sat'] }) }))
+      .toMatchObject({ step: { from: '2026-12-05', paused_until: '2026-12-01' }, evening: { from: '2026-12-05', paused_until: '2026-12-01' } });
+    // Once a month, last offered two days ago: neither comes the day the pause ends.
+    expect(pursuitSchedule({ ...base, asset: asset({ how_often: 'monthly', evening: true }), offered: Date.parse('2026-11-08T08:00:00Z') }))
+      .toMatchObject({ step: { from: '2026-12-08', paused_until: '2026-12-01' }, evening: { from: '2026-12-08', paused_until: '2026-12-01' } });
   });
 
   it('offers no step until the day its no names, says so on its page and in the read, and offers one that day', async () => {
@@ -2771,9 +2800,9 @@ describe('2026-12-11 — a target is a total or a best, and reaching it keeps th
     const items = await f.read(runOf(f.managed.schedule_id));
     const morning = (id: string) => items.find(item => item.ref.id === id);
     // Both offered a step this morning: the best with what is left, never judged nor offered smaller; the total far behind.
-    expect(morning(best.id)).toMatchObject({ suggest_step: { how_often: 'daily' } });
+    expect(morning(best.id)).toMatchObject({ suggest_step: { how_often: 'every fifth day' } });
     expect(morning(best.id)?.pace).toEqual({ unit: 'kg', by: '2026-10-29', days_left: 10, state: 'unknown', to_go: 20, best: true });
-    expect(morning(total.id)).toMatchObject({ suggest_step: { how_often: 'daily' }, pace: { state: 'far_behind', unit: 'kg' } });
+    expect(morning(total.id)).toMatchObject({ suggest_step: { how_often: 'every fifth day' }, pace: { state: 'far_behind', unit: 'kg' } });
     const yours = yoursOf(f);
     const page = await yours.snapshot({ asset_id: best.id });
     expect(page.pursuit_schedule?.pace).toEqual({ unit: 'kg', by: '2026-10-29', days_left: 10, state: 'unknown', to_go: 20, best: true });
@@ -2804,7 +2833,7 @@ describe('2026-12-11 — a target is a total or a best, and reaching it keeps th
     const f = await fixture();
     // 31 hours of piano against 30, entered in minutes five days ago: reached, so on every fifth of its days (D-342 §84).
     const piano = write(f, 'Practise piano', '30 hours', 'minutes', 0, 1860, undefined, 5);
-    expect(await itemOf(f, piano.id)).toMatchObject({ suggest_step: { how_often: 'daily' } });
+    expect(await itemOf(f, piano.id)).toMatchObject({ suggest_step: { how_often: 'every fifth day' } });
     const yours = yoursOf(f);
     const page = (await yours.snapshot({ asset_id: piano.id })).pursuit_schedule;
     expect(page).toMatchObject({ target_reached: true });
@@ -3501,7 +3530,7 @@ describe('2026-12-21 — steps as they come: counted to a date, a break by them,
     // Its steps after today's: every other week (the 2nd, 16th and 30th of November, the 14th of December), then
     //   every week in its last stretch (the 28th of December, the 4th and 11th of January). Eight with today's: 4 km
     //   over eight, 1.5 km next. Over §89's step a week, thirteen, it was 1.4.
-    expect(item).toMatchObject({ suggest_step: { how_often: 'weekly' } });
+    expect(item).toMatchObject({ suggest_step: { how_often: 'slowly' } });
     expect(item?.pace).toMatchObject({ days_left: 91, to_go: 4, best: true, next_best: 1.5 });
   });
 });
@@ -3535,7 +3564,7 @@ describe('2026-12-24 — a near milestone: the steps left before it, and Where I
       const f = await fixture(); const work = await make(f, 'Work that helps people');
       await make(f, 'Get my placement form in', form(work, target_on));
       session(f, f.spanish, 1);
-      expect(await named(f, 'Work that helps people')).toMatchObject({ suggest_step: { how_often: 'weekly' } });
+      expect(await named(f, 'Work that helps people')).toMatchObject({ suggest_step: { how_often: 'slowly' } });
       return (await named(f, 'Get my placement form in'))?.milestone;
     };
     // Made a month ago and due in 42 days: today, the 2nd of November, then its last fortnight's 16th, 23rd and 30th.
@@ -3726,9 +3755,9 @@ describe('2026-12-22 — a pursuit\'s own date near: the nearest first, before o
       const on = (target_on: string) => ({ dates: { target_on } });
       // The fixture's Agenda lists tomorrow, the 20th: a date then is its last day, after a break too, or
       //   never done yet.
-      expect(await stepOf(on('2026-10-20'))).toEqual({ how_often: 'daily', last_done: 'Tue 2026-09-29',
+      expect(await stepOf(on('2026-10-20'))).toEqual({ how_often: 'every fifth day', last_done: 'Tue 2026-09-29',
         after_break: true, last_day: 'tomorrow' });
-      expect(await stepOf(on('2026-10-20'), undefined, false)).toEqual({ how_often: 'daily', last_day: 'tomorrow' });
+      expect(await stepOf(on('2026-10-20'), undefined, false)).toEqual({ how_often: 'every fifth day', last_day: 'tomorrow' });
       // Today's is gone by the day it lists; the day after it is not the last.
       expect((await stepOf(on('2026-10-19')))?.last_day).toBeUndefined();
       expect((await stepOf(on('2026-10-21')))?.last_day).toBeUndefined();
@@ -3982,7 +4011,7 @@ describe('2026-12-24 — a morning on the way back from a long break (D-342 §10
     // One left out is not one done.
     did(f, run, 7, 'Run 12 km round the park (a cold)', 'skipped');
     // 40 km its usual, 2.2 a week, two weeks on; nineteen weeks back to it, easier ones among them, do not fit before December.
-    expect(await itemOf(f, run)).toMatchObject({ suggest_step: { how_often: 'weekly', last_done: 'Mon 2026-10-05' } });
+    expect(await itemOf(f, run)).toMatchObject({ suggest_step: { how_often: 'slowly', last_done: 'Mon 2026-10-05' } });
     expect((await itemOf(f, run))?.suggest_step).not.toHaveProperty('after_break');
     expect((await itemOf(f, run))?.pace).toEqual({ ...left, back_to: 7.4, later_date: '2027-04-19' });
     const yours = createYoursService({ db: f.db, work: f.work, dispatchers: f.dispatchers, occurrences: f.occurrences, situations: createSituationStore(f.db),
@@ -3998,7 +4027,7 @@ describe('2026-12-24 — a morning on the way back from a long break (D-342 §10
     const f = await fixture(); const run = runner(f, [[14, 'Did the ankle exercises']]);
     const back = await itemOf(f, run);
     // The exercises are its last session, but no run: until now they ended the break, and the long run was 40 km.
-    expect(back?.suggest_step).toEqual({ how_often: 'weekly', last_done: 'Mon 2026-10-05', after_break: true });
+    expect(back?.suggest_step).toEqual({ how_often: 'slowly', last_done: 'Mon 2026-10-05', after_break: true });
     expect(back?.pace).toEqual(left);
     did(f, run, 0, 'Ran 3 km, my first since the ankle'); clock.at = NOW + 14 * DAY;
     expect((await itemOf(f, run))?.pace).toEqual({ ...left, days_left: 48, back_to: 7.4, later_date: '2027-05-03' });
@@ -4007,7 +4036,7 @@ describe('2026-12-24 — a morning on the way back from a long break (D-342 §10
   it('gives no number after weeks of sessions that name none', async () => {
     const f = await fixture(); const run = runner(f, [56, 42, 28, 14].map((ago) => [ago, 'Did the ankle exercises'] as const));
     const item = await itemOf(f, run);
-    expect(item?.suggest_step).toEqual({ how_often: 'weekly', last_done: 'Mon 2026-10-05' });
+    expect(item?.suggest_step).toEqual({ how_often: 'slowly', last_done: 'Mon 2026-10-05' });
     expect(item?.pace).toEqual({ unit: 'km', by: '2026-12-20', days_left: 62, state: 'not_current' });
   });
 
@@ -4063,7 +4092,7 @@ describe('2026-12-24 — a morning on the way back from a long break (D-342 §10
 
     it('asks for all of it that morning, the day after another run, and its page names the day', async () => {
       const f = await fixture(); const run = ready(f, '2026-10-19');
-      expect(await itemOf(f, run)).toMatchObject({ suggest_step: { how_often: 'weekly', last_done: 'Sun 2026-10-18' },
+      expect(await itemOf(f, run)).toMatchObject({ suggest_step: { how_often: 'slowly', last_done: 'Sun 2026-10-18' },
         pace: { unit: 'km', by: '2026-10-19', days_left: 0, state: 'unknown', best: true, whole: 50 } });
       expect((await itemOf(f, run))?.pace).not.toHaveProperty('to_go');
       const eve = await fixture(); const tomorrow = ready(eve, '2026-10-20');
@@ -4122,7 +4151,7 @@ describe('2026-12-24 — a morning on the way back from a long break (D-342 §10
     it('asks for two-thirds of it a week after one, and the whole of it a week later', async () => {
       const f = await fixture(); const run = marathoner(f, 30.5, 35.4, [[35, 30.5], [14, 35.4], [7, 33.8]]);
       const peak = { unit: 'km', by: '2026-11-29', state: 'unknown', to_go: 6.8, best: true, peak: 33.8, peak_by: '2026-11-08' };
-      expect(await itemOf(f, run)).toMatchObject({ suggest_step: { how_often: 'weekly', last_done: 'Mon 2026-10-12' } });
+      expect(await itemOf(f, run)).toMatchObject({ suggest_step: { how_often: 'slowly', last_done: 'Mon 2026-10-12' } });
       expect((await itemOf(f, run))?.pace).toEqual({ ...peak, days_left: 41, easy_run: 22.5 });
       did(f, run, 0, 'Ran 22.5 km with the club'); clock.at = NOW + 7 * DAY;
       expect((await itemOf(f, run))?.pace).toEqual({ ...peak, days_left: 34, long_run: 33.8 });

@@ -270,6 +270,7 @@ import {
   renderStatusLinkHtml,
   renderStatusLinkPlaceholderHtml,
 } from './ports/reception/handlers/status-link-render.js';
+import { withPreviewStyles } from './ports/reception/static-assets.js';
 import { receptionPageRevision, type PublicEndpointRegistryStore } from './storage/public-endpoint-registry-store.js';
 import {
   resolveConnectionVendor,
@@ -327,6 +328,7 @@ export interface ReceptionRpcDeps {
   /** D-426 § 5 — path settings and the current public listener. */
   readonly programs?: {
     store: import('./storage/reception-program-store.js').ReceptionProgramStore;
+    staff?: import('./storage/staff-program-store.js').StaffProgramStore;
     ownPorts(): readonly number[];
     status(action: 'list' | 'set'): Promise<ReceptionProgramStatus>;
   };
@@ -645,6 +647,9 @@ type ReceptionMethods =
   | 'reception.program.list'
   | 'reception.program.set'
   | 'reception.program.remove'
+  | 'reception.staff.list'
+  | 'reception.staff.set'
+  | 'reception.staff.remove'
   | 'reception.emergency_disable_all'
   | 'reception.page.get'
   | 'reception.page.upsert'
@@ -1631,7 +1636,7 @@ export const handleReceptionEndpointPreviewDraft = async (
 
   return {
     ...(approvalWorkflow ? { approval_workflow_summary: approvalWorkflow.plan.summary } : {}),
-    html: renderDraftPreviewHtml({
+    html: withPreviewStyles(renderDraftPreviewHtml({
       kind,
       decl,
       expires_at,
@@ -1639,7 +1644,7 @@ export const handleReceptionEndpointPreviewDraft = async (
       now,
       ...(deps.schedulingCalendarReader ? { schedulingCalendarReader: deps.schedulingCalendarReader } : {}),
       ...(selectedType !== undefined ? { intake_request_type: selectedType } : {}),
-    }),
+    })),
     ...(chooser ? { intake_request_types: {
       values: (chooser.values ?? []).map(value => ({ value, label: intakeFormChoiceText(chooser, value) })),
       ...(selectedType !== undefined ? { selected: selectedType } : {}),
@@ -4023,14 +4028,17 @@ export const handleReceptionEmergencyDisableAll = async (
   const method = 'reception.emergency_disable_all';
   const actor = requireCallerInstance(caller, method);
   const reason = typeof args?.reason === 'string' ? args.reason : null;
+  const staffClosed = deps.programs?.staff?.disableAll() ?? 0;
   const disabled_count = deps.getStore().emergencyDisableAll(deps.now())
     + (deps.programs?.store.disableAll() ?? 0)
+    + staffClosed
     + (deps.availabilityPolls?.closeAll() ?? 0)
     + (deps.sessionSignups?.closeAll() ?? 0)
     + (deps.formCorrections?.cancelAll() ?? 0)
     + (deps.calendarBusyShares?.revokeAll() ?? 0)
     + (deps.fileDownloadLinks?.revokeAll() ?? 0)
     + (deps.taskHandoffs?.revokeAll() ?? 0);
+  if (staffClosed) await deps.programs?.status('set');
   await emitAuditRow(deps, {
     action: 'reception.emergency_disabled',
     target: 'reception',
@@ -4979,6 +4987,16 @@ const programsFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) =
   return deps.programs;
 };
 
+const staffFor = (deps: ReceptionRpcDeps, client: WsClient, method: string) => {
+  const paths = programsFor(deps, client, method);
+  const peer: unknown = client.ws?._socket?.remoteAddress;
+  if (typeof peer !== 'string' || !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer)) {
+    throw new RpcError('permission_denied', 'Manage staff access on the Workshop computer.', 403);
+  }
+  if (!paths.staff) throw new RpcError('not_configured', 'Workshop staff access is unavailable.', 503);
+  return { staff: paths.staff, status: paths.status, ownPorts: paths.ownPorts };
+};
+
 const checkProgramWord = (word: unknown, action: 'set' | 'remove'): void => {
   const error = receptionProgramWordError(word);
   if (error === 'word_invalid') {
@@ -5206,6 +5224,9 @@ export const makeReceptionHandlers = (
       'reception.program.list',
       'reception.program.set',
       'reception.program.remove',
+      'reception.staff.list',
+      'reception.staff.set',
+      'reception.staff.remove',
       'reception.emergency_disable_all',
       'reception.page.get',
       'reception.page.upsert',
@@ -5813,6 +5834,34 @@ export const makeReceptionHandlers = (
         const paths = programsFor(deps, client, 'reception.program.remove');
         checkProgramWord(args?.word, 'remove');
         return { removed: paths.store.remove(args.word) };
+      },
+      'reception.staff.list': async (_args, client) => {
+        const { staff, status } = staffFor(deps, client, 'reception.staff.list');
+        return { programs: staff.list(), public_port: (await status('list')).public_port };
+      },
+      'reception.staff.set': async (args, client) => {
+        const { staff, status, ownPorts } = staffFor(deps, client, 'reception.staff.set');
+        if (!isProgramPort(args?.public_port) || (await status('list')).public_port.port !== args.public_port) {
+          throw badRequest('bad_request', 'The public port changed. Review the address again.');
+        }
+        const secret = staff.add(args, ownPorts());
+        try {
+          const { public_port } = await status('set');
+          if (!public_port.listening || public_port.port !== args.public_port
+            || staff.target(args.hostname, args.word)?.id !== args.id) {
+            throw badRequest('bad_request', 'The staff address could not be opened.');
+          }
+          return { public_port, secret };
+        } catch (error) {
+          if (staff.remove(args)) await status('set');
+          throw error;
+        }
+      },
+      'reception.staff.remove': async (args, client) => {
+        const { staff, status } = staffFor(deps, client, 'reception.staff.remove');
+        const removed = staff.remove(args);
+        if (removed) await status('set');
+        return { removed };
       },
       'reception.emergency_disable_all': async (args, client) =>
         handleReceptionEmergencyDisableAll(

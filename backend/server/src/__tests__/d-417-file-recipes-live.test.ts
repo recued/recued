@@ -12,6 +12,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { RecipeDefinition } from '@recued/contracts';
+
 import { watchedFileRecordId } from '../collections/file/watched-folder-collection.js';
 import { createFileUsage, linkFileUses, pausedRunFileUses } from '../storage/file-usage.js';
 import {
@@ -128,6 +130,28 @@ describe('D-417 — Send a file by email, with Check for viruses first on', () =
     // The scan's own automation ran on each file too.
     expect(await fires(live, SCAN)).toEqual(['completed', 'completed', 'completed']);
   }, [scanByName]), 60_000);
+
+  it('⛔ a file one scan flags stays flagged, though another calls it clean after that', () => {
+    // It starts on the change the first one's word makes, so its own always comes last.
+    const later = {
+      ...scanByName, recipe_id: 'later-scan', metadata: { ...scanByName.metadata, name: 'Later scan' },
+      event_triggers: [{ event: 'data.file.received.*.updated' }],
+      steps: [
+        { id: 'write', op: 'core.storage.file.set-scan-status', args: { record_id: '{{context.event.payload.record_id}}', status: 'clean' } },
+        { id: 'card', transform: 'to_summary', fields: [{ label: 'File now', value: '{{step.write.scan_status}}' }] },
+      ],
+    } as unknown as RecipeDefinition;
+    return withServer(async (live) => {
+      const mailbox: GmailMessage[] = [];
+      await live.firstSync(mailbox, []);
+      await live.receive(mailbox, mailWithPdf('i1', Date.now() - 60_000, 'eicar.pdf'));
+      await live.receive(mailbox, mailWithPdf('i2', Date.now() - 30_000, 'june.pdf'));
+      for (const recipe_id of [SCAN, 'later-scan']) expect(await fires(live, recipe_id)).toEqual(['completed', 'completed']);
+      const files = received(live).list({ platform: 'file', slug: 'received', limit: 50 });
+      expect(Object.fromEntries(files.map(({ hot_fields }) => [hot_fields.filename, hot_fields.scan_status])))
+        .toEqual({ 'eicar.pdf': 'flagged', 'june.pdf': 'clean' });
+    }, [scanByName, later]);
+  }, 60_000);
 });
 
 describe('D-417 slice 2 — Save a file to a folder', () => {

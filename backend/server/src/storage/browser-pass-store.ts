@@ -21,6 +21,9 @@ import {
   BROWSER_PASS_SESSION_TTL_MS,
   BROWSER_REQUEST_PASS_TTL_MS,
   browserPassKeyHash,
+  browserPassKindOfOption,
+  isBrowserUploadScope,
+  optionsForBrowserPass,
   browserPassOffersJob,
   browserPassOffersRequest,
   evaluateWriteRuleEvidence,
@@ -199,6 +202,8 @@ const parseKey = (json: string): BrowserPassKey | undefined => {
     const browserOk = value.browser === undefined || (typeof value.browser === 'string' && value.browser.length > 0);
     // D-423 P3b — the sender of the sign-in codes it is for, when the key names one.
     const codeOk = value.code_from === undefined || (typeof value.code_from === 'string' && value.code_from.length > 0);
+    if (value.upload !== undefined && (!isBrowserUploadScope(value.upload) || value.code_from !== undefined
+      || principal?.kind !== 'ai_app')) return undefined;
     return principalOk && browserOk && codeOk && typeof value.recipe === 'string' && value.recipe.length > 0
       && typeof value.site === 'string' && value.site.length > 0 ? value : undefined;
   } catch {
@@ -417,7 +422,17 @@ export const createBrowserPassStore = (
   ) as BrowserPassStore['useRequestPass'];
 
   const grantForDecision = db.transaction((input: BrowserPassApprovalInput): void => {
-    const offer = readBrowserPassOffer(input.offer);
+    let offer = readBrowserPassOffer(input.offer);
+    const upload = offer?.key.upload;
+    if (upload && offer) {
+      if (!optionsForBrowserPass(offer).some(option => browserPassKindOfOption(option.id) === input.kind)) {
+        throw new BrowserPassError('bad_request', 'This upload permission was not offered.');
+      }
+      // A job and the advanced permission cover any readable file. Only an
+      // explicit folder answer keeps the narrower source on the checkpoint.
+      if (input.kind !== 'upload_folder') offer = { ...offer, key: { ...offer.key, upload: { kind: 'any' } } };
+      input = { ...input, kind: input.kind === 'upload_job' ? 'job' : 'always' };
+    }
     if (typeof input.approval_ref !== 'string' || !input.approval_ref || offer === undefined
       || !['session', 'always', 'request', 'job'].includes(input.kind)
       || (input.kind === 'request' && !browserPassOffersRequest(offer))
@@ -426,6 +441,7 @@ export const createBrowserPassStore = (
     }
     const offer_sha256 = createHash('sha256').update(JSON.stringify([
       browserPassKeyHash(offer.key), offer.host, offer.channel_session_id, input.kind,
+      ...(upload && input.kind === 'job' ? [offer.job?.channel_session_id, offer.job?.expires_at] : []),
     ])).digest('hex');
     const prior = db.prepare('SELECT offer_sha256 FROM browser_pass_decisions WHERE approval_ref = ?')
       .get(input.approval_ref) as { offer_sha256: string } | undefined;
@@ -436,6 +452,9 @@ export const createBrowserPassStore = (
       // The original selection can be revoked, expired, or missing. A newer request
       // generation can have replaced it too. None of these is a fresh approval.
       return;
+    }
+    if (upload && input.kind === 'job' && (offer.job?.expires_at ?? 0) <= input.now) {
+      throw new BrowserPassError('bad_request', 'The upload job has expired.');
     }
     let selection_ref: string;
     if (input.kind === 'request') {

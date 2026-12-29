@@ -742,6 +742,8 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   // accepts only an opaque event ref; engine-only StepMeta supplies the recipe
   // and run identities used by the consumer-binding authorization check.
   op('core.webhook.event.get', 'webhook', 'webhook-event-get', 'read', 'webhook'),
+  // D-434 updates the owner's private review. No reply or request goes to GitHub.
+  op('core.webhook.conversation.track', 'webhook', 'webhook-conversation-track', 'write', 'webhook', 'owner'),
 
   // ── peer — D-234 § 234.4, what this server offers another server's OWNER.
   //

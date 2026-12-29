@@ -487,6 +487,44 @@ describe('D-410 §6 — a case\'s turn reads the earlier emails of its conversat
     expect(t.asked[0]).not.toContain('Tool catalog (');
   }, 60_000);
 
+  it('2026-12-26 — a reminder\'s turn is opened the reply it follows up, and its AI may find that none is needed: nothing is asked or sent', async () => {
+    const NONE = 'No reminder is needed: that reply asks them for nothing.';
+    const t = await talking(() => ({ response: NONE, events: [], tool_calls: [] }));
+    const now = Date.now();
+    await t.server.deliver(inThread('m-ask', ANA, 'pass', now - 90_000, 'Could you look at my garden gate?'));
+    await t.server.deliver(inThread('m-paid', ANA, 'pass', now - 60_000, 'The 480 went out this morning.', { answers: 'm-ask@shop.example' }));
+    // What the owner wrote her, first and last, then one to somebody else of the thread.
+    await t.server.deliver(inThread('m-moment', OWNER, 'pass', now - 55_000, 'One moment, I am out.', { to: ANA, labels: ['SENT'], answers: 'm-paid@shop.example' }));
+    await t.server.deliver(inThread('m-thanks', OWNER, 'pass', now - 50_000, 'Thank you, I will watch for it.',
+      { to: ANA, labels: ['SENT'], answers: 'm-paid@shop.example' }));
+    await t.server.deliver(inThread('m-to-bo', OWNER, 'pass', now - 40_000, 'Bo, has it arrived?', { to: 'bo@supplier.example', labels: ['SENT'] }));
+    const { service } = t.server.f.automation!;
+    const { case_id } = t.server.turns.at(-1)!.automation_source!.ai_automation!;
+    const held = service.caseOf(case_id!)!;
+    expect(held.life).toMatchObject({ playbook: 'support', state: 'needs_info' });
+    // Two days later.
+    const DAYS = 2 * 86_400_000 + 1000;
+    t.server.f.storage.db!.prepare("UPDATE ai_automation_cases SET life=json_set(life,'$.waiting_since',?), timer_at=? WHERE case_id=?")
+      .run(held.life.waiting_since! - DAYS, held.timer_at! - DAYS, case_id);
+    const before = t.server.turns.length;
+    service.kick();
+    await service.settled();
+    expect(t.server.turns).toHaveLength(before + 1);
+    const turn = t.server.turns.at(-1)!;
+    expect(turn.mail_refs).toEqual([expect.objectContaining(ref('m-paid'))]);
+    const asked = t.asked.length;
+    await t.server.runCaseTurn(turn);
+    await vi.waitFor(async () => expect((await t.server.f.app.chatDeps!.store.listMessages(turn.session_id))
+      .filter((message) => message.role === 'assistant').map((message) => message.content)).toContain(NONE), { timeout: 20_000 });
+    // One round, holding her email and what she was told last, and which is which.
+    expect(t.asked).toHaveLength(asked + 1);
+    for (const text of ['The 480 went out this morning.', 'Thank you, I will watch for it.', `${READ_FOR_IT} so was the reply that went to its sender after it.`,
+      'Decide from that reply whether they need a reminder.']) expect(t.asked.at(-1)).toContain(text);
+    for (const text of ['One moment, I am out.', 'Bo, has it arrived?', 'garden gate', AI_AUTOMATION_TOOL_REFUSED, 'permission refusal']) expect(t.asked.at(-1)).not.toContain(text);
+    expect(service.actionsOf(held.dish_id, 0)).toEqual([]);
+    expect(t.server.sent).toEqual([]);
+  }, 60_000);
+
   it('an earlier email it may not read is not opened, and its AI is told that there is one', async () => {
     const t = await talking(() => ({ response: 'They take what was offered, which I cannot see.', events: [], tool_calls: [] }));
     const now = Date.now();
@@ -858,8 +896,10 @@ describe('D-410 slice 4b — an automation\'s What it does, each piece read wher
     expect(line(page, 'asks')?.text).toBe('Its asks wait in Approvals and the tray.');
     expect(line(page, 'messenger')?.section).toBe('missing');
     expect(line(page, 'pause_all')?.text).toBe('Pause AI holds it too, as it holds every automation.');
-    // Ruling 17 — what it can make, and no rule of the owner's on any of it: the mail log takes mail.
+    // Ruling 17 — what it can make, and no rule of the owner's on any of it: the mail log takes mail, so D-432 names it.
+    const log = dishes.list().find((dish) => dish.recipe_id === LOGGER.recipe_id)!.dish_id;
     expect(page.sections.find((section) => section.key === 'others')!.lines.map((each) => [each.key, each.text])).toEqual([
+      [`held_back:${log}`, '“Mail log” starts on new emails to every mailbox too. One this automation takes does not start it.'],
       ['makes', 'It can make tasks, notes, commitments, projects and assets. None of your recipes starts on those now.'],
       ['stand_down', expect.any(String)],
     ]);
@@ -929,6 +969,15 @@ describe('D-410 slice 4b — an automation\'s What it does, each piece read wher
       .toBe('Its triggers take no mailbox you have connected, so no new email reaches it.');
     f.triggers.store.remove(off.trigger_id);
     f.triggers.store.update(trigger.trigger_id, { pattern: 'data.mail.work.message.created' });
+    // Another AI automation on that mail shares it (§7): it is no rule of the owner's that this one holds back (D-432).
+    dishes.set({ ...desk, dish_id: 'dsh_second', name: 'Second desk', is_default: false,
+      ai_automation: { ...(desk.ai_automation as object), model_source_id: 'free_pool' } } as never);
+    f.triggers.store.create({
+      trigger_id: 'trg-second', recipe_id: trigger.recipe_id, publisher_id: trigger.publisher_id,
+      pattern: 'data.mail.work.message.created', enabled: true, dish_id: 'dsh_second', created_at: Date.now(),
+    });
+    expect((await read(server, automation_id)).sections.flatMap((section) => section.lines).map((each) => each.key)
+      .filter((key) => /^(?:automation|held_back)\b/u.test(key))).toEqual(['automation:dsh_second', `held_back:${log}`]);
     // A dish that is no AI automation is not found.
     const logger = dishes.list().find((dish) => dish.recipe_id === LOGGER.recipe_id)!;
     await expect(read(server, logger.dish_id)).rejects.toMatchObject({ code: 'not_found' });
@@ -4029,6 +4078,81 @@ describe('D-410 slice 10, part 2 — the gate\'s Notify first, through the compo
     expect(second.result).toMatchObject({ ok: false, reason: 'awaiting_approval' });
     expect(service.actionByHold(second.decided!.hold_run_id!)?.settles)
       .toBe(aiAutomationReplySettles('reply', { slug: 'work', record_id: mailRecordId('m-2') }));
+    expect(server.sent).toEqual([]);
+  }, 60_000);
+
+  it('2026-12-27 — both emails came before the first had its answer: the newer one\'s turn begins with both opened, the first '
+    + 'answer is withdrawn, and the one answer that goes covers both', async () => {
+    const RATING = AI_AUTOMATION_RATING_SYSTEM_PROMPT.split('\n')[0]!;
+    const DRAFT = AI_AUTOMATION_DRAFT_READING_SYSTEM_PROMPT.split('\n')[0]!;
+    const BOTH = 'Yes, we sell gift cards, and we open 9 to 1 on Saturdays.';
+    const asked: string[] = [];
+    const server = await boot({ floor: false, send: true, auto: true, grid: REPLY_WAITS, model: (body) => {
+      if (body.includes(RATING)) return { rank: 'routine', variables: {} };
+      if (body.includes(DRAFT)) return { promises: [], variables: {} };
+      asked.push(body);
+      return { response: 'Sent.', events: [],
+        tool_calls: [{ tool: 'case.reply', args: { body: asked.length === 1 ? 'We open 9 to 1 on Saturdays, Ana.' : BOTH } }] };
+    } });
+    fastModelToo(server);
+    await messengerToo(server);
+    const service = server.f.automation!.service;
+    // The first answer waits its ten minutes; the second's wait is shortened, as above.
+    let short = false;
+    const keeps = service.keepForItsTime;
+    vi.spyOn(service, 'keepForItsTime')
+      .mockImplementation((decision, call) => (short ? service.keepNotifyFirst(decision.automation_id, call, 300) : keeps(decision, call)));
+    const now = Date.now();
+    await server.deliver(email('m-1', 'ana@shop.example', 'pass', now, { text: 'When do you open on Saturday?' }));
+    await server.deliver({ ...email('m-2', 'ana@shop.example', 'pass', now + 1000, { text: 'And do you sell gift cards?' }), threadId: 'm-1' });
+    // Queued one behind the other, the second with its own email alone: nothing had answered the first yet, nor could it be told.
+    const [first, second] = [server.turnFor('m-1')!, server.turnFor('m-2')!];
+    expect(second.session_id).toBe(first.session_id);
+    expect(second.mail_refs?.map((one) => one.record_id)).toEqual([mailRecordId('m-2')]);
+    const messages = async (role: string) => (await server.f.app.chatDeps!.store.listMessages(first.session_id))
+      .filter((message) => message.role === role).map((message) => String(message.content));
+    await server.runCaseTurn(first);
+    await vi.waitFor(async () => expect(await messages('assistant')).toHaveLength(1), { timeout: 20_000 });
+    await service.settled();
+    expect(await notices(server)).toHaveLength(1);
+    short = true;
+    await server.runCaseTurn(second);
+    await vi.waitFor(async () => expect(await messages('assistant')).toHaveLength(2), { timeout: 20_000 });
+    // Its AI was shown both emails and told so; the Chat keeps what it was told.
+    expect(asked).toHaveLength(2);
+    expect(asked[0]).not.toContain('gift cards');
+    for (const text of ['When do you open on Saturday?', 'And do you sell gift cards?', 'They wrote one more email before it']) {
+      expect(asked[1]).toContain(text);
+    }
+    expect((await messages('system')).at(-1)).toContain('They wrote one more email before it');
+    // One answer goes, and it is the one to both.
+    await vi.waitFor(() => expect(server.sent).toHaveLength(1), { timeout: 15_000 });
+    expect(server.sent[0]!.raw).toContain(BOTH);
+    await vi.waitFor(() => expect(service.actionsOf(automationOf(first), 0).map((one) => one.outcome)).toEqual(['withdrawn', 'went']));
+    expect(await notices(server)).toEqual([]);
+  }, 60_000);
+
+  it('2026-12-27 — an answer to their older email, written once the turn on the newer one had begun, asks the owner at once, '
+    + 'and says that the customer wrote again', async () => {
+    const server = await boot({ floor: false, send: true, auto: true, grid: REPLY_WAITS });
+    await messengerToo(server);
+    const now = Date.now();
+    await server.deliver(email('m-1', 'ana@shop.example', 'pass', now));
+    await server.deliver({ ...email('m-2', 'ana@shop.example', 'pass', now + 1000), threadId: 'm-1' });
+    const service = server.f.automation!.service;
+    await server.runCaseTurn(server.turnFor('m-2')!);
+    const begun = (id: string) => (server.f.storage.db!.prepare('SELECT begun_at FROM ai_automation_messages WHERE record_id=?')
+      .get(mailRecordId(id)) as { begun_at: number | null }).begun_at;
+    await vi.waitFor(() => expect(begun('m-2')).not.toBeNull());
+    const late = await reply(server, 'm-1', 'You are booked for Saturday at ten, Ana.');
+    expect(late.result).toMatchObject({ ok: false, reason: 'awaiting_approval' });
+    expect(late.result.detail).not.toContain(HELD_FOR_ITS_TIME_DETAIL);
+    await service.settled();
+    // No notice of an item that goes by itself: an ordinary ask, for the owner's yes.
+    expect(await notices(server)).toEqual([]);
+    const asks = await server.f.execution.notificationBlock!.listUnresolvedAsks();
+    expect(asks).toHaveLength(1);
+    expect(JSON.stringify(asks[0]!.message)).toContain('the customer wrote again, after the email this answers');
     expect(server.sent).toEqual([]);
   }, 60_000);
 

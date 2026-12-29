@@ -27,6 +27,14 @@ const findings = (step: Record<string, unknown>): string[] =>
     .map((i) => i.message);
 
 describe('kernel required-input validator rule', () => {
+  it('D-434 still checks the two required fields after the op is lowered', () => {
+    const ingredient = 'webhook-conversation-track';
+    const event_ref = '{{context.webhook.event_ref}}';
+    expect(findings({ id: 'review', ingredient, input: { event_ref } })).toEqual([ingredient + ' requires input.project']);
+    expect(findings({ id: 'review', ingredient, input: { project: 'maple/shop' } })).toEqual([ingredient + ' requires input.event_ref']);
+    expect(findings({ id: 'review', ingredient, input: { event_ref, project: '{{config.project}}' } })).toEqual([]);
+  });
+
   it('flags an op step that omits a required arg, and stays silent when complete', () => {
     // The failure this rule exists for: SEVEN shipped `enrichment-upsert` steps
     // were dead on dispatch with nothing at authoring time saying so.

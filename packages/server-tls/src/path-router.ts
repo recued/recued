@@ -308,7 +308,7 @@ const findMatchingRole = (path: string): PathRole | null => {
  *  against an already-sent response (defensive against handlers that
  *  respond and then re-enter the dispatcher; shouldn't happen but cheap
  *  to guard). */
-const respond404 = (res: ServerResponse): void => {
+export const respond404 = (res: ServerResponse): void => {
   if (res.writableEnded || res.headersSent) return;
   res.statusCode = 404;
   res.setHeader('content-type', 'application/json; charset=utf-8');

@@ -36,6 +36,11 @@ import {
   BRIDGE_UPLOAD_MAX_FILES,
   BRIDGE_GENERATED_DOWNLOAD_KEY,
   BRIDGE_GENERATED_DOWNLOADS_KEY,
+  BRIDGE_FRAME_WAIT_KEY,
+  BRIDGE_FORM_OBSERVATION_KEY,
+  isBridgeFormObservation,
+  isBridgeFrameWait,
+  type BridgeFrameWait,
   BRIDGE_ROW_CHANGED_DETAIL,
   bridgeElementChangedMessage,
   isPatternWithinGrantedOrigins,
@@ -96,6 +101,7 @@ import { rebindPageRef } from './page-rebind.js';
 import {
   describeOutcome,
   describePageElement,
+  observePageScriptErrors,
   formatPageHandle,
   formDataOutcome,
   frameObservationId,
@@ -333,7 +339,10 @@ const fieldOutcome = (
     && only.form_outcome_watch > 0;
   const privateFormEvidence = (key: string) => key === 'form_outcome_watch' && outcomeWatch
     || key === 'form_destination' && isFormDestination(only.form_destination);
+  const observation = (key: string) => key === BRIDGE_FORM_OBSERVATION_KEY && isBridgeFormObservation(only[key])
+    && only[key].check_was_unmet === undefined;
   const formEvidence = (key: string) => (key === 'sent' || key === 'submit_attempted' || key === 'form_dialog_closed') && only[key] === true
+    || (only.sent === true || only.submit_attempted === true) && observation(key)
     || key === 'problem' && validProblem || only.sent === true && privateFormEvidence(key);
   const conflictingFormEvidence = (only.sent === true || only.form_dialog_closed === true)
     && (only.problem !== undefined || only.submit_attempted !== undefined || only.sent === true && only.form_dialog_closed === true);
@@ -357,8 +366,8 @@ const fieldOutcome = (
       ? { status: 'ok', outputs: only } : unproven;
   }
   if (action === 'submit') {
-    const submitted = only.submitted === true && keys.every(key => key === 'submitted' || privateFormEvidence(key));
-    const attempted = only.submit_attempted === true && keys.every(key => key === 'submit_attempted' || key === 'problem' && validProblem);
+    const submitted = only.submitted === true && keys.every(key => key === 'submitted' || privateFormEvidence(key) || observation(key));
+    const attempted = only.submit_attempted === true && keys.every(key => key === 'submit_attempted' || key === 'problem' && validProblem || observation(key));
     const closed = only.form_dialog_closed === true && keys.length === 1;
     return submitted || attempted || closed ? { status: 'ok', outputs: only } : unproven;
   }
@@ -383,7 +392,7 @@ const FORM_OUTCOME_OBSERVATION_MS = 120;
 const formEvidenceFor = (outputs: Record<string, unknown>, expected: readonly string[]) =>
   Object.fromEntries(Object.entries(outputs).filter(([key]) =>
     key !== 'form_outcome_watch' && key !== 'form_destination' && (key !== 'sent' && key !== 'submit_attempted'
-      && key !== 'form_dialog_closed' && key !== 'problem' || expected.includes(key))));
+      && key !== 'form_dialog_closed' && key !== 'problem' && key !== BRIDGE_FORM_OBSERVATION_KEY || expected.includes(key))));
 
 const matchesFormRoute = (destination: FormDestination, url: unknown): boolean => {
   if (!destination.url || typeof url !== 'string') return false;
@@ -1316,12 +1325,21 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const prepare = problems || action === 'click' && sendWatch !== undefined;
       const combined = prepare && readyCheck === undefined;
       const keeps = command.expects_output_keys.includes(BRIDGE_ACTED_ON_KEY);
-      const focusToken = action === 'press' && request.scope.selector === ':focus' && api.listFrames
+      // A ref in a page outline may belong to a same-origin child document.
+      // Bind that exact control for an explicit completion check, using the
+      // same one-use token as a key sent through the containing page's focus.
+      const checkRef = formAction && request.scope.ref !== undefined && inlineCheck !== undefined
+        && asksForPage && command.expects_output_keys.includes('frame_ready') && !command.reviewed_document
+        && api.pageAfterClick !== undefined;
+      const focusToken = (checkRef || action === 'press' && request.scope.selector === ':focus') && api.listFrames
         ? crypto.randomUUID() : undefined;
       const navigationToken = formAction && api.listFrames && api.pageAfterClick && (asksForPage || formAcknowledgement || asksForDestinationTab)
         ? focusToken ?? crypto.randomUUID() : undefined;
       const interactionToken = focusToken ?? navigationToken;
-      const describeInteraction = navigationToken ? [combined ? PAGE_MESSAGE_RULES : null, focusToken ?? null, navigationToken]
+      const errorSignal = navigationToken && inlineCheck && !command.reviewed_document
+        && command.expects_output_keys.includes(BRIDGE_FORM_OBSERVATION_KEY) ? crypto.randomUUID() : undefined;
+      const describeInteraction = navigationToken ? [combined ? PAGE_MESSAGE_RULES : null, focusToken ?? null, navigationToken,
+        ...(errorSignal ? [errorSignal] : [])]
         : focusToken ? [combined ? PAGE_MESSAGE_RULES : null, focusToken] : combined ? [PAGE_MESSAGE_RULES] : [];
       const probe = await byRef(api, document, navigationGuard ? undefined : request.scope.ref, true, cancel,
         () => runInDocument(api, document, describePageElement, [request.scope, null, keeps ? SELECTOR_RULES : null, ...describeInteraction]));
@@ -1337,7 +1355,8 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const inlineFrameUrl = typeof found.outputs!.inline_frame_url === 'string' ? found.outputs!.inline_frame_url : undefined;
       const observedUrl = inlineFrameUrl ?? url;
       const dispatchUrl = focusSource ?? url;
-      const fieldAddress = inlineFrameUrl && interactionToken ? { url: dispatchUrl, frame_token: interactionToken } : url;
+      const checkedChild = checkRef && focusSource !== undefined && !inlineFrameUrl;
+      const fieldAddress = (inlineFrameUrl || checkedChild) && interactionToken ? { url: dispatchUrl, frame_token: interactionToken } : url;
       // Slice R — a handle can name a frame, whose site is its own: nothing is typed or clicked in a
       // document on a listed site.
       const listedHere = siteRefusal(dispatchUrl, blocked) ?? siteRefusal(url, blocked);
@@ -1346,7 +1365,8 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       let observedDocument = document;
       let focusedFrame: PageFrame | undefined;
       let outerTab: PageFrame | undefined;
-      let inlineOwner: PageFrame | undefined;
+      let checkOwner: PageFrame | undefined;
+      let frameWait: BridgeFrameWait | undefined;
       let inlineAncestors: PageFrame[] | undefined;
       let frames: PageFrame[] | undefined;
       if (focusSource !== undefined) {
@@ -1363,13 +1383,18 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         if (inlineFrameUrl) {
           const ancestors = frames.filter(candidate => frame.path.startsWith(candidate.path + '.'))
             .sort((a, b) => b.path.length - a.path.length);
-          inlineOwner = ancestors.find(candidate => /^https?:/i.test(candidate.url));
-          if (inlineOwner?.url !== url) {
+          checkOwner = ancestors.find(candidate => /^https?:/i.test(candidate.url));
+          if (checkOwner?.url !== url) {
             return errorOutcome('selector_not_found', 'The inline frame’s owning page could not be confirmed. The action was not sent.');
           }
-          const ownerPath = inlineOwner.path;
+          const ownerPath = checkOwner.path;
           inlineAncestors = ancestors.filter(candidate => candidate.frame_id > 0
             && (candidate.path === ownerPath || candidate.path.startsWith(ownerPath + '.')));
+        } else if (checkedChild) {
+          frameWait = { page: formatPageHandle({ tab_id: document.tab_id, document_id: frame.document_id }),
+            url: observedUrl, owner_url: dispatchUrl, depth: frame.path.split('.').length - source.path.split('.').length };
+          if (!isBridgeFrameWait(frameWait)) return errorOutcome('tab_navigation_blocked', PAGE_CHANGED);
+          checkOwner = source;
         }
         focusedFrame = frame;
         outerTab = frames.find(frame => frame.frame_id === 0);
@@ -1419,9 +1444,11 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       // is told from one already there; and whether a click sends a form, so it is watched as a
       // sent form is. Asked only by a server that wants either.
       let readyAfter: PageWaitCheck | undefined;
-      const watchCheck = inlineOwner ? inlineCheck ?? readyCheck : readyCheck;
+      const watchCheck = checkOwner ? inlineCheck ?? readyCheck : readyCheck
+        ?? (errorSignal && found.outputs!.observes_form === true ? inlineCheck : undefined);
       if (watchCheck && action !== 'fill') {
-        const probe = await runInDocument(api, observedDocument, checkPageElement, [watchCheck]);
+        const probe = await runInDocument(api, observedDocument, checkPageElement,
+          frameWait ? [watchCheck, observedUrl, frameWait] : [watchCheck]);
         const read = probe?.document_id === observedDocument.document_id ? waitCheckOutcome(probe.result) : undefined;
         // A pre-existing success condition cannot shorten the navigation watch.
         if (read && !('error' in read) && read.url === observedUrl && !read.met) readyAfter = watchCheck;
@@ -1430,16 +1457,17 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       // before the error baseline is captured. Ordinary commands fuse both.
       let preparation = found.outputs!;
       if (prepare && !combined) {
-        const prepared = inlineFrameUrl && interactionToken
+        const prepared = checkOwner && interactionToken
           ? await runInDocument(api, observedDocument, describePageElement,
-            [{ frame_token: interactionToken }, inlineFrameUrl, null, PAGE_MESSAGE_RULES])
+            [{ frame_token: interactionToken }, observedUrl, null, PAGE_MESSAGE_RULES, ...(errorSignal ? [null, null, errorSignal] : [])])
           : await byRef(api, observedDocument, navigationGuard ? undefined : request.scope.ref, true, cancel,
-          () => runInDocument(api, observedDocument, describePageElement, [request.scope, url, null, PAGE_MESSAGE_RULES]));
+          () => runInDocument(api, observedDocument, describePageElement,
+            [request.scope, url, null, PAGE_MESSAGE_RULES, ...(errorSignal ? [null, null, errorSignal] : [])]));
         if (!prepared || prepared.document_id !== observedDocument.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
         const read = describeOutcome(prepared.result, observedDocument,
           { ...(inlineFrameUrl ? {} : { pattern: command.target_domain_pattern }), blockedMessage: 'The owner client cannot be automated.' });
         if (read.status !== 'ok') return read;
-        if (inlineFrameUrl && read.outputs?.url !== inlineFrameUrl) return errorOutcome('selector_not_found', PAGE_CHANGED);
+        if (checkOwner && read.outputs?.url !== observedUrl) return errorOutcome('selector_not_found', PAGE_CHANGED);
         preparation = read.outputs!;
       }
       if (prepare && (typeof preparation.prepared_sends !== 'boolean'
@@ -1497,6 +1525,11 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
             navigation = undefined;
             topFormNavigation = undefined;
           }
+          if (cancel.signalled) return cancelled();
+        }
+        if (errorSignal && found.outputs!.observes_form === true && !inlineFrameUrl) {
+          await runInDocument(api, observedDocument, observePageScriptErrors, [observedUrl, errorSignal, clickWait + 1_000],
+            { world: 'MAIN', immediate: true }).catch(() => null);
           if (cancel.signalled) return cancelled();
         }
         if (topFormNavigation) topFormStartedAt = performance.timeOrigin + performance.now();
@@ -1572,6 +1605,17 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         const observed = formAction && answered.outputs
           ? formEvidenceFor({ ...answered.outputs, ...(useAttempt ? { submit_attempted: true } : {}) }, command.expects_output_keys)
           : answered.outputs;
+        const form = observed?.[BRIDGE_FORM_OBSERVATION_KEY];
+        // Only the native invalid-event observer supplies a problem here.
+        // Later page messages must never be mistaken for native validation.
+        if (observed && !form && typeof answered.outputs?.problem === 'string'
+          && command.expects_output_keys.includes(BRIDGE_FORM_OBSERVATION_KEY)) {
+          observed[BRIDGE_FORM_OBSERVATION_KEY] = 'native_validation';
+        }
+        if (observed && isBridgeFormObservation(form) && readyAfter && inlineCheck && !checkOwner
+          && readyAfter.selector === inlineCheck.selector && readyAfter.until === inlineCheck.until && readyAfter.text === inlineCheck.text) {
+          observed[BRIDGE_FORM_OBSERVATION_KEY] = { ...form, check_was_unmet: true };
+        }
         const done: ActionExecutorOutcome = answered.status === 'ok'
           ? { ...answered, outputs: { ...(typesFirst ? { filled: true } : {}), ...observed, ...stable } } : answered;
         if (done.status !== 'ok' || cancel.signalled) return done;
@@ -1629,7 +1673,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           formReceipt.confirmed ||= matchesFormRoute(receiver, url);
         } : undefined;
         let after = await api.pageAfterClick(document.tab_id, { url: observedUrl, page: formatPageHandle(observedDocument), ...frameOf(focusedFrame ?? probe),
-          ...(inlineOwner ? { inline_owner: inlineOwner, ancestors: inlineAncestors } : {}),
+          ...(checkOwner ? { inline_owner: checkOwner, ancestors: inlineAncestors } : {}),
           ...(navigation ? { navigation } : {}), ...(formCommit ? { noteFormCommit: formCommit } : {}) },
           command.target_domain_pattern, {
             settleMs,
@@ -1643,28 +1687,35 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           });
         if (after === undefined) return reconcileFormOutcome({ ...done, outputs: { ...done.outputs, ...formProblem } });
         let frameReady = false;
-        if (inlineOwner && inlineFrameUrl && !after.moved && watchCheck && command.expects_output_keys.includes('frame_ready')) {
-          const read = await runInDocument(api, observedDocument, checkPageElement, [watchCheck, inlineFrameUrl]).catch(() => null);
+        let pendingFrame: BridgeFrameWait | undefined;
+        // Only a transition in the original document is a receipt. The
+        // containing page remains the view for the recipe's following steps.
+        if (checkOwner && !after.moved && !after.failed && !after.challenge && readyAfter && command.expects_output_keys.includes('frame_ready')) {
+          const read = await runInDocument(api, observedDocument, checkPageElement, [readyAfter, observedUrl, frameWait ?? null]).catch(() => null);
           const ready = read?.document_id === observedDocument.document_id ? waitCheckOutcome(read.result) : undefined;
-          if (ready && !('error' in ready) && ready.met && ready.url === inlineFrameUrl) {
-            const owner = await runInDocument(api, { tab_id: document.tab_id, document_id: inlineOwner.document_id },
+          if (ready && !('error' in ready) && ready.url === observedUrl) {
+            const owner = await runInDocument(api, { tab_id: document.tab_id, document_id: checkOwner.document_id },
               pageIdentity, [false, true]).catch(() => null);
             const identity = owner?.result as { url?: unknown } | undefined;
-            frameReady = owner?.document_id === inlineOwner.document_id && identity?.url === inlineOwner.url;
+            if (owner?.document_id === checkOwner.document_id && identity?.url === checkOwner.url) {
+              frameReady = ready.met;
+              if (!frameReady && command.expects_output_keys.includes(BRIDGE_FRAME_WAIT_KEY)) pendingFrame = frameWait;
+            }
           }
         }
         if (focusedFrame && after.moved && outerTab && after.url === outerTab.url
           && after.page === formatPageHandle({ tab_id: document.tab_id, document_id: outerTab.document_id })) {
           // The iframe went away or cannot be read. The unchanged tab cannot answer for it.
           after = { moved: true };
-        } else if (focusedFrame && !after.moved && (inlineFrameUrl || press?.key === 'Tab')) {
-          // An inline document still belongs to its outer page's view. Tab can cross frames.
+        } else if (focusedFrame && !after.moved && (checkOwner || press?.key === 'Tab')) {
+          // A checked child still belongs to its outer page's view. Tab can cross frames.
           after = { ...after, page: formatPageHandle(document), url: dispatchUrl, title: String(found.outputs!.focus_source_title ?? '') };
         }
         // Only what the server asked for: an older one refuses a key it does not know. Why the form
         // was not sent says more than anything the watch saw.
         const wanted = Object.fromEntries(Object.entries(after).filter(([key]) => command.expects_output_keys.includes(key)));
         const outputs: Record<string, unknown> = { ...done.outputs, ...wanted, ...formProblem, ...(frameReady ? { frame_ready: true } : {}) };
+        if (pendingFrame) outputs[BRIDGE_FRAME_WAIT_KEY] = pendingFrame;
         if (wanted.moved === true) delete outputs.focused;
         return reconcileFormOutcome({ ...done, outputs });
       };
@@ -2030,6 +2081,21 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         if (fail === null) return errorOutcome('unknown', 'bridge: fail is { selector, text } naming what means the step failed');
         const problems = command.args.problems === true;
         const capture = command.args.capture_read;
+        // The action may have returned before its frame displayed a receipt.
+        // Keep the original page handle and poll both documents on one clock.
+        const binding = command.args[BRIDGE_FRAME_WAIT_KEY];
+        let child: { target: NonNullable<ReturnType<typeof parsePageHandle>>; frame: BridgeFrameWait } | undefined;
+        if (binding !== undefined) {
+          if (!isBridgeFrameWait(binding) || capture !== undefined || controlled || command.reviewed_document) {
+            return errorOutcome('unknown', 'bridge: invalid action frame for this wait');
+          }
+          const target = parsePageHandle(binding.page);
+          if (!target || target.tab_id !== handle.tab_id || target.document_id === handle.document_id
+            || !frameScopeAllowed([binding.url, binding.owner_url], command.target_domain_pattern, blocked)) {
+            return errorOutcome('tab_navigation_blocked', 'The action frame is outside this page or site.');
+          }
+          child = { target, frame: binding };
+        }
         let captureRequest: ReturnType<typeof readInspectRequest> | undefined;
         let captureUrl: string | undefined;
         if (capture !== undefined) {
@@ -2086,12 +2152,37 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
           // Slice R — a frame's handle: its own site decides.
           const listedHere = siteRefusal(read.url, blocked);
           if (listedHere) return listedHere;
+          let childFailed = false;
+          let childMet = false;
+          if (child) {
+            const { target, frame } = child;
+            if (read.url !== frame.owner_url) return errorOutcome('selector_not_found', PAGE_CHANGED);
+            const checkChild = async (check: PageWaitCheck) => {
+              const ran = await runInDocument(api, target, checkPageElement, [check, frame.url, frame]).catch(() => null);
+              const result = ran?.document_id === target.document_id ? waitCheckOutcome(ran.result) : undefined;
+              return result && !('error' in result) && result.url === frame.url ? result : undefined;
+            };
+            const receipt = await checkChild(request.check);
+            if (!receipt) return errorOutcome('selector_not_found', PAGE_CHANGED);
+            childMet = receipt.met;
+            if (fail) {
+              const failed = await checkChild(fail);
+              if (!failed) return errorOutcome('selector_not_found', PAGE_CHANGED);
+              childFailed = failed.met;
+            }
+            // Missing in the containing page does not prove that the
+            // element originally seen in the child has gone.
+            if (!read.met || request.check.until === 'gone') {
+              read = { ...read, met: receipt.met, match_counts: receipt.match_counts };
+            }
+          }
           const waited = Date.now() - started;
           const answer = (outcome: Record<string, unknown>): ActionExecutorOutcome => ({ status: 'ok',
             outputs: { page: formatPageHandle(handle), url: read.url, title: read.title, waited_ms: waited,
               ...(read.match_counts && command.expects_output_keys.includes('match_counts') ? { match_counts: read.match_counts } : {}), ...outcome } });
           if (capturing && request.timeout_ms > 0 && waited > request.timeout_ms) return answer({ found: false });
           // The step's own failure wins over what it waits for, as the server decides it.
+          if (childFailed) return answer({ found: false, failed: true });
           if (fail !== undefined) {
             const failing = await runInDocument(api, handle, checkPageElement, [fail]);
             if (!failing || failing.document_id !== handle.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
@@ -2099,7 +2190,8 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
             if ('error' in failed) return failed.error;
             if (failed.met) return answer({ found: false, failed: true });
           }
-          if (read.met) return answer({ found: true, ...captured });
+          if (read.met) return answer({ found: true, ...captured,
+            ...(childMet && command.expects_output_keys.includes('frame_ready') ? { frame_ready: true } : {}) });
           // An error message the page now shows, which Recued recognizes: only while nothing the
           // step waits for has shown.
           if (problems) {

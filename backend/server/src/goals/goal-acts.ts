@@ -4,13 +4,13 @@
  *  ⛔ A goal never goes around an approval. What waits for the owner, in the goal or in one of its automations, is not
  *  asked for again under another name, and what they refused is planned without. */
 
-import { GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, assetDateAt, type GoalActState, type GoalTurnReason } from '@recued/contracts';
+import { GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL, assetDateAt, type GoalActState, type GoalTurnReason } from '@recued/contracts';
 
 import { goalEmailId, type GoalCameBack, type GoalSentEmail } from './goal-email.js';
 import { goalDayText, type GoalLine, type GoalWaitOutcome } from './goal-look.js';
 import type { GoalWaitNow } from './goal-facts.js';
 import type { GoalActKept, GoalRefused } from './goal-store.js';
-import { goalTargetAddress, goalTargetsMeet } from './goal-targets.js';
+import { goalAddressTarget, goalTargetAddress, goalTargetsMeet } from './goal-targets.js';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -25,9 +25,21 @@ const MOMENT_MS = 2 * MINUTE;
 /** An approved step takes minutes. Past this with no end told, a server that stopped meanwhile left it untold. */
 const ENDS_WITHIN_MS = 60 * MINUTE;
 const REFUSED_KEPT = 40;
+/** What a yes leaves nothing to decide about: after an email it waits for the answer, which wakes it itself, and an automation
+ *  it suggested has to run first. ⛔ Not what else it asks for: its next step may stand on a time in their calendar, or on a
+ *  record in one of their apps.
+ *  LIVE, 2026-12-23 to 26: five turns started for a yes to an email, and three of them only wrote on its page that it had gone. */
+const YES_IS_ALL: readonly (string | undefined)[] = [GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL];
 /** How long an answer to an email is news to the goal that sent it. */
 const ANSWERS_FOR_MS = 90 * DAY;
 const SUBJECT_SAID = 120;
+/** How long an email waits for its answer before a turn is told that none has come, and how long once the goal has two weeks or
+ *  less. Under a week, so that the look that comes once a week finds it. */
+const SILENT_FOR_MS = 5 * DAY;
+const SILENT_LATE_MS = 3 * DAY;
+const LATE_DAYS = 14;
+/** After so many emails to somebody without an answer, one more is no way forward: nothing is said of the next. */
+const SILENT_IN_A_ROW = 3;
 
 const sentence = (text: string): string => (/[.!?…]$/u.test(text) ? text : `${text}.`);
 
@@ -49,10 +61,10 @@ export const settleGoalActs = (waiting: readonly GoalActKept[], from: {
   const acts: GoalActKept[] = []; const lines: GoalLine[] = []; const reasons = new Set<GoalTurnReason>();
   for (const act of waiting) {
     const what = sentence(act.text);
-    const settle = (state: GoalActState, text: string, reason: GoalTurnReason, note?: string): void => {
+    const settle = (state: GoalActState, text: string, reason: GoalTurnReason | 'later', note?: string): void => {
       acts.push({ ...act, state, settled_at: from.now, ...(note !== undefined ? { note } : {}) });
-      lines.push({ kind: act.kind === 'task' ? 'task' : 'approval', text, would_start: reason });
-      reasons.add(reason);
+      lines.push({ kind: act.kind === 'task' ? 'task' : 'approval', text, ...(reason === 'later' ? { later: true } : { would_start: reason }) });
+      if (reason !== 'later') reasons.add(reason);
     };
     if (act.kind === 'task') {
       const at = from.tasks.get(act.ref);
@@ -74,10 +86,11 @@ export const settleGoalActs = (waiting: readonly GoalActKept[], from: {
       // The call, or why it failed, is still on its way: how it ended is what counts.
       if (ended === undefined) continue;
       if (ended === 'unsure') settle('unsure', `You said yes, but Recued could not tell whether it was done: ${what} Look there before it is asked again.${note}`, 'answered', said);
-      else if (ended === 'done') settle('done', `You said yes, and it is done: ${what}${note}`, 'answered', said);
+      else if (ended === 'done') settle('done', `You said yes, and it is done: ${what}${note}`, said === undefined && YES_IS_ALL.includes(act.tool) ? 'later' : 'answered', said);
       else settle('failed', `You said yes, but it did not go through: ${what}${act.note === undefined ? '' : ` ${sentence(act.note)}`}${note}`, 'answered', act.note ?? said);
     } else if (became.outcome === 'no' || became.outcome === 'answered') {
-      settle('refused', `You said no: ${what}${note}`, 'answered', said);
+      // Without a word there is nothing in it to work from: it goes on without that step (§5.11).
+      settle('refused', `You said no: ${what}${note}`, said === undefined ? 'later' : 'answered', said);
     } else if (became.outcome === 'expired') settle('lapsed', `Nobody answered in time, so it was not done: ${what}`, 'answered');
     else if (from.now - act.at >= MOMENT_MS) settle('gone', `It waits for you no more, and was not done: ${what}`, 'answered');
   }
@@ -115,6 +128,34 @@ export const goalAnswersBack = (acts: readonly GoalActKept[], cameBack: (sent: G
     changed.push({ ...act, came_back: came }); lines.push({ kind: 'reply', text: cameBackText(sent.to, came), would_start: reason });
   }
   return { acts: changed, lines, reasons: [...reasons] };
+};
+
+/** The emails it sent that nobody has answered, each with the whole days since. It is news to one turn, and to another only
+ *  after as long again: a turn that found nothing to ask them for is not sent after them each time. `acts`: all it asked, the
+ *  newest first. `silentSince`: from when nobody there has answered, or nothing once somebody did or where that is not known.
+ *
+ *  ⛔ LIVE, 2026-12-27: told only that the email had gone, agnes-3.0-flash wrote to a client who had been silent for ten days in
+ *  2 of 14 replays, and in 20 of 28 once it was told of this (internal design notes). */
+export const goalSilences = (acts: readonly GoalActKept[], silentSince: (sent: GoalSentEmail) => number | undefined, from: {
+  readonly now: number;
+  readonly days_left: number;
+  /** Whom a step of its automations would reach that waits for the owner's yes. */
+  readonly waiting: readonly string[];
+}): ReadonlyMap<string, number> => {
+  const after = from.days_left <= LATE_DAYS ? SILENT_LATE_MS : SILENT_FOR_MS; const silent = new Map<string, number>();
+  const emails = acts.filter((act) => act.tool === GOAL_EMAIL_TOOL); const toWhom = (act: GoalActKept): string | undefined => goalTargetAddress(act.targets);
+  for (const to of new Set(emails.map(toWhom))) {
+    if (to === undefined || from.waiting.includes(goalAddressTarget(to))) continue;
+    const theirs = emails.filter((act) => toWhom(act) === to);
+    // An email that still waits for the owner's yes asks them already, and a no to one is no to writing to them, while it stands.
+    if (theirs.some((act) => act.state === 'waiting' || (act.state === 'refused' && from.now - (act.settled_at ?? act.at) < GOAL_REFUSED_FOR_MS))) continue;
+    const sent = theirs.filter((act) => act.state === 'done'); const [act] = sent; const heard = sent.findIndex((one) => one.came_back !== undefined);
+    // One that came back says so itself, also once its report is too old to be looked for.
+    if (act === undefined || heard === 0 || (heard === -1 ? sent.length : heard) >= SILENT_IN_A_ROW || from.now - act.at >= ANSWERS_FOR_MS) continue;
+    const email = sentEmail(act); const since = email === undefined ? undefined : silentSince(email);
+    if (since !== undefined && from.now - Math.max(since, act.silence_told_at ?? 0) >= after) silent.set(act.act_id, Math.floor((from.now - since) / DAY));
+  }
+  return silent;
 };
 
 /** What its owner refused in its automations, kept while it stands. */

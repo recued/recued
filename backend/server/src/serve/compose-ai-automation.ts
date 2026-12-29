@@ -38,7 +38,7 @@ import { aiAutomationAutoOn, caseAlertLabel, switchedOverAiAutomation } from '@r
 // D-410 slice 12e, its second part — a tenant's repair, told to the owner (ruling 32), and Rental Book as its case reads it.
 import { aiAutomationTenantRepairNotice } from '@recued/contracts';
 import {
-  RENTAL_BOOK_CURRENCY_KEY, rentalBookTenancies, type AiAutomationRentBook, type AiAutomationTenancies,
+  RENTAL_BOOK_CURRENCY_KEY, RENTAL_BOOK_OWNER, rentalBookTenancies, type AiAutomationRentBook, type AiAutomationTenancies,
 } from '../ai-automation/tenant-requests.js';
 // D-410 slice 12e, its third part — asking the contractor, and the day told to the tenant (ruling 34).
 import { AI_AUTOMATION_TENANT_REQUEST_ASK_KIND, bookingLocalDay } from '@recued/contracts';
@@ -85,6 +85,7 @@ import {
   createAiAutomationInvoiceReminders, invoiceBookBooks, startAiAutomationInvoiceSweeps, type AiAutomationInvoiceReminders,
   type InvoiceRemindersBooks,
 } from '../ai-automation/invoice-reminders.js';
+import { followBook, recordChangesOf, type BookChanges } from '../ai-automation/book-changes.js';
 import {
   createAiAutomationErrands, startAiAutomationErrandSweeps, workEntityErrandCommitments, type AiAutomationErrands,
   type ErrandCommitments,
@@ -92,7 +93,7 @@ import {
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import type { MailFactStore } from '../storage/mail-fact-store.js';
 import { handleWorkEntityCommitmentClose, type WorkEntityCrudRpcDeps } from '../work-entity-crud-handler.js';
-import type { RecordsStore } from '../records/store.js';
+import { INVOICE_BOOK_OWNER, type RecordsStore } from '../records/store.js';
 import { customerFollowUpOwnsInvoice } from '../customer-payment-reminder-coordination.js';
 import { handleExecute } from '../execute-handler.js';
 import { createOpProofRecordReader } from '../op-proof-read.js';
@@ -286,6 +287,8 @@ export interface ComposeAiAutomationInput {
   readonly invoiceReminders?: {
     readonly claims?: import('../ai-automation/invoice-claims.js').InvoiceClaims;
     readonly books: InvoiceRemindersBooks;
+    /** Each change of the book: what waits for the owner's yes is held against it at once. Absent: at the next sweep. */
+    readonly changes?: BookChanges;
     readonly block: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'registerAskHandler'>;
     /** The pause holding an automation, in words: Pause AI or its own. Absent: its own, as its settings say. */
     readonly paused?: (automation_id: string) => string | undefined;
@@ -333,6 +336,8 @@ export interface ComposeAiAutomationInput {
     /** D-410 slice 12e, its fourth part — Rental Book's live contracts too, whose rent the automation chases (ruling
      *  34), its reminders asked in `block`. Absent, or without the asks: no rent case opens, and one's timer waits. */
     readonly rent?: AiAutomationRentBook;
+    /** Each change of Rental Book, as `invoiceReminders` has its own book's. */
+    readonly changes?: BookChanges;
   };
   /** D-410 slice 10, part 4 — the dish's one write for its Auto (`setDishAuto`), which Auto's switch and Turn off Auto
    *  make. Absent ⇒ Auto is never switched on. */
@@ -643,15 +648,18 @@ const messageAtOf = (dayMessage: Pick<ScheduledSituations, 'messageNextAt'>) =>
 export const aiAutomationInvoiceRemindersInputs = (input: {
   readonly claims?: import('../ai-automation/invoice-claims.js').InvoiceClaims;
   readonly records: Pick<RecordsStore, 'getNamespaceState' | 'ownerSearch' | 'ownerGet'> | undefined;
+  /** Where a change of those records is announced. */
+  readonly eventBus: Pick<EventBus, 'subscribe' | 'unsubscribe'> | undefined;
   readonly block: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'registerAskHandler'> | undefined;
   /** The server's execute deps, read when used: the pause they hold. */
   readonly executeDeps: () => Pick<Parameters<typeof handleExecute>[0], 'aiAutomationPaused'>;
 }): Pick<ComposeAiAutomationInput, 'invoiceReminders'> => {
-  const { records, block, executeDeps } = input;
+  const { records, eventBus, block, executeDeps } = input;
   if (records === undefined || block === undefined) return {};
   return {
     invoiceReminders: {
       books: invoiceBookBooks(records), block, ...(input.claims && {claims:input.claims}),
+      ...(eventBus !== undefined ? { changes: recordChangesOf(eventBus, INVOICE_BOOK_OWNER) } : {}),
       paused: (automation_id) => executeDeps().aiAutomationPaused?.(automation_id),
     },
   };
@@ -665,11 +673,13 @@ export const aiAutomationInvoiceRemindersInputs = (input: {
  *  currency Rental Book keeps for the whole pack, from the shared store its workflows keep it in. */
 export const aiAutomationTenantRequestsInputs = (input: {
   readonly records: Pick<RecordsStore, 'getNamespaceState' | 'ownerSearch' | 'ownerGet'> | undefined;
+  /** Where a change of those records is announced. */
+  readonly eventBus: Pick<EventBus, 'subscribe' | 'unsubscribe'> | undefined;
   readonly block?: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'registerAskHandler'> | undefined;
   /** The server's execute deps, read when used: the pause they hold, and the shared store. */
   readonly executeDeps?: () => Pick<Parameters<typeof handleExecute>[0], 'aiAutomationPaused' | 'sharedStore'>;
 }): Pick<ComposeAiAutomationInput, 'tenantRequests'> => {
-  const { records, block, executeDeps } = input;
+  const { records, eventBus, block, executeDeps } = input;
   if (records === undefined) return {};
   // Its fourth part — the same reader gives rent its live contracts.
   const book = rentalBookTenancies(records, async () =>
@@ -677,6 +687,7 @@ export const aiAutomationTenantRequestsInputs = (input: {
   return {
     tenantRequests: {
       tenancies: book, rent: book,
+      ...(eventBus !== undefined ? { changes: recordChangesOf(eventBus, RENTAL_BOOK_OWNER) } : {}),
       ...(block !== undefined ? { block } : {}),
       ...(executeDeps !== undefined ? { paused: (automation_id: string) => executeDeps().aiAutomationPaused?.(automation_id) } : {}),
     },
@@ -1259,6 +1270,13 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     const answered = answers === undefined ? null : box?.findReplyOriginal(answers) ?? null;
     return answered === null ? null : { slug, record_id: answered.record_id };
   };
+  const mailSince: AiAutomationServiceDeps['mailSince'] = ({ slug, record_id }) => {
+    const box = mailboxes().find((entry) => entry.slug === slug);
+    const row = box?.get(record_id) ?? null;
+    const thread_id = row?.hot_fields.thread_id;
+    return box === undefined || row === null || typeof thread_id !== 'string' ? []
+      : box.inThreads([thread_id], row.received_at).map((one) => ({ slug, record_id: one.record_id }));
+  };
   // Slice 4a — a case's reply goes from the mailbox the email came to. A Gmail mailbox is given the email's thread so
   // its own view stays one thread, as the email door's answer is; other providers thread by the headers.
   const sendMail = (slug: string, mail: MailSendInput): Promise<MailSendResult> => {
@@ -1577,6 +1595,7 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     chatTitleOf: (chat_session_id) => app.chatDeps?.store.getSession(chat_session_id)?.title,
     readMail,
     mailAnswered,
+    mailSince,
     // Slice 4a — the case's reply goes from the mailbox the email came to.
     sendMail,
     // Recued's own send claims (D-207), in the database the mail collection keeps them in: the reply landing back in
@@ -1821,11 +1840,17 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
   });
   // D-410 part 5d, step 3c — the sweep: soon after boot, then every few minutes, one at a time.
   const stopSweeps = orderWork === undefined ? undefined : startAiAutomationOrderSweeps(orderWork, { log });
+  // D-410 slices 12b and 12e — a book's change follows at once what waits for the owner's yes; the sweep has it all the same.
+  const unfollowed = (what: string) => (error: unknown): void => {
+    log('what waits for the owner was not held against its book', { what, error: error instanceof Error ? error.message : String(error) });
+  };
   // D-410 slice 12b — the reminders' asks answered, and the invoices swept: soon after boot, then every few minutes.
   if (invoiceReminders !== undefined) {
     reminding!.block.registerAskHandler(AI_AUTOMATION_INVOICE_ASK_KIND, (payload, given) => invoiceReminders.answer(payload, given.option));
   }
   const stopInvoiceSweeps = invoiceReminders === undefined ? undefined : startAiAutomationInvoiceSweeps(invoiceReminders, { log });
+  const stopInvoiceChanges = invoiceReminders === undefined || reminding!.changes === undefined ? undefined
+    : followBook(reminding!.changes, invoiceReminders.followWaiting, unfollowed('invoice'));
   // D-410 slice 12c — the errands' asks answered, and the commitments swept: soon after boot, then every few minutes.
   if (errands !== undefined) {
     minding!.block.registerAskHandler(AI_AUTOMATION_ERRAND_ASK_KIND, (payload, given) => errands.answer(payload, given.option));
@@ -1841,6 +1866,8 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
     tenantAsks!.registerAskHandler(AI_AUTOMATION_RENT_ASK_KIND, (payload, given) => rentReminders.answer(payload, given.option));
   }
   const stopRentSweeps = rentReminders === undefined ? undefined : startAiAutomationRentSweeps(rentReminders, { log });
+  const stopRentChanges = rentReminders === undefined || input.tenantRequests?.changes === undefined ? undefined
+    : followBook(input.tenantRequests.changes, rentReminders.followWaiting, unfollowed('rent'));
   // D-410 slice 12d, its second part — a store's orders: each store an automation works read by a sweep, soon after
   // boot, then every few minutes, one at a time. It runs no model, so none is read or waited for.
   const following = input.storeOrders;
@@ -1964,9 +1991,11 @@ export const composeAiAutomation = (input: ComposeAiAutomationInput): ComposedAi
       stopOrderChanges?.();
       stopSweeps?.();
       stopInvoiceSweeps?.();
+      stopInvoiceChanges?.();
       stopErrandSweeps?.();
       stopStoreOrderSweeps?.();
       stopRentSweeps?.();
+      stopRentChanges?.();
       stopCommentSweeps?.();
       // D-410 slice 12e, its third part — a send held when the owner said yes is looked at again no more.
       tenantContractors?.dispose();

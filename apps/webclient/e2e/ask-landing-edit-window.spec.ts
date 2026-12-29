@@ -90,7 +90,7 @@ test('a fresh link after the edit deadline shows original values and submits a p
     await expect(page.locator('[name^="edit."]')).toHaveCount(0);
     await submitChoice(page, 'Approve');
     await expect(page.getByRole('heading', { name: 'Already answered', exact: true })).toBeVisible();
-    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'approve', via: 'telegram' }]);
+    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'approve', via: 'telegram', landing_capability: true }]);
     expect(fixture.edited).toHaveLength(0);
     expect((await fixture.asks.get(ASK_ID))?.answer?.option).toBe('approve');
   } finally { await fixture.close(); }
@@ -115,7 +115,7 @@ test('a form crossing the edit deadline refuses changes then offers a native pla
     // Declining is still a plain answer, and the fresh form keeps provenance.
     await submitChoice(page, 'Deny');
     await expect(page.getByRole('heading', { name: 'Already answered', exact: true })).toBeVisible();
-    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram' }]);
+    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram', landing_capability: true }]);
     expect(fixture.edited).toHaveLength(0);
     expect((await fixture.asks.get(ASK_ID))?.answer?.option).toBe('deny');
   } finally { await fixture.close(); }
@@ -142,7 +142,7 @@ test('native Deny records a decision with untouched editable fields and never re
     await expect(page.locator('[name="edit.start_at"]')).toHaveValue('2026-07-20T19:30');
     await submitChoice(page, 'Deny');
     await expect(page.getByRole('heading', { name: 'Already answered', exact: true })).toBeVisible();
-    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram' }]);
+    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram', landing_capability: true }]);
     expect(fixture.edited).toHaveLength(0);
     expect(fixture.item.args).toEqual({ start_at: ORIGINAL_EPOCH });
     expect((await fixture.asks.get(ASK_ID))?.answer?.option).toBe('deny');
@@ -166,7 +166,7 @@ test('Approve validates required edits while Deny can refuse the invalid form ac
     fixture.setNow(NOW + ASK_LANDING_EDIT_TTL_MS + 60_000);
     await submitChoice(page, 'Deny');
     await expect(page.getByRole('heading', { name: 'Already answered', exact: true })).toBeVisible();
-    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram' }]);
+    expect(fixture.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram', landing_capability: true }]);
     expect(fixture.edited).toHaveLength(0);
     expect(fixture.item.args).toEqual({ start_at: ORIGINAL_EPOCH });
     expect((await fixture.asks.get(ASK_ID))?.answer?.option).toBe('deny');

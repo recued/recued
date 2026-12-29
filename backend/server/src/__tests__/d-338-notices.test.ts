@@ -72,9 +72,9 @@ const fixture = (options: { gateDeps?: GateDeps; briefWriteDelayMs?: number; rec
   const notices = createChatNotices({ db, chatStore: store, accountFor,
     keyReady: () => key !== null, signature, broadcast: { emit: (event) => { events.push(event); } } });
   const notify = async (message: NotificationMessage = AGENDA,
-    opts: { vendor?: string; recipient?: string; token?: string; id?: string } = {}) => {
+    opts: { vendor?: string; recipient?: string; expected_sender?: string; token?: string; id?: string } = {}) => {
     const decoration = await notices.prepare({ vendor: opts.vendor ?? 'telegram', recipient: opts.recipient ?? 'chat-1',
-      token: opts.token ?? 'bot', message });
+      ...(opts.expected_sender !== undefined ? { expected_sender: opts.expected_sender } : {}), token: opts.token ?? 'bot', message });
     if (decoration) await decoration.sent(opts.id ?? '801');
     return decoration;
   };
@@ -150,6 +150,35 @@ describe('D-338 a notification to a linked chat is a notice in it', () => {
     const decoration = await f.notify({ text: 'Your backup finished.' }, { vendor: 'slack', recipient: 'C1' });
     expect(decoration).toMatchObject({ title: 'From Recued',
       text: "Your backup finished.\n\n— Sent by Recued. The chat sees it once you reply in its thread." });
+  });
+});
+
+// 2026-12-27 (D-338 §18) — the evening's question is answered by typing, that evening, and its last line says so.
+describe('D-338 §18 — the evening\'s question says that a typed answer counts, no other notice does', () => {
+  const question = { title: 'Close the day · Tue 3 Nov', text: 'Reply to this with what you did.' };
+  it('on each messenger in its own words, and is kept without that line', async () => {
+    const f = fixture(); f.store.createSession({ id: 'slack-chat' }); f.bridge.bind('slack', 'D1', 'slack:42', 'slack-chat');
+    expect((await f.notify(question))!.text).toBe(`${question.text}\n\n— Sent by Recued. Tonight, just type your answer. Later, reply to this message.`);
+    expect((await f.notify(question, { vendor: 'slack', recipient: 'D1' }))!.text)
+      .toBe(`${question.text}\n\n— Sent by Recued. Tonight, just type your answer. Later, reply in its thread.`);
+    expect(await f.noticeOf()).toMatchObject({ content: question.text });
+    // Told apart by its title: a message that only speaks of closing the day keeps the rule.
+    expect((await f.notify({ title: 'Reminder', text: 'Close the day · Tue 3 Nov' }))!.text).toContain(TELEGRAM_RULE);
+  });
+  it('not where others write too, unless the connection names its owner', async () => {
+    const f = fixture();
+    for (const [vendor, recipient] of [['slack', 'C1'], ['discord', '77'], ['telegram', '-100']] as const) {
+      f.store.createSession({ id: recipient }); f.bridge.bind(vendor, recipient, `${vendor}:42`, recipient);
+      expect((await f.notify(question, { vendor, recipient }))!.text, vendor).toContain('— Sent by Recued. The chat sees it once you reply ');
+      expect((await f.notify(question, { vendor, recipient, expected_sender: 'U1' }))!.text, vendor).toContain('— Sent by Recued. Tonight, just type your answer.');
+    }
+  });
+  it('one another conversation holds is kept in this one without the line, whichever it went out with', async () => {
+    const f = fixture();
+    for (const [n, rule] of ['— Sent by Recued. Tonight, just type your answer. Later, reply to this message.', TELEGRAM_RULE].entries()) {
+      expect(await f.bridge.keepNotice('s', 'telegram', `90${String(n)}`, { from: '42', title: question.title, text: `${question.text}\n\n${rule}`, sent_at: 1_000 + n }))
+        .toMatchObject({ role: 'notice', text: `${question.title}\n${question.text}` });
+    }
   });
 });
 

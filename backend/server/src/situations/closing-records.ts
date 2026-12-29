@@ -24,6 +24,7 @@ import type { createProactiveHistoryStore } from '../storage/proactive-history-s
 import type { ReminderStore } from '../storage/reminder-store.js';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
+import { pursuitTargetNumber } from './asset-types.js';
 import { createPursuitEveningAsks } from './pursuit-evening-asks.js';
 import { pursuitPausedUntil } from './pursuit-pause.js';
 import { pursuitLastDone } from './pursuit-schedule.js';
@@ -97,7 +98,9 @@ export interface ClosingRecords {
    *  later), each by its ref and name, and whether it is private: what a record of that day can be linked to by name. */
   pursuitsOn(day: string, time_zone?: string): Array<{ readonly ref: SituationRef; readonly name: string; readonly private: boolean;
     /** 2026-12-19 — its progress as it stands, for the record's answer to show beside it (`episode-record-tool`). */
-    readonly progress?: { readonly value: number; readonly unit: string } }>;
+    readonly progress?: { readonly value: number; readonly unit: string };
+    /** 2026-12-26 — whether it works toward a number (`pursuitTargetNumber`), kept or not yet. */
+    readonly target?: true }>;
   /** 2026-12-19 (the owner: "fix the still open", case 1's check-in 23) — the pursuits worked toward on `day` whose number
    *  (`readings.progress`) is dated that day on `time_zone`'s clock and was last set by `by`, the ref a conversation's or an
    *  app's write keeps (`aiAssetSourceRef`: `chat:<session>`, `mcp:<token>`): a number the owner said there. Not one an app
@@ -281,7 +284,8 @@ export const createClosingRecords = (deps: {
       .filter(asset => asset.deleted_at == null && pursuit({ collection: 'asset', id: asset.id }, day, time_zone) !== null)
       .map(asset => { const progress = asset.readings.progress;
         return { ref: { collection: 'asset', id: asset.id }, name: asset.name, private: asset.settings.sensitive === true,
-          ...(progress && typeof progress.value === 'number' ? { progress: { value: progress.value, unit: progress.unit } } : {}) }; }),
+          ...(progress && typeof progress.value === 'number' ? { progress: { value: progress.value, unit: progress.unit } } : {}),
+          ...(pursuitTargetNumber(asset.attributes) !== undefined ? { target: true as const } : {}) }; }),
     numberSetOn: (day, by, time_zone) => deps.work.listAssets({ asset_class: { id: PURSUIT_CLASS_ID, match: 'only' }, limit: 200 })
       .filter(asset => asset.deleted_at == null && pursuit({ collection: 'asset', id: asset.id }, day, time_zone) !== null)
       .flatMap(asset => { const progress = asset.readings.progress;

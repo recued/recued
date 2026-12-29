@@ -31,7 +31,24 @@ beforeAll(async () => {
       else { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"saved":true}'); }
       return;
     }
-    const body = path === '/start' ? '<h1>Welcome</h1><a id="go-login" href="/login">Login</a>'
+    const body = path === '/broken' || path === '/shadow' || path === '/rejected' || path === '/fade'
+      ? `<div id="editor"></div><p id="receipt" ${path === '/shadow' || path === '/fade' ? 'style="opacity:0"' : 'hidden'}>Saved</p>
+        <p id="bad" hidden>Rejected</p>
+        <script>
+          const editor = document.getElementById('editor');
+          const root = ${path === '/shadow' ? "editor.attachShadow({mode:'open'})" : "editor"};
+          root.innerHTML = '<form><input required value="filled"><button>Save order</button></form>';
+          window.submissions = 0;
+          root.querySelector('button').addEventListener('click', () => { throw Error('unrelated click'); });
+          root.querySelector('form').onsubmit = event => {
+            event.preventDefault();
+            window.submissions++;
+            ${path === '/broken' ? "throw Error('private form data');" : path === '/rejected'
+              ? "document.getElementById('bad').hidden = false;" : path === '/fade'
+                ? "setTimeout(() => document.getElementById('receipt').style.opacity = '1', 100);" : ''}
+          };
+        </script>`
+      : path === '/start' ? '<h1>Welcome</h1><a id="go-login" href="/login">Login</a>'
       : path === '/hidden' ? '<h1>Welcome</h1><input id="email" hidden><a id="go-login" href="/login">Login</a>'
       : path === '/notes' ? '<h1>My notes</h1><button id="add">Add note</button><a href="/notes/1">View</a>'
       : `<h1>Login</h1><form action="/send" method="post"><label>Email<input id="email" name="email" required></label><button id="login">Login</button></form>
@@ -124,6 +141,38 @@ it('continues the landing URL onto Login across fresh executors, then submits by
   expect(commands).not.toContain('open_tab'); expect(commands).not.toContain('reload_page');
 }, 90_000);
 
+it.each(['/broken', '/shadow', '/rejected'])('reports one form attempt and its own evidence in the stopped call (%s)', async path => {
+  const before = await read(path);
+  commands.length = 0;
+  const error = await call('dom-act', { page: before.page, steps: [
+    { do: 'click', role: 'button', text: 'Save order', success_when: { shows: '#receipt', seconds: 0.2 }, fail_when: { shows: '#bad' } },
+    { do: 'click', role: 'button', text: 'Save order' },
+  ] }).catch(error => error);
+  const details = readBrowserFailure(error)?.details;
+  const submission = details?.post_action?.submission;
+  expect(submission, JSON.stringify(answers)).toMatchObject({
+    status: path === '/rejected' ? 'rejected' : 'unverified',
+    reason: path === '/rejected' ? 'failure_condition' : 'confirmation_missing',
+    automatic_retry: false,
+    observation: { submit_events: 1, required_controls: { total: 1, missing: 0 } },
+  });
+  expect(submission?.observation?.script_error).toBe(path === '/broken' ? true : undefined);
+  expect(error.message).toContain('Do not resubmit');
+  expect(JSON.stringify(details)).not.toContain('private form data');
+  expect(commands.filter(name => name === 'click')).toHaveLength(1);
+  expect(await chrome.page.evaluate(() => (window as any).submissions)).toBe(1);
+}, 90_000);
+
+it('confirms a previously transparent receipt once it becomes visible after submission', async () => {
+  const before = await read('/fade');
+  const result = await call('dom-act', { page: before.page, steps: [
+    { do: 'click', role: 'button', text: 'Save order', success_when: { shows: '#receipt', seconds: 3 } },
+  ] });
+  expect(result.post_action.submission).toMatchObject({ status: 'confirmed',
+    observation: { submit_events: 1, check_was_unmet: true } });
+  expect(await chrome.page.locator('#receipt').evaluate(element => getComputedStyle(element).opacity)).toBe('1');
+}, 90_000);
+
 it('returns the AJAX notes view after a wrong wait without DOM-ready events or a second POST', async () => {
   const before = await read('/ajax');
   const error = await call('dom-act', { page: before.page, steps: [
@@ -135,6 +184,7 @@ it('returns the AJAX notes view after a wrong wait without DOM-ready events or a
   expect(state).toMatchObject({ action_status: 'acknowledged', check_status: 'failed', view_status: 'fresh', transition: 'same_document',
     before_page: before.page, current_page: before.page, application_outcome: 'unverified' });
   expect(state?.view?.outline).toContain('Add note');
+  expect(state?.submission).toMatchObject({ status: 'confirmed', reason: 'confirmation_observed' });
   expect(state?.view?.url).toBe(base + '/notes');
   expect(posts).toBe(1);
   expect(commands.filter(action => action === 'click')).toHaveLength(1);
@@ -176,7 +226,12 @@ it('keeps native validation refusal separate from a submitted form and does not 
   const error = await call('dom-act', { page: before.page, steps: [{ do: 'submit', selector: '#email' }] }).catch(error => error);
   expect(error).toMatchObject({ code: 'DOM_WRITE_FAILED' });
   expect(String(error.message)).toContain('not sent');
-  expect(readBrowserFailure(error)?.details.post_action).toMatchObject({ action_status: 'refused', view_status: 'fresh', transition: 'same_document' });
+  expect(readBrowserFailure(error)?.details.post_action).toMatchObject({ action_status: 'refused', view_status: 'fresh', transition: 'same_document',
+    submission: { status: 'rejected', reason: 'native_validation', automatic_retry: false } });
+  const clicked = await call('dom-act', { page: before.page, steps: [{ do: 'click', selector: '#login',
+    success_when: { shows: '#receipt', seconds: 0.2 } }] }).catch(error => error);
+  expect(readBrowserFailure(clicked)?.details.post_action).toMatchObject({ action_status: 'acknowledged',
+    submission: { status: 'rejected', reason: 'native_validation', automatic_retry: false } });
   expect(posts).toBe(0);
 }, 90_000);
 
@@ -191,6 +246,7 @@ it('keeps a completed POST separate from a pending same-page render without refr
     expect(error, JSON.stringify(answers)).toMatchObject({ code: 'DOM_CHECK_FAILED' });
     expect(state).toMatchObject({ action_status: 'acknowledged', check_status: 'failed', application_outcome: 'unverified', view_status: 'fresh' });
     expect(state?.view?.outline).toContain('Login');
+    expect(state?.submission).toMatchObject({ status: 'unverified', reason: 'confirmation_missing', automatic_retry: false });
     expect(posts).toBe(1);
     expect(commands.filter(action => action === 'click')).toHaveLength(1);
     expect(commands).not.toContain('reload_page');

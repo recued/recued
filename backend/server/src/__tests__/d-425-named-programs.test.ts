@@ -4,11 +4,11 @@
 
 import Database from 'better-sqlite3';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { createServer as createSecureServer, request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PATH_ROLES, type PathResolution, type PathRole } from '@recued/contracts';
-import { createCertChainHolder, type PathListenerStatus, type ReceptionPrograms } from '@recued/server-tls';
+import { createCertChainHolder, type PathListenerStatus, type ReceptionPrograms, type StaffPrograms } from '@recued/server-tls';
 import { selfSigned } from '../../../../packages/server-tls/src/__tests__/helpers/self-signed.js';
 import {
   DEFAULT_EXPOSURE_STATE,
@@ -46,7 +46,7 @@ const program = async (): Promise<{ port: number; seen: IncomingHttpHeaders[] }>
   return { port: (server.address() as AddressInfo).port, seen };
 };
 
-const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms) => {
+const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms, staff_programs?: StaffPrograms) => {
   const names = createHostnameRegistryStore(new Database(':memory:'));
   let statuses: PathListenerStatus[] = [];
   const coordinator = createProductionPathListenerCoordinator({
@@ -60,6 +60,7 @@ const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms
     tls_domain_lookup: () => ({ domain: NAME, source: 'byo_upload', fingerprint: '', expires_at: 0, ...own }),
     named_programs: createNamedPrograms(names),
     ...(reception ? { reception_programs: reception } : {}),
+    ...(staff_programs ? { staff_programs } : {}),
     lan_port: 0,
     public_port: 0,
     on_applied: (now) => { statuses = now; },
@@ -215,4 +216,66 @@ describe('a name that opens another program', () => {
     expect(await visit(lan().port)).toBe('200 Recued');
     expect(await visit(door().port)).toMatch(/^502 [\s\S]*not open right now/);
   });
+});
+
+it('serves staff on one TLS name while Reception is closed and sends only the app device to the authenticated listener', async () => {
+  const secret = '12'.repeat(32);
+  let paused = false, enabled = true, expected = secret;
+  const seen: IncomingHttpHeaders[] = [];
+  const local = createSecureServer({
+    ciphers: 'PSK-AES256-GCM-SHA384', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2',
+    pskCallback: (_socket, id) => id === 'workshop' ? Buffer.from(expected, 'hex') : null,
+  }, (req, res) => {
+    seen.push(req.headers);
+    res.setHeader('set-cookie', 'wrong=1; Path=/');
+    res.setHeader('x-workshop-device', 'b'.repeat(70));
+    res.end(req.url);
+  });
+  programs.push(local);
+  await new Promise<void>((done) => { local.listen(0, '127.0.0.1', done); });
+  const port = (local.address() as AddressInfo).port;
+  const { door, names, lan, machine } = await serve([], undefined, {
+    any: () => enabled, isPaused: () => paused,
+    target: (host, word) => enabled && host === NAME && word === 'photos' ? { port, secret, id: 'a' } : null,
+  });
+  names.upsert(NAMED);
+  const at = door().port;
+  const base = '/staff/photos/';
+  const cookie = 'recued=private; __Secure-workshop-photos=' + 'a'.repeat(64);
+  const ask = (path: string, given = cookie, post = false) => new Promise<[number, string, IncomingHttpHeaders]>((done, fail) => {
+    const req = httpsRequest({ host: '127.0.0.1', servername: NAME, ca: own.cert_pem, port: at, path, agent: false,
+      method: post ? 'POST' : 'GET', headers: { host: NAME, origin: 'https://' + NAME, cookie: given,
+        authorization: 'private', 'x-forwarded-host': 'private' } }, (res) => {
+      let text = '';
+      res.on('data', (b: Buffer) => { text += b.toString(); });
+      res.on('end', () => done([res.statusCode!, text, res.headers]));
+    });
+    req.on('error', fail);
+    req.end();
+  });
+  const missing = (await ask('/missing')).slice(0, 2);
+  for (const path of ['/staff', '/staff/', '/staffshop', '/staff/other/', base + '../setup', '/reception/photos']) {
+    expect((await ask(path)).slice(0, 2)).toEqual(missing);
+  }
+  expect((await ask(base, '')).slice(0, 2)).toEqual(missing);
+  expect(await visit(at, NAME, false, base)).toMatch(/^404 /);
+  expect(await visit(lan().port, NAME, false, base)).toMatch(/^404 /);
+  expect(seen).toHaveLength(0);
+  const [status, path, headers] = await ask(base + 'api/me?x=1');
+  expect([status, path]).toEqual([200, '/api/me?x=1']);
+  expect(seen[0]['x-workshop-device']).toBe('a'.repeat(64));
+  for (const field of ['authorization', 'cookie', 'x-forwarded-host']) expect(seen[0][field]).toBeUndefined();
+  expect(headers['set-cookie']).toBeUndefined();
+  expect(headers['x-workshop-device']).toBeUndefined();
+  const paired = await ask(base + '?pair=' + 'c'.repeat(32), '', true);
+  expect(paired[2]['set-cookie']).toEqual([expect.stringContaining('; Path=/staff/photos; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict')]);
+  paused = true;
+  expect((await ask(base)).slice(0, 2)).toEqual(missing);
+  paused = false;
+  expected = '34'.repeat(32);
+  expect((await ask(base)).slice(0, 2)).toEqual(missing);
+  expect(seen).toHaveLength(2);
+  enabled = false;
+  await machine.rebind();
+  expect(door().listening).toBe(false);
 });

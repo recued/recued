@@ -308,10 +308,11 @@ describe('2026-11-30 (the owner: "allow the pursuit to be ended on owner\'s requ
     const speech = f.owners({ name: 'Give the best man speech', class_id: PURSUIT_CLASS_ID, settings: { sensitive: true } });
     const hidden = await f.update(ending(speech.id, 'reached'), approved);
     expect(hidden).toMatchObject({ ok: true, result: { name: 'Pursuit in Yours', fields: ['ended_as'] } });
+    expect(hidden).not.toHaveProperty('result.how_often');
     expect(JSON.stringify(hidden)).not.toContain('best man');
     const piano = f.owners({ name: 'Learn piano', class_id: PURSUIT_CLASS_ID });
     const moved = await f.update(where(piano.id, 'Grade 2 pieces'), approved);
-    expect(moved).toMatchObject({ ok: true, result: { fields: ['attributes'] } });
+    expect(moved).toMatchObject({ ok: true, result: { fields: ['attributes'], how_often: 'slowly' } });
     expect(Object.keys((moved as { result: Record<string, unknown> }).result)).not.toContain('name');
   });
   it('refuses a thing that is no pursuit, a word that is not an ending, another change beside it, and one already ended', async () => {
@@ -383,6 +384,86 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
   /** The chat's own create, with the owner's switches on to create and change things. */
   const creating = (f: ReturnType<typeof harness>) => buildChatTier1Handlers({ ...f.deps,
     getOpAdmissionGate: () => ({ isFrozenByPause: () => false, isOpGranted: () => true }) } as unknown as ChatToolHandlerDeps)['work.create']!;
+  it('offers the same choices to create and update as an AI can send, with one row to approve', async () => {
+    const f = harness();
+    for (const tool of ['work.create', 'work.update'] as const) {
+      const schema = TIER1_TOOL_DESCRIPTORS[tool].arg_schema as { properties: Record<string, { enum?: string[] }> };
+      expect(schema.properties.how_often?.enum).toEqual(['slowly', 'weekly', 'daily', 'monthly', 'off']);
+      expect(schema.properties).not.toHaveProperty('every_time');
+    }
+    const made = await creating(f)({ kind: 'asset', type: 'pursuit', title: 'Learn piano', how_often: 'slowly' }, approved) as Ok;
+    expect(made.result.fields).toEqual(['title', 'type', 'how_often']);
+    expect(made.result.how_often).toBe('slowly');
+    expect(made.result).not.toHaveProperty('every_time');
+    expect(f.store.readAsset(made.result.id as string)!.settings).toMatchObject({ how_often: 'weekly', every_time: null });
+    expect(await workAskLabels(f.deps, often(f.spanish.id, 'slowly'))).toMatchObject({
+      how_often: { slowly: 'Slowly: every other week, more as a date gets close' } });
+  });
+  it.each(['weekly', 'daily'])('honours an already waiting %s approval, even for an old pursuit with that stored value', async how_often => {
+    const f = harness();
+    const old = f.owners({ name: 'Learn piano', class_id: PURSUIT_CLASS_ID, settings: { how_often, days: ['tue', 'thu'] } });
+    // An old Weekly already is every other week. An old Daily, about every fifth day, is not: that is a change.
+    if (how_often === 'weekly') expect(await checkWorkUpdate(f.deps, often(old.id, 'slowly'), inChat)).toMatchObject({ ok: false, detail: expect.stringContaining('already comes up slowly') });
+    else {
+      const other = f.owners({ name: 'Learn chess', class_id: PURSUIT_CLASS_ID, settings: { how_often } });
+      expect(await f.update(often(other.id, 'slowly'), approved)).toMatchObject({ ok: true, result: { fields: ['how_often'] } });
+      expect(f.store.readAsset(other.id)!.settings).toEqual({ how_often: 'weekly', every_time: null });
+    }
+    const args = often(old.id, how_often);
+    expect(await checkWorkUpdate(f.deps, args, inChat)).toBeNull();
+    expect(f.store.readAsset(old.id)).toEqual(old);
+    const changed = await f.update(args, how_often === 'weekly' ? approved : overMcp) as Ok;
+    expect(changed).toMatchObject({ ok: true, result: { how_often } });
+    expect(changed.result).not.toHaveProperty('every_time');
+    expect(f.store.readAsset(old.id)!.settings).toEqual({ how_often, every_time: true, days: ['tue', 'thu'] });
+    expect(await checkWorkUpdate(f.deps, args, inChat)).toMatchObject({ ok: false, detail: expect.stringContaining('already comes up ' + how_often) });
+    expect(await f.update(often(old.id, 'slowly'), approved)).toMatchObject({ ok: true, result: { how_often: 'slowly' } });
+    expect(f.store.readAsset(old.id)!.settings).toEqual({ how_often: 'weekly', every_time: null, days: ['tue', 'thu'] });
+  });
+  it('takes the How often it already has beside new days as those days alone', async () => {
+    const f = harness();
+    // "Tuesdays and Thursdays" of one that comes up every day: the tool asks for `daily` with the days.
+    const piano = f.owners({ name: 'Learn piano', class_id: PURSUIT_CLASS_ID, settings: { how_often: 'daily', every_time: true } });
+    const both = { ...often(piano.id, 'daily'), days: ['tue', 'thu'] };
+    expect(await checkWorkUpdate(f.deps, both, inChat)).toBeNull();
+    expect(await f.update(both, approved)).toMatchObject({ ok: true, result: { fields: ['days'] } });
+    expect(f.store.readAsset(piano.id)!.settings).toEqual({ how_often: 'daily', every_time: true, days: ['tue', 'thu'] });
+    // Neither changes: nothing to approve.
+    expect(await checkWorkUpdate(f.deps, both, inChat)).toMatchObject({ ok: false, detail: expect.stringContaining('already comes up on Tue, Thu') });
+    // From every week, both change.
+    expect(await f.update({ ...often(f.spanish.id, 'daily'), days: ['tue', 'thu'] }, approved)).toMatchObject({ ok: true, result: { fields: ['how_often', 'days'] } });
+    expect(f.store.readAsset(f.spanish.id)!.settings).toMatchObject({ how_often: 'daily', every_time: true, days: ['tue', 'thu'] });
+  });
+  it('takes the days it already has beside a new How often as that alone', async () => {
+    const f = harness();
+    // "Ask on both days" of one from before, weekly on Tuesday and Thursday: the tool asks for `daily` with both days.
+    const piano = f.owners({ name: 'Learn piano', class_id: PURSUIT_CLASS_ID, settings: { how_often: 'weekly', days: ['tue', 'thu'] } });
+    const both = { ...often(piano.id, 'daily'), days: ['thu', 'tue'] };
+    expect(await checkWorkUpdate(f.deps, both, inChat)).toBeNull();
+    expect(await f.update(both, approved)).toMatchObject({ ok: true, result: { fields: ['how_often'], how_often: 'daily' } });
+    expect(f.store.readAsset(piano.id)!.settings).toEqual({ how_often: 'daily', every_time: true, days: ['tue', 'thu'] });
+    // Its own days beside something else alone are still no change.
+    expect(await checkWorkUpdate(f.deps, { kind: 'asset', id: piano.id, days: ['tue', 'thu'], title: 'Piano' }, inChat))
+      .toMatchObject({ ok: false, detail: expect.stringContaining('already comes up on Tue, Thu') });
+  });
+  it('gives a new pursuit a weekly start even under contract, without asking about an implied setting', async () => {
+    const f = harness();
+    const create = creating(f);
+    const args = { kind: 'asset', type: 'pursuit', title: 'Learn cello' };
+    expect((await workAskLabels(f.deps, args))?.how_often).toBeUndefined();
+    for (const ctx of [inChat, memberChat, mcpUnapproved]) {
+      const made = await create(args, ctx) as Ok;
+      expect(made).toMatchObject({ ok: true, result: { fields: ['title', 'type'] } });
+      expect(f.store.readAsset(made.result.id as string)!.settings).toMatchObject({ how_often: 'weekly', every_time: true });
+      expect(await create({ ...args, how_often: 'weekly' }, ctx)).toMatchObject({ ok: false });
+    }
+    const withDays = await create({ ...args, title: 'Piano', days: ['wed'], evening: true }, approved) as Ok;
+    expect(f.store.readAsset(withDays.result.id as string)!.settings).toMatchObject({ how_often: 'weekly', every_time: true, days: ['wed'], evening: true });
+    const bike = await create({ kind: 'asset', title: 'Bike' }, inChat) as Ok;
+    expect(bike.result).not.toHaveProperty('how_often');
+    expect(f.store.readAsset(bike.result.id as string)!.settings).toEqual({});
+    expect(f.store.readAsset(f.spanish.id)).toEqual(f.spanish);
+  });
   it('sets it once the owner approves, at their rank, and leaves every other setting and fact as it was', async () => {
     const f = harness();
     const piano = f.owners({ name: 'Learn piano', class_id: PURSUIT_CLASS_ID, settings: { sensitive: true, evening_ask: true },
@@ -392,21 +473,21 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
     expect(f.store.readAsset(piano.id)).toEqual(piano);
     expect(await f.update(often(piano.id, 'daily'), approved)).toMatchObject({ ok: true, result: { fields: ['how_often'] } });
     const daily = f.store.readAsset(piano.id)!;
-    expect(daily.settings).toEqual({ sensitive: true, evening_ask: true, how_often: 'daily' });
+    expect(daily.settings).toEqual({ sensitive: true, evening_ask: true, how_often: 'daily', every_time: true });
     expect(daily.attributes).toEqual(piano.attributes);
     expect(daily.field_sources['settings.how_often']).toMatchObject({ kind: 'owner', ref: 'chat:sess-1' });
     expect(daily.field_sources['settings.sensitive']).toEqual(piano.field_sources['settings.sensitive']);
     // And again, with a change of its facts beside it.
     expect(await f.update({ ...often(piano.id, 'monthly'), attributes: { where_i_am: 'Grade 3 pieces' } }, approved))
       .toMatchObject({ ok: true, result: { fields: ['attributes', 'how_often'] } });
-    expect(f.store.readAsset(piano.id)).toMatchObject({ settings: { how_often: 'monthly', sensitive: true }, attributes: { where_i_am: 'Grade 3 pieces' } });
+    expect(f.store.readAsset(piano.id)).toMatchObject({ settings: { how_often: 'monthly', every_time: null, sensitive: true }, attributes: { where_i_am: 'Grade 3 pieces' } });
   });
   it('names it on the owner\'s card in Yours\'s words, for a change and for a pursuit it creates', async () => {
     const f = harness();
     expect(await workAskLabels(f.deps, often(f.spanish.id, 'monthly'))).toEqual({ id: { [f.spanish.id]: 'Learn Spanish' }, kind: { asset: 'Pursuit' },
-      how_often: { monthly: 'Monthly' } });
+      how_often: { monthly: 'Once a month' } });
     expect(await workAskLabels(f.deps, { kind: 'asset', type: 'pursuit', title: 'Learn guitar', how_often: 'daily' }))
-      .toEqual({ how_often: { daily: 'Daily' } });
+      .toEqual({ how_often: { daily: 'Every day there is room for it' } });
   });
   it('refuses a thing that is no pursuit, a value that is not a choice, and the How often it already has', async () => {
     const f = harness();
@@ -414,10 +495,10 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
     expect(await checkWorkUpdate(f.deps, often(bike.id, 'weekly'), inChat))
       .toMatchObject({ ok: false, detail: expect.stringContaining('`how_often` is for a pursuit, and `Bike` is not one') });
     expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'fortnightly'), inChat))
-      .toMatchObject({ ok: false, detail: expect.stringContaining('`how_often` is `daily`, `weekly`, `monthly` or `off`') });
-    // Unset is weekly, as Yours shows it: setting weekly would ask the owner to approve a change that changes nothing.
-    expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'weekly'), inChat))
-      .toMatchObject({ ok: false, detail: expect.stringContaining('`Learn Spanish` already comes up weekly') });
+      .toMatchObject({ ok: false, detail: expect.stringContaining('`how_often` is `slowly`, `weekly`, `daily`, `monthly` or `off`') });
+    expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'slowly'), inChat))
+      .toMatchObject({ ok: false, detail: expect.stringContaining('`Learn Spanish` already comes up slowly') });
+    expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'weekly'), inChat)).toBeNull();
     expect(await f.update(often(f.spanish.id, 'daily'), approved)).toMatchObject({ ok: true });
     expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'daily'), inChat))
       .toMatchObject({ ok: false, detail: expect.stringContaining('already comes up daily') });
@@ -431,7 +512,7 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
     const f = harness();
     expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'off'), inChat)).toBeNull();
     expect(await workAskLabels(f.deps, often(f.spanish.id, 'off'))).toMatchObject({ how_often: { off: 'Off' } });
-    expect(await f.update(often(f.spanish.id, 'off'), approved)).toMatchObject({ ok: true });
+    expect(await f.update(often(f.spanish.id, 'off'), approved)).toMatchObject({ ok: true, result: { how_often: 'off' } });
     expect(f.store.readAsset(f.spanish.id)!.settings.how_often).toBe('off');
     expect(await checkWorkUpdate(f.deps, often(f.spanish.id, 'off'), inChat))
       .toMatchObject({ ok: false, detail: expect.stringContaining('`Learn Spanish` is already Off') });
@@ -505,7 +586,7 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
     const f = harness();
     const create = creating(f);
     const made = await create({ kind: 'asset', type: 'pursuit', title: 'Learn guitar', how_often: 'monthly' }, approved) as Ok;
-    expect(made).toMatchObject({ ok: true, result: { created: true, fields: ['title', 'type', 'how_often'] } });
+    expect(made).toMatchObject({ ok: true, result: { created: true, fields: ['title', 'type', 'how_often'], how_often: 'monthly' } });
     const guitar = f.store.readAsset(made.result.id as string)!;
     expect(guitar).toMatchObject({ class_id: PURSUIT_CLASS_ID, settings: { how_often: 'monthly' } });
     expect(guitar.field_sources['settings.how_often']).toMatchObject({ kind: 'owner', ref: 'chat:sess-1' });
@@ -515,9 +596,8 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
       .toMatchObject({ ok: false, detail: expect.stringContaining('only the user sets how often') });
     expect(await create({ kind: 'asset', type: 'pursuit', title: 'Learn the cello', how_often: 'daily' }, memberChat))
       .toMatchObject({ ok: false, detail: expect.stringContaining('Leave `how_often` out') });
-    // Without one, as before: weekly, the setting left unset.
     const plain = await create({ kind: 'asset', type: 'pursuit', title: 'Learn the cello' }, approved) as Ok;
-    expect(f.store.readAsset(plain.result.id as string)!.settings.how_often).toBeUndefined();
+    expect(f.store.readAsset(plain.result.id as string)!.settings).toMatchObject({ how_often: 'weekly', every_time: true });
   });
   it('points a wrong name for a pursuit\'s settings at `how_often`, `evening` and `private`, however the chat names them', async () => {
     const f = harness();
@@ -533,6 +613,39 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
       .toMatchObject({ detail: expect.stringContaining(NAMES) });
     expect(f.store.readAsset(f.spanish.id)).toEqual(f.spanish);
   });
+  it('does not take a recipe or an AI at its word for an owner choice', async () => {
+    const f = harness();
+    const call = { id: f.spanish.id, source: { kind: 'extracted' as const, ref: 'recipe:one' }, origin_execution_source: door,
+      settings: { how_often: 'daily', every_time: true } };
+    await expect(f.dispatchers.assetUpdate(call)).rejects.toThrow('owner');
+    await expect(f.dispatchers.assetUpdate(call, {})).rejects.toThrow('owner');
+    const create = { name: 'Learn bass', class_id: PURSUIT_CLASS_ID, source: call.source, origin_execution_source: door };
+    await expect(f.dispatchers.assetCreate({ ...create, settings: { every_time: true } }, { owner_approved: true })).rejects.toThrow('settings');
+    await expect(f.dispatchers.assetCreate({ ...create, settings: call.settings })).rejects.toThrow('settings');
+    expect(f.store.readAsset(f.spanish.id)).toEqual(f.spanish);
+  });
+  it('refuses a raw AI change to the frequency half of the default pair', async () => {
+    const f = harness();
+    const made = await creating(f)({ kind: 'asset', type: 'pursuit', title: 'Learn bass' }, memberChat) as Ok;
+    const id = made.result.id as string;
+    const saved = f.store.readAsset(id);
+    await expect(f.dispatchers.assetUpdate({ id, source: { kind: 'extracted', ref: 'recipe:change' },
+      origin_execution_source: door, settings: { how_often: 'daily' } })).rejects.toThrow('owner');
+    expect(f.store.readAsset(id)).toEqual(saved);
+  });
+  it('also checks both halves on a direct owner write and lets other pursuit settings stand alone', async () => {
+    const f = harness();
+    const write = (settings: Record<string, unknown>) => f.dispatchers.assetUpdate({
+      id: f.spanish.id, settings, source: { kind: 'owner', ref: 'local' },
+      origin_execution_source: { channel: 'user', actor: 'user_self', user_id: 'owner', client_token_id: 'fixture' } });
+    for (const settings of [{ every_time: true }, { how_often: 'fortnightly', every_time: true },
+      { how_often: 'daily', every_time: false }, { how_often: 'daily', every_time: 'true' }]) {
+      await expect(write(settings), JSON.stringify(settings)).rejects.toThrow('settings');
+    }
+    await write({ how_often: 'weekly', every_time: true });
+    await write({ evening: true });
+    expect(f.store.readAsset(f.spanish.id)!.settings).toEqual({ how_often: 'weekly', every_time: true, evening: true });
+  });
   it('lets an approved write name no setting but a pursuit\'s How often, Ask me in the evening and Private, and an unapproved one none at all', async () => {
     const f = harness();
     const bike = f.owners({ name: 'Bike' });
@@ -541,6 +654,10 @@ describe('2026-12-01 (the owner: "can pursuits be created via chat? if it can th
     for (const [id, settings] of [
       [f.spanish.id, { evening_ask: true }],
       [f.spanish.id, { how_often: 'hourly' }],
+      [f.spanish.id, { every_time: true }],
+      [f.spanish.id, { every_time: null, days: ['sat'] }],
+      [f.spanish.id, { how_often: 'weekly', every_time: false }],
+      [f.spanish.id, { how_often: 'daily', every_time: 'true' }],
       [f.spanish.id, { sensitive: 'yes' }],
       [f.spanish.id, { evening: 1 }],
       [f.spanish.id, { evening: true, colour: 'red' }],
@@ -589,11 +706,11 @@ describe('2026-12-05 — the chat sets a pursuit\'s Days of week as Yours does',
     expect(weekend.attributes).toEqual(f.spanish.attributes);
     expect(await f.update({ ...on(f.spanish.id, ['fri', 'mon', 'wed']), how_often: 'daily' }, approved))
       .toMatchObject({ ok: true, result: { fields: ['how_often', 'days'] } });
-    expect(f.store.readAsset(f.spanish.id)!.settings).toEqual({ how_often: 'daily', days: ['mon', 'wed', 'fri'] });
+    expect(f.store.readAsset(f.spanish.id)!.settings).toEqual({ how_often: 'daily', every_time: true, days: ['mon', 'wed', 'fri'] });
     // Every day again: none kept, How often as it was.
     expect(await f.update(on(f.spanish.id, [...PURSUIT_DAYS]), approved)).toMatchObject({ ok: true, result: { fields: ['days'] } });
     const every = f.store.readAsset(f.spanish.id)!;
-    expect(every.settings).toEqual({ how_often: 'daily', days: null });
+    expect(every.settings).toEqual({ how_often: 'daily', every_time: true, days: null });
     expect(pursuitDays(every.settings)).toEqual(PURSUIT_DAYS);
   });
   it('names them on the owner\'s card in Yours\'s words, for a change and for a pursuit it creates', async () => {
@@ -641,7 +758,7 @@ describe('2026-12-05 — the chat sets a pursuit\'s Days of week as Yours does',
     const made = await create({ kind: 'asset', type: 'pursuit', title: 'Long run', how_often: 'weekly', days: ['sun', 'sat'] }, approved) as Ok;
     expect(made).toMatchObject({ ok: true, result: { created: true, fields: ['title', 'type', 'how_often', 'days'] } });
     const run = f.store.readAsset(made.result.id as string)!;
-    expect(run).toMatchObject({ class_id: PURSUIT_CLASS_ID, settings: { how_often: 'weekly', days: ['sat', 'sun'] } });
+    expect(run).toMatchObject({ class_id: PURSUIT_CLASS_ID, settings: { how_often: 'weekly', every_time: true, days: ['sat', 'sun'] } });
     expect(run.field_sources['settings.days']).toMatchObject({ kind: 'owner', ref: 'chat:sess-1' });
     const every = await create({ kind: 'asset', type: 'pursuit', title: 'Meditate', days: [...PURSUIT_DAYS] }, approved) as Ok;
     expect(every).toMatchObject({ ok: true, result: { created: true, fields: ['title', 'type'] } });
@@ -948,8 +1065,13 @@ describe('2026-12-16 — a close promises no pause it has not kept (D-342 §84)'
     properties: { records: { items: { properties: { until: { description: string } } } } } }).properties.records.items.properties.until.description;
 
   it('tells the model only `until` holds a pursuit off, and to offer the pause when the owner names an end that is no day', () => {
-    expect(until()).toContain('Leave it out of a no for today or for one kind of step ("not today", "I hated the drills"). Only a no '
-      + 'with `until` holds a pursuit off: anything else recorded of it is for that day, and it comes up again as usual, so never tell them '
+    // 2026-12-26 — nor for a part of it: "no running for two weeks" held off all of "Get back in shape", its walks too.
+    // 2026-12-27 — nor for something else than it: "no gym until the 12th" held off "Run a half marathon".
+    expect(until()).toContain('It stops every step of the pursuit until then, so send it only when they can or want to do nothing for it, or turn down the '
+      + 'very thing it is about ("no running for two weeks" where the pursuit is to run a race). A no for today, to one kind of step or to a part of the '
+      + 'pursuit has none, also one with an end ("not today", "I hated the drills", "no running for two weeks" where it is to get fit, "no swimming until '
+      + 'May" where it is to run): the title then says what is off and until when, and the rest goes on. Only a no with `until` holds a pursuit off: '
+      + 'anything else recorded of it is for that day, and it comes up again as usual, so never tell them '
       + 'you will leave it alone. When they name an end that is not a day ("not until the launch is over"), offer to pause it: ask the '
       + 'first day it may come up again.');
     // Replayed (§84's slice 2), "without it, a no or a skip is for that day" put `until` on a skip in 2 of 6 holiday closes.

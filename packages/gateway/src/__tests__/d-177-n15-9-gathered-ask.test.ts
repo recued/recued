@@ -220,6 +220,36 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s gathered approval of the chat\'s 
     };
   };
 
+  it('⛔ names the key a schedule would run with, and shows it in neither text (2026-12-26)', () => {
+    const schedule = (n: number): GatheredHoldAsk => {
+      const { checkpoint, context, item } = task(n, ''), op_args = { recipe_id: 'me/weekly', mode: 'recurring', cron_expression: '0 8 * * 1',
+        config: { city: `Rome ${String(n)}`, api_key: `sesame-${String(n)}`, accounts: [{ password: `sesame-in-${String(n)}` }] } };
+      return { checkpoint: { ...checkpoint, raw_op: { ...checkpoint.raw_op, tier1_tool: 'recipe.schedule', op_id: 'recipe.schedule', operation: 'recipe.schedule', op_args } } as never,
+        context: { ...context, raw_op: { op_id: 'recipe.schedule' }, tool_slug: 'recipe.schedule' } as never, item: { ...item, summary: 'recipe.schedule', args_preview: op_args } };
+    };
+    const { message } = buildGatheredPreflightAsk([schedule(1), schedule(2)]);
+    for (const text of [message.text, message.plain!.text]) {
+      expect(text).not.toContain('sesame');
+      expect(text.match(/Hidden: this looks like a secret/gu)).toHaveLength(4);
+      for (const said of ['Rome 1', 'Rome 2']) expect(text).toContain(said);
+    }
+  });
+
+  it('⛔ nor what goes into an action that makes a secret, whatever its field is called (2026-12-26)', () => {
+    const make = (n: number, operation: string): GatheredHoldAsk => {
+      const { checkpoint, item } = task(n, ''), op_args = { body_raw: `{"name":"Ledger ${String(n)}","value":"sesame-${String(n)}"}` };
+      const { tier1_tool: _tool, ...raw_op } = checkpoint.raw_op!;
+      return { checkpoint: { ...checkpoint, raw_op: { ...raw_op, op_id: operation, operation, op_args } } as never,
+        context: { raw_op: { op_id: operation }, tool_slug: 'recued-core.x', risk_tier: 'write' } as never, item: { ...item, summary: operation, args_preview: op_args } };
+    };
+    const texts = (operation: string): string[] => { const { message } = buildGatheredPreflightAsk([make(1, operation), make(2, operation)]); return [message.text, message.plain!.text]; };
+    for (const text of texts('recued-core.x.secret.create')) {
+      expect(text).not.toContain('sesame');
+      for (const said of ['Ledger 1', 'Ledger 2', 'Hidden: this looks like a secret']) expect(text).toContain(said);
+    }
+    for (const text of texts('recued-core.x.page.create')) expect(text).toContain('sesame-1');
+  });
+
   it('says what it wants as one of them would, how many times, and lists each by its words', () => {
     const ask = buildGatheredPreflightAsk([task(1, 'Call Ann'), task(2, 'Call Ben'), task(3, 'Call Cara')]);
     expect(ask.message.title).toBe('Approve: Add a task, 3 actions');

@@ -14,6 +14,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 
+import { createBrowserFiles } from '../bridges/browser-files.js';
+import { importedUploadFolder } from '../folder-file-attachments.js';
 import { createInboundFileCollection } from '../collections/file/inbound-file-collection.js';
 import { watchedFileRecordId } from '../collections/file/watched-folder-collection.js';
 import { createCollectionRegistry } from '../collections/registry.js';
@@ -49,7 +51,7 @@ const world = async (receivedQuota = 100_000_000) => {
       registry, blobs,
       auditLog: { logActivity: async (entry: { action: string; detail?: string }) => { audit.push(entry); } } as never,
     }),
-    folderAttachments: { db },
+    folderAttachments: { db, instances: folder.stack.instances },
   })!.handlers;
   cleanups.push(async () => { await folder.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
   const id = watchedFileRecordId('clients', 'Sandhurst/brief.md');
@@ -58,10 +60,29 @@ const world = async (receivedQuota = 100_000_000) => {
     handlers['data.file.attachments.import']({ record_id: id, selection_revision, import_id }, client);
   const copies = () => received.list({ platform: 'file', slug: 'received', limit: 50 })
     .filter((r) => r.hot_fields.origin === 'watched_folder');
-  return { root, folder, received, handlers, audit, id, select, bring, copies };
+  const browser = createBrowserFiles(() => received,
+    (file, selected) => importedUploadFolder(db, folder.stack.instances, file, selected));
+  return { root, folder, received, handlers, audit, id, select, bring, copies, browser, db };
 };
 
 describe('a watched file brought into Chat', () => {
+  it('D-430 derives a directory from the actual imported version and loses it on replacement or disconnect', async () => {
+    const w = await world();
+    const saved = await w.bring((await w.select()).selection_revision);
+    const current = () => w.browser.uploadSelection!(saved.file_id);
+    expect(current()?.folder).toMatchObject({ kind: 'folder', source: 'clients', directory: 'Sandhurst' });
+    expect(importedUploadFolder(w.db, w.folder.stack.instances, saved.file_id, 'changed')).toBeUndefined();
+    // A pre-upgrade import has no enrollment evidence. Its bytes remain available.
+    const stamp = w.db.prepare('UPDATE file_folder_imports SET upload_source=? WHERE record_id=?');
+    const revision = current()!.folder!.revision;
+    stamp.run(null, saved.file_id);
+    expect(current()?.folder).toBeUndefined();
+    expect((await w.browser.read(saved.file_id)).bytes.toString()).toBe(NOTE);
+    stamp.run(revision, saved.file_id);
+    w.folder.stack.instances.delete('file', 'clients');
+    expect(current()?.folder).toBeUndefined();
+  });
+
   it('is copied into the saved files, read from its folder, with where it came from', async () => {
     const w = await world();
     const selected = await w.select();

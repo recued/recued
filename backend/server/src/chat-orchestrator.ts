@@ -246,8 +246,9 @@ import {
 } from './chat-turn-executor.js';
 import { CHAT_TURN_TIME_ZONE_STATE_KEY, dueValueLabels, withTurnDates, withTurnZone } from './chat-clock.js';
 import { CITE_AHEAD_DAYS, closingItemDue, closingRecordsSince, closingStatementsOf, closingToolNames, createOpenClosings, dayRecordWaits,
-  doneBeforeItsDay, isEveningNotice, keptClosingItems, withDueAhead, withRecorded,
-  recordsADay, withStatementsMark, type ClosingDay, type ClosingItem, type ClosingQuote, type ClosingStatements } from './chat-closing-day.js';
+  closingItemBefore, doneBeforeItsDay, isEveningNotice, keptClosingItems, todayGoesOn, withDueAhead, withRecorded,
+  EVENING_ENDS_MS, EVENING_LOOKBACK, recordsADay, standingEveningOf, withStatementsMark,
+  type ClosingDay, type ClosingItem, type ClosingQuote, type ClosingStatements, type StandingEvening } from './chat-closing-day.js';
 import { createChatPiiSlotOrderingSeeder } from './chat-pii-slot-ordering.js';
 import { markChatToolCallSaved, rememberChatToolCallFailure, withChatToolCallContext, resultForRow, toolCallSettlement } from './chat-tool-call-context.js';
 import { withToolProgress } from './execution/tool-progress.js';
@@ -343,7 +344,7 @@ import { boundRequestEvidence, requestEvidenceSince, requestExecutionEvidence, r
   type ResolveActionOutcomes, pendingApprovalState, approvedActionState, type PendingApprovalRows, cancelledApprovalState,
   type CancelledApprovalRows, completedHeldActionState, type CompletedHeldActionRows, unconfirmedHeldActionState } from './chat-request-evidence.js';
 import { chatNotesOf, saidOnOverDay, type ChatNotes } from './chat-day-notes.js';
-import { noticeQuoteText } from './chat-notices.js';
+import { APP_DAY_SESSION_ID, noticeQuoteText } from './chat-notices.js';
 import { actedOnActions, parseStoredCarry, remadeActedOnActions, turnActedOn } from './chat-turn-carry.js';
 import { gateAnswerOf, recordAnswerInBrief } from './chat-no-model-answers.js';
 import { AFTER_OWNER_NO, OWNER_SAID_NO } from './owner-no-words.js';
@@ -1491,6 +1492,18 @@ export interface ChatOrchestratorDeps {
   aiAutomationAnsweredEmail?: (
     attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
   ) => { readonly slug: string; readonly record_id: string } | undefined;
+  /** …or, in a reminder's turn, the reply it follows up, opened for it instead. Absent, or none: it is no reminder's. */
+  aiAutomationRepliedEmail?: (
+    source: ExecutionSource,
+    attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
+  ) => { readonly slug: string; readonly record_id: string } | undefined;
+  /** D-410 §4.1 (2026-12-27) — a case's turn begins, perhaps long after it was queued behind the case's earlier one: what it
+   *  is told, and the emails it is given, as the case has them then. Absent, undefined or failing: as it was queued. */
+  aiAutomationTurnBegins?: (input: {
+    readonly source: ExecutionSource;
+    readonly message: string;
+    readonly attached: readonly ChatMailRef[];
+  }) => Promise<{ readonly message: string; readonly mail_refs: readonly ChatMailRef[] } | undefined>;
   /** D-410 slice 4a — an automation's call as its case fills it in, before the gate (§7; ruling 11): a reply's
    *  recipient and the email it answers are the case's, never the model's, and its terms are worked out from what
    *  Recued read. Undefined for a tool the case fills nothing in for; refused before anything is asked when the email
@@ -1868,6 +1881,9 @@ export interface MessengerTurnInput {
    *  may answer with a reply draft. Absent for anyone else in the conversation, and on a connection that bound no
    *  owner. */
   owner_verified?: true;
+  /** 2026-12-27 (D-343 §10.68) — nobody but the owner can have written it: `owner_verified`, or, on a connection that names no
+   *  owner, a chat nobody else writes in (`ownerTypesHere`). Only such a message may answer the evening's question unquoted. */
+  from_owner?: true;
   /** The caller-built messenger `Channel` (over a BYO transport). The
    *  framework delivers the final assistant `message` over it (token /
    *  transparency / done events are dropped by the messenger surface). */
@@ -3090,6 +3106,22 @@ export const createChatOrchestrator = (
     dayRecordWaits(await deps.planApprovalStore?.listPending(session_id) ?? [], quote.from),
   // 2026-12-02 — and whether its day is recorded, for the turns after a target close's record (`closingRecordedNote`).
   (quote) => (deps.getClosingRecords?.()?.recorded(quote.from, resolveChatTimeZone(undefined, deps.serverTimeZone?.())) ?? []).length > 0);
+  /** 2026-12-27 (D-343 §10.68) — the evening's question that stands unanswered in a conversation notices go to, for a message
+   *  the owner typed there (`standingEveningOf`). A chat that began after the question went out, by this very message, does not
+   *  hold it (D-338 §17): "Your day" keeps every one that went out. */
+  const standingEveningIn = (session_id: string, zone: string) => async (): Promise<StandingEvening | undefined> => {
+    if (deps.noticesHere?.(session_id) !== true) return undefined;
+    const noticesOf = async (id: string) => {
+      const { messages } = await deps.chatStore.listMessagePage(id, EVENING_LOOKBACK);
+      return { notices: messages.filter((row) => row.role === 'notice').map((row) => ({ text: noticeQuoteText(row), ts: row.ts })),
+        began: messages.length < EVENING_LOOKBACK ? messages[0]?.ts : undefined };
+    };
+    const { notices, began } = await noticesOf(session_id);
+    const asked = notices.length > 0 || began === undefined || session_id === APP_DAY_SESSION_ID ? notices
+      : (await noticesOf(APP_DAY_SESSION_ID)).notices.filter(({ ts }) => ts <= began);
+    return standingEveningOf(asked, assetDateAt(now() - EVENING_ENDS_MS, zone),
+      (day, since) => (deps.getClosingRecords?.()?.recorded(day, zone) ?? []).some((record) => record.recorded_at >= since));
+  };
   /** 2026-12-24 (D-347 §17) — a conversation's notes as a turn reads and saves them: in "Your day", by their day. */
   const notesOf = (session_id: string, turn: { readonly closing?: ClosingStatements | undefined; readonly time_zone?: string | null | undefined;
     readonly carries_on: boolean }): ChatNotes => {
@@ -3124,11 +3156,23 @@ export const createChatOrchestrator = (
     const seen = new Set<string>(); const items: ClosingItem[] = [];
     // D-340 slice 5 — a notice from a stream that includes private items named them: so does its note.
     const names = access.namesPrivateIn(quote.title);
+    // The day an item is due or takes place, on the owner's clock.
+    const dayOf = (item: { readonly when: { readonly value: { readonly from: number } | null }; readonly when_day?: string }): { due?: string } => {
+      const from = item.when.value?.from; const due = item.when_day ?? (from !== undefined ? assetDateAt(from, zone) : undefined);
+      return due !== undefined ? { due } : {};
+    };
+    const overdue: ClosingItem[] = [];
     for (const item of result.clusters.flatMap((cluster) => cluster.items)) {
       const key = JSON.stringify([item.ref.collection, item.ref.id, item.ref.field ?? null]);
       // 2026-12-21 (D-343 §10.52) — not what a reminder brought in ahead of its day: the notice leaves it off.
       // 2026-12-25 — nor a lent thing due back: its return is recorded on its own page, so the notice leaves it off too.
       if (item.kind === 'asset_state' || item.kind === ASSET_LOAN_KIND || seen.has(key) || !closingItemDue(item, quote, zone)) continue;
+      // 2026-12-27 (D-343 §10.67) — nor, in the evening, ask about what was due before its day: the notice leaves that off
+      //   too. A record may still cite it: a task among the open ones below, anything else beside them.
+      if (isEveningNotice(quote) && closingItemBefore(item, quote, zone)) {
+        if (item.ref.collection === 'task' || (!names && access.isPrivate(item))) continue;
+        seen.add(key); overdue.push({ title: item.what.value ?? item.kind, ref: item.ref, ...dayOf(item) }); continue;
+      }
       seen.add(key);
       items.push({ title: !names && access.isPrivate(item) ? 'Reminder in Yours' : item.what.value ?? item.kind, ref: item.ref });
     }
@@ -3142,7 +3186,8 @@ export const createChatOrchestrator = (
         ?? (access.eveningPursuits?.(source) ?? []).map(pursuit => ({ ...pursuit, evening: true, progress: undefined as string | undefined,
           past_date: undefined as string | undefined, has_target: undefined as true | undefined, early_target: undefined as true | undefined,
           milestone_of: undefined as { name: string; private: boolean } | undefined,
-          date_asked: undefined as string | undefined, morning_step: undefined as string | undefined }));
+          date_asked: undefined as string | undefined, rhythm_asked: undefined as 'weekly' | 'slowly' | undefined,
+          morning_step: undefined as string | undefined }));
       const cite: ClosingItem[] = [];
       for (const pursuit of pursuits) {
         const key = JSON.stringify([pursuit.ref.collection, pursuit.ref.id, null]);
@@ -3162,6 +3207,7 @@ export const createChatOrchestrator = (
             ? { milestone_of: hidden || (pursuit.milestone_of.private && !names) ? 'Pursuit in Yours' : pursuit.milestone_of.name } : {}),
           // 2026-12-16 (D-342 §84 slice 4) — and the date the notice asked whether it still stands.
           ...(pursuit.date_asked !== undefined ? { date_asked: pursuit.date_asked } : {}),
+          ...(pursuit.rhythm_asked !== undefined ? { rhythm_asked: pursuit.rhythm_asked } : {}),
           // 2026-12-22 (D-343 §10.54) — and the step this morning gave it, unless it is hidden.
           ...(!hidden && pursuit.morning_step !== undefined ? { morning_step: pursuit.morning_step } : {}) };
         (pursuit.evening ? items : cite).push(line);
@@ -3191,12 +3237,10 @@ export const createChatOrchestrator = (
           const key = JSON.stringify([item.ref.collection, item.ref.id, item.ref.field ?? null]);
           if (!doneBeforeItsDay(item) || seen.has(key) || (!names && access.isPrivate(item))) continue;
           seen.add(key);
-          const from = item.when.value?.from;
-          const due = item.when_day ?? (from !== undefined ? assetDateAt(from, zone) : undefined);
-          ahead.push({ title: item.what.value ?? item.kind, ref: item.ref, ...(due !== undefined ? { due } : {}) });
+          ahead.push({ title: item.what.value ?? item.kind, ref: item.ref, ...dayOf(item) });
         }
       }
-      const open = withDueAhead(tasks, ahead);
+      const open = withDueAhead(tasks, [...overdue, ...ahead], quote.from);
       if (open.length > 0) Object.assign(items, { cite_tasks: open });
     }
     // 2026-12-13 (D-342 §77; the owner: "do #3") — a note after the close's first turn lists that turn's items, each as it
@@ -5365,9 +5409,12 @@ export const createChatOrchestrator = (
       const ownMail: PickedMailRead[] = pickedMailReads({ ...params, picker_target });
       // D-410 §6 — a case's turn opens the email its own answers too, when it may read that one: "Tuesday is fine" says
       // nothing without what was offered, and left to open it, the AI answered without it in 1 turn of 4 (2026-12-25).
-      const answeredMail = aiAutomationOf(params.execution_source) !== undefined && ownMail.length > 0
-        ? deps.aiAutomationAnsweredEmail?.(ownMail) : undefined;
-      const pickedMail: PickedMailRead[] = answeredMail === undefined ? ownMail : [...ownMail, answeredMail];
+      // A reminder's turn opens the reply it follows up instead: written without it, it asked a client who had paid whether
+      // they had (2026-12-26).
+      const caseMail = aiAutomationOf(params.execution_source) !== undefined && ownMail.length > 0;
+      const repliedMail = caseMail ? deps.aiAutomationRepliedEmail?.(params.execution_source, ownMail) : undefined;
+      const besideMail = repliedMail ?? (caseMail ? deps.aiAutomationAnsweredEmail?.(ownMail) : undefined);
+      const pickedMail: PickedMailRead[] = besideMail === undefined ? ownMail : [...ownMail, besideMail];
       // D-406 (Q4) — and the calendar events, each with calendar.search by its record id.
       const pickedEvents: PickedCalendarRead[] = pickedCalendarReads({ ...params, picker_target });
       // D-417 (F3) — and the files the message carries, each looked up with file.search by its id.
@@ -5390,7 +5437,7 @@ export const createChatOrchestrator = (
         carried !== undefined ? CARRIED_HELD_RESULTS_NOTE : undefined,
         namedPages.length > 0 ? NAMED_PAGES_NOTE : undefined,
         pickedMail.length > 0
-          ? (aiAutomationOf(params.execution_source) !== undefined ? aiAutomationMailNote(ownMail.length, answeredMail !== undefined)
+          ? (caseMail ? aiAutomationMailNote(ownMail.length, repliedMail !== undefined ? 'replied' : besideMail !== undefined ? 'answered' : undefined)
             : pickedMailNote(pickedMail.length))
           : undefined,
         pickedEvents.length > 0 ? pickedCalendarNote(pickedEvents.length) : undefined,
@@ -5720,6 +5767,8 @@ export const createChatOrchestrator = (
             ...(params.closing_statements.from !== undefined ? { from: params.closing_statements.from } : {}),
             // 2026-12-05 (the owner: "go ahead") — and a message the owner sent the close after its record was made.
             ...(params.closing_statements.recorded === true ? { recorded: true as const } : {}),
+            // 2026-12-27 (D-343 §10.68) — and a message that may be about something else than the day.
+            ...(params.closing_statements.typed === true ? { typed: true as const } : {}),
             // 2026-12-11 (D-343 §10.47) — and, for a close that ends its days, when they end.
             ...(params.closing_statements.said_until !== undefined ? { said_until: params.closing_statements.said_until } : {}),
             day_from: params.closing_statements.quote.from, day_to: params.closing_statements.quote.to } } : {}),
@@ -6281,6 +6330,17 @@ export const createChatOrchestrator = (
     /** Recued started the turn and wrote its message, for an AI automation or (D-419 slice 3) for a goal: nothing in it is
      *  the owner's word, and it reads nothing of the Chat it runs in. */
     const hostTurn = automationTurn || goalWakeOf(executionSource) !== undefined;
+    // D-410 §4.1 — the case may have moved while the turn waited for the one before it in this Chat.
+    if (input.automation_source !== undefined && input.held_results === undefined && deps.aiAutomationTurnBegins !== undefined) {
+      try {
+        const begun = await deps.aiAutomationTurnBegins({
+          source: input.automation_source, message: input.message, attached: input.mail_refs ?? [],
+        });
+        if (begun !== undefined) input = { ...input, ...begun };
+      } catch (error) {
+        console.warn('[chat] an AI automation\'s turn begins with what it was queued with', error instanceof Error ? error.name : '');
+      }
+    }
     // D-410 slice 4a — a continuation after an ask goes on working its turn's email, while this server holds it, so a
     // reply made there answers that email; after a restart it holds none, and its reply is refused, asking for a task.
     if (automationTurn) {
@@ -6572,7 +6632,10 @@ export const createChatOrchestrator = (
     // D-343 (2026-12-02) — and the turn that carries on after the owner answered a write it held, as that close's own.
     const begun = await openClosings.begin(input.session_id, modelMessage, assetDateAt(now(), closingZone),
       closingItemsFor(executionSource, closingZone), input.held_results !== undefined,
-      input.held_results?.some(recordsADay) === true);
+      input.held_results?.some(recordsADay) === true, todayGoesOn(now(), closingZone, deps.getSituationAccess?.()?.closeDayAt?.()),
+      // 2026-12-27 (D-343 §10.68) — what the owner typed may answer the evening's question; what Recued sends in for them never.
+      executionSource.channel === 'chat' && input.data_diagnosis === undefined
+        && input.retry_of_plan_id === undefined && input.revision_of_plan_id === undefined ? standingEveningIn(input.session_id, closingZone) : undefined);
     const { line: closingLine, closing: openClosing } = begun;
     // 2026-12-02 (D-342 §27 item 4) — a close reads its own days' records.
     const recordsSince = closingRecordsSince(begun, closingZone);
@@ -6826,6 +6889,7 @@ export const createChatOrchestrator = (
       closingToolNames(capturedResult?.tool_calls ?? []));
     // 2026-12-04 — a pursuit's update the turn sent back, kept for the close's next notes (`noteCalls`).
     openClosings.noteCalls(input.session_id, capturedResult?.tool_calls ?? []);
+    openClosings.answered(input.session_id, closingLine, assistantMessageId);
     deps.getExecutionCaseLifecycle?.()?.recordPlannerRounds({
       session_id: input.session_id,
       turn_id,
@@ -7298,10 +7362,11 @@ export const createChatOrchestrator = (
       result?: ReturnType<typeof getCapturedResult>,
       noModel?: { from?: ChatAnswerSource },
       mailReplyDraft?: import('@recued/contracts').ChatMailReplyDraft,
+      id = mintId(),
     ): Promise<ChatMessage> => {
       const message = await deps.chatStore.appendMessage({
         assert_active: input.assert_active, on_committed: input.complete_turn,
-        id: mintId(), session_id, role: 'assistant', content: text,
+        id, session_id, role: 'assistant', content: text,
         target_server: picker_target, picker_at_send: pickerAtSend, model_used: modelUsed,
         execution_source: inbound.source, turn_id, ts: Math.max(now(), inbound.ts + 1),
         ...(result?.tool_calls ? { tool_calls: result.tool_calls } : {}),
@@ -7357,7 +7422,8 @@ export const createChatOrchestrator = (
     // D-343 slice 3 — a reply to the owner's Agenda or evening notice carries how to close its day.
     const closingZone = resolveChatTimeZone(undefined, deps.serverTimeZone?.());
     const begun = await openClosings.begin(session_id, modelMessage, assetDateAt(now(), closingZone),
-      closingItemsFor(inbound.source, closingZone));
+      closingItemsFor(inbound.source, closingZone), false, true, todayGoesOn(now(), closingZone, deps.getSituationAccess?.()?.closeDayAt?.()),
+      input.from_owner === true ? standingEveningIn(session_id, closingZone) : undefined);
     const { line: closingLine, closing: openClosing } = begun;
     // 2026-12-02 (D-342 §27 item 4) — a close reads its own days' records.
     const recordsSince = closingRecordsSince(begun, closingZone);
@@ -7479,6 +7545,8 @@ export const createChatOrchestrator = (
       closingToolNames(captured?.tool_calls ?? []));
     // 2026-12-04 — a pursuit's update the turn sent back, kept for the close's next notes (`noteCalls`).
     openClosings.noteCalls(session_id, captured?.tool_calls ?? []);
+    const answerId = mintId();
+    openClosings.answered(session_id, closingLine, answerId);
     const turnResult = captured ?? { assistant_content: '' };
     // D-412 slice 1 — the reply the privacy layer settled on, as the app's turn takes it: on an aliased turn, the text
     //   `pii-restore` verified, every alias put back. It is what is saved, and so what the bridge sends to Telegram or
@@ -7496,7 +7564,7 @@ export const createChatOrchestrator = (
     const mailReplyDraft = streamState.get(MAIL_REPLY_DRAFT_OFFER_STATE_KEY) === true && captured !== undefined
       ? await replyDraftFor(undefined, captured.final_ai_output, answerText, captured.tool_results, readForReplyDraft)
         .catch(() => undefined) : undefined;
-    const answer = await persistAssistant(answerText, turnResult, gateAnswer, mailReplyDraft);
+    const answer = await persistAssistant(answerText, turnResult, gateAnswer, mailReplyDraft, answerId);
     await input.channel.deliver({ kind: 'message', session_id, turn_id,
       // As the bridge sends it: a reply draft as it is, else its sources and the app's other links as words.
       text: mailReplyDraft ? answerText + messengerReplyDraftLine(mailReplyDraft, session_id, null) : answerOutsideApp(answerText) });

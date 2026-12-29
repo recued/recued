@@ -163,6 +163,9 @@ export interface ParsedInbound {
 
 // ── Interactive prompts (D-158 P2) ──────────────────────────────────
 
+/** 2026-12-26 — a button of the question whether an option is meant: the one that says yes, or the one back to the options. */
+export type PromptPress = 'confirmed' | 'back';
+
 /** One selectable option on an interactive prompt. */
 export interface OutboundPromptOption {
   /** Stable option id — round-tripped through the vendor callback and
@@ -173,6 +176,14 @@ export interface OutboundPromptOption {
   /** An independent question inside a shared message. Omitted for the usual
    * one-question prompt, which uses OutboundPrompt.correlation_id. */
   correlation_id?: string;
+  /** 2026-12-26 — what to ask before this option is chosen, for a vendor whose app asks by itself (Slack): its press then
+   *  arrives `confirmed`. The others send the press at once, and the caller asks, with the buttons of `press`. */
+  confirm?: string;
+  /** This is a button of that question. The one that says yes is red where the vendor has a colour. */
+  press?: PromptPress;
+  /** Its words where the vendor takes no `label` this long. ⛔ For a button of the question only, which stands under a text
+   *  that names the option whole. An option's own words are neither cut nor swapped: they are what the owner agrees to. */
+  short_label?: string;
 }
 
 /** An interactive prompt — a message rendered with selectable option
@@ -207,8 +218,10 @@ export interface OutboundPrompt {
 export interface ParsedInboundChoice {
   /** The `OutboundPrompt.correlation_id` this press answers. */
   correlation_id: string;
-  /** The chosen `OutboundPromptOption.id`. */
+  /** The chosen `OutboundPromptOption.id`; empty for "Back". */
   option_id: string;
+  /** `confirmed`: whether it is meant was asked, and it is. `back`: away from that question, so nothing is chosen. */
+  press?: PromptPress;
   /** Sender identifier on the vendor surface. */
   from: string;
   /** The sender's display name, when the payload carries one (Telegram

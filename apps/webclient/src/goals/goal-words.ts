@@ -139,6 +139,8 @@ export const goalOwnWorkWords = (work: GoalWorkStanding, now: number): string =>
   if (held !== undefined) return held;
   if (work.state === 'working') return 'It is working on it now.';
   if (work.state === 'next') return work.next_at === undefined || work.next_at <= now ? 'It is about to work on it.' : `It goes on ${goalTimeWords(work.next_at, now)}.`;
+  // ⛔ Not its last turn's words with it: they were written before that answer, and may still ask for it.
+  if (work.takes_up_by !== undefined) return `You have answered something since its last turn. It takes that up when it works on this again, on ${goalDayWords(work.takes_up_by, now)} at the latest.`;
   const { pointer } = work;
   if (pointer === undefined) return 'It has not worked on it yet.';
   const until = pointer.until === undefined ? '' : ` It looks again on ${goalDayWords(pointer.until, now)}, or sooner when something happens.`;

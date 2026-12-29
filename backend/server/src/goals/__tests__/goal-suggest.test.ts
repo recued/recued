@@ -232,11 +232,11 @@ describe('⛔ a suggestion its owner refused (proof 1)', () => {
 
 describe('⛔ what its owner just said yes to', () => {
   const change = { do: 'change', automation: 'Chase again', settings: { days: 30 }, why: WHY };
-  it('runs first: the turn their yes starts does not ask to change it, until they say something about it', async () => {
+  it('runs first: its next turn does not ask to change it, until they say something about it', async () => {
     const w = stocked(); const { asked } = await says(w, { do: 'add', automation: 'Chase again', settings: { days: 14 }, when: '0 9 * * 1-5', why: WHY });
     let got: Called = {}; w.state.turn = async (_turn, call) => { got = await call('goal.suggest', change); await call(...END); };
-    await answered(w, { asked });
-    expect(got.refused).toBe('Not asked. The user said yes to this today: Add the automation “Chase again”: set “Days between” to 14 and run it on weekdays at 9:00 AM. Let it run first.'
+    await answered(w, { asked }); for (const paused of [true, false]) await w.service.pause('goal_00001', w.goal().revision, paused);
+    await w.settled(); expect(got.refused).toBe('Not asked. The user said yes to this today: Add the automation “Chase again”: set “Days between” to 14 and run it on weekdays at 9:00 AM. Let it run first.'
       + ' Suggest a change only once what it did, or what the user tells you, shows that it does not fit.');
     await w.service.tell('goal_00001', 'Every month is enough.'); await w.settled(); expect(got).toHaveProperty('asked');
   });

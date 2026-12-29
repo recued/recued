@@ -178,8 +178,9 @@ describe('D-338 a model is told which items the owner\'s notifications keep priv
 });
 
 describe('D-343 (the owner, 2026-11-14) — the chat can open a day for closing when the user brings it up', () => {
-  const closing = (extra: Record<string, unknown> = {}, more: Partial<ChatToolHandlerDeps> = {}) => buildChatTier1Handlers({ ...more, getSituationAccess: () => {
-    const query = createSituationQuery({ now: () => at, sources: [{ id: 'calendar', collection: 'calendar', verb_op: 'core.work-entity.read', read: vi.fn(() => facts) }],
+  const closing = (extra: Record<string, unknown> = {}, more: Partial<ChatToolHandlerDeps> = {}, over: SituationFact[] = facts) => buildChatTier1Handlers({ ...more, getSituationAccess: () => {
+    const query = createSituationQuery({ now: () => at, sources: (['calendar', 'task', 'commitment'] as const).map(collection => (
+      { id: collection, collection, verb_op: 'core.work-entity.read', read: vi.fn(() => over.filter(each => each.ref.collection === collection)) })),
       sourceForCollection: collection => ({ verb_op: 'core.work-entity.read', collection }) });
     return createSituationAccess({ contracts, query, now: () => at, isVaultUnlocked: () => true,
       eveningPursuits: () => [{ id: 'p1', name: 'Learn guitar', private: false }], ...extra });
@@ -194,6 +195,46 @@ describe('D-343 (the owner, 2026-11-14) — the chat can open a day for closing 
     expect(turn.result.how_to_close).toContain('one episode.record call with day 2026-10-20');
     // Without it, the read is as it was.
     expect(((await closing()({ time: '2026-10-20' }, { execution_source: owner, time_zone: LA } as never)) as { result: Record<string, unknown> }).result.how_to_close).toBeUndefined();
+  });
+
+  // 2026-12-27 (D-343 §10.67) — "Two things came up for today that you didn't mention: Renew passport, and Water the
+  //   plants", both due the day before, asked about at every close typed until they were done.
+  it('lists what is due another day apart, never asked about, for a record of it to cite', async () => {
+    const due = (collection: string, id: string, title: string, day: string, more: Partial<SituationFact> = {}): SituationFact => {
+      const from = Date.parse(`${day}T00:00:00Z`);
+      return { ...fact(id, title, `${day}T00:00:00Z`, `${day}T00:00:00Z`), ref: { collection, id }, kind: collection, evidence: [{ collection, id }], when: { from, to: from + 86_400_000 },
+        act_by: from, valid_until: Date.parse('2027-01-01T00:00:00Z'), when_day: day, ...more } as SituationFact;
+    };
+    const subjects = [{ collection: 'asset', id: 'a1' }];
+    const over = [due('task', 't1', 'Renew passport', '2026-10-18', { subjects }), due('task', 't2', 'Pack the passport', '2026-10-20', { subjects }), due('task', 't3', 'Call the bank', '2026-10-20'),
+      // Its reminder falls on the day, five days ahead of it.
+      due('commitment', 'c1', 'Pay the deposit', '2026-10-25', { act_by: Date.parse('2026-10-20T16:00:00Z') })];
+    const read = async (args: unknown, extra: Record<string, unknown> = {}, from = over) =>
+      (await closing(extra, {}, from)(args, { execution_source: owner, time_zone: LA } as never) as { ok: true; result: Record<string, unknown> }).result;
+    const names = (result: unknown) => rowsOf(result).map(row => row.what.value).sort();
+    const closed = await read({ time: '2026-10-20', close: true });
+    expect(names(closed)).toEqual(['Call the bank', 'Pack the passport']);
+    // A group with nothing of the day left is gone, unless some of it was cut for its length.
+    const groups = (result: Record<string, unknown>) => (result.clusters as Array<{ items: unknown[]; omitted: number }>).map(group => [group.items.length, group.omitted]).sort();
+    expect(groups(closed)).toEqual([[1, 0], [1, 0]]);
+    const both = [over[0]!, due('task', 't4', 'Find the old passport', '2026-10-17', { subjects }), over[2]!];
+    expect(groups(await read({ time: '2026-10-20', close: true, limit_items: 1 }, {}, both))).toEqual([[0, 1], [1, 0]]);
+    expect(closed.not_asked_about).toHaveLength(2);
+    expect(closed.not_asked_about).toEqual(expect.arrayContaining([{ title: 'Renew passport', ref: { collection: 'task', id: 't1' }, due: '2026-10-18' },
+      { title: 'Pay the deposit', ref: { collection: 'commitment', id: 'c1' }, due: '2026-10-25' }]));
+    expect(closed.how_to_close).toContain('1. If they did not mention every item in `clusters` and `pursuits`, ask once about the ones they left out');
+    expect(closed.how_to_close).toContain('still did not mention. `not_asked_about` is due another day: never ask about it, but cite one as done when they say they did it.\n2. Then record the day');
+    expect((await read({ time: '2026-10-20', close: true }, { eveningPursuits: () => [] })).how_to_close).toContain('1. If they did not mention every item in `clusters`, ask once');
+    // One the owner's notifications do not name says so here too.
+    expect((await read({ time: '2026-10-20', close: true }, { isPrivate: (item: Pick<SituationItem, 'ref'>) => item.ref.id === 't1' })).not_asked_about)
+      .toEqual(expect.arrayContaining([{ title: 'Renew passport', ref: { collection: 'task', id: 't1' }, due: '2026-10-18', private: true },
+        { title: 'Pay the deposit', ref: { collection: 'commitment', id: 'c1' }, due: '2026-10-25' }]));
+    // A day with nothing but its own is as it was, and a read that closes nothing holds them all.
+    const own = await read({ time: '2026-10-20', close: true }, {}, [over[2]!]);
+    expect(names(own)).toEqual(['Call the bank']); expect(own).not.toHaveProperty('not_asked_about');
+    expect(own.how_to_close).toContain('every item in this result, ask once'); expect(own.how_to_close).not.toContain('not_asked_about');
+    const plain = await read({ time: '2026-10-20' });
+    expect(names(plain)).toEqual(['Call the bank', 'Pack the passport', 'Pay the deposit', 'Renew passport']); expect(plain).not.toHaveProperty('not_asked_about');
   });
 
   it('lists what the day already holds, from any conversation, and says not to ask about it again', async () => {

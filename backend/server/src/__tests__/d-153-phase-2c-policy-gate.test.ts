@@ -1350,12 +1350,18 @@ describe('D-153 P2.C rpc execute handler — user execution_source wiring', () =
         include_done: { type: 'boolean', label: 'Include done' },
         group: { type: 'enum', label: 'Group', options: ['open', 'closed'] },
         access_token: { type: 'text', label: 'Access token' },
+        // ⛔ Its name says something about a token, and here a whole one stands in it.
+        token_prefix: { type: 'text', label: 'Begins with' },
+        tag: { type: 'text', label: 'Token prefix' },
+        // …and here it is the beginning of one. A setting with a secret's name stays out whatever it says.
+        api_key_prefix: { type: 'text', label: 'Begins with' },
+        serviceToken: { type: 'text', label: 'Tag' },
         signing_value: { type: 'secret', label: 'Signer' },
       },
       steps: [ingredientStep('read', ingredient)],
       output: { render: [] },
     });
-    const config = { query: 'renewal', limit: 12, include_done: false };
+    const config = { query: 'renewal', limit: 12, include_done: false, api_key_prefix: 'pk-' };
     const auditLog = mkAuditLog();
     const checkpointStore = createCheckpointStore(createInMemoryCollection<Checkpoint>());
     const commitStore = createCommitStore(createInMemoryCollection<Commit>());
@@ -1380,7 +1386,7 @@ describe('D-153 P2.C rpc execute handler — user execution_source wiring', () =
         recipe_id: recipe.recipe_id,
         dish_id: dish.dish_id,
         trigger_source: 'manual',
-        config: { ...config, group: 'removed', access_token: 'old-token', signing_value: 'old-secret' },
+        config: { ...config, group: 'removed', access_token: 'old-token', token_prefix: 'old-token-a1b2c3d4e5f6a7b8', tag: 'old-token-1234567890123', serviceToken: 'not_set', signing_value: 'old-secret' },
       }, owner);
       expect(blocked).toMatchObject({ success: false, steps: [], errors: [{ code: 'RECIPE_POLICY_DENIED' }] });
       const args = { run_id: blocked.run_id! };

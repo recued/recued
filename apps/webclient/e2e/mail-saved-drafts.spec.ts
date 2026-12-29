@@ -472,6 +472,23 @@ test('a late delete response cannot repaint Mail or reclaim focus after navigati
   expect(await page.evaluate(() => window.__app.rpcCallCount('mail.drafts.list'))).toBe(before);
 });
 
+test('a draft whose email went out says so in the list and when it is opened', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 }); await openDrafts(page);
+  await expect(row(page, 1)).not.toContainText('Sent');
+  await page.evaluate(() => {
+    const at = '2026-12-26T14:05:00.000Z', [first, second] = window.__mailDraftsFixture.rows;
+    first!.sent = { at, revision: 1 }; second!.sent = { at, revision: 1 }; second!.revision = 2;
+  });
+  await drafts(page).getByRole('button', { name: 'Refresh drafts', exact: true }).click();
+  await expect(row(page, 1)).toContainText('Sent Dec 26, 2026, 2:05 PM UTC');
+  await expect(row(page, 1)).not.toContainText('changed since');
+  await expect(row(page, 2)).toContainText('Sent Dec 26, 2026, 2:05 PM UTC, changed since');
+  await row(page, 1).getByRole('button', { name: 'Meeting follow-up', exact: true }).click();
+  const notice = page.locator('[data-mail-draft-sent]');
+  await expect(notice).toHaveText('An email from this draft was sent on Dec 26, 2026, 2:05 PM UTC. Sending it again sends another one.');
+  await expect(notice).toBeInViewport();
+});
+
 test('draft context and inline confirmation stay usable on a phone', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 }); await openDrafts(page);
   await chooseDelete(page, 2);

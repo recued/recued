@@ -88,7 +88,7 @@ test('an expired form reopens through GET and requires a new choice with the ori
     await expect(page.getByRole('radio', { name: 'Approve', exact: true })).not.toBeChecked();
     expect(f.replies).toHaveLength(0);
     expect(await answer(page, 'Deny')).toBe(200);
-    expect(f.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram' }]);
+    expect(f.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram', landing_capability: true }]);
   } finally { await f.close(); }
 });
 
@@ -103,7 +103,7 @@ test('an evicted form nonce can recover without accepting the rejected submissio
     expect(f.issued()).toBe(issuedBeforePost); expect(f.replies).toHaveLength(0);
     expect(await reopen(page)).toBe(200);
     expect(await answer(page, 'Approve')).toBe(200);
-    expect(f.replies).toEqual([{ ask_id: ASK_ID, option: 'approve', via: 'telegram' }]);
+    expect(f.replies).toEqual([{ ask_id: ASK_ID, option: 'approve', via: 'telegram', landing_capability: true }]);
   } finally { await f.close(); }
 });
 

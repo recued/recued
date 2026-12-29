@@ -98,9 +98,12 @@ export const goalOwnWorkFacts = ({ goal, work, reads }: GoalPage, zone: string):
   const tasks = work.acts.filter((act) => act.kind === 'task' && act.state === 'waiting').map((act) => act.text);
   return { own_work: {
     now: goalHeldBackText(work) ?? (work.state === 'working' ? 'Working on it now.' : work.state === 'next' ? 'About to work on it.' : 'Waiting.'),
-    ...(pointer === undefined ? {} : { its_note_of_what_comes_next: pointer.then,
-      ...(pointer.waiting_for !== undefined ? { waits_for: pointer.waiting_for } : {}),
-      ...(pointer.until !== undefined ? { looks_again: goalDayText(pointer.until, zone) } : {}) }),
+    // ⛔ Not that note with it: it was written before their answer and may still ask for it. Given both, a model tells them that
+    // the goal waits for the yes they gave.
+    ...(work.takes_up_by !== undefined ? { comes_next: `The user has answered something since its last turn. Recued takes that up when it works on this goal again, on ${goalDayText(work.takes_up_by, zone)} at the latest.` }
+      : pointer === undefined ? {} : { its_note_of_what_comes_next: pointer.then,
+        ...(pointer.waiting_for !== undefined ? { waits_for: pointer.waiting_for } : {}),
+        ...(pointer.until !== undefined ? { looks_again: goalDayText(pointer.until, zone) } : {}) }),
     reads_by_itself: reads ?? [], ai_turns_today: `${String(work.turns_today)} of ${String(work.turns_allowed)}`,
     ...(tasks.length > 0 ? { tasks_it_gave_the_user: tasks } : {}),
     ...(results.length > 0 ? { prepared_on_its_page: results.slice(0, RESULTS_MAX).map((result) => result.title),

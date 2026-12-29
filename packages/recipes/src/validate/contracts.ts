@@ -21,6 +21,7 @@ import {
   isEntityFieldPrivacy,
   recipeOutputSections,
   stripCorePrefix,
+  typedKernelArguments,
 } from '@recued/contracts';
 import { stepDispatch } from '../step-dispatch.js';
 import { AI_FUNCTION_REQUIRED_INPUTS, KERNEL_REQUIRED_INPUTS } from './constants.js';
@@ -836,6 +837,9 @@ const validateKernelRequiredInputs = (
 ): void => {
   const required = KERNEL_REQUIRED_INPUTS[slug];
   if (!required) return;
+  // A typed op already reports missing arguments as errors. Its lowered ingredient
+  // still needs this check because it carries input instead of the original args.
+  if (typeof s.op === 'string' && typedKernelArguments(s.op)) return;
   const bag = (s.args ?? s.input);
   const supplied = bag && typeof bag === 'object' && !Array.isArray(bag)
     ? (bag as Record<string, unknown>)

@@ -56,7 +56,7 @@ import { renderRunSearch } from '../logs/run-search-view.js';
 import type { RunSearchState } from '../logs/run-search.js';
 import { renderReminderSearch, type ReminderSearchTriageView } from '../reminders/reminder-search-view.js';
 import { serializeChatAnswerAddress } from '../shell/route.js';
-import { mailDraftRecipients, type MailDraftSearchState } from '../mail/mail-draft-search.js';
+import { mailDraftRecipients, mailDraftSentText, type MailDraftSearchState } from '../mail/mail-draft-search.js';
 import { mailRecoveryStatusText } from '../mail/compose-recovery.js';
 import { recoveryDraftLabel, SEARCH_OPEN_RECOVERY_DRAFT, SEARCH_REFRESH_RECOVERY_DRAFTS, SEARCH_RECOVERY_DRAFT_KEY, SEARCH_RECOVERY_DRAFT_TOKEN, type RecoveryDraftSearchState } from './recovery-draft-search.js';
 import { formatClientDateTime, renderActionIcon } from '@recued/ui-shared';
@@ -398,7 +398,7 @@ const renderDraftGroup = (props: UniversalSearchProps): string => {
     <ul class="rq-rows">${search.matches.map(draft => `<li class="rq-row"><button type="button" class="rq-row-btn"
       ${e(props.actionAttr)}="${SEARCH_OPEN_DRAFT_ACTION}" ${SEARCH_DRAFT_ID_ATTR}="${e(draft.draft_id)}"${props.draftOpeningId ? ' aria-disabled="true"' : ''}>
       <span class="rq-row-title">${renderSearchHighlights(draft.subject || 'Untitled draft', props.query)}</span>
-      <span class="rq-row-when">From ${e(draft.sender_mail_instance)} · Edited ${e(formatClientDateTime(draft.updated_at, { includeSeconds: false }))}</span>
+      <span class="rq-row-when">From ${e(draft.sender_mail_instance)} · ${e(mailDraftSentText(draft) || `Edited ${formatClientDateTime(draft.updated_at, { includeSeconds: false })}`)}</span>
       <span class="rq-row-excerpt">${renderSearchHighlights(mailDraftRecipients(draft), props.query)}</span>
       ${props.draftOpeningId === draft.draft_id ? '<span role="status">Opening draft…</span>' : ''}
     </button></li>`).join('')}</ul>

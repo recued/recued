@@ -105,6 +105,10 @@ describe('replacing a saved record', () => {
     expect(approval(patch, { key, set: {}, unset: ['phone'] })[0]).toMatchObject({ label: 'Empties', value: 'Phone (now: 111)' });
     const write = { ingredient_slug: 'shared-write' };
     expect(approval(write, { key: 'data.shared.new', value: { phone: '' } }).some(isEmptiesDetail)).toBe(false);
+    // 2026-12-26 — what is there now, unless the name beside it says that it is a secret.
+    await store.write('door', { name: 'Door password', value: 'made-up-1', codes: [{ name: 'Alarm password', value: 'made-up-2' }], floor: '2' }, by);
+    expect(approval(write, { key: 'data.shared.door', value: { name: 'Door password' } }).find(isEmptiesDetail)?.value)
+      .toBe('Value (now: Hidden: this looks like a secret), Codes (now: [{"name":"Alarm password","value":"Hidden: this looks like a secret"}]), and Floor (now: 2)');
     const line = approval(write, { key, value: {} }).find(isEmptiesDetail)?.value;
     expect(line).toMatch(/Phone \(now: 111\).*Visits \(now: 0\), and 3 more$/u);
     expect(line?.match(/\(now: /gu)).toHaveLength(5);

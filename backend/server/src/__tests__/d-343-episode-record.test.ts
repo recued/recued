@@ -7,7 +7,7 @@
  *  the contact store. */
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { PURSUIT_CLASS_ID, episodeRecordChecklist, isWriteRuleTool, qualifyWorkEntityId, tier1CallDetails, tier1CallTitle, tier1WriteStaysInRecued, writeRuleScopeOf, type ExecutionSource, type SituationRef } from '@recued/contracts';
+import { PURSUIT_CLASS_ID, TIER1_TOOL_DESCRIPTORS, episodeRecordChecklist, isWriteRuleTool, qualifyWorkEntityId, tier1CallDetails, tier1CallTitle, tier1WriteStaysInRecued, writeRuleScopeOf, type ExecutionSource, type SituationRef } from '@recued/contracts';
 import { buildChatTier1Handlers, buildChatToolRegistryInputs, type ChatToolHandlerDeps } from '../chat-tool-handlers.js';
 import { withTurnZone } from '../chat-clock.js';
 import { checkEpisodeRecord, EPISODE_RECORD_OP_ID, episodeRecordAsk, KEPT_NAMED_MAX } from '../episode-record-tool.js';
@@ -161,6 +161,12 @@ describe('D-343 slice 2 — the chat records a day in one call', () => {
     expect(saved.get('Went for a walk')).toMatchObject({ outcome: 'done', when: friday, subjects: [], evidence: [], people: [] });
   });
   // 2026-12-25 — found by a test run at 1 in the morning, whose booking of two hours before began the day before.
+  it('asks for how something done felt with it, and for nothing of the kind on a skip, which has its reason (2026-12-27)', () => {
+    const { records } = (TIER1_TOOL_DESCRIPTORS['episode.record'].arg_schema as {
+      properties: { records: { items: { properties: Record<string, { description?: string }> } } };
+    }).properties;
+    expect(records.items.properties.title!.description).toBe('What they did, in their words. For something done, how it felt or what hurt, if they said, goes with it.');
+  });
   it('keeps what ran past midnight on the day it is recorded for', async () => {
     const f = harness(); const at = (iso: string) => Date.parse(`${iso}:00Z`);
     const book = async (title: string, from: string, to: string) => ({ title, outcome: 'done', item: { collection: 'booking',
@@ -275,7 +281,9 @@ describe('D-343 slice 2 — what a day’s records are refused for, before the o
     const call = { day: '2026-11-07', ...DUBLIN, records: [{ title: 'Spanish', outcome: 'said_no', reason: 'moving house', pursuit: ref, until: '2027-01-01' }] };
     expect(await checkEpisodeRecord(f.deps, call, inChat)).toBeNull();
     expect(tier1CallDetails('episode.record', call).args).toMatchObject({ 'Said no': ['Spanish, until Fri 1 Jan (moving house)'] });
-    expect(await f.record(call, approved)).toMatchObject({ ok: true });
+    // 2026-12-27 — the chat is told the no it sent, and the day it holds off until: told "skipped", it said the pause had not worked.
+    expect((await f.record(call, approved) as { result: unknown }).result).toEqual({ recorded: 1, day: '2026-11-07',
+      records: [{ title: 'Spanish', outcome: 'said_no', until: 'Friday 2027-01-01' }] });
     expect(f.history.episodes().find(row => row.title === 'Spanish')).toMatchObject({ declined: true, until: '2027-01-01', reason: 'moving house', subjects: [ref] });
     for (const [record, words] of [
       [{ title: 'Spanish', outcome: 'skipped', pursuit: ref, until: '2027-01-01' }, 'records[0].until is for a no to one of their pursuits'],
@@ -295,6 +303,40 @@ describe('D-343 slice 2 — what a day’s records are refused for, before the o
       storage_reason: 'owner_record', outcome: 'skipped' };
     expect(() => f.history.saveEpisode({ ...base, until: '2027-01-01' } as never, NOW)).toThrow('Invalid episode pause');
     expect(() => f.history.saveEpisode({ ...base, declined: true, until: 'soon' } as never, NOW)).toThrow('Invalid episode pause');
+  });
+  // 2026-12-27 — "hurt my knee, no running for two weeks" holds off nothing but the running, which its words say. The chat was told
+  //   "skipped", so it said the call had come back as a skip, and offered to pause the whole pursuit or did so.
+  it('tells the chat that a no to a part of a pursuit is kept, and that the pursuit goes on', async () => {
+    const f = harness(); const pursuit = (name: string) => ({ collection: 'asset', id: f.work.writeAsset({ source_id: 'recued.asset',
+      source: { kind: 'owner', ref: 'owner:user-1' }, name, class_id: PURSUIT_CLASS_ID } as never, NOW - 86_400_000).id });
+    const shape = pursuit('Get back in shape'); const spanish = pursuit('Learn Spanish');
+    const told = async (day: string, records: unknown[]) => (await f.record({ day, ...DUBLIN, records }, approved) as {
+      result: { records: Array<{ title: string; outcome: string }>; next?: string } }).result;
+    const goesOn = 'Their no is kept as they said it: later suggestions read it, and the pursuit goes on with the rest. Say so in one short line and offer nothing more.';
+    const knee = { title: 'No running until 20 January', outcome: 'said_no', reason: 'hurt my knee', pursuit: shape };
+    expect(await told('2026-11-07', [knee])).toEqual({ recorded: 1, day: '2026-11-07', records: [{ title: knee.title, outcome: 'said_no' }], next: goesOn });
+    // Beside what they did for it, and beside another pursuit's dated no.
+    expect(await told('2026-11-06', [{ title: 'Swam 20 min', outcome: 'done', pursuit: shape }, knee,
+      { title: 'Spanish', outcome: 'said_no', pursuit: spanish, until: '2027-01-01' }])).toMatchObject({ next: goesOn, counts_toward: ['Get back in shape'],
+      records: [{ outcome: 'done' }, { outcome: 'said_no' }, { outcome: 'said_no', until: 'Friday 2027-01-01' }] });
+    // Nothing goes on after a no to something that is no pursuit, or one held off until a day.
+    for (const [day, record] of [['2026-11-05', { title: 'Karaoke', outcome: 'said_no' }],
+      ['2026-11-03', { ...knee, until: '2027-01-01' }]] as const) expect(await told(day, [record]), day).not.toHaveProperty('next');
+  });
+  // 2026-12-27 — "still sick" was kept as skipped, and the chat said that it "counts toward Get back in shape".
+  it('tells the chat to say of a skipped step only that it is recorded as skipped, without its pursuit', async () => {
+    const f = harness(); const pursuit = (name: string) => ({ collection: 'asset', id: f.work.writeAsset({ source_id: 'recued.asset',
+      source: { kind: 'owner', ref: 'owner:user-1' }, name, class_id: PURSUIT_CLASS_ID } as never, NOW - 86_400_000).id });
+    const shape = pursuit('Get back in shape'); const spanish = pursuit('Learn Spanish');
+    const told = async (day: string, records: unknown[]) => (await f.record({ day, ...DUBLIN, records }, approved) as { result: { next?: string } }).result;
+    const onlySkipped = 'Of what was skipped, say only that it is recorded as skipped, and leave its pursuit out of the answer.';
+    const walk = { title: 'The morning walk', outcome: 'skipped', reason: 'still sick', pursuit: shape };
+    expect(await told('2026-11-07', [walk])).toEqual({ recorded: 1, day: '2026-11-07', records: [{ title: walk.title, outcome: 'skipped' }], next: onlySkipped });
+    // Beside another pursuit's work, too; not where that pursuit was worked on after all, nor for something that serves none.
+    expect(await told('2026-11-06', [walk, { title: 'Two pages of Spanish', outcome: 'done', pursuit: spanish }]))
+      .toMatchObject({ counts_toward: ['Learn Spanish'], next: onlySkipped });
+    expect(await told('2026-11-05', [walk, { title: 'Swam 20 min', outcome: 'done', pursuit: shape }])).not.toHaveProperty('next');
+    expect(await told('2026-11-04', [{ title: 'Karaoke', outcome: 'skipped' }])).not.toHaveProperty('next');
   });
   // 2026-12-08 (D-342 §51) — a no to a pursuit kept citing only that pursuit cites no item, though the pursuit is its first
   //   subject: sent again in its shape, as "not until January" after the day's "skip Spanish", it replaces it (live, it was
@@ -550,10 +592,12 @@ describe('2026-11-30 (the season drive) — a record says something of each purs
     const sent = { ...day, records: [gym, { title: 'No run', outcome: 'skipped', item: ref(run.id) }], left_out: [ref(piano.id)] };
     expect(await inputs.tier1Checks['episode.record'](sent, inChat)).toBeNull();
     expect(tier1CallDetails('episode.record', sent, await inputs.tier1AskLabels['episode.record'](sent, inChat)).args)
-      .toEqual({ Done: ['Strength session'], Skipped: ['No run'], 'Counts toward': ['Run a half marathon'], 'Left out': ['Pursuit in Yours'] });
+      .toEqual({ Done: ['Strength session'], Skipped: ['No run'], Pursuit: ['Run a half marathon'], 'Left out': ['Pursuit in Yours'] });
     // A record about each leaves nothing out.
     const both = { ...day, records: [gym, { title: 'No run', outcome: 'skipped', item: ref(run.id) }, { title: 'Scales', outcome: 'done', item: ref(piano.id) }] };
-    expect(tier1CallDetails('episode.record', both, await inputs.tier1AskLabels['episode.record'](both, inChat)).args).not.toHaveProperty('Left out');
+    // 2026-12-26 — the piano counts, and the run, skipped, is named apart from it.
+    expect(tier1CallDetails('episode.record', both, await inputs.tier1AskLabels['episode.record'](both, inChat)).args)
+      .toEqual({ Done: ['Strength session', 'Scales'], Skipped: ['No run'], 'Counts toward': ['Pursuit in Yours'], Pursuit: ['Run a half marathon'] });
   });
 });
 
@@ -603,8 +647,11 @@ describe('2026-11-30 (the owner: "episode.record -> this_earlier_day -> agenda h
     const f = harness();
     const learn = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner:user-1' }, name: 'Learn piano',
       class_id: 'pursuit', readings: { progress: { value: 12, unit: 'hours', as_of: NOW - DAY, evidence: [] } } } as never, NOW - DAY);
-    const note = (reads: string, them = 'it') => `${reads}A record counts the day and changes no progress: if the user gave a new number for ${them}, `
-      + 'update it with work.update now; if they gave none, leave it.';
+    // 2026-12-27 — with the call spelled out: Claude Haiku never sent it for "that's 3 sessions now" (0 of 4).
+    const note = (reads: string, them = 'it') => `${reads}A record counts the day and changes no progress. If the user gave a new number for the whole of ${them} `
+      + '(“that\'s 3 now”, not one for this day alone), set it now with work.update on that pursuit, `readings`: {"progress": {"value": …, "unit": …}}, without '
+      + 'reading it first; if they gave none, leave it, and your reply does not mention it: neither that no number was given nor that the progress stays as it was, '
+      + 'even if an earlier reply did.';
     expect(await f.record(piano('30 minutes of piano'), approved)).toMatchObject({ ok: true,
       result: { counts_toward: ['Learn piano'], progress: note('Learn piano reads 12 hours. ') } });
     expect(f.work.readAsset(learn.id)!.readings.progress).toMatchObject({ value: 12, unit: 'hours' });
@@ -616,7 +663,52 @@ describe('2026-11-30 (the owner: "episode.record -> this_earlier_day -> agenda h
       { title: 'A long walk', outcome: 'done', pursuit: { collection: 'asset', id: fit.id } },
       { title: 'An hour on it', outcome: 'done', pursuit: { collection: 'asset', id: secret.id } }] }, approved)).toMatchObject({ ok: true,
       // Two made at the same moment: their order is the store's tie-break, so only which, not in what order.
-      result: { counts_toward: expect.arrayContaining(['Get fit', 'Pursuit in Yours']), progress: note('Get fit has no number yet. ', 'one of these') } });
+      // 2026-12-26 — nothing is said of the number one with none does not work toward.
+      result: { counts_toward: expect.arrayContaining(['Get fit', 'Pursuit in Yours']), progress: note('', 'one of these') } });
+    // One that works toward a number and has none yet is still named so.
+    const read = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner:user-1' }, name: 'Read more',
+      class_id: 'pursuit', attributes: { target: '24 books' } } as never, NOW - DAY);
+    expect(await f.record({ day: '2026-11-07', ...DUBLIN, records: [{ title: 'A chapter', outcome: 'done', pursuit: { collection: 'asset', id: read.id } }] },
+      approved)).toMatchObject({ ok: true, result: { counts_toward: ['Read more'], progress: note('Read more has no number yet. ') } });
+  });
+
+  it('brings up no number for one that has none and works toward none, and still takes the first they give (2026-12-26)', async () => {
+    // Thirty evenings played: "That pursuit still has no number set … tell me a target if you want one tracked", after every yes.
+    const f = harness(); const fit = pursuitOf(f, 'Get fit'); const book = pursuitOf(f, 'Write my book');
+    const first = (it: string, them: string) => `If the user gave a number for the whole of ${it} (“that's 3 now”, not one for this day alone), that is its `
+      + 'progress, and nothing has kept it yet: set it now with work.update on that pursuit, `readings`: {"progress": {"value": …, "unit": …}}, without reading '
+      + `it first. If they gave none, nothing is left to do for ${them}, and your reply does not mention it: neither that no number was given nor that the progress `
+      + 'stays as it was, even if an earlier reply did.';   // 2026-12-27: said once, it came back after every evening's yes
+    const walk = { title: 'A long walk', outcome: 'done', pursuit: { collection: 'asset', id: fit.id } };
+    expect(await f.record({ day: '2026-11-07', ...DUBLIN, records: [walk] }, approved))
+      .toMatchObject({ ok: true, result: { counts_toward: ['Get fit'], progress: first('it', 'it') } });
+    expect(await f.record({ day: '2026-11-07', ...DUBLIN, records: [walk, { title: 'Two pages', outcome: 'done', pursuit: { collection: 'asset', id: book.id } }] }, approved))
+      .toMatchObject({ ok: true, result: { counts_toward: expect.arrayContaining(['Get fit', 'Write my book']), progress: first('one of these', 'them') } });
+  });
+
+  it('counts a day toward a pursuit only for what was done: one skipped or said no to is named, and its result counts nothing (2026-12-26)', async () => {
+    const f = harness(); const fit = pursuitOf(f, 'Get fit'); const book = pursuitOf(f, 'Write my book');
+    const inputs = buildChatToolRegistryInputs(f.deps); const ref = (id: string) => ({ collection: 'asset', id });
+    const shown = async (records: unknown[]) => { const day = { day: '2026-11-07', ...DUBLIN, records };
+      return tier1CallDetails('episode.record', day, await inputs.tier1AskLabels['episode.record'](day, inChat)).args; };
+    const skipped = { title: 'Walk', outcome: 'skipped', reason: 'sick', pursuit: ref(fit.id) };
+    const no = { title: 'Writing', outcome: 'said_no', reason: 'not this week', until: '2026-11-14', pursuit: ref(book.id) };
+    expect(await shown([skipped])).toEqual({ Skipped: ['Walk (sick)'], Pursuit: ['Get fit'] });
+    // A no until a day holds its pursuit off: its yes says so.
+    expect(await shown([skipped, no])).toEqual({ Skipped: ['Walk (sick)'], 'Said no': ['Writing, until Sat 14 Nov (not this week)'],
+      Pursuit: ['Get fit'], Pauses: ['Write my book'] });
+    expect(await shown([{ title: 'One page', outcome: 'done', pursuit: ref(book.id) }, no])).toEqual({ Done: ['One page'],
+      'Said no': ['Writing, until Sat 14 Nov (not this week)'], 'Counts toward': ['Write my book'], Pauses: ['Write my book'] });
+    const two = await shown([skipped, { title: 'Writing', outcome: 'skipped', pursuit: ref(book.id) }]);
+    expect(two).not.toHaveProperty('Counts toward'); expect([...two.Pursuits as string[]].sort()).toEqual(['Get fit', 'Write my book']);
+    // Done once and skipped once that day: it counts, and is named once.
+    expect(await shown([skipped, { title: 'Stretched', outcome: 'done', pursuit: ref(fit.id) }]))
+      .toEqual({ Done: ['Stretched'], Skipped: ['Walk (sick)'], 'Counts toward': ['Get fit'] });
+    const answered = await f.record({ day: '2026-11-07', ...DUBLIN, records: [skipped, no] }, approved) as { result: Record<string, unknown> };
+    expect(answered).toMatchObject({ ok: true, result: { recorded: 2 } });
+    expect(answered.result).not.toHaveProperty('counts_toward'); expect(answered.result).not.toHaveProperty('progress');
+    // Kept as each one's own all the same: the morning reads what was skipped, and why.
+    expect(f.history.episodes().map((e) => e.subjects[0]!.id).sort()).toEqual([fit.id, book.id].sort());
   });
 
   it('links none when its words name two pursuits or none, and leaves alone one that cites its own', async () => {
@@ -662,7 +754,7 @@ describe('2026-11-30 (the owner: "episode.record -> this_earlier_day -> agenda h
     expect(f.work.readTask(plumber.id)?.completed_at ?? null).toBeNull();
   });
 
-  it('counts a pursuit linked by name for its evening: nothing refused, nothing left out, the ask says what it counts toward', async () => {
+  it('counts a pursuit linked by name for its evening: nothing refused, nothing left out, the ask names it', async () => {
     const f = harness();
     const run = pursuitOf(f, 'Run a half marathon', { evening: true });
     createPursuitEveningAsks(db).note([run.id], '2026-11-07');
@@ -670,7 +762,7 @@ describe('2026-11-30 (the owner: "episode.record -> this_earlier_day -> agenda h
     expect(await checkEpisodeRecord(f.deps, day, inChat)).toBeNull();
     const inputs = buildChatToolRegistryInputs(f.deps);
     expect(tier1CallDetails('episode.record', day, await inputs.tier1AskLabels['episode.record'](day, inChat)).args)
-      .toEqual({ Skipped: ['Skipped my run, too tired'], 'Counts toward': ['Run a half marathon'] });
+      .toEqual({ Skipped: ['Skipped my run, too tired'], Pursuit: ['Run a half marathon'] });
   });
 });
 

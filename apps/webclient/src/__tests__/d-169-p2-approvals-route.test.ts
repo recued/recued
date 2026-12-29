@@ -113,7 +113,7 @@ interface FakeEl {
   focused: boolean;
   attrs: Map<string, string>;
   children: FakeEl[];
-  listeners: Map<string, Array<() => void>>;
+  listeners: Map<string, Array<(event?: unknown) => void>>;
   readonly firstChild: FakeEl | null;
   setAttribute(k: string, v: string): void;
   getAttribute(k: string): string | null;
@@ -121,10 +121,10 @@ interface FakeEl {
   appendChild(c: FakeEl): FakeEl;
   append(...children: FakeEl[]): void;
   removeChild(c: FakeEl): FakeEl;
-  addEventListener(type: string, fn: () => void): void;
+  addEventListener(type: string, fn: (event?: unknown) => void): void;
   removeEventListener(type: string, fn: () => void): void;
   focus(): void;
-  click(): void;
+  click(event?: unknown): void;
 }
 
 interface FakeDoc {
@@ -190,9 +190,9 @@ const makeFakeEl = (tag: string, onFocus?: (el: FakeEl) => void): FakeEl => {
       el.focused = true;
       onFocus?.(el);
     },
-    click() {
+    click(event) {
       if (el.disabled) return;
-      for (const fn of el.listeners.get('click') ?? []) fn();
+      for (const fn of el.listeners.get('click') ?? []) fn(event);
     },
   };
   return el;
@@ -651,6 +651,11 @@ describe('D-169 P2 — bootstrapApprovalsRoute: re-hosts the asks panel', () => 
       });
       await route.whenLoaded();
 
+      // The first click only asks whether it is meant.
+      optionButton(root, 'allow_trigger')!.click();
+      await tick();
+      expect(runSubmitAnswer).not.toHaveBeenCalled();
+      expect(optionButton(root, 'allow_trigger')!.textContent).toBe('Confirm: Always allow for this trigger');
       optionButton(root, 'allow_trigger')!.click();
       await tick();
       expect(runSubmitAnswer).toHaveBeenCalledWith({ ask_id: 'a1', option_id: 'allow_trigger' });
@@ -663,6 +668,7 @@ describe('D-169 P2 — bootstrapApprovalsRoute: re-hosts the asks panel', () => 
       expect(route.hasInFlightWork()).toBe(false);
 
       // Answered again and failing for another reason: said so.
+      optionButton(root, 'allow_trigger')!.click();
       optionButton(root, 'allow_trigger')!.click();
       await tick();
       const error = firstByAttr(root, ASK_CARD_ERROR_ATTR)!;
@@ -788,6 +794,33 @@ describe('D-169 P2 — bootstrapApprovalsRoute: re-hosts the asks panel', () => 
     expect(successor.getAttribute('tabindex')).toBe('-1');
     expect(doc.activeElement).toBe(successor);
 
+    route.dispose();
+  });
+
+  it('2026-12-26 — one that goes away without an answer given here holds the next click: the others moved up', async () => {
+    let asks = [ask('a-first', { created_at: 1_000 }), ask('a-next', { created_at: 2_000 })];
+    const runSubmitAnswer = vi.fn(async () => ({ ok: true as const }));
+    const { root, route, sub } = mountFor({
+      runApprovalList: vi.fn(async () => ({ approvals: [] })),
+      runApprovalSubscribe: vi.fn(async () => ({ approvals: [], seq: 1 })),
+      runList: vi.fn(async () => ({ asks })),
+      runSubmitAnswer,
+    });
+    await route.whenLoaded();
+    // The last click is kept for the whole worker, which runs other files too: a spot and a time of this file's own.
+    vi.spyOn(performance, 'now').mockReturnValue(4_050_000);
+    asks = asks.filter((row) => row.ask_id !== 'a-first');
+    sub!.fire('notification.ask_closed');
+    await tick();
+    const click = async (timeStamp: number): Promise<void> => {
+      optionButton(root, 'yes')!.click({ detail: 1, clientX: 420, clientY: 160, timeStamp });
+      await tick();
+    };
+    await click(4_050_300);
+    expect(runSubmitAnswer).not.toHaveBeenCalled();
+    await click(4_051_300);
+    expect(runSubmitAnswer).toHaveBeenCalledWith({ ask_id: 'a-next', option_id: 'yes' });
+    vi.restoreAllMocks();
     route.dispose();
   });
 

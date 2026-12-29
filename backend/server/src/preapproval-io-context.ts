@@ -22,6 +22,8 @@ export interface PreapprovalIoContext {
   scheduledMailFollowUp?(input: Record<string, unknown>): {
     plan: import('./preapproval-model.js').PreparedFutureExecution; future_execution_ref: string;
   } | undefined;
+  /** The saved draft whose send was reviewed, when this run is one. */
+  mailDraft?(): import('@recued/contracts').MailDraftSource | undefined;
   prepareMailCondition?(instance: string, input: Record<string, unknown>): Promise<{
     assertAllowed(): void;
     stoppedMessage(): string | undefined;

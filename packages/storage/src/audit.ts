@@ -435,6 +435,9 @@ export type ActivityAction =
   // D-410 slice 10, part 3 — a held batch answered Hold: none of its calls decided, each kept waiting with an approval
   // of its own, whose answer is recorded as its own.
   | 'approval_hold'
+  // 2026-12-26 — an answer that allows nothing and refuses nothing: to a question (a goal's, a peer's, "Paid?"), or on an
+  // ask of a pack's whose answers Recued does not know.
+  | 'question_answer'
   | 'schedule_create' | 'schedule_update' | 'schedule_delete'
   | 'sync_connect' | 'sync_disconnect' | 'sync_push' | 'sync_pull'
   | 'mcp_dispatch'
@@ -1283,6 +1286,8 @@ export const RESERVE_ACTIONS: ReadonlySet<string> = new Set<string>([
   'approval_deny',
   // D-410 slice 10, part 3 — a held batch's Hold: the record of why each of its calls waits on its own.
   'approval_hold',
+  // Kept as long as the two above: the ask it answers is deleted, so the line is all that is left of the answer.
+  'question_answer',
   // D-329 §3.4 — a write a standing rule let through, and the owner's rule decisions.
   'write_rule_used',
   'write_rule_minted',

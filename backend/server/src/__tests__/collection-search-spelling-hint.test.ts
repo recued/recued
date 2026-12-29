@@ -117,6 +117,32 @@ const INBOX = {
   acme: 'Acme invoice for the printer cartridges.',
 };
 
+/** Found 2026-12-26: "Has my tax refund been paid?" was answered "Yes", from a shirt shop's refund. */
+describe('mail.search — words that no email holds together', () => {
+  const SHOP = { refund: 'We sent 35 pounds back to your card, your refund is on its way.', tax: 'Please come to our office to go through your tax return.', bike: 'Your bike is ready.' };
+  const REST = ' holds all of these words; each result holds only some. One of them is not the answer just because it is the only one. If it does not say that it is what '
+    + "was asked about, begin your reply with what you did not find, then name that email, its sender's address and what it leaves open.";
+
+  it('says so, and what one that holds some of them is worth', async () => {
+    const { mail } = tools(mailbox('inbox', SHOP));
+    const found = await mail({ query: 'tax refund' });
+    expect(found.matches).toHaveLength(2);
+    expect(found.hint).toBe(`No email${REST}`);
+    // It knows only of the dates it looked in.
+    expect((await mail({ query: 'tax refund', since: NOW - 86_400_000 })).hint).toBe(`No email within these dates${REST}`);
+  });
+
+  it('⛔ never where one holds them all, also one that the limit cut off or that is in a mailbox not asked', async () => {
+    const { mail } = tools(mailbox('inbox', SHOP), mailbox('work', { paid: 'Your tax refund was paid today.' }));
+    for (const args of [{}, { limit: 1 }, { slug: 'inbox' }]) expect(await mail({ query: 'tax refund', ...args }), JSON.stringify(args)).not.toHaveProperty('hint');
+  });
+
+  it('nor of one word, of words joined by OR, or of a search without words', async () => {
+    const { mail } = tools(mailbox('inbox', SHOP));
+    for (const args of [{ query: 'refund' }, { query: 'tax OR refund' }, {}]) expect(await mail(args), JSON.stringify(args)).not.toHaveProperty('hint');
+  });
+});
+
 describe('mail.search — words within dates', () => {
   const hour = 3_600_000;
   it('applies the lower and upper bounds before the page limit, including after relaxing a word', async () => {
@@ -170,6 +196,14 @@ describe('mail.search — a word no email holds', () => {
     expect(result.matches.length).toBe(3);
     expect(result.hint).toBe('No email holds "Zylberstein", so the results below match only the other '
       + 'words in the query. Do not answer as if they were about "Zylberstein".');
+  });
+
+  /** Found 2026-12-26: "car insurance renewal" was answered as "renewed", from an email that never says insurance. */
+  it('⛔ still says it of a word with nothing close beside one that has it', async () => {
+    const { mail } = tools(mailbox('inbox', INBOX));
+    const result = await mail({ query: 'Zylberstein Castelanos invoice' });
+    expect(result.matches.length).toBe(3);
+    expect(result.hint).toMatch(/^No email holds "Zylberstein" or "Castelanos", so .* Do not answer as if they were about "Zylberstein"\. "Castellanos" is in 1 email\./u);
   });
 
   it('names the spelling on file when nothing matched at all', async () => {

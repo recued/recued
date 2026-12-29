@@ -201,6 +201,25 @@ describe('tier1CallDetails — a held call\'s arguments as its approval lists th
       .toEqual({ args: { Event: 'e1', 'New name': 'Dentist', 'New status': 'cancelled' }, labels: { Event: { e1: 'Dentist, 10:00' } } });
   });
 
+  // 2026-12-27 — "that's 4 sessions now" was "Readings progress value: 4" and "Readings progress unit: sessions".
+  it('shows a number the owner gave as one row, with its unit and the day it was read', () => {
+    const rows = (readings: unknown, more: Record<string, unknown> = {}, tool = 'work.update') => tier1CallDetails(tool, { kind: 'asset', id: 'p1', ...more, readings }).args;
+    expect(tier1CallDetails('work.update', { kind: 'asset', id: 'p1', readings: { progress: { value: 4, unit: 'sessions' } } },
+      { id: { p1: 'Get back in shape' }, pursuit: { p1: 'pursuit' } }).args).toMatchObject({ Progress: '4 sessions' });
+    expect(rows({ odometer: { value: 124000.5, unit: 'km', as_of: '2027-01-07' } })).toEqual({ Thing: 'p1', Odometer: '124,000.5 km, as of Thu 7 Jan 2027' });
+    // Every digit is shown: the yes is to that number.
+    expect(rows({ meter: { value: 1234.56789, unit: 'kWh' } })).toEqual({ Thing: 'p1', Meter: '1,234.56789 kWh' });
+    expect(rows({ hose_length: { value: 0, unit: 'm', as_of: '2027-01-07T08:00:00-08:00' }, weight: { value: -2, unit: '' } }))
+      .toEqual({ Thing: 'p1', 'Hose length': '0 m, as of 2027-01-07T08:00:00-08:00', Weight: '-2' });
+    // Beside a field of the same name both are shown.
+    expect(rows({ progress: { value: 4, unit: 'sessions' } }, { Progress: 'x' })).toEqual({ Thing: 'p1', Progress: 'x', 'Progress (reading)': '4 sessions' });
+    // Anything that is no plain reading keeps every value it carries.
+    for (const odd of [{ odometer: 1 }, { odometer: { value: '4', unit: 'km' } }, { odometer: { value: 4 } }, { odometer: { value: 4, unit: 'km', evidence: ['x'] } }, {}, null, [],
+      { odometer: { value: 4, unit: 'km', as_of: 5 } }, { odometer: { value: 4, unit: 'km' }, progress: null }]) expect(rows(odd), JSON.stringify(odd)).toEqual({ Thing: 'p1', readings: odd });
+    // Only of a thing's own readings.
+    expect(tier1CallDetails('work.update', { kind: 'task', id: 't1', readings: { odometer: { value: 4, unit: 'km' } } }).args).toHaveProperty('readings');
+  });
+
   // 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat?") — a pursuit's Days of
   //   week in words, under Yours's name for them, not the list of names the call carries ("Days: 2: Sat, Sun").
   it('shows a pursuit\'s Days of week in words: a run of three or more, the week read round, the rest one by one', () => {
@@ -404,6 +423,17 @@ describe('a write\'s fields in the owner\'s words, alone and among several (2026
   const rows = ({ args, labels }: ReturnType<typeof tier1CallDetails>): string[] =>
     Object.entries(args).map(([key, value]) => `${tier1DetailLabel(key)}: ${approvalValueLabel(labels, key, value) ?? String(value)}`);
   const said = (tool: string, args: Record<string, unknown>, labels?: Record<string, Record<string, string>>) => rows(tier1CallDetails(tool, args, labels));
+
+  it('says how often even without saved labels and keeps the chosen days on their own row', () => {
+    for (const [how_often, words] of Object.entries({
+      slowly: 'Slowly: every other week, more as a date gets close', weekly: 'Every week',
+      daily: 'Every day there is room for it', monthly: 'Once a month', off: 'Off',
+    })) {
+      const args = { kind: 'asset', how_often, days: ['tue', 'thu'] };
+      expect(said('work.update', { ...args, id: 'p1' })).toEqual(['Pursuit: p1', 'How often: ' + words, 'Days of week: Tue, Thu']);
+      expect(said('work.create', { ...args, type: 'pursuit', title: 'Learn piano' })).toContain('How often: ' + words);
+    }
+  });
 
   it('names what a new task, promise, project and saved fact carry', () => {
     expect(said('work.create', { kind: 'task', title: 'Practise scales', body: 'Both hands', pursuit_ids: ['p1', 'p2'] }, { pursuit_ids: { p1: 'Play the piano', p2: 'Read music' } }))

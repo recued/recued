@@ -34,6 +34,17 @@ describe('PDF handoff and collector guidance through the real Chrome Bridge', ()
   const bytes = pdf();
   beforeAll(async () => {
     server = createServer((req, res) => {
+      if (req.url === '/workspace' || req.url === '/nested' || req.url === '/editor') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<!doctype html>' + (req.url === '/workspace'
+          ? '<iframe src="/nested"></iframe><iframe srcdoc="<p>Order saved</p>"></iframe><button id="next">Continue</button>'
+          : req.url === '/nested' ? '<iframe src="/editor"></iframe>'
+          : '<form><button>Save order</button></form><p hidden>Order saved</p><script>'
+            + 'document.querySelector("form").onsubmit = event => { event.preventDefault(); '
+            + 'document.body.dataset.sent = String(1 + Number(document.body.dataset.sent || 0)); '
+            + 'if (document.body.dataset.delay) setTimeout(() => document.querySelector("p").hidden = false, 1600); };</script>'));
+        return;
+      }
       if (req.url === '/dialog') {
         res.writeHead(200, { 'content-type': 'text/html' });
         res.end('<!doctype html><title>Items</title><button onclick="document.querySelector(\'dialog\').show()">Open editor</button>'
@@ -118,6 +129,7 @@ describe('PDF handoff and collector guidance through the real Chrome Bridge', ()
       getDispatcher: () => ({ cancel: async () => ({ ok: true }), canResolve: () => true, dispatch: async request => {
         await fixture.grant(request.ingredient);
         const command: BridgeCommand = { ...request, command_id: randomUUID(), target_domain_pattern: `${base}/*`, timeout_ms: 20_000 };
+        if (request.inline_check) command.args = { ...command.args, inline_check: request.inline_check };
         commands.push(command);
         const { result } = await fixture.ordinaryCommand(command);
         return { kind: 'completed', result, bridge_client_token_id: 'fixture', attempts: 1 };
@@ -128,6 +140,60 @@ describe('PDF handoff and collector guidance through the real Chrome Bridge', ()
       stepMeta: { recipe_id: slug, step_id: slug, run_id: randomUUID(), ...(source ? { execution_source: source } : {}) } }) as Promise<Record<string, unknown>>;
     return { run, saved, commands };
   };
+
+  it('waits for the submitting frame after the click watch, then continues on the containing page', async () => {
+    await fixture.reset(`${base}/workspace`);
+    const body = fixture.page.frameLocator('iframe[src="/nested"]').frameLocator('iframe').locator('body');
+    await body.evaluate(el => { el.dataset.delay = 'yes'; });
+    const t = harness();
+    const { page } = await t.run('dom-inspect', { form: 'outline' });
+    const result = await t.run('dom-act', { page, steps: [
+      { do: 'click', text: 'Save order', role: 'button', success_when: { text: 'Order saved', seconds: 4 } },
+      { do: 'wait', selector: '#next', seconds: 0.2 },
+    ] });
+    expect(result).toMatchObject({ done: 2, page, url: `${base}/workspace`,
+      post_action: { after_step: 1, submission: { status: 'confirmed', observation: { submit_events: 1 } } } });
+    expect(await body.getAttribute('data-sent')).toBe('1');
+    expect(await body.locator('p').isVisible()).toBe(true);
+    expect(t.commands.filter(c => c.action === 'click')).toHaveLength(1);
+    const waits = t.commands.filter(c => c.action === 'wait_for_element');
+    expect(waits.at(-1)?.args).toMatchObject({ selector: '#next' });
+    expect(waits.at(-1)?.args).not.toHaveProperty('frame_wait');
+  }, 30_000);
+
+  it('rejects an old receipt in the exact frame and a matching sibling without resubmitting', async () => {
+    await fixture.reset(`${base}/workspace`);
+    const body = fixture.page.frameLocator('iframe[src="/nested"]').frameLocator('iframe').locator('body');
+    await body.locator('p').evaluate(el => el.removeAttribute('hidden'));
+    const t = harness();
+    const { page } = await t.run('dom-inspect', { form: 'outline' });
+    await expect(t.run('dom-act', { page, steps: [
+      { do: 'click', text: 'Save order', role: 'button', success_when: { text: 'Order saved', seconds: 0.2 } },
+    ] })).rejects.toMatchObject({ code: 'DOM_CHECK_FAILED' });
+    expect(await body.getAttribute('data-sent')).toBe('1');
+  }, 30_000);
+
+  it('gives a containing page failure priority over a fresh frame receipt', async () => {
+    await fixture.reset(`${base}/workspace`);
+    const body = fixture.page.frameLocator('iframe[src="/nested"]').frameLocator('iframe').locator('body');
+    await body.evaluate(el => {
+      el.addEventListener('submit', () => {
+        el.querySelector('p')!.hidden = false;
+        const warning = window.top!.document.createElement('p');
+        warning.id = 'rejected';
+        warning.textContent = 'Order rejected';
+        window.top!.document.body.append(warning);
+      });
+    });
+    const t = harness();
+    const { page } = await t.run('dom-inspect', { form: 'outline' });
+    await expect(t.run('dom-act', { page, steps: [
+      { do: 'click', text: 'Save order', role: 'button', success_when: { text: 'Order saved', seconds: 1 },
+        fail_when: { shows: '#rejected' } },
+    ] })).rejects.toMatchObject({ code: 'DOM_CHECK_FAILED', message: expect.stringContaining('fail_when') });
+    expect(await body.getAttribute('data-sent')).toBe('1');
+    expect(await body.locator('p').isVisible()).toBe(true);
+  }, 30_000);
 
   it('continues a redirected form in the observed tab when a later call repeats its starting URL', async () => {
     await fixture.reset(`${base}/continuation`);

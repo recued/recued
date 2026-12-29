@@ -36,21 +36,22 @@
 
 import { PREFLIGHT_GATHERED_HANDLER_KIND, PREFLIGHT_HANDLER_KIND, preflightAskHolds, readForeachCover } from '@recued/gateway';
 import {
-  acceptsVisitorRequest, allDayEventDays, ANY_ARGUMENT, approvalValueLabel, askDetailLabel, briefShortArgs, describeEncodedEmail, gatheredWarnings, isApprovalWarning, isInternalReference, isVisitorRequestNote, kernelWriteStaysInRecued,
+  acceptsVisitorRequest, allDayEventDays, ANY_ARGUMENT, approvalValueLabel, askDetailLabel, briefShortArgs, briefValue, describeEncodedEmail, gatheredWarnings, isApprovalWarning, isInternalReference, isVisitorRequestNote, kernelWriteStaysInRecued,
   MAIL_SOURCE_LABEL, nameValuesIn, readAiWrittenArgs,
   RUN_QUESTION_ASK_KIND, runQuestionCallRows, tier1CallDetails, tier1CallsDetails, tier1DetailLabel, WORKFLOW_NOTES_LABEL,
-  type ArgEditField, type ArgEditSchema,
+  type ApprovalValueLabels, type ArgEditField, type ArgEditSchema,
   type Checkpoint, type ExecutionSource, type RunQuestion, type ServerPendingAskDetail,
-  mergeArgEdits, rowsWithUnseenSaid, visitorRequestTimeZone,
+  HIDDEN_SECRET_VALUE, mergeArgEdits, mergeValueLabels, rowsWithUnseenSaid, visitorRequestTimeZone, withoutSecrets, withoutSecretsOf,
 } from '@recued/contracts';
 import type { AuditEntry } from '@recued/storage';
 import type { PendingAsk } from '@recued/notification';
 
 import { messageGapRows } from './message-gaps.js';
+import { listedBrowserSteps } from './held-browser-approval.js';
 import { emptiesForCall, emptiesRow, type ApprovalManifest } from './approval-empties.js';
 import { readableCallRows } from './ask-card-value-rows.js';
 import { buildAskLandingDetails, readArgPath } from './ask-landing-held-op-details.js';
-import { defaultReviewDetails, HIDDEN_SECRET_VALUE, isRetryKey, isSecretShapedKey, reviewField } from './ask-card-default-details.js';
+import { defaultReviewDetails, isRetryKey, reviewField } from './ask-card-default-details.js';
 import { kernelReviewDetails, kernelSlugOf, mailSourceOf, withoutPassedOver } from './ask-card-kernel-details.js';
 import { bringsItsNote, changedSinceWritten, keepsOnlyItsNote, notesItsNewRecord, type ReadRecordNow, type RecordNow } from './changed-since-written.js';
 import { holdCoversSeveralItems } from './foreach-approval-items.js';
@@ -151,12 +152,18 @@ const nameKnownValues = (
   fields: readonly ArgEditSchema['fields'][number][],
   shown: Record<string, unknown>,
   labels: unknown,
+  /** The values as they are sent. What is typed into a field for a password is known by its exact text, and hiding a secret
+   *  inside it changes that. */
+  sent: Record<string, unknown> = shown,
 ): { fields: ArgEditSchema['fields']; args: Record<string, unknown> } => {
   const args: Record<string, unknown> = { ...shown };
   const named = fields.map((field) => {
     const value = readArgPath(shown, field.key);
+    if (value === HIDDEN_SECRET_VALUE) return field;
+    const typed = readArgPath(sent, field.key);
     // D-336 (spec §42) — an email passed encoded reads as whom it goes to and its subject.
     const label = approvalValueLabel(labels, field.key, value)
+      ?? (typeof typed === 'string' ? approvalValueLabel(labels, field.key, typed) : undefined)
       ?? describeEncodedEmail(value, (address) => approvalValueLabel(labels, ANY_ARGUMENT, address));
     if (label === undefined) {
       // D-336 (spec §41) — the people inside a structure by name, a calendar event's attendees.
@@ -224,6 +231,7 @@ const valuesOf = (args: Record<string, unknown>, prefix = ''): ReadonlyArray<rea
  *  at all. It began as a goal's rule (D-419 §5.6). `leaves_out`: what says nothing to approve. */
 const withEveryValue = (
   fields: readonly ArgEditField[], shown: Record<string, unknown>, args: Record<string, unknown>, leaves_out: (path: string) => boolean,
+  hide: ReturnType<typeof withoutSecretsOf>,
 ): { fields: ArgEditField[]; args: Record<string, unknown> } => {
   const values = valuesOf(args).filter(([path]) => !leaves_out(path));
   // A declared field that holds nothing itself, over a value inside it ("body.data", of "body.data.text"), is not "Not set".
@@ -232,19 +240,27 @@ const withEveryValue = (
   const same = (one: unknown, other: unknown): boolean => JSON.stringify(one) === JSON.stringify(other);
   const leaf = (path: string): string => path.slice(path.lastIndexOf('.') + 1);
   for (const [path, value] of values) {
+    const row = reviewField(path, value, typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : typeof value === 'object' && value !== null ? 'json' : 'string', hide);
     const covers = ({ key }: ArgEditField): boolean => {
       if (key === path) return true;
       const inside = path.startsWith(`${key}.`) ? readArgPath(shown, key) : undefined;
       // The same fact twice (`event.calendar_id` beside `calendar_id`) is one row.
-      return (isObject(inside) && same(readArgPath(inside, path.slice(key.length + 1)), value)) || (leaf(key) === leaf(path) && same(readArgPath(args, key), value));
+      return (isObject(inside) && same(readArgPath(inside, path.slice(key.length + 1)), row.value)) || (leaf(key) === leaf(path) && same(readArgPath(args, key), value));
     };
     if (out.some(covers)) continue;
-    const row = reviewField(path, value, typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : typeof value === 'object' && value !== null ? 'json' : 'string');
     out.push(row.field);
     next[path] = row.value;
   }
   return { fields: out, args: next };
 };
+
+/** The values with those of these fields as an approval shows them (`withoutSecretsOf`). */
+const withHidden = (
+  shown: Record<string, unknown>, fields: readonly ArgEditField[], hide: ReturnType<typeof withoutSecretsOf>,
+): Record<string, unknown> => ({ ...shown, ...Object.fromEntries(fields.flatMap(({ key }) => {
+  const value = readArgPath(shown, key);
+  return value === undefined ? [] : [[key, hide(key, value)] as const];
+})) });
 
 /** An AI tool's call, as an approval of one or of several names its fields. */
 type NamedCall = ReturnType<typeof tier1CallDetails>;
@@ -253,11 +269,12 @@ const heldTier1Call = (checkpoint: Checkpoint) => checkpoint.raw_op?.tier1_tool 
   : { tool: checkpoint.raw_op.tier1_tool, args: heldArgs(checkpoint), labels: checkpoint.preflight_context?.value_labels, conflicts: checkpoint.preflight_context?.memory_conflicts };
 /** An AI tool's call, every value whole and named as its card names it.
  *  A memory it would save says which saved ones it contradicts. */
-const wholeCallRows = (args: Record<string, unknown>, call: NamedCall, zone: string): ServerPendingAskDetail[] => {
+const wholeCallRows = (tool: string, args: Record<string, unknown>, call: NamedCall, zone: string): ServerPendingAskDetail[] => {
+  const hide = withoutSecretsOf(call.args, tool);
   const days = args.is_all_day === true && typeof args.start_at === 'number'
     ? allDayEventDays({ start_at: args.start_at, end_at: typeof args.end_at === 'number' ? args.end_at : args.start_at + 86_400_000 }) : undefined;
-  const shown = Object.fromEntries(valuesOf(call.args).map(([path, value]) => [path, isSecretShapedKey(path) ? HIDDEN_SECRET_VALUE
-    : days !== undefined && path === 'start_at' ? days.first : days !== undefined && path === 'end_at' ? days.last : value]));
+  const shown = Object.fromEntries(valuesOf(call.args).map(([path, value]) => [path, days !== undefined && path === 'start_at' ? days.first
+    : days !== undefined && path === 'end_at' ? days.last : hide(path, value)]));
   const known = nameKnownValues(Object.entries(shown).map(([key, value]) => ({
     key, label: tier1DetailLabel(key),
     // Recued's own `*_at` is a moment in milliseconds.
@@ -315,10 +332,18 @@ export const heldCallDetailRows = (
   checkpoint: Checkpoint,
   operation_id: string,
   opts: { readonly source?: ExecutionSource | undefined; readonly hideSecrets?: boolean; /** One call of several, in place of the held one's arguments. */ readonly args?: Record<string, unknown>; readonly index?: number;
-    /** The fields among them that stand in rows of their own: neither shown here nor said to be missing. */ readonly apart?: readonly string[] } = {},
+    readonly labels?: ApprovalValueLabels; readonly several?: boolean;
+    /** The fields among them that stand in rows of their own: neither shown here nor said to be missing. */ readonly apart?: readonly string[];
+    /** Long values of the call that are not among `args`, by how they begin: a name can stand beside one. */ readonly beside?: Readonly<Record<string, unknown>> } = {},
 ): readonly ServerPendingAskDetail[] | null => {
   const item = checkpoint.preflight_context?.foreach_call;
-  const sent = opts.args ?? (item ? mergeArgEdits(item, asRecord(checkpoint.arg_overrides)) : heldArgs(checkpoint));
+  const input = opts.args ?? (item ? mergeArgEdits(item, asRecord(checkpoint.arg_overrides)) : heldArgs(checkpoint));
+  // A single sequence lists its steps below the rows. A grouped approval needs them
+  // here too. A loop's display copy already has them numbered and safe to show.
+  const slug = kernelSlugOf(operation_id) ?? operation_id;
+  const listedSteps = slug === 'dom-act' && (opts.several === true || opts.labels !== undefined);
+  const sent = listedSteps && opts.several && Array.isArray(input.steps)
+    ? { ...input, steps: listedBrowserSteps(input.steps, checkpoint.preflight_context?.browser_target) } : input;
   // 2026-12-26 — an appointment someone asked for through a link reads in the zone they picked it in.
   const zone = visitorRequestTimeZone(operation_id, sent) ?? owner_zone;
   const gaps = messageGapRows(checkpoint, sent, opts.index);
@@ -326,7 +351,6 @@ export const heldCallDetailRows = (
   // A recipe's own retry key says nothing to approve. One that an AI or an AI app wrote is a value like any other.
   const byRecipe = (path: string): boolean =>
     checkpoint.raw_op === undefined && !aiArgs.some((key) => path === key || path.startsWith(`${key}.`));
-  const slug = kernelSlugOf(operation_id) ?? operation_id;
   const now = deps.recordNow?.(slug, sent);
   const inRecued = checkpoint.preflight_context?.stays_in_recued === true || kernelWriteStaysInRecued(operation_id, [sent]);
   // 2026-12-25 — a record's side notes, sent back as they are with the note of what the call writes, are one row under
@@ -336,14 +360,19 @@ export const heldCallDetailRows = (
     : keepsOnlyItsNote(now, sent) || (inRecued && notesItsNewRecord(slug, sent)) ? 'source_extension_blob' : undefined;
   const note = kept !== undefined && byRecipe(kept) ? kept : undefined;
   const args = withoutPassedOver(operation_id, note === undefined ? sent : Object.fromEntries(Object.entries(sent).filter(([key]) => key !== note)));
+  // 2026-12-26 — by what the whole call says of a value: the name beside it, and what the action makes.
+  const hide = withoutSecretsOf({ ...args, ...opts.beside }, operation_id);
   let arg_schema: ArgEditSchema;
   let shown = args;
   try {
     arg_schema = deps.resolveArgEditSchema(operation_id, args);
+    // A pack that marks a field with a secret's name says on purpose that it is to be read: a meeting's password. One it marks
+    // under any other name ("value", "config") it marked without knowing what a call puts there.
+    if (arg_schema.fields.length > 0) shown = withHidden(args, arg_schema.fields.filter(({ key }) => withoutSecrets(key, readArgPath(args, key)) !== HIDDEN_SECRET_VALUE), hide);
     // A Recued built-in action is never installed, so neither lookup above
     // or below can see it: its rows come from its bundled manifest.
     const kernel = arg_schema.fields.length === 0
-      ? kernelReviewDetails(operation_id, args)
+      ? kernelReviewDetails(operation_id, args, listedSteps)
       : null;
     if (kernel !== null) {
       arg_schema = { fields: kernel.fields };
@@ -351,7 +380,7 @@ export const heldCallDetailRows = (
     } else if (arg_schema.fields.length === 0 && deps.lookupRequestSchema !== undefined) {
       // A pack that declared nothing reviewable still says what the call will
       // change: the action's own declared fields, secrets hidden. Display only.
-      const fallback = defaultReviewDetails(deps.lookupRequestSchema(operation_id), args);
+      const fallback = defaultReviewDetails(deps.lookupRequestSchema(operation_id), args, hide);
       if (fallback !== null) {
         arg_schema = { fields: fallback.fields };
         shown = fallback.args;
@@ -360,11 +389,13 @@ export const heldCallDetailRows = (
   } catch {
     return gaps.length ? gaps : null;
   }
-  const every = withEveryValue(arg_schema.fields, shown, args, (path) => byRecipe(path) && isRetryKey(path));
+  // A group with a field in it that stands apart is no row: its other fields are, each of its own.
+  const whole = arg_schema.fields.filter(({ key }) => opts.apart?.some((path) => path.startsWith(`${key}.`)) !== true);
+  const every = withEveryValue(whole, shown, args, (path) => byRecipe(path) && isRetryKey(path), hide);
   // Such a request's own start, where its pack lists none to change, is a time and no number.
   const fields = !acceptsVisitorRequest(operation_id) ? every.fields : every.fields.map((field) => (field.key === 'start_at' && field.type === 'number'
     ? { ...field, label: 'starts', type: 'datetime' as const } : field));
-  arg_schema = { ...arg_schema, fields: fields.filter(({ key }) => opts.apart?.some((path) => `${path}.`.startsWith(`${key}.`) || key.startsWith(`${path}.`)) !== true) };
+  arg_schema = { ...arg_schema, fields: fields.filter(({ key }) => opts.apart?.some((path) => `${key}.`.startsWith(`${path}.`)) !== true) };
   shown = every.args;
   if (deps.describeFileRef !== undefined) {
     const named = nameFileRefs(arg_schema.fields, shown, deps.describeFileRef);
@@ -372,15 +403,11 @@ export const heldCallDetailRows = (
     shown = named.args;
   }
   // D-336 (spec §52) — the rows an ask carries off Recued hide a secret-named field's value,
-  // as the request-schema rows always do (`defaultReviewDetails`).
-  if (opts.hideSecrets === true) {
-    shown = { ...shown };
-    for (const field of arg_schema.fields) {
-      if (isSecretShapedKey(field.key) && readArgPath(shown, field.key) !== undefined) shown[field.key] = HIDDEN_SECRET_VALUE;
-    }
-  }
+  // as the request-schema rows always do (`defaultReviewDetails`). 2026-12-26 — and one inside a field's value.
+  if (opts.hideSecrets === true) shown = withHidden(shown, arg_schema.fields, hide);
   // Read even with no labels: an encoded email is described all the same (D-336 §42).
-  const known = nameKnownValues(arg_schema.fields, shown, checkpoint.preflight_context?.value_labels);
+  const labels = checkpoint.preflight_context?.value_labels;
+  const known = nameKnownValues(arg_schema.fields, shown, opts.labels ? mergeValueLabels(opts.labels, labels) : labels, args);
   arg_schema = { ...arg_schema, fields: known.fields };
   shown = known.args;
   const empties = emptiesForCall({ checkpoint, source: opts.source ?? checkpoint.raw_op?.execution_source, slug, args, fields: arg_schema.fields, zone, now, recordNow: deps.recordNow, manifest: deps.manifest });
@@ -403,9 +430,9 @@ export const heldCallDetailRows = (
   const key = typeof args.key === 'string' && shown.key !== args.key && isSharedRecordWrite(slug) ? args.key : undefined;
   // 2026-12-25 — what a value hides (letters that draw nothing) is a row before it. The source below is said by its words.
   return [...gaps, ...empties.rows, ...rowsWithUnseenSaid(now === undefined ? rows : withPresentValues(rows, arg_schema.fields, now, operation_id, zone, checkpoint.preflight_context?.value_labels)),
-    ...(source === undefined ? [] : [{ label: MAIL_SOURCE_LABEL, value: source, detail: true as const }]),
+    ...(source === undefined ? [] : [{ label: MAIL_SOURCE_LABEL, value: hide('body', source) as string, detail: true as const }]),
     ...rowsWithUnseenSaid([...(key === undefined ? [] : [{ label: 'key', value: key, detail: true as const }]),
-      ...(note === undefined ? [] : [{ label: WORKFLOW_NOTES_LABEL, value: JSON.stringify(sent[note]), detail: true as const }])])];
+      ...(note === undefined ? [] : [{ label: WORKFLOW_NOTES_LABEL, value: JSON.stringify(withoutSecrets(note, sent[note])), detail: true as const }])])];
 };
 
 /** D-336 (spec §52) — the rows a hold's approval card will show, read from its checkpoint as
@@ -445,7 +472,7 @@ export const heldCheckpointDetails = (
   >,
   zone: string | undefined,
   checkpoint: Checkpoint,
-  opts: { readonly source?: ExecutionSource | undefined; readonly hideSecrets?: boolean; /** One of several: its rows beside the others' (`tier1CallsDetails`). */ readonly among?: NamedCall } = {},
+  opts: { readonly source?: ExecutionSource | undefined; readonly hideSecrets?: boolean; readonly several?: boolean; /** One of several: its rows beside the others' (`tier1CallsDetails`). */ readonly among?: NamedCall } = {},
 ): readonly ServerPendingAskDetail[] | null => {
   const at = zone ?? resolveDefaultTimeZone();
   const written = hostWrittenRows(checkpoint);
@@ -454,7 +481,7 @@ export const heldCheckpointDetails = (
   const call = heldTier1Call(checkpoint);
   if (call !== undefined) return [
     ...emptiesRow({ checkpoint, slug: call.tool, args: call.args, fields: [], zone: at, recordNow: deps.recordNow }),
-    ...rowsWithUnseenSaid(wholeCallRows(call.args, opts.among ?? tier1CallDetails(call.tool, call.args, call.labels, call.conflicts), at)),
+    ...rowsWithUnseenSaid(wholeCallRows(call.tool, call.args, opts.among ?? tier1CallDetails(call.tool, call.args, call.labels, call.conflicts), at)),
   ];
   const operation_id = rawOp !== undefined
     ? deps.rawOpOperationId?.(rawOp.catalog_slug, rawOp.operation) ?? rawOp.operation
@@ -468,21 +495,25 @@ export const heldCheckpointDetails = (
   // named one recipient of a mail-out that went to everyone. A chunked gate covers its one item only.
   const calls = readForeachCover(checkpoint.preflight_context?.foreach_cover)?.items ?? [];
   const overrides = asRecord(checkpoint.arg_overrides);
-  const each = calls.map(({ args_preview, args_brief = [] }, index) => {
-    const rowsOf = (args: Record<string, unknown>, apart?: string[]) => heldCallDetailRows(deps, at, checkpoint, operation_id, { ...opts, index, args: mergeArgEdits(args, overrides), apart }) ?? [];
+  const each = calls.map(({ args_preview, args_brief = [], labels }, index) => {
+    const rowsOf = (args: Record<string, unknown>, beside: Record<string, unknown> = {}) => heldCallDetailRows(deps, at, checkpoint, operation_id,
+      { ...opts, index, args: mergeArgEdits(args, overrides), apart: Object.keys(beside), beside, ...(labels ? { labels } : {}) }) ?? [];
     if (args_preview !== undefined) return rowsOf(args_preview);
     // 2026-12-25 — a loop of more than a card holds whole: each call's short values, and how each long one begins.
-    const long = args_brief.flatMap(({ path, begins, hides }) => begins === undefined || path[0]! in overrides ? [] : [{ key: path.join('.'), begins, hides }]);
-    return [...rowsOf(briefShortArgs(args_brief), long.map(({ key }) => key)), ...long.flatMap(({ key, begins, hides }) => [
-      ...(hides === undefined ? [] : [{ label: `Hidden in “${askDetailLabel(key)}”`, value: hides }]),
-      { label: `${askDetailLabel(key)}, how it begins`, value: begins }])];
+    const long = args_brief.flatMap((field) => field.begins === undefined || field.path[0]! in overrides ? [] : [{ key: field.path.join('.'), begins: field.begins, hides: field.hides, stands: briefValue(field) }]);
+    const short = briefShortArgs(args_brief), beside = Object.fromEntries(long.map(({ key, stands }) => [key, stands]));
+    // Kept by a version that did not hide it yet.
+    const hide = withoutSecretsOf({ ...short, ...beside }, operation_id), secret = (key: string, stands: unknown) => hide(key, stands) === HIDDEN_SECRET_VALUE;
+    return [...rowsOf(short, beside), ...long.flatMap(({ key, begins, hides, stands }) => [
+      ...(hides === undefined || secret(key, stands) ? [] : [{ label: `Hidden in “${askDetailLabel(key)}”`, value: hides }]),
+      { label: `${askDetailLabel(key)}, how it begins`, value: secret(key, stands) ? HIDDEN_SECRET_VALUE : begins }])];
   });
   // A mailing can exceed the list or the per-call preview. Its warning came from the
   // full resolved messages and stays with the hold, even when only the count fits.
   const gaps = readRecordedAskRows(checkpoint.preflight_context?.held_details)
     .filter((row) => isApprovalWarning(row) && row.warning === 'message_gap');
   if (!each.length || each.some((rows) => !rows.length)) return gaps.length ? gaps : null;
-  return [...gaps, ...gatheredDetailRows(each)];
+  return [...gaps, ...gatheredDetailRows(each, calls.some((call) => call.labels !== undefined))];
 };
 
 /** D-402 ruling 19 — the rows of the question before a run: the calls its answer lets go ahead that its hold could
@@ -584,11 +615,11 @@ export const createAskCardDetailResolver = (
     const among = calls.length === holds.length ? tier1CallsDetails(calls).each : [];
     const each: Array<readonly ServerPendingAskDetail[]> = [];
     for (const [index, { checkpoint, source }] of holds.entries()) {
-      const rows = heldCheckpointDetails(deps, zoneOf(), checkpoint, { source, ...(among[index] !== undefined ? { among: among[index] } : {}) });
+      const rows = heldCheckpointDetails(deps, zoneOf(), checkpoint, { source, several: true, ...(among[index] !== undefined ? { among: among[index] } : {}) });
       if (rows === null || rows.length === 0) return null;
       each.push(rows);
     }
-    return gatheredDetailRows(each);
+    return gatheredDetailRows(each, holds.some(({ checkpoint }) => checkpoint.preflight_context?.browser_target !== undefined));
   };
   return async (ask: PendingAsk): Promise<readonly ServerPendingAskDetail[] | null> => {
     // A round's gathered approval lists its members' holds (§N.15.9).
@@ -642,11 +673,15 @@ export const createAskCardDetailResolver = (
  *  field name, and "2 · to" is not one. */
 export const gatheredDetailRows = (
   each: ReadonlyArray<readonly ServerPendingAskDetail[]>,
+  // Browser rows can look alike for different inputs, including two hidden passwords.
+  keepSeparate = false,
 ): ServerPendingAskDetail[] => {
   const warnings = gatheredWarnings(each);
   if (warnings.length) each = each.map((rows) => rows.filter((row) => !isApprovalWarning(row)));
   const same = (a: ServerPendingAskDetail, b: ServerPendingAskDetail): boolean => a.label === b.label && a.value === b.value;
-  const shared = (each[0] ?? []).filter((row) => each.every((rows) => rows.some((other) => same(other, row))));
+  // 2026-12-26 — nor is a secret said to be shared: two hidden ones look alike and need not be the same.
+  const shared = keepSeparate ? [] : (each[0] ?? []).filter((row) => !row.value.includes(HIDDEN_SECRET_VALUE)
+    && each.every((rows) => rows.some((other) => same(other, row))));
   const rows: ServerPendingAskDetail[] = [...warnings, ...shared];
   each.forEach((memberRows, index) => {
     for (const row of memberRows) {

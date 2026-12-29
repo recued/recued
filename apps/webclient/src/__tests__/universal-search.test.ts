@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CollectionSearchGroup, WorkEntitySearchGroup } from '@recued/contracts';
+import { formatClientDateTime } from '@recued/ui-shared';
 
 import {
   renderUniversalSearch,
@@ -60,6 +61,13 @@ describe('saved drafts in universal search', () => {
     expect(html).toContain('&lt;img'); expect(html).not.toContain('<img');
     expect(html).not.toContain('No matches'); expect(html).not.toContain('Did you mean');
     expect(html).not.toContain(`data-act="${SEARCH_MARKETPLACE_ACTION}"`);
+  });
+  it('says of a draft that it was sent, in place of when it was edited', () => {
+    const when = formatClientDateTime(NOW + 60_000, { includeSeconds: false });
+    const shown = (sent?: { at: string; revision: number } | null) => renderUniversalSearch({ ...base, query: 'quote', groups: [],
+      draftSearch: { query: 'quote', matches: [{ ...draft, sent }], next_cursor: null, loading: false } });
+    expect(shown({ at: new Date(NOW + 60_000).toISOString(), revision: 1 })).toContain(`From work · Sent ${when}<`);
+    for (const html of [shown(null), shown()]) expect(html).toContain('From work · Edited ');
   });
   it('keeps unfinished or failed draft scans distinct from an empty search', () => {
     for (const state of [{ loading: true }, { loading: false, error: 'Drafts unavailable' }]) {

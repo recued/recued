@@ -30,6 +30,13 @@ import {
   type PreviewHashStore,
 } from '../ports/reception/preview-hash.js';
 import { deriveReceptionPepper } from '../ports/reception/server-secret-pepper.js';
+import { renderApprovalLinkPlaceholderHtml } from '../ports/reception/handlers/approval-link-render.js';
+import { renderDropLinkPlaceholderHtml } from '../ports/reception/handlers/drop-link-render.js';
+import { renderIntakeFormPlaceholderHtml } from '../ports/reception/handlers/intake-form-render.js';
+import { renderReceptionPagePlaceholderHtml } from '../ports/reception/handlers/reception-page-render.js';
+import { renderSchedulingLinkPlaceholderHtml } from '../ports/reception/handlers/scheduling-link-render.js';
+import { renderStatusLinkPlaceholderHtml } from '../ports/reception/handlers/status-link-render.js';
+import { withPreviewStyles } from '../ports/reception/static-assets.js';
 import {
   handleReceptionEndpointCreate,
   handleReceptionEndpointPreviewDraft,
@@ -147,6 +154,25 @@ describe('D-149 P6 § A.5.3 — preview_draft / create gate', () => {
       callerCtx,
     );
     expect(preview.preview_hash.length).toBeGreaterThan(0);
+    // 2026-12-27 — the app shows it in a frame, where a link to its styles asks app.recued.com, which has none.
+    const styles = /<style>([\s\S]*)<\/style>/u.exec(preview.html)?.[1];
+    expect(styles).toContain('.rcp-honeypot');
+    expect(preview.html).not.toContain('rel="stylesheet"');
+  });
+
+  it.each([
+    ['reception page', renderReceptionPagePlaceholderHtml('UTC')],
+    ['booking link', renderSchedulingLinkPlaceholderHtml('UTC')],
+    ['form', renderIntakeFormPlaceholderHtml()],
+    ['drop link', renderDropLinkPlaceholderHtml()],
+    ['approval link', renderApprovalLinkPlaceholderHtml()],
+    ['status link', renderStatusLinkPlaceholderHtml()],
+  ])('the preview of a %s carries its styles, and its own rule about what may load lets them in', (_kind, page) => {
+    expect(page).toContain('rel="stylesheet"');
+    const preview = withPreviewStyles(page);
+    expect(preview).toContain('<style>');
+    expect(preview).not.toContain('rel="stylesheet"');
+    expect(preview).not.toContain("style-src 'self'");
   });
 
   it('preview_draft rejects invalid intake_form metadata with intake_form_config_invalid', async () => {

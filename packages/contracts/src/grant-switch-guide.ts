@@ -25,13 +25,14 @@
 
 import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL } from './ai-automation.js';
 import { GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL, type GoalSuggests } from './goal-work.js';
-import { ANY_ARGUMENT, approvalValueLabel, type ApprovalValueLabels } from './ask-detail-label.js';
+import { ANY_ARGUMENT, approvalValueLabel, humanizeAskField, type ApprovalValueLabels } from './ask-detail-label.js';
 import { isAssetDate } from './assets.js';
 import { calendarAlertArg, calendarAlertWords } from './calendar-alert.js';
 import { CALENDAR_CREATE_REPEAT_ARGS, calendarRepeatedCall, type CalendarRepeatDates } from './calendar-create-call.js';
 import { allDayEventDays } from './calendar-days.js';
 import { calendarWallClockValue } from './calendar-wall-clock.js';
 import type { Tier1ToolName } from './chat.js';
+import { PURSUIT_HOW_OFTEN_WORDS } from './pursuit-chat.js';
 import { describeCron } from './cron-presets.js';
 import { COLLECTION_GRANT_PREFIX, PRIMITIVE_GRANT_PREFIX } from './grant-entry.js';
 import { memoryClaimArgLine } from './memory-relations.js';
@@ -215,6 +216,7 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.data.form-response.get': t('Read one form answer', 'Reads one answer to a form that you accepted.'),
   'core.data.form-response.set-state': t('Move a form answer along', 'Marks a form answer as in review, accepted, declined or a no-show.'),
   'core.webhook.event.get': t('Read a webhook message', 'Lets the recipe a webhook started read the message that started it.'),
+  'core.webhook.conversation.track': t('Track a GitHub conversation', 'Lets a GitHub webhook update your private review. It sends nothing to GitHub.'),
 
   // ── Peers
   'core.peer.ask': t('Ask the owner of another server', 'Puts one question to the owner of another Recued server, then waits for the answer.'),
@@ -411,7 +413,7 @@ export const episodeRecordTickOffs = (args: unknown, labels?: unknown): string[]
 };
 /** 2026-12-24 (D-343 §10.63) — the names a call's labels list under `key`: what a day's record opens again that it kept as done
  *  (`reopens`), the days whose records a change corrects (`corrects`), or (§10.66) what it takes off the day (`takes_off`). */
-const labelledNames = (labels: unknown, key: 'reopens' | 'corrects' | 'takes_off'): string[] => {
+const labelledNames = (labels: unknown, key: 'reopens' | 'corrects' | 'takes_off' | 'skips_of' | 'pauses'): string[] => {
   const names = labels !== null && typeof labels === 'object' && !Array.isArray(labels) ? (labels as Record<string, unknown>)[key] : undefined;
   if (names === null || typeof names !== 'object' || Array.isArray(names)) return [];
   return Object.values(names as Record<string, unknown>).filter((name): name is string => typeof name === 'string' && name.trim() !== '');
@@ -446,6 +448,12 @@ export const episodeRecordCountsToward = (labels?: unknown): string[] => {
   if (toward === null || typeof toward !== 'object' || Array.isArray(toward)) return [];
   return Object.values(toward as Record<string, unknown>).filter((name): name is string => typeof name === 'string' && name.trim() !== '');
 };
+/** 2026-12-26 — the pursuits a day's skipped records are about, nothing done toward them that day (the ask's `skips_of`
+ *  labels), each by its name: shown so a wrong link is seen before the yes, and never as what the day counts toward. */
+export const episodeRecordSkipsOf = (labels?: unknown): string[] => labelledNames(labels, 'skips_of');
+/** 2026-12-26 — the pursuits a no until a day holds off (the ask's `pauses` labels), each by its name. "Hurt my knee, no
+ *  running for two weeks" was "Said no: Running, until Thu 4 Feb", and nothing said that its yes also stops the walks. */
+export const episodeRecordPauses = (labels?: unknown): string[] => labelledNames(labels, 'pauses');
 /** D-343 slice 5 — a day's records as its checklist: what was done, then what was skipped, each in
  *  the owner's words and in the order the call gives them. The card that records them shows it once
  *  they are kept ("✓ Ran 5 km · – Spanish lesson, skipped"). */
@@ -872,13 +880,27 @@ const pursuitFacts = (attributes: unknown): ReadonlyArray<readonly [string, stri
   if (!facts.every(([key, value]) => Object.hasOwn(PURSUIT_FACT_NAMES, key) && (value === null || typeof value === 'string'))) return undefined;
   return facts.map(([key, value]) => [PURSUIT_FACT_NAMES[key]!, value as string | null] as const);
 };
+/** 2026-12-27 — what a thing reads now, one row for each: told "that's 4 sessions now", the approval said "Readings progress value:
+ *  4" and "Readings progress unit: sessions". Only when each is a number with its unit, and the day it was read if one is given. */
+const readingRows = (readings: unknown): ReadonlyArray<readonly [string, string]> | undefined => {
+  if (readings === null || typeof readings !== 'object' || Array.isArray(readings)) return undefined;
+  const rows = Object.entries(readings).map(([name, given]) => {
+    if (given === null || typeof given !== 'object' || Array.isArray(given)) return undefined;
+    const { value, unit, as_of, ...more } = given as Record<string, unknown>;
+    if (typeof value !== 'number' || typeof unit !== 'string' || Object.keys(more).length > 0) return undefined;
+    if (as_of !== undefined && typeof as_of !== 'string') return undefined;
+    return [humanizeAskField(name), `${value.toLocaleString('en-US', { maximumFractionDigits: 20 })} ${unit}`.trim()
+      + (as_of === undefined ? '' : `, as of ${isAssetDate(as_of) ? approvalDayWords(as_of) : as_of}`)] as const;
+  });
+  return rows.length > 0 && rows.every((row) => row !== undefined) ? rows : undefined;
+};
 /** 2026-12-23 — fields whose own name is no word of the owner's, as an approval names them: a task's text was its "Message", a
  *  promise's day "Promised for at", and a fact to forget a "Memory id". */
 const WORK_FIELD_NAMES: Readonly<Record<string, string>> = {
   body: 'Details', project_id: 'Project', off_project_id: 'No longer under', returned: 'Back from', pursuit_ids: 'Counts toward', promised_for_at: 'Promised for', target_completion_at: 'Target date',
   counterparty_email: 'With', direction: 'Promised by',
 };
-const MEMORY_FIELD_NAMES: Readonly<Record<string, string>> = { body: 'Details', memory_id: 'Saved fact', despite_revoked: 'You marked this wrong' };
+const MEMORY_FIELD_NAMES: Readonly<Record<string, string>> = { body: 'Details', memory_id: 'Saved fact', despite_revoked: 'You marked this wrong', provenance_entity_ids: 'About' };
 /** A change's fields: "Title: Read chapter 4" and "State: cancelled" read as what the thing is now. */
 const WORK_CHANGE_NAMES: Readonly<Record<string, string>> = { title: 'New name', state: 'New status', on: 'New date', starts_at: 'New start', ends_at: 'New end' };
 /** What a change takes away, said in the row it empties. */
@@ -889,6 +911,7 @@ const WORK_CLEARS: Readonly<Record<string, readonly [row: string, words: string]
 const WORK_VALUE_WORDS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   direction: { outbound: 'You', inbound: 'Them', internal: 'Your own team' }, state: { no_show: 'no-show' }, done: { true: 'Yes', false: 'No' },
   no_next: { true: 'There is none' },
+  how_often: PURSUIT_HOW_OFTEN_WORDS,
 };
 const WORK_DAY_FIELDS: ReadonlySet<string> = new Set(['promised_for_at', 'target_completion_at', 'done_on', 'on']);
 /** A birthday, "4 Mar 1990", or "4 Mar" where its year is not known (`--03-04`). */
@@ -943,11 +966,13 @@ export const tier1CallDetails = (
     const before = episodeRecordEarlier(labels);
     // 2026-11-30 — the pursuits it counts toward, and one its evening asked about that it says nothing of.
     const toward = episodeRecordCountsToward(labels);
+    // 2026-12-26 — and those it only skips something of, by the word the evening's message has for them ("Pursuit: …").
+    const skipsOf = episodeRecordSkipsOf(labels); const pauses = episodeRecordPauses(labels);
     const leftOut = episodeRecordLeftOut(labels);
     return { args: { ...(done.length > 0 ? { Done: done } : {}), ...(skipped.length > 0 ? { Skipped: skipped } : {}),
       ...(saidNo.length > 0 ? { 'Said no': saidNo } : {}), ...(removes.length > 0 ? { Removes: removes } : {}),
       ...(ticks.length > 0 ? { 'Ticks off': ticks } : {}), ...(reopens.length > 0 ? { 'Opens again': reopens } : {}), ...(toward.length > 0 ? { 'Counts toward': toward } : {}),
-      ...(before.length > 0 ? { 'Already recorded': before } : {}), ...(leftOut.length > 0 ? { 'Left out': leftOut } : {}) } };
+      ...(skipsOf.length > 0 ? { [skipsOf.length === 1 ? 'Pursuit' : 'Pursuits']: skipsOf } : {}), ...(pauses.length > 0 ? { Pauses: pauses } : {}), ...(before.length > 0 ? { 'Already recorded': before } : {}), ...(leftOut.length > 0 ? { 'Left out': leftOut } : {}) } };
   }
   if (tool === 'goal.start') return { args: goalStartRows(args, labels) };
   const scheduled = scheduleCallRows(tool, args, labels);
@@ -985,6 +1010,8 @@ export const tier1CallDetails = (
   if (pursuit !== undefined && tool === 'work.create') Object.assign(shownAs, { type: null, milestone: null });
   if (targetOn !== undefined) shownAs.dates = null;
   if (facts !== undefined) shownAs.attributes = null;
+  const reads = args.kind === 'asset' && (tool === 'work.create' || tool === 'work.update') ? readingRows(args.readings) : undefined;
+  if (reads !== undefined) shownAs.readings = null;
   if (tool === 'work.update' && args.kind === 'occasion') {
     Object.assign(shownAs, { private: 'Private', where: 'Where', time: 'New time', alert_minutes_before: 'Alert', no_next: 'Next one', add_steps: null, in_calendar: null });
   }
@@ -1016,9 +1043,9 @@ export const tier1CallDetails = (
       shown[row] = approvalValueLabel(known, key, value) ?? words;
       continue;
     }
-    // The pursuits by name, without the count a list has ("2: Play the piano, Read music").
-    if (key === 'pursuit_ids' && Array.isArray(value)) {
-      shown[WORK_FIELD_NAMES.pursuit_ids!] = value.map((id) => approvalValueLabel(known, key, id) ?? id).join(', ');
+    // The pursuits by name, without the count a list has ("2: Play the piano, Read music"). 2026-12-27 — and what a fact to save is about.
+    if (Array.isArray(value) && (key === 'pursuit_ids' || (tool === 'memory.write' && key === 'provenance_entity_ids'))) {
+      if (key === 'pursuit_ids' || value.length > 0) shown[(tool === 'memory.write' ? MEMORY_FIELD_NAMES : WORK_FIELD_NAMES)[key]!] = value.map((id) => approvalValueLabel(known, key, id) ?? id).join(', ');
       continue;
     }
     const renamed = Object.hasOwn(shownAs, key) ? shownAs[key] as string | null : key;
@@ -1033,6 +1060,8 @@ export const tier1CallDetails = (
   if (pursuitDays !== undefined && !Object.hasOwn(shown, 'Days of week')) shown['Days of week'] = pursuitDays;
   if (targetOn !== undefined && !Object.hasOwn(shown, 'Target date')) shown['Target date'] = `${dayWords(targetOn)} ${targetOn.slice(0, 4)}`;
   for (const [name, value] of facts ?? []) if (!Object.hasOwn(shown, name)) shown[name] = value;
+  // A reading by a name another row has already is told apart, never left out.
+  for (const [name, value] of reads ?? []) shown[Object.hasOwn(shown, name) ? `${name} (reading)` : name] = value;
   // D-407 slice 1 — the steps a change adds to an occasion, in words.
   if (tool === 'work.update' && args.kind === 'occasion') {
     const steps = occasionStepWords(args.add_steps);

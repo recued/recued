@@ -1,4 +1,4 @@
-import { TIER1_CLASSIFICATIONS, addDays, episodeRecordOnlyLeavesOut, zonedWallClockToEpochMs } from '@recued/contracts';
+import { TIER1_CLASSIFICATIONS, addDays, episodeRecordOnlyLeavesOut, parseQualifiedWorkEntityId, zonedWallClockToEpochMs } from '@recued/contracts';
 import type { StatementMark } from './chat-rolling-brief.js';
 /** D-343 slice 3 (§3.3, rulings 5, 6 and 12) — the closing instructions. The owner closes a day by
  *  replying to their Agenda (D-338) or their daily stream (D-340), or to their evening notice (slice 4),
@@ -80,7 +80,7 @@ export const repliedClosingTitle = (subject: string): string | undefined => {
 export interface ClosingQuote { readonly title: string; readonly from: string; readonly to: string; readonly reminders?: true }
 /** D-343 slice 4 — the evening notice ("Close the day · …"), which also asks about the pursuits the
  *  owner marked "Ask me in the evening"; the Agenda does not. */
-export const isEveningNotice = (quote: ClosingQuote): boolean => quote.title.startsWith('Close the day · ');
+export const isEveningNotice = (quote: Pick<ClosingQuote, 'title'>): boolean => quote.title.startsWith('Close the day · ');
 
 /** The Agenda or evening notice a turn's message quotes, with its days on the turn's clock
  *  (`today`); `undefined` when the message quotes no such notice. */
@@ -129,6 +129,8 @@ export interface ClosingItem {
   /** 2026-12-16 (D-342 §84 slice 4) — the date the evening notice asked whether it still stands (YYYY-MM-DD), two noes
    *  running having ended its last weeks: the close acts on what the owner says of it ({@link DATE_STANDS_STEP}). */
   readonly date_asked?: string;
+  /** D-342 §109 — the slower choice the evening offered this pursuit, for a reply to that notice. */
+  readonly rhythm_asked?: 'weekly' | 'slowly';
   /** 2026-12-22 (D-343 §10.54; the owner chose "Both") — the step this morning gave this pursuit, from its
    *  time on ("at 09:00: write and send the email asking your tutor …"), so a record of what the owner did "as this
    *  morning said" goes on the pursuit it was for. Case 1's year 2: "At 09:00, as this morning said, I asked my tutor
@@ -168,14 +170,17 @@ export const CITE_AHEAD_DAYS = 14;
 export const doneBeforeItsDay = (item: { readonly ref: { readonly collection: string }; readonly kind: string }): boolean =>
   item.ref.collection === 'commitment' || (item.ref.collection === 'mail_fact' && item.kind !== 'reservation');
 /** The open tasks a close lists, with what else is due after its days put among them by day: before the first with no day,
- *  or a later one. At most {@link CITE_TASKS_MAX}. */
-export const withDueAhead = (tasks: readonly ClosingItem[], ahead: readonly ClosingItem[]): ClosingItem[] => {
+ *  or a later one. At most {@link CITE_TASKS_MAX}. 2026-12-27 (D-343 §10.67) — the ones nearest its day, then those with no
+ *  day: with what is overdue among them, a long list of it left no room for a task due tomorrow. */
+export const withDueAhead = (tasks: readonly ClosingItem[], ahead: readonly ClosingItem[], day: string): ClosingItem[] => {
   const listed = [...tasks];
   for (const item of ahead) {
     const at = listed.findIndex((other) => other.due === undefined || (item.due !== undefined && other.due > item.due));
     listed.splice(at < 0 ? listed.length : at, 0, item);
   }
-  return listed.slice(0, CITE_TASKS_MAX);
+  const away = (item: ClosingItem): number => item.due === undefined ? CITE_AHEAD_DAYS + 0.5 : Math.abs(Date.parse(item.due) - Date.parse(day)) / 86_400_000;
+  const nearest = new Set([...listed].sort((a, b) => away(a) - away(b)).slice(0, CITE_TASKS_MAX));
+  return listed.filter((item) => nearest.has(item));
 };
 
 /** D-343 (2026-11-15) — a day's items with what is already recorded for it, whichever conversation
@@ -216,6 +221,9 @@ const capItems = (items: readonly ClosingItem[] | undefined): ClosingDay | undef
   const cite = (items as ClosingDay).cite_only;
   const tasks = (items as ClosingDay).cite_tasks;
   const capped = items.slice(0, CLOSING_ITEMS_MAX);
+  // Even on a full day, keep the ref the owner can answer with just a yes.
+  const offered = items.findIndex(item => item.rhythm_asked !== undefined);
+  if (offered >= CLOSING_ITEMS_MAX) capped[CLOSING_ITEMS_MAX - 1] = items[offered]!;
   return Object.assign(capped, { ...(other !== undefined && other.length > 0 ? { recorded_other: other } : {}),
     ...(cite !== undefined && cite.length > 0 ? { cite_only: citeKept(cite) } : {}),
     ...(tasks !== undefined && tasks.length > 0 ? { cite_tasks: tasks.slice(0, CITE_TASKS_MAX) } : {}) });
@@ -293,6 +301,48 @@ export const DATE_STANDS_STEP = 'If they say whether a date the notice asked abo
  *  the pursuit itself (deepseek-flash): ended in 2 of 15, with this in 15 of 15; on 54 evenings that reached none, never. */
 export const MILESTONE_AHEAD_STEP = ' A milestone (marked "a milestone of" its pursuit) they say they reached, or call done, ends the same way, '
   + 'by its own ref, even before its date: the pursuit it is a milestone of goes on, and noting it in that pursuit\'s where I am does not end it.';
+/** 2026-12-27 — how the evening's answer mentions a pursuit, besides by its name.
+ *  The step a morning suggested is no appointment: its reply was "swam 20 min, knee ok", the chat asked whether they had done
+ *  the walk too, and with no answer the swim was never kept (thirty evenings played). And a plain "yes" to "Pursuit: Get back
+ *  in shape. Reply to this with what you did." was "I can't tell from a plain yes".
+ *  Replayed (deepseek-flash, `chat-prompt-optimization-log.md`): anything but the step itself was asked about first 22 of 24
+ *  times, now 0 of 30; "yes" 6 of 6, now 0 of 11, and for two pursuits' steps 6 of 6, now 0 of 11. A dentist's appointment, or
+ *  a second pursuit with no step, that they said nothing of is asked about as before, 35 of 37, after "yes" as well.
+ *  ⛔ A yes is that only where the notice asked nothing else. Under "Would once a week be better?" it answers that
+ *  ({@link rhythmReply}), as it does one that asks whether a date still stands, or how a race went. */
+export const MENTIONED_BY_ANYTHING = 'A pursuit is mentioned by anything they did for it, or by why they did not: this morning\'s step was only an idea, so '
+  + 'never ask whether they did that step. ';
+export const MENTIONED_BY_YES = 'A pursuit is mentioned by anything they did for it, by why they did not, or by a plain "yes" (they did this morning\'s step) '
+  + 'or "no" (they did not). That step was only an idea: when they tell you of something else they did for the pursuit, never ask whether they did that '
+  + 'step too. ';
+/** …and where no morning gave a step, for a pursuit asked about alone: of two, a plain "yes" does not say which. */
+export const YES_WITHOUT_A_STEP = 'A plain "yes" says that they did something for the pursuit, a plain "no" that they did not. ';
+/** …and beside anything else. 2026-12-27 — "one they do not name is left out" held for the pursuits too: "walked 30 min", on the
+ *  first evening of two, was asked about again ("was that walk toward Get back in shape?", 28 of 48), and a "nope" to that
+ *  recorded the pursuit as skipped. "called the plumber, walked 30 min" was recorded at once 1 time in 12, and is now 11. */
+export const MENTIONED_WITHOUT_A_STEP = 'But a pursuit is mentioned by anything they did for it, or by why they did not. ';
+/** …and once the chat has asked about the rest, of what they said before that. 2026-12-27 — five evenings with a task on the
+ *  list: "sick" was asked about the passport, "no" answered that, and the pursuit went into `left_out`, as if they had said
+ *  nothing of it. Only the reply that asks was told what mentions a pursuit. Replayed on that turn (deepseek-flash): "sick",
+ *  "yes", "no" and "did it" kept for the pursuit in 29 of 60, and with these words in 71 of 72.
+ *  ⛔ "in their first reply": a plain "no" now answers what they were asked, the passport. */
+export const MENTIONED_BEFORE = ' A pursuit is mentioned by anything they did for it, or by why they did not (being ill, no time), in their first reply too, '
+  + 'whatever that reply was about.';
+export const MENTIONED_BEFORE_BY_YES = ' A pursuit is mentioned by anything they did for it, by why they did not (being ill, no time), or by a plain "yes" '
+  + '(they did this morning\'s step) or "no" (they did not), in their first reply, whatever that reply was about.';
+/** `first`: this turn asks about what they left out; without it, the chat has asked. */
+const mentionedBy = (quote: ClosingQuote, items: readonly ClosingItem[] | undefined, first: boolean): string => {
+  if (items === undefined) return '';
+  const asksMore = !isEveningNotice(quote) || [...items, ...((items as ClosingDay).cite_only ?? [])]
+    .some(item => item.rhythm_asked !== undefined || item.date_asked !== undefined || item.past_date !== undefined);
+  if (items.some(item => item.morning_step !== undefined)) {
+    return first ? (asksMore ? MENTIONED_BY_ANYTHING : MENTIONED_BY_YES) : asksMore ? MENTIONED_BEFORE : MENTIONED_BEFORE_BY_YES;
+  }
+  // A pursuit itself: a date of one, or of another thing they own, is cited by its `field`.
+  if (!items.some(item => item.ref.collection === 'asset' && item.ref.field === undefined)) return '';
+  if (!first) return MENTIONED_BEFORE;
+  return !asksMore && items.length === 1 ? YES_WITHOUT_A_STEP : MENTIONED_WITHOUT_A_STEP;
+};
 const anyRecorded = (items: readonly ClosingItem[] | undefined): boolean =>
   items !== undefined && (items.some(item => item.recorded !== undefined) || ((items as ClosingDay).recorded_other?.length ?? 0) > 0
     || [...((items as ClosingDay).cite_only ?? []), ...((items as ClosingDay).cite_tasks ?? [])].some(item => item.recorded !== undefined));
@@ -308,6 +358,8 @@ const CLOSING_NOTE_OPENINGS = {
   continued: '\n[Carrying on the close of their notice “',
   recorded: '\n[The close of their notice “',
   maybe: '\n[If this tells you how the day of their notice “',
+  goesOn: '\n[Their notice “',
+  typed: '\n[Recued asked them this evening how their day went: “',
 } as const;
 
 /** The owner's message without Recued's closing note on its end: what they said, as the waiting
@@ -330,22 +382,43 @@ export const withoutDayNotice = (statement: string): string => {
   return typeof text === 'string' && TITLE.test(text.split('\n', 1)[0]!.trim()) ? `${message}${reply!.rest}` : statement;
 };
 
+/** D-342 §109 — the notice already asked. Even a reply that says nothing about the day can
+ *  answer it. Keep the change on its own approval, ahead of any record. */
+const rhythmReply = (items: readonly ClosingItem[] | undefined, followUp = false): string => {
+  const item = items?.find(p => p.rhythm_asked !== undefined);
+  if (!item) return '';
+  const args = JSON.stringify({ kind: 'asset', id: item.ref.id, how_often: item.rhythm_asked });
+  return 'The notice asked whether to bring up one pursuit less often. Do not ask it again. '
+    + (followUp ? 'Act only if they clearly answer it now. A yes to something else does not count. ' : '')
+    + 'If a yes could answer two questions, name both in one short sentence asking which they meant. Change nothing until they clarify. '
+    + `For a clear yes or a request for less ("yes please", "yes, no time today either", "too much at the moment"), send work.update with ${args} alone for their approval before the day's record. `
+    + 'If they name another schedule, use that instead ("only Sundays" changes just "days":["sun"]). If it cannot be set exactly, ask what would suit. '
+    // 2026-12-27 — "yes! 25 min", the first evening done after three that were not, was taken as a yes to once a week.
+    + 'On a no or a report of the day alone, leave the schedule as it is. "yes! 25 min", "yes, did it" and "yes, both" say what they did, not how often: that is the day alone, '
+    + `and do not ask what the yes meant. "yes, ${item.rhythm_asked === 'weekly' ? 'once a week' : 'every other week'}. walked 25 min" says both. Never count or mention missed days. `
+    + 'A reply about how often alone says nothing about doing or skipping anything. Record nothing for it.\n';
+};
+
 /** How to close the day, or days, a quoted notice is about: a line for the model's copy of the
  *  message, as the email door's note is (`mailChatMailNote`). Given the day's items, it lists each
  *  with its ref, so the model cites them and sees what was left out without reading the day
- *  itself; without them, it reads the day first. `endsDay`: a close that ends its days (§10.47), whose last step asks
+ *  itself; without them, it reads the day first (not an evening's, 2026-12-27: with none of its own, its notice says so,
+ *  and the read held only what had been due before it, asked about again). `endsDay`: a close that ends its days (§10.47), whose last step asks
  *  for what was left undone (§10.48). */
-export const closingDayNote = (quote: ClosingQuote, items?: readonly ClosingItem[], endsDay = false): string => {
+export const closingDayNote = (quote: ClosingQuote, items?: readonly ClosingItem[], endsDay = false, goesOn = false): string => {
   const one = quote.from === quote.to;
   const days = one ? quote.from : `${quote.from} to ${quote.to}`;
   const listed = items !== undefined && items.length > 0;
+  const known = listed || (items !== undefined && (isEveningNotice(quote) || (goesOn && one)));
   return `${CLOSING_NOTE_OPENINGS.reply}${quote.title}”, about ${days}.`
     + (listed ? ` ${itemList(items)}\n` : ' ')
     + citeBlock(items)
-    + `If the message tells you how ${one ? 'that day' : 'those days'} went, close ${one ? 'it' : 'each'}:\n`
+    + rhythmReply(items)
+    + (goesOn ? 'If the message tells you of something they did, or will not do:\n'
+      : `If the message tells you how ${one ? 'that day' : 'those days'} went, close ${one ? 'it' : 'each'}:\n`)
     + numbered([
-      ...(listed ? [] : [`Read ${one ? 'the day' : 'each day'} with situation.query (time ${one ? quote.from : 'that day'}) for each item's ref.`]),
-      ...closingSteps(quote, listed, true, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, false, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items)),
+      ...(known ? [] : [`Read ${one ? 'the day' : 'each day'} with situation.query (time ${one ? quote.from : 'that day'}) for each item's ref.`]),
+      ...closingSteps(quote, listed, goesOn ? 'goes_on' : true, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, false, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items), mentionedBy(quote, items, true)),
     ])
     + ']';
 };
@@ -364,11 +437,12 @@ export const closingFollowUpNote = (quote: ClosingQuote, items?: readonly Closin
       + `propose the whole day again in one episode.record call${one ? ` with day ${quote.from}` : ' per day'}: it replaces the one waiting.`
       + (listed ? ` ${itemList(items)}\n` : ' ')
       + citeBlock(items)
+      + rhythmReply(items, true)
       // 2026-11-30 — a day proposed again keeps the pursuit each item served.
       + 'Each item done or skipped, in their words, with its ref and, for one that served a pursuit, that pursuit\'s ref as `pursuit`; '
       // 2026-12-13 (D-342 §78) — never one of their other pursuits, though what they said of one is recorded, as the
       //   record step says. 2026-12-23 (D-343 §10.56) — and one they said to leave out, as the record step says.
-      + 'anything else they did, with no item; a pursuit among the items they said nothing of, or said to leave out, in'
+      + `anything else they did, with no item; a pursuit among the items they said nothing of${anyRecorded(items) ? NOT_ONE_RECORDED : ''}, or said to leave out, in`
       + ' `left_out`, by its ref (their '
       + 'other pursuits were not asked about and never go in it, though what they said of one is still recorded, citing it); '
       // 2026-12-04 — and something done on another day, kept on it again; 2026-12-23 (D-343 §10.55), or something that
@@ -380,9 +454,56 @@ export const closingFollowUpNote = (quote: ClosingQuote, items?: readonly Closin
     + 'which is not recorded yet.'
     + (listed ? ` ${itemList(items)}\n` : ' ')
     + citeBlock(items)
+    + rhythmReply(items, true)
     // D-343 ruling 24 — asked once, it closes now; an item still not mentioned is left out.
-    + `Close ${one ? 'it' : 'each day'} now:\n`
-    + `${numbered(closingSteps(quote, listed, false, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, false, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items)))}]`;
+    + `Close ${one ? 'it' : 'each day'} now${items?.some(item => item.rhythm_asked !== undefined) ? ' only if they also told you how the day went' : ''}:\n`
+    + `${numbered(closingSteps(quote, listed, false, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, false, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items), mentionedBy(quote, items, false)))}]`;
+};
+
+/** 2026-12-27 (D-343 §10.68) — the evening's question a linked chat still holds unanswered (`standingEveningOf`), and whether
+ *  another notice reached them after it: a bare "done" may answer that one. */
+export interface StandingEvening { readonly quote: ClosingQuote; readonly another_since?: true }
+/** 2026-12-27 (D-343 §10.68) — the note of a message the owner typed on the evening its question went out, quoting nothing: it
+ *  may be the answer, or about something else. Played for thirty evenings, "did it", "no, work was crazy" and "sick" were put
+ *  on the day before (5 of 6), on today with no question asked, or nowhere: the model does not see a notice (D-338), so it
+ *  went by the last day the conversation speaks of. Said to be the evening's, with the day and its items, 203 of 208 were kept
+ *  on the right day at once (19 of 60 without), and a message about milk, the weather or a reminder was left as it is.
+ *  `said`: what they typed since the question that no record holds. Without it, "walked 30 min", then "nope" to "And the
+ *  book?", recorded the book alone (walk kept 1 of 16), and a turn carrying on after the milk's yes said only that the milk
+ *  is on the list (0 of 4 for "did my walk. also add milk"). `asked`: the turn before changed nothing, so what they left out
+ *  was asked for. `continued`: the turn that carries on after they answered an approval.
+ *  2026-12-27 — an English verb can be the same told and ordered: "put up the shelf in the hall", typed as the answer, was looked
+ *  up or made a task (7 of 8), and so were 38 of 48 such answers. Told how to read them, 12 of 48, none of them made a task, and
+ *  what they asked for stayed a request (32 of 32). "Say what they did", without "that day", did less. Quoted, the question
+ *  itself says it (54 of 56 without the sentence).
+ *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+export const closingTypedNote = ({ quote, another_since }: StandingEvening, items: readonly ClosingItem[] | undefined,
+  { said = [], asked = false, continued = false }: { readonly said?: readonly string[]; readonly asked?: boolean; readonly continued?: boolean } = {}): string => {
+  const day = quote.to; const listed = items !== undefined && items.length > 0;
+  const typed = said.map((words) => `“${words}”`).join(', ');
+  return `${CLOSING_NOTE_OPENINGS.typed}${quote.title}”, about ${day}. `
+    + (continued ? `It is not recorded yet. They typed since: ${typed}. If that says how the day went, record it now, in this turn. If it does not, this turn is `
+      + 'not about the day: do not mention it or ask about it. '
+      : `${typed === '' ? 'They have not answered it yet' : 'It is not recorded yet'}, and they did not quote it, so this message may be their answer${typed === '' ? '' : ' or the rest of it'}, `
+        + 'however short ("did it", "no", "nothing", "sick"), or it is about something else: then do only that, and say nothing of the question. '
+        + (typed === '' ? '' : `They typed this evening, before this message: ${typed}. What that says of how their day went is about ${day} too, and goes in the `
+          + 'same record, but nothing they only asked for. '))
+    + (another_since === true ? 'Another notice of Recued\'s reached them after it, which you do not see: when the message could just as well '
+      + 'answer that one ("done", "did it", "ok"), ask in one short line which they mean, and record nothing until they say. ' : '')
+    + `An answer is about ${day}, never about an earlier day.`
+    + (listed ? ` ${itemList(items)}\n` : ' ')
+    + citeBlock(items)
+    + rhythmReply(items)
+    // Quoted, the question is read right there. Typed, a plain "yes" was asked back every time ("the walk, or once a week?", 12 of 12).
+    + (items?.some((item) => item.rhythm_asked !== undefined) === true ? 'That question was the notice\'s last, so a plain "yes", "ok" or "no" answers it alone. ' : '')
+    + 'They were asked what they did, so words that could be an order ("put the bins out", "cut the report to one page", "set up the tent for the '
+    + 'weekend") say what they did that day. A request asks for it or names what is kept here ("can you …", "put milk on my list", "set a reminder for 8").\n'
+    + 'If the message tells you how that day went, close it:\n'
+    + numbered([
+      ...(items !== undefined ? [] : [`Read the day with situation.query (time ${day}) for each item's ref.`]),
+      ...closingSteps(quote, listed, !asked, anyRecorded(items), anyPastDate(items), targetsOf(items), true, continued, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items), mentionedBy(quote, items, !asked)),
+    ])
+    + ']';
 };
 
 /** 2026-12-02 (the owner: "go ahead with 1 and 2") — a close with a pursuit's target, once its day is recorded: the turns
@@ -420,6 +541,14 @@ export const closingTentativeNote = (quote: ClosingQuote, items: readonly Closin
     : `${CLOSING_NOTE_OPENINGS.maybe}${quote.title}” went (${quote.from}), and you record it: one episode.record call with day `
       + `${quote.from}, each item done or skipped in their words with its ref, anything else they did as a record of its own with no item, `
       + `nothing for one they said to leave out; that call also closes what it records as done (a task, a bill or other commitment, a booking). ${itemList(items)}]`;
+/** 2026-12-27 (D-343 §10.67) — the turn after the yes to a record of a day that goes on. The evening before, the chat had said
+ *  "That's your day closed", and it said so again at ten past nine in the morning: 21 of 24 replayed, and with this 0 of 24.
+ *  `recorded`: what that turn is told as well ({@link closingRecordedNote}), kept as one note. */
+export const closingGoesOnNote = (quote: ClosingQuote, recorded = ''): string => {
+  const one = quote.from === quote.to; const over = `not over: do not say that ${one ? 'it is' : 'they are'} closed or done.]`;
+  return recorded === '' ? `${CLOSING_NOTE_OPENINGS.goesOn}${quote.title}” is about ${one ? 'a day that is' : 'days that are'} ${over}`
+    : `${recorded.slice(0, -1)} ${one ? 'That day is' : 'Those days are'} ${over}`;
+};
 /** Whether a turn changed something (a write, held or made): a reply to the morning's notice that did was a plan. */
 const changedSomething = (toolNames: readonly string[]): boolean => toolNames.some((name) => name !== 'episode.record'
   && (TIER1_CLASSIFICATIONS as Readonly<Record<string, string>>)[name] === 'write');
@@ -457,8 +586,14 @@ const pursuitChange = (call: { readonly tool_name: string; readonly args: unknow
   if (fields.ended_as === 'reached' || fields.ended_as === 'let_go') return { kind: 'asset', id: fields.id, ended_as: fields.ended_as };
   return fields.ended_as === undefined && (fields.readings !== undefined || fields.attributes !== undefined) ? fields : undefined;
 };
-/** Does a later call make a sent-back one: the same thing, and every field the sent-back one changed. */
-const makes = (later: Readonly<Record<string, unknown>>, sent: ClosingSentBack): boolean => later.id === sent.args.id
+/** A row's own id, whichever way a call names it: `p1`, or the long `we1:asset:recued.asset:local:p1` that a read hands out. */
+const ownId = (id: unknown): unknown => {
+  try { return typeof id === 'string' ? parseQualifiedWorkEntityId(id)?.record_id ?? id : id; } catch { return id; }
+};
+/** Does a later call make a sent-back one: the same thing, and every field the sent-back one changed. 2026-12-27 — the same
+ *  thing in either form of its id: sent back by one and made by the other (10 of 36 calls), "that's 4 sessions now" was still
+ *  "not made since" on the next evening, and a plain "yes" there brought a second approval for it. */
+const makes = (later: Readonly<Record<string, unknown>>, sent: ClosingSentBack): boolean => ownId(later.id) === ownId(sent.args.id)
   && Object.keys(sent.args).every((field) => field === 'kind' || field === 'id' || later[field] !== undefined);
 
 /** D-343 (2026-12-02, the year time-lapse) — the turn that carries on after the owner answered a write the close held
@@ -468,7 +603,7 @@ const makes = (later: Readonly<Record<string, unknown>>, sent: ClosingSentBack):
  *  2026-12-13 (D-342 §75) — but the reply can hold a write and ask in the same answer: then the question was asked, and
  *  a yes to the write is no answer to it (`CONTINUED_NOT_AN_ANSWER`). */
 export const closingContinuedNote = (quote: ClosingQuote, items: readonly ClosingItem[] | undefined, first: boolean,
-  sentBack: readonly ClosingSentBack[] = [], endsDay = false): string => {
+  sentBack: readonly ClosingSentBack[] = [], endsDay = false, offered = items?.some(item => item.rhythm_asked !== undefined)): string => {
   const one = quote.from === quote.to;
   const listed = items !== undefined && items.length > 0;
   const days = one ? quote.from : `${quote.from} to ${quote.to}`;
@@ -477,8 +612,8 @@ export const closingContinuedNote = (quote: ClosingQuote, items: readonly Closin
     + sentBackSentence(sentBack)
     + (listed ? ` ${itemList(items)}\n` : ' ')
     + citeBlock(items)
-    + `Carry on closing ${one ? 'it' : 'each day'}:\n`
-    + `${numbered(closingSteps(quote, listed, first, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, true, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items)))}]`;
+    + `Carry on closing ${one ? 'it' : 'each day'}${offered ? ' only if they also told you how the day went' : ''}:\n`
+    + `${numbered(closingSteps(quote, listed, first, anyRecorded(items), anyPastDate(items), targetsOf(items), endsDay, true, anyPastMilestone(items), anyDateAsked(items), earlyOf(items), anyMilestoneAhead(items), mentionedBy(quote, items, first)))}]`;
 };
 
 /** 2026-12-02 — the tools a turn's calls proposed or ran, for `end`: a call sent back proposed nothing. Live, the record
@@ -510,6 +645,7 @@ const itemLine = (item: ClosingItem): string => `- ${item.title} ${JSON.stringif
   + (item.past_date !== undefined ? ` (its target date, ${item.past_date}, has come)` : '')
   // 2026-12-16 (D-342 §84 slice 4) — a date the notice asked whether it still stands.
   + (item.date_asked !== undefined ? ` (the notice asked whether its date, ${item.date_asked}, still stands)` : '')
+  + (item.rhythm_asked !== undefined ? ` (the notice offered ${item.rhythm_asked === 'weekly' ? 'once a week' : 'every other week'})` : '')
   + (item.due !== undefined ? ` (due ${item.due})` : '')
   // 2026-12-13 (D-342 §77) — a pursuit ended while the close was open, as the app names its ending.
   + (item.ended !== undefined ? ` (ended: ${item.ended === 'let_go' ? 'let go' : 'reached'})` : '')
@@ -535,6 +671,10 @@ const itemList = (items: readonly ClosingItem[]): string => `Its items, each wit
 const RECORDED_STEP = 'What is already recorded (marked so, or listed as already_recorded) was recorded earlier, maybe from another conversation: do not ask about it, '
   + 'and record it again only if they now say something different (a record of the same item replaces it). '
   + 'Do not record again what they already said in other words.';
+/** 2026-12-27 (D-343 §10.67) — and in the record step, of a pursuit: `left_out` takes a record off its day. Their morning said
+ *  "not today, knee hurts", the evening "read a bit, that was all", and the evening's record took the knee off again: 19 of
+ *  72 replayed (deepseek-flash). With the same said in {@link RECORDED_STEP} alone it still did, 3 of 42; said here, 0 of 54. */
+const NOT_ONE_RECORDED = ' (unless it is already recorded)';
 const numbered = (steps: readonly string[]): string => steps.map((step, n) => `${n + 1}. ${step}`).join('\n');
 /** 2026-12-11 (D-343 §10.48; the owner: "go ahead", to the evening close saying what it did not do) — the last step of
  *  a close that ends its days: its record, made, takes what was said before they ended off the waiting list, done or
@@ -568,15 +708,33 @@ const NEXT_TARGET_STEP = 'A next target they give for one of their pursuits, eve
   + 'pursuit\'s new target, not a new pursuit and not its end: set it on that pursuit with work.update, the number as `attributes.target` '
   + 'and its day, if they give one, as `dates` ({"target_on": "YYYY-MM-DD"}), both in the one call, with `title`, its new name, if its '
   + 'name says the old target.';
+/** 2026-12-27 (D-343 §10.67) — whether today goes on, on the owner's clock, for a reply to a notice about it: until its evening
+ *  asks (`asksAt`, `HH:MM`), or until six where no evening does. See {@link goesOnStep}. */
+export const todayGoesOn = (at: number, zone: string, asksAt = '18:00'): boolean =>
+  new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at) < asksAt;
+/** …and the first step of a reply to a notice about a day, or a week, that goes on. Told to ask about what they left out,
+ *  "done! 25 min", at ten past nine under the morning's "Your day", was asked whether the passport and the plants were done,
+ *  skipped or to be left out (32 of 32 replayed), and "not today, knee hurts" recorded both as skipped for the knee (33 of
+ *  40). A bare "done!" ticked off the passport and the plants and lost the walk (17 of 24): it is asked which. The evening
+ *  asks about the rest, or nobody does. */
+const goesOnStep = (one: boolean): string => `${one ? 'That day is' : 'Those days are'} not over. Record at once only what they say they did, or say they `
+  + 'will not do, and nothing else: what they did, or a no, is about the item that their words fit, and never ask about the other items, there is still '
+  + 'time for them. If their words fit several alike, ask which, and record nothing yet. What they plan, ask about or want moved is no record.';
+/** 2026-12-27 (D-343 §10.67) — that a day's read lists what is due another day apart (`not_asked_about`), beside the day's own
+ *  (`clusters`) and, if the evening asks about any, its `pursuits`. */
+export interface ClosingApart { readonly pursuits: boolean }
 /** Ask first, then one record that also ticks off what they did: the day is one approval. Before
  *  2026-11-14 it was record first, tick off after, then ask, so a partial reply cost the owner a
  *  record, a tick-off and a second record to approve. `continued`: the turn carrying on after a yes
  *  (`closingContinuedNote`). */
-const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: boolean, recorded = false, pastDate = false,
+const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: boolean | 'goes_on', recorded = false, pastDate = false,
   targets: readonly string[] = [], endsDay = false, continued = false, pastMilestone = false, dateAsked = false,
-  early: readonly string[] = [], milestoneAhead = false): string[] => {
+  early: readonly string[] = [], milestoneAhead = false, mentioned = '', apart?: ClosingApart): string[] => {
   const one = quote.from === quote.to;
-  const where = listed === 'result' ? 'in this result' : listed ? 'above' : 'on the notice';
+  // 2026-12-27 (D-343 §10.67) — "every one of its items", as their heading calls them: told "every item above", 11 of 184
+  //   replies were asked about the open tasks listed above too, under "Not asked about"; told this, 0 of 184.
+  const every = apart !== undefined ? `every item in \`clusters\`${apart.pursuits ? ' and `pursuits`' : ''}`
+    : listed === 'result' ? 'every item in this result' : listed ? 'every one of its items' : 'every item on the notice';
   return [
     ...(recorded ? [RECORDED_STEP] : []),
     // D-340 slice 3 — a stream's reminders are not the day's items: each has its own answers. Without
@@ -587,7 +745,7 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
     // never recorded, and what the owner had asked for alongside it ("start meditating") waited on it.
     // 2026-12-02 — and a pursuit whose target date has come, asked how it went before the record: told it as a step after
     //   the record (live), the model recorded "No run today" for the half marathon and never asked about the race.
-    ...(first ? [`If they did not mention every item ${where}${quote.reminders ? ' (not the notice\'s Reminders, which they answer separately)' : ''}`
+    ...(first === 'goes_on' ? [goesOnStep(one)] : first ? [`If they did not mention ${every}${quote.reminders ? ' (not the notice\'s Reminders, which they answer separately)' : ''}`
       + `${pastDate ? ', or did not say how a pursuit went whose target date has come (marked so)' : ''}, `
       + `ask once about the ones they left out (did they do it, skip it, or should it be left out?)${pastDate ? ' and how that pursuit went' : ''} `
       + 'and record nothing until they answer. '
@@ -598,8 +756,10 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   demo's wedding asked "how did 'Play the piano again' go today?" of the owner who had just played at it.
       + 'An item they name is mentioned, even in words they said of another ("we ran the parkrun" mentions the parkrun); one they '
       + 'do not name is left out, however likely it is that they did it. '
+      + mentioned
       + (continued ? CONTINUED_NOT_AN_ANSWER : '')
-      + 'When they answer, record without asking again, leaving out any item they still did not mention.']
+      + 'When they answer, record without asking again, leaving out any item they still did not mention.'
+      + (apart !== undefined ? ' `not_asked_about` is due another day: never ask about it, but cite one as done when they say they did it.' : '')]
       // 2026-12-23 (D-343 §10.59; the owner: "Fix it, then rerun") — from their first reply as much as the answer.
       //   Case 1's year 2, part 3, run 6: "We're off to Connemara next Saturday for a week, so no running until we're
       //   back on Friday the 6th of October", held for the record by the close's first two turns; the answer "I
@@ -611,7 +771,7 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   answer".
       : ['Do not ask about the items again: record now, from everything they said about the day and the days ahead, in '
         + `their first reply as in ${continued ? 'their' : 'this'} answer, `
-        + 'leaving out any item they did not mention.']),
+        + `leaving out any item they did not mention.${mentioned}`]),
     // 2026-12-02 (the year time-lapse) — the half marathon's race came and went, the pursuit active 33 weeks after, a
     //   long run offered most mornings, and no evening asked. First, before the record: told it after the record, the end
     //   was proposed beside it, sent back "not asked yet", and the turn after the record's yes (no longer the close's)
@@ -712,9 +872,12 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   people out: we're away" went in as skipped on case 1's away day in both runs that had it, one reply
       //   then saying it was left out. Replayed (deepseek-flash): first records with it in `left_out` 8 of 16 as
       //   it was (the rest refused), 15 of 15; the holidays' skips (Easter, New Year) 16 of 16, none moved there.
-      + ', but a pursuit among the items they said nothing of, or said to leave out, goes in `left_out`, by its ref;'
-      + ' their other pursuits were not asked about and never go in `left_out`, though what they said of one is still'
-      + ' recorded, citing it.'
+      // 2026-12-27 (D-343 §10.67) — none of it while the day goes on: its notice asked about no pursuit, and "watered the
+      //   plants" still left one out, 4 of 10.
+      + (first === 'goes_on' ? '; what they said of one of their pursuits is recorded, citing it.'
+        : `, but a pursuit among the items they said nothing of${recorded ? NOT_ONE_RECORDED : ''}, or said to leave out, goes in \`left_out\`, by its ref;`
+          + ' their other pursuits were not asked about and never go in `left_out`, though what they said of one is still'
+          + ' recorded, citing it.')
       // 2026-12-04 (the owner: "go ahead with the order of the fixes") — the year time-lapse's race, run on a Sunday and
       //   told the Saturday after, was kept on the Saturday, its words naming the Sunday (2 of 2).
       // 2026-12-23 (D-343 §10.55; the owner: "Fix the close") — or that happened: "The listening line rang during the
@@ -730,14 +893,17 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
       //   through 9 of 10 replayed (1 of 10 as it was), the race on its day 10 of 10 (8 of 10); said in the `day`
       //   description instead, 0 of 10.
       + (one ? ` That record is not one of ${quote.from}: what they said of the item today still goes in, done or skipped `
-        + '("no run today" is skipped), or the item goes in `left_out`.' : '')
+        + `("no run today" is skipped)${first === 'goes_on' ? '' : ', or the item goes in `left_out`'}.` : '')
       // 2026-12-06 (D-342 §36; the owner: "so how should a refusal be part of it, recorded and shown as it? (along with
       //   reason if have) so if the reason is I dont have the time/mood today, model can suggest again, but I hated it,
       //   model will suggest something else?") — a no is its own outcome, and why is kept in their words.
       // 2026-12-21 (the owner: "fix the holiday pause too") — and so is a pursuit put aside until a day, which only a no
-      //   with `until` holds off (case 1's holiday, kept as a skip: the walk came on the holiday).
+      //   with `until` holds off (case 1's holiday, kept as a skip: the walk came on the holiday). 2026-12-27 — all of it:
+      //   beside the piano, "no gym until the 12th" was read as one, and held off a pursuit to run.
       + ' Something they turned down rather than meant to do and did not ("I don\'t want to", "I hated it") is `said_no`, not `skipped`,'
-      + ' and so is one of their pursuits they put aside until a day ("no piano until we\'re back from Portugal on the 3rd"), with `until`;'
+      + ' and so is one of their pursuits they put aside until a day, all of it or the very thing it is about ("no piano until we\'re back from'
+      + ' Portugal on the 3rd"), with `until`; a no to something else ("no swimming until May", of a running pursuit) has no `until`, and the'
+      + ' pursuit goes on;'
       // 2026-12-13 (D-342 §73; the owner: "should it be "did not do" for the skipped/let gone Spanish?", then "go ahead
       //   with the said-no wording change") — told "No Spanish — I'm going to let Spanish go for now, there's too much
       //   on.", the close recorded Spanish's day as a no in every season whose let-go went through (N, P, Q). Letting a
@@ -857,8 +1023,8 @@ const closingSteps = (quote: ClosingQuote, listed: boolean | 'result', first: bo
 /** D-343 (the owner, 2026-11-14: "there should be a way for model to trigger the day closing") — how
  *  to close a day the user brings up without replying to its notice, as `situation.query` with
  *  `close: true` returns it beside the day's items. */
-export const closingToolSteps = (day: string, recorded = false): string =>
-  `To close ${day} with the user: ${numbered(closingSteps({ title: '', from: day, to: day }, 'result', true, recorded))}`;
+export const closingToolSteps = (day: string, recorded = false, apart?: ClosingApart): string =>
+  `To close ${day} with the user: ${numbered(closingSteps({ title: '', from: day, to: day }, 'result', true, recorded, false, [], false, false, false, false, [], false, '', apart))}`;
 
 /** D-343 (2026-11-14) — the days whose closing a conversation is in the middle of: its notice was
  *  quoted, and no record was proposed yet (the owner was asked what they left out). Kept in memory
@@ -871,6 +1037,12 @@ export interface OpenClosing {
   /** D-343 (2026-11-15) — a reply to today's morning notice ("Your day", the Agenda), most often a
    *  plan for the day: it stays a closing only once a record is proposed. */
   readonly tentative?: true;
+  /** 2026-12-27 (D-343 §10.67) — its day went on when it was replied to (`goesOnStep`). */
+  readonly goes_on?: true;
+  /** 2026-12-27 (D-343 §10.68) — begun by a message that quotes nothing (`closingTypedNote`), which may be about something else:
+   *  each such message is looked at anew, until a turn records the day or one of its items as done. Then it is a close like any
+   *  other. `said`: what they typed since the question ({@link typedSince}). `asked`: the turn before changed nothing. */
+  readonly typed?: { readonly said: readonly string[]; readonly asked?: true };
   /** 2026-12-02 — the owner's messages since its record was kept that carried `closingRecordedNote`. */
   readonly after_record?: number;
   /** 2026-12-04 — a pursuit's update one of its turns sent back as not asked yet, until a call makes it (`noteCalls`). */
@@ -879,6 +1051,8 @@ export interface OpenClosing {
    *  turn's own statement joined (`statementMark`, taken by that turn and kept here after it): the ones after it are its
    *  reply and the answers to its questions, which its record holds once made (`ClosingStatements`). */
   readonly statements_from?: StatementMark;
+  /** 2026-12-27 (D-343 §10.67) — the chat's messages in it (`answered`): a reply that quotes one of them belongs to it. */
+  readonly answers?: readonly string[];
 }
 /** 2026-12-05 — a close's statements, for the turn that may make its record: those after `from` on the conversation's
  *  waiting list, about the days `quote` names. No `from` yet: the turn marks the list itself, before its statement joins.
@@ -887,7 +1061,9 @@ export interface OpenClosing {
 export interface ClosingStatements { readonly from?: StatementMark; readonly quote: ClosingQuote; readonly recorded?: true;
   /** 2026-12-11 (D-343 §10.47) — a close that ends its days: when they end ({@link closingSaidUntil}). Its record, made,
    *  also takes off the waiting list what was said before then. */
-  readonly said_until?: number }
+  readonly said_until?: number;
+  /** 2026-12-27 (D-343 §10.68) — the message may be about something else ({@link OpenClosing.typed}). */
+  readonly typed?: true }
 /** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — when a close's days end on the owner's
  *  clock, for a close that ends them: the evening's ("Close the day · …"), or one of days already over. Its record, made,
  *  ends the requests said on them, served or not. None for a reply to the morning's notice of today or later: a record
@@ -913,12 +1089,30 @@ export const closingItemDue = (
   const end = next === null ? null : zonedWallClockToEpochMs(next, zone);
   return end === null || from < end;
 };
+/** 2026-12-27 (D-343 §10.67) — whether an item of the evening's read was over, or due, before the day it closes. The notice
+ *  lists its own day alone, while the read reaches back for whatever is overdue: asked about too, an overdue passport came up
+ *  after every evening's answer until it was done (47 of 48 replies), under a notice that said "Nothing was on your agenda.",
+ *  and "did everything" recorded it as done (8 of 8). One that runs into the day stays, as the notice shows it. */
+export const closingItemBefore = (
+  item: { readonly when?: { readonly value: { readonly from: number; readonly to?: number } | null }; readonly when_day?: string },
+  quote: ClosingQuote, zone: string): boolean => {
+  const when = item.when?.value ?? undefined; const length = (when?.to ?? 0) - (when?.from ?? 0);
+  // A day of its own, and how many whole ones it lasts (give or take a clock change), on no clock. A trip's check, labelled
+  //   with its entry day, has the trip's hours.
+  const days = Math.max(1, Math.round(length / 86_400_000));
+  if (item.when_day !== undefined && (days === 1 || Math.abs(length - days * 86_400_000) <= 90 * 60_000)) {
+    return (addDays(item.when_day, days - 1) ?? item.when_day) < quote.from;
+  }
+  const start = when === undefined ? null : zonedWallClockToEpochMs(quote.from, zone);
+  return start !== null && when !== undefined && (when.to !== undefined && when.to > when.from ? when.to <= start : when.from < start);
+};
 /** A turn's close statements, from what `begin` returned: its close's own, or the close the turn after its record's yes
  *  carries on. Given the turn's zone and day, with when its days end (`said_until`, {@link closingSaidUntil}). */
 export const closingStatementsOf = (begun: { readonly closing?: OpenClosing; readonly statements?: ClosingStatements },
   clock?: { readonly zone: string; readonly today: string }): ClosingStatements | undefined => {
   const statements = begun.closing !== undefined
-    ? { ...(begun.closing.statements_from !== undefined ? { from: begun.closing.statements_from } : {}), quote: begun.closing.quote }
+    ? { ...(begun.closing.statements_from !== undefined ? { from: begun.closing.statements_from } : {}), quote: begun.closing.quote,
+      ...(begun.closing.typed !== undefined ? { typed: true as const } : {}) }
     : begun.statements;
   if (statements === undefined || clock === undefined) return statements;
   const until = closingSaidUntil(statements.quote, clock.zone, clock.today);
@@ -933,10 +1127,45 @@ export const withStatementsMark = (closing: OpenClosing | undefined, mark: State
  *  evening. For a close's turns, and the turn after its record's yes (`records_from`), which carries no note but was the
  *  one that carried them all (6.4k characters at the year run's fourth check-in, every other close turn none). None for a
  *  reply to the morning's notice that closed nothing yet (`tentative`), most often a plan for the day, whose records stay
- *  as any turn's. */
+ *  as any turn's, nor for a message that may be about something else (`typed`). */
 export const closingRecordsSince = (begun: { readonly closing?: OpenClosing; readonly records_from?: ClosingQuote }, zone: string): number | undefined => {
-  const quote = begun.closing !== undefined ? (begun.closing.tentative === true ? undefined : begun.closing.quote) : begun.records_from;
+  const quote = begun.closing !== undefined ? (begun.closing.tentative === true || begun.closing.typed !== undefined ? undefined : begun.closing.quote) : begun.records_from;
   return quote === undefined ? undefined : zonedWallClockToEpochMs(quote.from, zone) ?? undefined;
+};
+/** 2026-12-27 (D-343 §10.68) — what they typed since the evening's question, with one more message: the last few, each as far as
+ *  an answer goes (the conversation holds them whole). */
+const TYPED_KEPT = 4; const TYPED_CHARS = 300;
+const typedSince = (said: readonly string[], message: string): readonly string[] => {
+  // In a reply (to the chat's own question), what they wrote, without what it quotes.
+  const own = leadingObject(message)?.message;
+  const words = (typeof own === 'string' ? own : message).replace(/\s+/gu, ' ').trim();
+  return (words === '' ? said : [...said, words.length > TYPED_CHARS ? `${words.slice(0, TYPED_CHARS)}…` : words]).slice(-TYPED_KEPT);
+};
+/** 2026-12-27 (D-343 §10.68) — how far back in a conversation its evening's question is looked for, and how far into the night a
+ *  typed message still answers it: past five in the morning it is the new day's. */
+export const EVENING_LOOKBACK = 60;
+export const EVENING_ENDS_MS = 5 * 3_600_000;
+/** 2026-12-27 (D-343 §10.68) — the evening's question that still stands unanswered in a conversation, from the notices among its
+ *  last messages (oldest first, each as a reply quotes it): the last "Close the day · …", when it is about `evening` (the day it
+ *  was {@link EVENING_ENDS_MS} ago) and nothing was recorded for that day since it went out. */
+export const standingEveningOf = (notices: ReadonlyArray<{ readonly text: string; readonly ts: number }>, evening: string,
+  recordedSince: (day: string, since: number) => boolean): StandingEvening | undefined => {
+  const at = notices.map(({ text }) => isEveningNotice({ title: text })).lastIndexOf(true);
+  if (at < 0) return undefined;
+  const { text, ts } = notices[at]!;
+  const quote = quotedClosingDay(JSON.stringify({ reply_to: { role: 'notice', text } }), evening);
+  if (quote === undefined || quote.to !== evening || recordedSince(quote.to, ts)) return undefined;
+  return { quote, ...(at < notices.length - 1 ? { another_since: true as const } : {}) };
+};
+/** 2026-12-27 (D-343 §10.68) — whether a call of a typed message's turn says that the message told of the day: its record, sent
+ *  back as not asked yet, or one of its items changed as something done (a pursuit's number, a task ticked off), held or made. */
+const tellsOfTheDay = (call: { readonly tool_name: string; readonly args: unknown; readonly status?: string; readonly reason?: string },
+  items: readonly ClosingItem[] | undefined): boolean => {
+  if (recordsADay(call)) return true;
+  if (call.tool_name !== 'work.update' || call.args === null || typeof call.args !== 'object') return false;
+  if (call.status === 'error' && call.reason !== 'awaiting_approval' && call.reason !== 'not_asked_yet') return false;
+  const { id, done } = call.args as { id?: unknown; done?: unknown };
+  return items?.some((item) => item.ref.id === ownId(id) && (item.ref.collection === 'asset' || done === true)) === true;
 };
 /** The turns after the ask a note rides on: their answer, and one more if they asked something back. */
 export const CLOSING_FOLLOW_UPS = 2;
@@ -946,6 +1175,9 @@ export const createOpenClosings = (now: () => number = Date.now,
   /** 2026-12-02 — whether the closing's day is recorded (from any conversation): what `closingRecordedNote` says. */
   dayRecorded?: (quote: ClosingQuote) => boolean) => {
   const open = new Map<string, OpenClosing & { at: number }>();
+  /** 2026-12-27 (D-343 §10.68) — the day whose record the owner answered last in a conversation: refused, it is not looked for
+   *  again in what they type. The morning's, whose day went on, is none of these: its evening still asks. */
+  const settled = new Map<string, string>();
   /** The note a turn after a close's record's yes reads, once its day is recorded: a close with a pursuit's target, or one
    *  with a pursuit's update it sent back and has not made (2026-12-04). None otherwise, as before. */
   const recordedNoteFor = (closing: OpenClosing, owner: boolean): string => {
@@ -967,14 +1199,36 @@ export const createOpenClosings = (now: () => number = Date.now,
     try { recorded = dayRecorded?.(closing.quote) === true; } catch { recorded = false; }
     return recorded ? { statements: { from: closing.statements_from, quote: closing.quote, recorded: true } } : {};
   };
+  type Begun = { line: string; closing?: OpenClosing; records_from?: ClosingQuote; statements?: ClosingStatements };
+  /** 2026-12-27 (D-343 §10.68) — what a message that quotes nothing begins with while the evening's question stands unanswered. */
+  const typedBegun = async (session_id: string, message: string, before: OpenClosing | undefined,
+    itemsOf: ((quote: ClosingQuote) => Promise<readonly ClosingItem[] | undefined>) | undefined,
+    standingEvening: (() => Promise<StandingEvening | undefined>) | undefined): Promise<Begun | undefined> => {
+    const evening = await standingEvening?.().catch(() => undefined);
+    if (evening === undefined || settled.get(session_id) === evening.quote.to) return undefined;
+    const items = capItems(itemsOf ? await itemsOf(evening.quote).catch(() => undefined) : undefined);
+    const listed = { quote: evening.quote, ...(items !== undefined ? { items } : {}) };
+    // Its record waits for them already (after a restart): this may change it.
+    if (await (recordWaits?.(session_id, evening.quote) ?? Promise.resolve(false)).catch(() => false)) {
+      return { line: closingFollowUpNote(evening.quote, items, true, true), closing: { ...listed, proposed: true } };
+    }
+    const same = before?.typed !== undefined && before.quote.title === evening.quote.title ? before : undefined;
+    const said = same?.typed?.said ?? [];
+    return { line: closingTypedNote(evening, items, { said, asked: same?.typed?.asked === true }), closing: { ...listed, typed: { said: typedSince(said, message) },
+      ...(same?.statements_from !== undefined ? { statements_from: same.statements_from } : {}), ...(same?.answers !== undefined ? { answers: same.answers } : {}) } };
+  };
   return {
     /** The note for a turn's message: a reply to a notice, or the turn after one that asked. `continuation`: a turn
      *  that carries on after the owner answered a write the conversation held (`held_results`); `answersRecord`: that
-     *  write is a record itself, which says of itself whether it was made. */
+     *  write is a record itself, which says of itself whether it was made. `goesOnToday`: {@link todayGoesOn}, for a reply to
+     *  a notice about today. */
     async begin(session_id: string, userMessage: string, today: string,
       itemsOf?: (quote: ClosingQuote, kept?: readonly ClosingItem[]) => Promise<readonly ClosingItem[] | undefined>, continuation = false,
-      answersRecord = true)
-      : Promise<{ line: string; closing?: OpenClosing; records_from?: ClosingQuote; statements?: ClosingStatements }> {
+      answersRecord = true, goesOnToday = false,
+      /** 2026-12-27 (D-343 §10.68) — the evening's question that stands unanswered here ({@link standingEveningOf}); given for a
+       *  message the owner typed. */
+      standingEvening?: () => Promise<StandingEvening | undefined>)
+      : Promise<Begun> {
       for (const [key, value] of open) if (now() - value.at > CLOSING_OPEN_MS) open.delete(key);
       // 2026-12-13 (D-342 §77) — the items a close's first turn listed, as they stand now (`keptClosingItems`), for a note
       //   that lists them again; as they were, when the read fails.
@@ -992,6 +1246,11 @@ export const createOpenClosings = (now: () => number = Date.now,
         const held = open.get(session_id);
         // 2026-12-05 — a reply to the morning's notice kept for its answer is no close a write carries on.
         if (held === undefined || held.tentative === true) return { line: '' };
+        // 2026-12-27 (D-343 §10.68) — "did my walk. also add milk": the milk was held first, and the walk is not recorded yet.
+        if (held.typed !== undefined) {
+          const carried = await standing(held);
+          return { line: closingTypedNote({ quote: carried.quote }, carried.items, { said: held.typed.said, continued: true }), closing: carried };
+        }
         // 2026-12-02 (D-342 §27 item 4) — the turn after the record's yes: no note, and the close's own records. With a
         //   pursuit's target, the note that the day is recorded (`closingRecordedNote`).
         if (held.proposed === true) {
@@ -999,23 +1258,40 @@ export const createOpenClosings = (now: () => number = Date.now,
           //   moved, once the record was made): it belongs to a recorded evening as much, and holds no record to say so.
           const after = answersRecord || await (recordWaits?.(session_id, held.quote) ?? Promise.resolve(false)).catch(() => false)
             ? {} : recordedStatements(held);
-          return { line: recordedNoteFor(held, false), records_from: held.quote,
+          const note = recordedNoteFor(held, false);
+          return { line: held.goes_on === true && held.quote.to >= today ? closingGoesOnNote(held.quote, note) : note, records_from: held.quote,
             ...(held.statements_from !== undefined ? { statements: { from: held.statements_from, quote: held.quote } } : {}), ...after };
         }
         // Not the morning's (above): a close that ends its days, whose steps ask for what was left undone (§10.48).
         const carried = await standing(held);
-        return { line: closingContinuedNote(carried.quote, carried.items, (carried.follow_ups ?? 0) === 0, carried.sent_back, true), closing: carried };
+        // After approval the pursuit already has the new choice, so read what the notice asked before refreshing it.
+        const offered = held.items?.some(item => item.rhythm_asked !== undefined);
+        return { line: closingContinuedNote(carried.quote, carried.items, (carried.follow_ups ?? 0) === 0, carried.sent_back, true, offered), closing: carried };
       }
       const quote = quotedClosingDay(userMessage, today);
       if (quote !== undefined) {
         const items = capItems(itemsOf ? await itemsOf(quote).catch(() => undefined) : undefined);
         const tentative = !isEveningNotice(quote) && quote.to >= today;
-        return { line: closingDayNote(quote, items, !tentative), closing: { quote, ...(items !== undefined ? { items } : {}), ...(tentative ? { tentative: true as const } : {}) } };
+        const goesOn = tentative && (quote.to > today || goesOnToday);
+        return { line: closingDayNote(quote, items, !tentative, goesOn), closing: { quote, ...(items !== undefined ? { items } : {}), ...(tentative ? { tentative: true as const } : {}),
+          ...(goesOn ? { goes_on: true as const } : {}) } };
       }
-      // A reply that quotes something else is about that, not the day: the closing ends there.
-      if (leadingObject(userMessage)?.reply_to !== undefined) { open.delete(session_id); return { line: '' }; }
       const asked = open.get(session_id);
-      if (asked === undefined) return { line: '' };
+      // A reply that quotes something else is about that, not the day: the closing ends there. 2026-12-27 (§10.67) — one of the
+      //   chat's own messages in it is no such thing: "And Write my book?", answered "nope" with Telegram's own "reply", went
+      //   without the note, and the walk told of just before was left out of the record in half the tries (20 of 40).
+      const quoted = leadingObject(userMessage)?.reply_to as { readonly message_id?: unknown } | undefined;
+      const elsewhere = quoted !== undefined && asked?.answers?.some((id) => id === quoted.message_id) !== true;
+      // 2026-12-27 (D-343 §10.68) — the evening's question, once typed to, stands beside it. Nor does a turn Recued sends in answer or
+      //   end that one, or somebody else's message: what the owner typed since the question stays for their next message.
+      if (asked?.typed !== undefined && (elsewhere || standingEvening === undefined)) return { line: '' };
+      if (elsewhere) { open.delete(session_id); return { line: '' }; }
+      // No close is being answered, unless it is the evening's question, typed.
+      if (asked === undefined || asked.typed !== undefined || asked.tentative === true) {
+        const typed = await typedBegun(session_id, userMessage, asked, itemsOf, standingEvening);
+        if (typed !== undefined) return typed;
+        if (asked?.tentative !== true) { open.delete(session_id); return { line: '' }; }
+      }
       // 2026-12-05 — the answer to a reply to the morning's notice that asked about the day: its items' refs, and no steps.
       if (asked.tentative === true) {
         const answered = await standing(asked);
@@ -1030,7 +1306,11 @@ export const createOpenClosings = (now: () => number = Date.now,
           open.set(session_id, { ...asked, after_record: (asked.after_record ?? 0) + 1, at: now() });
           return { line, records_from: asked.quote, ...recordedStatements(asked) };
         }
-        open.delete(session_id); return { line: '', ...recordedStatements(asked) };
+        // Played: "done! 25 min" to the morning's message, and "nope, forgot both", typed that evening, went without the note.
+        if (asked.goes_on !== true) settled.set(session_id, asked.quote.to);
+        open.delete(session_id);
+        // 2026-12-27 (D-343 §10.68) — another day's question may stand: yesterday closed by a quote, "and 20 min today" typed.
+        return await typedBegun(session_id, userMessage, undefined, itemsOf, standingEvening) ?? { line: '', ...recordedStatements(asked) };
       }
       // Not the morning's (above): a close that ends its days (§10.48).
       const answered = await standing(asked);
@@ -1051,6 +1331,11 @@ export const createOpenClosings = (now: () => number = Date.now,
         open.set(session_id, { ...closing, at: now() });
         return;
       }
+      // 2026-12-27 (D-343 §10.68) — a message that quoted nothing and recorded nothing: the next one is looked at anew.
+      if (closing.typed !== undefined && !proposed) {
+        open.set(session_id, { ...closing, typed: { said: closing.typed.said, ...(changedSomething(toolNames) ? {} : { asked: true as const }) }, at: now() });
+        return;
+      }
       // Its record proposed, it stays open while that waits (a change replaces it); the follow-ups
       // count from the record, so talking it over is not cut short.
       if (!proposed && (closing.follow_ups ?? 0) >= CLOSING_FOLLOW_UPS) { open.delete(session_id); return; }
@@ -1059,7 +1344,14 @@ export const createOpenClosings = (now: () => number = Date.now,
       open.set(session_id, { quote: closing.quote, ...(closing.items !== undefined ? { items: closing.items } : {}),
         ...(proposed && toolNames.includes('episode.record') ? {} : closing.follow_ups !== undefined ? { follow_ups: closing.follow_ups } : {}),
         ...(proposed ? { proposed: true as const } : {}), ...(sentBack !== undefined ? { sent_back: sentBack } : {}),
-        ...(closing.statements_from !== undefined ? { statements_from: closing.statements_from } : {}), at: now() });
+        ...(closing.statements_from !== undefined ? { statements_from: closing.statements_from } : {}),
+        ...(closing.answers !== undefined ? { answers: closing.answers } : {}), ...(closing.goes_on ? { goes_on: true as const } : {}), at: now() });
+    },
+    /** 2026-12-27 (D-343 §10.67) — after `end`, for a turn that carried a close's note (`line`): the message the chat answers
+     *  with, which the owner may reply to. */
+    answered(session_id: string, line: string, message_id: string): void {
+      const entry = open.get(session_id);
+      if (entry !== undefined && line !== '') open.set(session_id, { ...entry, answers: [...(entry.answers ?? []), message_id] });
     },
     /** 2026-12-04 — after any turn of the conversation, the close still open: a pursuit's update the turn sent back as not
      *  asked yet is kept for the close's next notes, and one a call made (or proposed) is let go. 2026-12-05 — and its
@@ -1078,8 +1370,10 @@ export const createOpenClosings = (now: () => number = Date.now,
           }
         } else sentBack = sentBack.filter((sent) => !makes(args, sent));
       }
-      const { sent_back: _was, ...rest } = entry;
-      open.set(session_id, { ...rest, ...(sentBack.length > 0 ? { sent_back: sentBack } : {}) });
+      // 2026-12-27 (D-343 §10.68) — what they typed told of the day: from here it is a close like any other.
+      const { sent_back: _was, typed, ...rest } = entry;
+      open.set(session_id, { ...rest, ...(typed !== undefined && !calls.some((call) => tellsOfTheDay(call, entry.items)) ? { typed } : {}),
+        ...(sentBack.length > 0 ? { sent_back: sentBack } : {}) });
     },
   };
 };

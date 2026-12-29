@@ -140,6 +140,19 @@ describe('side-panel server data belongs to its pairing lifetime', () => {
     expect(h.store.getState().approvals.items).toEqual([]);
   });
 
+  it('D-177 N.10 — keeps what the owner is told about an answer that changed nothing, until their next answer', async () => {
+    const h = await openPanel();
+    const old = h.options.onAnswer!('older', 'yes');
+    h.reply('submit-answer', { ...lists('newer'), changed_nothing: 'A newer approval asks for this too.' });
+    await old;
+    expect(h.store.getState().answer_note).toBe('A newer approval asks for this too.');
+    expect(h.store.getState().approvals.items.map(item => item.ask_id)).toEqual(['newer']);
+    const next = h.options.onAnswer!('newer', 'yes');
+    h.reply('submit-answer', lists('another'), 1);
+    await next;
+    expect(h.store.getState().answer_note).toBeUndefined();
+  });
+
   it('matches picker feedback to the launch, including a result arriving before the launch reply', async () => {
     const h = await openPanel();
     h.pushPicker({ launch_id: 'unsolicited', ok: true });

@@ -911,7 +911,7 @@ test('Editing a pursuit keeps the draft across resizing and a failed save, and r
   const write = { action: 'asset.update', id: 'read-books', patch: {
     attributes: { where_i_am: draft }, readings: { progress: { value: 3, unit: 'books', as_of: now.getTime(), evidence: [] } },
     dates: { target_on: '2027-01-15' }, settings: { evening: true },
-  } };
+  }, expected_progress: null };
   expect(await writes()).toEqual([write, write]);
 });
 

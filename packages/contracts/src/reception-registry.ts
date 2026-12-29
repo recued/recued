@@ -647,6 +647,9 @@ export const RECEPTION_RPC_METHODS = [
   'reception.program.list',
   'reception.program.set',
   'reception.program.remove',
+  'reception.staff.list',
+  'reception.staff.set',
+  'reception.staff.remove',
   'reception.emergency_disable_all',
   // D-149 P4 § A.5.1 — reception_page singleton config rpcs. Read +
   // upsert the per-server singleton row's config blob; the rpc surface

@@ -8,6 +8,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { build, type BuildOptions } from 'esbuild';
 import { readFile } from 'node:fs/promises';
+import { untilRead } from './helpers/second-click.js';
 
 const esbuild: BuildOptions = { bundle: true, write: false, platform: 'browser', format: 'esm', target: 'es2022',
   resolveExtensions: ['.ts', '.tsx', '.mjs', '.js', '.json'], tsconfig: 'apps/webclient/tsconfig.json', logLevel: 'silent' };
@@ -28,10 +29,23 @@ const TWO_BROWSERS = { ask_id: 'ask-chat', title: 'Run “Read in two browsers�
   text: 'Your chat asks to run it. Without asking, it will: act in Home on b.example. In Work it reads a.example. '
     + 'What it reads in Work is used in Home.', options: ANSWERS };
 
+/** Nine held clicks on a page, as `buildPreflightAsk` writes one, for a list longer than the bell's. */
+const MANY = Array.from({ length: 9 }, (_, n) => ({ ask_id: `held-${String(n + 1)}`, title: `Approve: Click on page ${String(n + 1)}`,
+  text: `"Click on page ${String(n + 1)}" is waiting for your approval.\nWrite actions change data outside Recued, so Recued held it for you.\n`
+    + 'Technical: recipe click-web-element, step click, action dom-click.\n\n“Allow on youtube.com for this session” stops asking about clicks on '
+    + 'youtube.com in this conversation, for up to 8 hours. “Always allow on youtube.com” stops asking about them in all your chats, until you '
+    + 'end it under Contracts.\n\nApprove?',
+  details: [{ label: 'page', value: 'The page the owner opened' }, { label: 'ref', value: 'The button beside it' }],
+  options: [{ id: 'approve', label: 'Approve' }, { id: 'allow_site_session', label: 'Allow on youtube.com for this session' },
+    { id: 'allow_site_always', label: 'Always allow on youtube.com' }, { id: 'allow_request', label: 'Don’t ask about browser actions in this chat' },
+    { id: 'deny', label: 'Deny' }] }));
+
 /** The two rows, waiting 1 and 4 minutes, or the email's alone; each answer kept, and its row gone once answered. */
 const STATE = `
   const now = Date.now();
   let open = location.hash === '#email' ? [{ ...${JSON.stringify(EMAIL)}, created_at: now - 60_000 }] : [{ ...${JSON.stringify(APP)}, created_at: now - 60_000 }, { ...${JSON.stringify(TWO_BROWSERS)}, created_at: now - 240_000 }];
+  if (location.hash === '#many') open = ${JSON.stringify(MANY)}.map((ask, n) => ({ ...ask, created_at: now - n * 60_000 })).slice(1);
+  window.__arrives = () => { open = [{ ...${JSON.stringify(MANY[0])}, created_at: now }, ...open]; };
   window.__answers = [];
   const list = async () => ({ asks: open });
   const answer = async (args) => { window.__answers.push(args); open = open.filter((ask) => ask.ask_id !== args.ask_id); return { ok: true }; };
@@ -49,6 +63,7 @@ test.beforeAll(async () => {
       runPendingAsksList: list, runPendingAskSubmitAnswer: answer });
     await handle.refreshAsks();
     handle.open();
+    window.__refresh = () => handle.refreshAsks();
     document.body.dataset.ready = 'true';
   ` } })).outputFiles![0]!.text;
   bundles.approvals = (await build({ ...esbuild, stdin: { resolveDir: process.cwd(), contents: `
@@ -110,6 +125,16 @@ for (const { surface, row, answer } of SURFACES) {
         }
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await page.screenshot({ path: info.outputPath(`run-question-${surface}-${width}.png`), fullPage: true });
+        // "Always" allows more than this one time, so it asks for a second click, whole on its own button; the owner
+        // can still take another answer.
+        const always = app.locator(answer('run_always'));
+        await always.click();
+        await expect(always).toHaveText('Confirm: Always, for this recipe');
+        await expect(always).toBeFocused();
+        await expect(app).toContainText('This allows more than this one time. Confirm only if you mean it.');
+        const asked = (await always.boundingBox())!;
+        expect([asked.x >= 0, asked.x + asked.width <= width]).toEqual([true, true]);
+        await page.screenshot({ path: info.outputPath(`run-question-${surface}-${width}-confirm.png`), fullPage: true });
         // "Yes, this time" on the app's question answers that question alone, and its row goes.
         await app.locator(answer('run_once')).click();
         await expect.poll(() => page.evaluate(() => (window as unknown as { __answers: unknown[] }).__answers))
@@ -143,6 +168,46 @@ for (const { surface, row, answer } of SURFACES) {
       await yes.click();
       await expect.poll(() => page.evaluate(() => (window as unknown as { __answers: unknown[] }).__answers))
         .toEqual([{ ask_id: 'ask-email', option_id: 'run_once' }]);
+      expect(errors).toEqual([]);
+    });
+  }
+}
+
+// 2026-12-26 — one click gives a plain yes, so whatever the first click changes, no other answer may come to stand under the
+// pointer: the second click, given where the first was, is the answer it asks about.
+for (const { surface, row, answer } of SURFACES) {
+  for (const width of [390, 1280]) {
+    test(`${surface}: the button that asks again stays under the pointer, far down the list, at ${width}px`, async ({ page }, info) => {
+      await page.setViewportSize({ width, height: 844 });
+      const errors = await open(page, surface, '#many');
+      const card = page.locator(row, { hasText: 'Approve: Click on page 6' });
+      // With something unfolded in it, as an owner reads it.
+      if (surface === 'popover') await card.locator('summary').first().click();
+      let at = { x: 0, y: 0 };
+      const under = () => page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('button')?.textContent?.trim(), at);
+      for (const { id, label } of [MANY[0]!.options[1]!, MANY[0]!.options[3]!, MANY[0]!.options[2]!]) {
+        const button = card.locator(answer(id));
+        await button.scrollIntoViewIfNeeded();
+        const box = (await button.boundingBox())!;
+        // Near its far end: a button that moved, or wrapped onto another line, is not there any more.
+        at = { x: box.x + box.width - 12, y: box.y + box.height / 2 };
+        await page.mouse.click(at.x, at.y);
+        await expect(button).toHaveText(`Confirm: ${label}`);
+        expect(await under(), label).toBe(`Confirm: ${label}`);
+        await untilRead(page);
+      }
+      await page.screenshot({ path: info.outputPath(`asks-again-${surface}-${width}.png`) });
+      if (surface === 'popover') {
+        await page.evaluate(async () => {
+          const w = window as unknown as { __arrives: () => void; __refresh: () => Promise<void> };
+          w.__arrives(); await w.__refresh();
+        });
+        await expect(page.locator(row, { hasText: 'Approve: Click on page 1' })).toHaveCount(1);
+        expect(await under()).toBe('Confirm: Always allow on youtube.com');
+      }
+      await page.mouse.click(at.x, at.y);
+      await expect.poll(() => page.evaluate(() => (window as unknown as { __answers: unknown[] }).__answers))
+        .toEqual([{ ask_id: 'held-6', option_id: 'allow_site_always' }]);
       expect(errors).toEqual([]);
     });
   }

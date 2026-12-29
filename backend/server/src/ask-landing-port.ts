@@ -693,8 +693,7 @@ export const createAskLandingPortHandler = (
           // The block re-validates the option against the persisted ask + dedups
           // (first-answer-wins); a no-op leaves the ask open and the re-render
           // below shows the form again with a fresh nonce.
-          await deps.submitAnswer(current?.delivery_group_id
-            ? { ...submission.reply, landing_capability: true } : submission.reply);
+          await deps.submitAnswer({ ...submission.reply, landing_capability: true });
         }
       }
 

@@ -1,4 +1,5 @@
-import { BODY_GOAL_SETTING, BODY_RANGES_SETTING, readBodyGoal, readBodyRanges, WORK_ENTITY_EXTENSION_SCALAR_MAX_CHARS, type Asset,
+import { pursuitSettingsForModel } from '../pursuit-model.js';
+import { PURSUIT_CLASS_ID, BODY_GOAL_SETTING, BODY_RANGES_SETTING, readBodyGoal, readBodyRanges, WORK_ENTITY_EXTENSION_SCALAR_MAX_CHARS, type Asset,
   type BodyGoal, type BodyGoalProgress, type SituationAssetDetails } from '@recued/contracts';
 import { assetTypeAttributeNames } from './asset-types.js';
 import { situationGoalDetails } from './body-goals.js';
@@ -61,8 +62,9 @@ export const situationAssetDetails = (
   for (const [name, reading] of Object.entries(asset.readings ?? {})) {
     put('readings', name, reading ? { value: reading.value, unit: reading.unit, as_of: reading.as_of } : null);
   }
+  const settings = asset.class_id === PURSUIT_CLASS_ID ? pursuitSettingsForModel(asset.settings) : asset.settings;
   for (const group of ['settings', 'attributes'] as const) {
-    for (const [name, raw] of Object.entries(asset[group] ?? {})) {
+    for (const [name, raw] of Object.entries((group === 'settings' ? settings : asset.attributes) ?? {})) {
       if (raw === null || raw === undefined || goal && group === 'settings' && name === BODY_GOAL_SETTING
         || ranges.length && group === 'settings' && name === BODY_RANGES_SETTING) continue;
       if (typeof raw === 'string') put(group, name, shortened(raw));

@@ -66,8 +66,9 @@ export interface AskStore {
    *  `'cancelled'` on success, `'not_open'` when the ask is unknown or
    *  already past `open` (a fast answer won the race — benign: the
    *  answer dispatches to the handler, whose version guard rejects the
-   *  stale payload). Never throws on state. */
-  cancel(ask_id: string): Promise<'cancelled' | 'not_open'>;
+   *  stale payload). `replaced`: a newer ask took its place, which a
+   *  late answer is told. Never throws on state. */
+  cancel(ask_id: string, why?: { readonly replaced: true }): Promise<'cancelled' | 'not_open'>;
 
   /** One ask by id, or `null` when unknown. */
   get(ask_id: string): Promise<PendingAsk | null>;
@@ -195,10 +196,10 @@ export const createAskStore = (
       await backing.set(ask_id, { ...existing, status: 'handled' });
     },
 
-    async cancel(ask_id) {
+    async cancel(ask_id, why) {
       const existing = await backing.get(ask_id);
       if (existing === null || existing.status !== 'open') return 'not_open';
-      await backing.set(ask_id, { ...existing, status: 'handled' });
+      await backing.set(ask_id, { ...existing, status: 'handled', ...(why?.replaced === true ? { replaced: true } : {}) });
       return 'cancelled';
     },
 

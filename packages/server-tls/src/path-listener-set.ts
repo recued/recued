@@ -59,6 +59,7 @@ import {
   type PathRouterListener,
 } from './path-router.js';
 import { createProgramHandover, type NamedPrograms } from './program-handover.js';
+import { withStaffPrograms, type StaffPrograms } from './staff-program.js';
 import type { ReceptionPrograms } from './reception-program.js';
 import { createTwoWayServer } from './two-way-server.js';
 import type {
@@ -286,6 +287,7 @@ export interface PathListenerSetOptions {
   named_programs?: NamedPrograms;
   /** D-426 — shares Reception's public switch. A path never opens a port. */
   reception_programs?: ReceptionPrograms;
+  staff_programs?: StaffPrograms;
   /** Port for the LAN listener. Defaults to standard port 80. Pass 0
    *  in tests so the OS picks a free port. */
   lan_port?: number;
@@ -438,6 +440,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
     hostname_binding_lookup,
     named_programs,
     reception_programs,
+    staff_programs,
     lan_port = DEFAULT_LAN_PORT,
     lan_bind_address = DEFAULT_LAN_BIND_ADDRESS,
     public_port = DEFAULT_PUBLIC_PORT,
@@ -448,7 +451,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
   const active = new Map<PathRouterListener, ActivePathListener>();
   const failures = new Map<PathRouterListener, ListenerFailureReason>();
 
-  const publicWanted = (): boolean => anyPathPublic(resolution) || named_programs?.any() === true;
+  const publicWanted = (): boolean => anyPathPublic(resolution) || named_programs?.any() === true || staff_programs?.any() === true;
 
   const usableChain = (): CertChain | null => {
     const chain = cert_chain.current();
@@ -598,7 +601,9 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
       listener: PUBLIC_LISTENER,
       log,
     });
-    const request = safeDispatch(handover?.request(router.request) ?? router.request, PUBLIC_LISTENER);
+    const route = staff_programs ? withStaffPrograms(staff_programs, router.request,
+      (port) => [...active.values()].some((entry) => entry.port === port)) : router.request;
+    const request = safeDispatch(handover?.request(route) ?? route, PUBLIC_LISTENER);
     const upgrade = handover?.upgrade(router.upgrade) ?? router.upgrade;
     const chain = usableChain();
     if (chain) {

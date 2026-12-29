@@ -212,7 +212,8 @@ import type { AiAutomationTenantContractors } from './tenant-contractors.js';
 import { createHash } from 'node:crypto';
 import type { NotificationBlock } from '@recued/notification';
 import {
-  createAiAutomationNotifyFirst, NOTIFY_FIRST_AFTER_MESSAGE_MS, NOTIFY_FIRST_HANDED_OVER, notifyFirstMessageItems,
+  createAiAutomationNotifyFirst, NOTIFY_FIRST_AFTER_MESSAGE_MS, NOTIFY_FIRST_HANDED_OVER, NOTIFY_FIRST_WROTE_AGAIN,
+  notifyFirstMessageItems,
   type AiAutomationNotifyHolds, type AiAutomationNotifyRecheck,
 } from './notify-first.js';
 import { notifyFirstDeadlineOf } from './notify-first-deadline.js';
@@ -272,7 +273,8 @@ import {
 import {
   AI_AUTOMATION_REPLY_WORDS, aiAutomationErrandCancelMessage, aiAutomationErrandHowToMessage, aiAutomationFollowUpMessage,
   aiAutomationPriceChangedWords,
-  aiAutomationReminderMessage, aiAutomationTurnMessage, type AiAutomationTurnPrice, type AiAutomationTurnTenant,
+  aiAutomationReminderMessage, aiAutomationTurnMessage, aiAutomationTurnMessageWithEarlier, type AiAutomationTurnPrice,
+  type AiAutomationTurnTenant,
 } from './turn-text.js';
 // D-410 slice 12c, its third part's second half — Cancel it's turn, from the email its case holds.
 import { aiAutomationNoPersonAddress, isAiAutomationErrandCaseKey } from '@recued/contracts';
@@ -578,6 +580,8 @@ export interface AiAutomationServiceDeps {
   readonly readEmail: (ref: { slug: string; record_id: string }) => Promise<MailFactAiEmail | null>;
   /** The email this one answers, by its In-Reply-To, when its mailbox holds that one. Absent: none is looked for. */
   readonly mailAnswered?: (ref: { readonly slug: string; readonly record_id: string }) => { readonly slug: string; readonly record_id: string } | null;
+  /** The emails of this one's thread that came or went after it, the newest first. Absent: none is known. */
+  readonly mailSince?: (ref: { readonly slug: string; readonly record_id: string }) => ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
   /** Every address of the owner's own mailboxes, bare: their mail is never a case. */
   readonly ownAddresses: () => ReadonlySet<string>;
   /** D-410 ruling 28 — whether an email, by its mailbox and its Message-ID as stored, is the owner's email that pinned
@@ -725,7 +729,8 @@ export interface AiAutomationServiceDeps {
   /** D-410 slice 12b — getting paid at work (`invoice-reminders.ts`): a getting-paid case's timer, its reminders' asks
    *  withdrawn, and a reminder's own email landing back in its mailbox. Absent: a getting-paid case's timer waits, and
    *  nothing of its is decided. */
-  readonly gettingPaid?: Pick<import('./invoice-reminders.js').AiAutomationInvoiceReminders, 'timer' | 'withdraw' | 'landed' | 'mailboxes'>;
+  readonly gettingPaid?: Pick<import('./invoice-reminders.js').AiAutomationInvoiceReminders,
+    'timer' | 'withdraw' | 'landed' | 'mailboxes' | 'settledSince'>;
   /** D-410 slice 12e, its fourth part — rent at work (`rent-reminders.ts`): a rent case's timer, its reminders' asks
    *  withdrawn, and a reminder's own email landing back in its mailbox. Absent: a rent case's timer waits, and nothing
    *  of its is asked. */
@@ -771,6 +776,10 @@ const STARTS_PER_PASS = 3;
 const CONTRACTOR_REPLIES_PER_PASS = 5;
 /** D-410 slice 7, part 2 — a note with no title is listed by the start of its text, at most this long. */
 const NOTE_TITLE_CHARS = 80;
+
+/** Whether a wait's one reminder was asked of a turn and has not gone (§7.2). */
+const reminderDue = (life: AiAutomationCaseLife): boolean =>
+  life.waiting_since !== undefined && life.reminded === true && life.reminder_sent !== true && !life.closed && !life.handed_over;
 
 const awaitingLateContractor = (life: AiAutomationCaseLife): boolean =>
   life.playbook === 'tenant_request' && life.state === 'contractor_asked'
@@ -1875,6 +1884,13 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const newest = deps.store.newestMessageOf(held.case_id);
     if (newest === null || held.chat_session_id === null) return 'settled';
     const ref = { slug: newest.slug, record_id: newest.record_id };
+    // What it reminds them of is in the last reply that went to them: with none to read, nothing can say that they need
+    // one. A mailbox that does not read its sent mail has none; nor has a wait that began when the owner wrote in the
+    // thread to somebody else.
+    if (repliedTo(ref) === null) {
+      log('ai automation reminder not made: no reply to its sender to read', { dish_id: dish.dish_id, case_id: held.case_id });
+      return 'settled';
+    }
     const chat = await deps.threadChat(ref);
     if (chat === null) return 'settled';
     // D-410 slice 6 — the newest email's sender check, failed for good once a message in the case was forged (§2).
@@ -1885,10 +1901,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       dish_id: dish.dish_id, recipe_id: dish.recipe_id, settings, case_id: held.case_id, incident_rank: held.rank,
       sender_check: newestCheck, ...(lookalike !== undefined ? { lookalike } : {}),
     });
+    const settled = held.life.waiting_since === undefined ? [] : await deps.gettingPaid?.settledSince(held.sender_key, held.life.waiting_since) ?? [];
     try {
       await deps.startTurn({
         session_id: chat.chat_session_id, title: chat.title, mail_ref: ref, source, model_source_id: settings.model_source_id,
-        message: aiAutomationReminderMessage({ case_id: held.case_id, rank: held.rank }),
+        message: aiAutomationReminderMessage({ case_id: held.case_id, rank: held.rank, settled }),
       });
     } catch (error) {
       log('ai automation reminder not started', { dish_id: dish.dish_id, case_id: held.case_id, error: error instanceof Error ? error.name : 'error' });
@@ -2084,11 +2101,33 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
    *  goes. */
   /** D-410 slice 10 — a reply the customer wrote past (§4.1): a message came into its case after the email it answers,
    *  or a reminder follows up, so a newer message from the customer replaces it. Only a reply names an email in what it
-   *  settles; any other call is not one. */
-  const answersOlder = (action: AiAutomationAction): boolean => {
+   *  settles; any other call is not one. 2026-12-27 — nor is a candidate's answer (§12f): each of their emails has a reply of
+   *  its own, a line of the owner's notes, so a later email replaces none. */
+  const answersOlder = (action: Pick<AiAutomationAction, 'case_id' | 'settles'>): boolean => {
     if (action.settles === undefined) return false;
     const email = aiAutomationReplySettlesEmail(action.settles);
-    return email !== null && deps.store.newerMessageThan(action.case_id, email);
+    return email !== null && deps.store.newerMessageThan(action.case_id, email)
+      && !(action.settles === aiAutomationReplySettles('reply', email)
+        && deps.store.caseById(action.case_id)?.life.playbook === 'hiring');
+  };
+
+  /** 2026-12-27 — whether what replaces such a reply takes its email over too, so it can be withdrawn (§4.1): the turn on
+   *  their newer message is still to come, and is given both (`turnBegins`); they closed the case; or it is a reminder,
+   *  which their writing ends. Where none does, a reply withdrawn is an email nobody answers: it asks the owner instead. */
+  const newerAnswersIt = (action: Pick<AiAutomationAction, 'case_id' | 'settles'>): boolean => {
+    const email = action.settles === undefined ? null : aiAutomationReplySettlesEmail(action.settles);
+    return email !== null && (action.settles !== aiAutomationReplySettles('reply', email)
+      || deps.store.caseById(action.case_id)?.life.closed === true || deps.store.newerTurnToCome(action.case_id, email));
+  };
+
+  /** What the reply a held call sends settles (`aiAutomationReplySettles`), read from the call itself: its log entry comes
+   *  after it is kept. Undefined for any other call, a reminder's and a follow-up's among them. */
+  const replySettledBy = (raw: RoundMember['checkpoint']['raw_op']): string | undefined => {
+    const args = raw?.operation === AI_AUTOMATION_REPLY_TOOL ? raw.op_args : undefined;
+    const answers = args?.answers as { readonly slug?: unknown; readonly record_id?: unknown } | null | undefined;
+    return args === undefined || args.reminder === true || args.follow_up === true || typeof answers?.slug !== 'string'
+      || typeof answers.record_id !== 'string' ? undefined
+      : aiAutomationReplySettles('reply', { slug: answers.slug, record_id: answers.record_id });
   };
 
   const recheckNotify = (item: AiAutomationNotifyItem): AiAutomationNotifyRecheck => {
@@ -2096,9 +2135,12 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     if (held === null) return { kind: 'ask', why: 'its case could not be read' };
     // Taken over, the owner said they will not have it (ruling 15).
     if (held.life.handed_over && held.life.taken_over === true) return { kind: 'withdraw', reason: 'taken_over' };
-    // A reply the customer wrote past: their newer message is read instead, worked or still to be (§4.1).
+    // A reply the customer wrote past: the turn on their newer message, still to come, answers both (§4.1). 2026-12-27 —
+    // with none to come, nobody else would answer its email.
     const action = deps.store.actionByHold(item.hold_run_id);
-    if (action !== null && answersOlder(action)) return { kind: 'withdraw', reason: 'newer_message' };
+    if (action !== null && answersOlder(action)) {
+      return newerAnswersIt(action) ? { kind: 'withdraw', reason: 'newer_message' } : { kind: 'ask', why: NOTIFY_FIRST_WROTE_AGAIN };
+    }
     // Handed over by a no, it asks: a no hands a case over without withdrawing what it asked, so the owner may still
     // approve it, and nothing in it goes on its own (§7).
     if (held.life.handed_over) return { kind: 'ask', why: NOTIFY_FIRST_HANDED_OVER };
@@ -2158,6 +2200,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const raw = call.checkpoint.raw_op;
     const case_id = aiAutomationOf(raw?.execution_source)?.case_id;
     const life = case_id === undefined ? undefined : deps.store.caseById(case_id)?.life;
+    // 2026-12-27 — a reply written once the turn on their newer message had begun (after the owner's yes to a booking, say)
+    // knows nothing of that message, and no turn is left to answer both: the owner reads it first.
+    const settles = replySettledBy(raw);
+    if (case_id !== undefined && settles !== undefined && answersOlder({ case_id, settles })
+      && !newerAnswersIt({ case_id, settles })) return false;
     const deadline = notifyFirstDeadlineOf({ raw_op: raw, booking: life?.booking, now: now() });
     if (itsTime.timing === 'short_wait') {
       const wait_ms = itsTime.wait_minutes * 60_000;
@@ -2365,14 +2412,15 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
   /** D-410 slice 10 — a newer message from the customer replaces a reply still waiting for its time (§4.1): its notice
    *  closed saying why and its hold withdrawn, nothing kept as a draft, since the newer message is read instead. Only
    *  what waits for its time: an ask waiting for the owner's yes stays beside the newer message, theirs to judge, and
-   *  one whose Stop, go or ask got there first is left to that. Never throws. */
+   *  one whose Stop, go or ask got there first is left to that. 2026-12-27 — nor one whose email nobody else would answer
+   *  then (`newerAnswersIt`). Never throws. */
   const replaceWaitingOf = async (case_id: string): Promise<void> => {
     if (notifyFirst === undefined || deps.withdrawHeld === undefined) return;
     let replaced = 0;
     for (const ask of deps.store.waitingAsks(case_id)) {
       if (ask.hold_run_id === undefined) continue;
       try {
-        if (!answersOlder(ask)) continue;
+        if (!answersOlder(ask) || !newerAnswersIt(ask)) continue;
         const released = await notifyFirst.release(ask.hold_run_id, 'newer_message').catch(() => 'raced' as const);
         if (released !== 'released') continue;
         const one = await withdrawOne(ask, 'newer_message');
@@ -2386,6 +2434,34 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       }
     }
     if (replaced > 0) log('ai automation customer wrote again: replies waiting for their time withdrawn', { case_id, replaced });
+  };
+
+  /** 2026-12-27 — a case's turn on an email begins (§4.1), perhaps long after it was queued: one turn of a Chat runs at a
+   *  time, so the turn on their earlier email may have written its reply since. One still waiting for its time is
+   *  withdrawn now, as when an email is read, and this turn answers that email too. What the turn is told then, and the
+   *  earlier emails it is given; undefined when both are as it was queued, and for a turn that works no email of the case
+   *  still without an answer (a reminder's), or a candidate's, whose emails each have a reply of their own (§12f). */
+  const turnBegins = async (input: {
+    readonly source: ExecutionSource;
+    readonly message: string;
+    readonly attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
+  }): Promise<{
+    readonly message: string;
+    readonly earlier: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
+  } | undefined> => {
+    const [own, ...given] = input.attached;
+    const held = deps.store.caseById(aiAutomationOf(input.source)?.case_id ?? '');
+    const email = held === null || own === undefined ? null : deps.store.message(held.dish_id, own.slug, own.record_id);
+    if (held === null || own === undefined || email?.case_id !== held.case_id || email.answered_at !== null) return undefined;
+    await replaceWaitingOf(held.case_id);
+    const earlier = held.life.playbook === 'hiring' ? []
+      : deps.store.earlierUnanswered(held.case_id, own).filter((one) => deps.readMail(one) !== null);
+    deps.store.carry(held.case_id, earlier, own);
+    deps.store.turnBegan(held.case_id, own);
+    if (earlier.length === given.length
+      && earlier.every((one, at) => one.slug === given[at]!.slug && one.record_id === given[at]!.record_id)) return undefined;
+    log('ai automation turn given earlier emails as it began', { case_id: held.case_id, was: given.length, now: earlier.length });
+    return { message: aiAutomationTurnMessageWithEarlier(input.message, earlier.length), earlier };
   };
 
   /** D-410 slice 10 — a step that handed its case over (a no, ruling 12; or what a message read, §7.1): each call in it
@@ -2675,17 +2751,29 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     }
   };
 
+  /** The last email that went to an email's sender in its thread since it came: what a reminder follows up (§7.2). Null
+   *  when its mailbox holds none. */
+  const repliedTo = (ref: { readonly slug: string; readonly record_id: string }): { readonly slug: string; readonly record_id: string } | null => {
+    const sender = aiAutomationAddressOf(deps.readMail(ref)?.from ?? '');
+    return sender === '' || deps.ownAddresses().has(sender) ? null
+      : deps.mailSince?.(ref).find((one) => deps.readMail(one)?.sent_to?.includes(sender) === true) ?? null;
+  };
+
   /** Whether a turn working these emails reads this one too, though it was never handed over: an earlier email of the
    *  same conversation, so that the AI knows what its sender is answering (§6, "the case's own conversation").
    *
    *  ⛔ Only one that sender already has: the owner sent it to them, or they wrote it. The turn's reply goes to them, and
    *  a stranger may get an email into someone else's thread with a forged From and a copied `References` (§3.3): so
-   *  never for an email that did not pass its sender check, nor one the owner sent to somebody else. */
+   *  never for an email that did not pass its sender check, nor one the owner sent to somebody else.
+   *
+   *  The last reply that went to that very address since is read whatever that check said (2026-12-26): a reminder of it
+   *  goes to the same address, and many a mailbox proves no sender. */
   const readsEarlier = (attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
     ref: { readonly slug: string; readonly record_id: string }): boolean => {
     const earlier = deps.readMail(ref);
     return earlier !== null && earlier.thread_id !== null && attached.some((one) => {
       const mail = one.slug === ref.slug ? deps.readMail(one) : null;
+      if (mail !== null && repliedTo(one)?.record_id === ref.record_id) return true;
       if (mail === null || mail.sender_check !== 'pass' || mail.thread_id !== earlier.thread_id) return false;
       const sender = aiAutomationAddressOf(mail.from);
       if (sender.length === 0 || deps.ownAddresses().has(sender) || sender === aiAutomationAddressOf(mail.mailbox_address)) return false;
@@ -2781,8 +2869,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const kind = aiAutomationReplyKind({
       from: to, case_sender: aiAutomationAddressOf(details.sender), sender_check: mail.sender_check, forged: held.forged,
       answered: message.answered_at !== null,
-      reminder_due: life.waiting_since !== undefined && life.reminded === true && life.reminder_sent !== true
-        && !life.closed && !life.handed_over,
+      reminder_due: reminderDue(life),
       reply_to: mail.reply_to,
     });
     return { held, mail, kind, to };
@@ -2979,7 +3066,9 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
 
   /** Slice 4a, part 2 — what a reply's ask shows of it, in place of its arguments (§15.5): its text whole, the address
    *  it goes to (a stored email keeps no sender's name), and the thread of the email it answers, by its subject. */
-  const replyAskRows = (body: string, mail: AiAutomationMailRow, to: string, aiLine: string | undefined): AiAutomationAskRow[] => {
+  const replyAskRows = (
+    body: string, mail: AiAutomationMailRow, to: string, aiLine: string | undefined, wroteAgain = false,
+  ): AiAutomationAskRow[] => {
     const subject = mail.subject?.replace(/\s+/gu, ' ').trim() ?? '';
     return [
       { label: 'Reply', value: body, ai_written: true },
@@ -2987,6 +3076,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       ...(aiLine !== undefined ? [{ label: 'Ends with', value: aiLine }] : []),
       { label: 'To', value: to },
       ...(subject !== '' ? [{ label: 'Thread', value: `“${subject}”` }] : []),
+      // 2026-12-27 — written without knowing what they wrote since: said, since it is why one that would go by itself asks.
+      ...(wroteAgain ? [{ label: 'Since then', value: 'the customer wrote again, after the email this answers' }] : []),
     ];
   };
 
@@ -3200,7 +3291,8 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       terms,
       settles,
       reading,
-      rows: replyAskRows(reply, facts.mail, facts.to, replyAiLine(facts.held, settings ?? {})),
+      rows: replyAskRows(reply, facts.mail, facts.to, replyAiLine(facts.held, settings ?? {}),
+        answersOlder({ case_id: facts.held.case_id, settles })),
       ...(send_rule !== undefined ? { send_rule } : {}),
     };
   };
@@ -3653,12 +3745,11 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     const unstated = read('log', () => unstatedAsksOf(automation_id));
     const channels = await readLater('channels', () => readers.askChannels());
     const pauses = read('pauses', () => readers.pauses());
-    // The other automations that would claim a new thread to one of its mailboxes: switched over, switched on, with a
-    // model chosen and a trigger on (as `dispatchWorks` claims), each with the mailboxes both take.
-    const others = taken === 'unreadable' ? 'unreadable' : read('others', (): AiAutomationWhatOther[] =>
+    // The other automations on, with a trigger on, that take new emails to one of its mailboxes, each with the mailboxes
+    // both take.
+    const onItsMail = (taken: AiAutomationMailTaken, counts: (other: AiAutomationDish) => boolean): AiAutomationWhatOther[] =>
       readers.dishes().flatMap((other) => {
-        if (other.dish_id === automation_id || other.enabled === false) return [];
-        if (switchedOverAiAutomation(other)?.model_source_id === undefined) return [];
+        if (other.dish_id === automation_id || other.enabled === false || !counts(other)) return [];
         const theirs = readers.mailOf(other.dish_id);
         if (!theirs.dish_on || theirs.triggers_on === 0) return [];
         const all = taken.all && theirs.all;
@@ -3668,7 +3759,13 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
               : taken.mailboxes.filter((address) => theirs.mailboxes.includes(address));
         if (!all && mailboxes.length === 0) return [];
         return [{ automation_id: other.dish_id, name: nameOf(other.dish_id) ?? 'Another automation', mailboxes, all }];
-      }));
+      });
+    // Those that would claim a new thread: switched over, with a model chosen (as `dispatchWorks` claims).
+    const others = taken === 'unreadable' ? 'unreadable'
+      : read('others', () => onItsMail(taken, (other) => switchedOverAiAutomation(other)?.model_source_id !== undefined));
+    // D-432 — and those without Recued's AI, which one it takes does not start (`threadWorker`).
+    const held_back = taken === 'unreadable' ? 'unreadable'
+      : read('held back', () => onItsMail(taken, (other) => switchedOverAiAutomation(other) === undefined));
     // Ruling 17 — the owner's recipes its records can start, by the kinds its grid lets it make (§6.1).
     const starts = await readLater('record starts',
       () => readers.recordStarts(automation_id, aiAutomationRecordKinds(settings.grid)));
@@ -3710,6 +3807,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       ask_channels: channels,
       paused_all: pausedAllOf(pauses),
       others,
+      held_back,
       starts,
       learned,
       limits_history,
@@ -4491,6 +4589,7 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
     readNotes,
     noteLookupRead,
     prepareCall,
+    turnBegins,
     /** D-410 slice 12a — the watches the owner gave their automation, opened as its outreach cases; and whether one
      *  holds a watch, which D-408 asks before it makes a draft of its own (ruling 29). */
     followWatches,
@@ -4700,6 +4799,13 @@ export const createAiAutomationService = (deps: AiAutomationServiceDeps) => {
       const ref = attached[0] === undefined ? null : deps.mailAnswered?.(attached[0]) ?? null;
       return ref !== null && !attached.some((one) => one.slug === ref.slug && one.record_id === ref.record_id)
         && readsEarlier(attached, ref) ? ref : undefined;
+    },
+    /** …and what a reminder's turn holds instead: the reply it follows up. Undefined for any other turn. */
+    repliedEmail: (source: ExecutionSource, attached: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>):
+    { readonly slug: string; readonly record_id: string } | undefined => {
+      const case_id = aiAutomationOf(source)?.case_id;
+      const held = case_id === undefined || attached[0] === undefined ? null : deps.store.caseById(case_id);
+      return held !== null && held.life.playbook === 'support' && reminderDue(held.life) ? repliedTo(attached[0]!) ?? undefined : undefined;
     },
     /** Slice 4a — whether the case holds this email: one of the messages handed to it, which its turn reads, with the
      *  earlier ones of their conversation (`readsEarlier`).

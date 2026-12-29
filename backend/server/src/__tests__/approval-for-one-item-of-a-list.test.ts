@@ -32,6 +32,7 @@ describe('one yes for one item of a list', () => {
   let made = 7000;
   /** What was handed to a service or a page. */
   const sent: unknown[] = [];
+  const typed: unknown[] = [];
   /** The field on the page is for a password. */
   let secret = false;
   beforeAll(async () => {
@@ -45,7 +46,8 @@ describe('one yes for one item of a list', () => {
       },
       fileSaveToFolder: async (args: unknown) => { sent.push(args); return { ok: true, path: 'here' }; },
     });
-    config.bridgeDispatcherRef = () => ({ cancel: vi.fn(), canResolve: () => false, dispatch: async ({ action, args }: { action: string; args: { ref?: string } }) => {
+    config.bridgeDispatcherRef = () => ({ cancel: vi.fn(), canResolve: () => false, dispatch: async ({ action, args }: { action: string; args: { ref?: string; value?: unknown } }) => {
+      if (action === 'fill') typed.push(args.value);
       if (action === 'click' || action === 'fill') sent.push({ action, ref: args.ref });
       return { kind: 'completed', bridge_client_token_id: 'b', attempts: 1, result: { command_id: 'c', duration_ms: 1, bridge_version: '0.0.3', idempotency_key_seen: false, status: 'ok',
         outputs: { page: PAGE.page, url: 'https://store.example/cart', title: 'Baskets', role: 'button', label: `Ship ${args.ref}`, protected: secret } } };
@@ -131,6 +133,23 @@ describe('one yes for one item of a list', () => {
       expect(alone.approvals[0]!.text).toContain('Not shown: the field is for a password');
       expect(only.approvals[0]).toEqual({ ...alone.approvals[0], offers: only.approvals[0]!.offers });
       expect(JSON.stringify([only, alone])).not.toContain('sesame');
+    } finally { secret = false; }
+  });
+
+  it('two protected fields are shown separately and a yes still types both original texts', async () => {
+    secret = true;
+    typed.length = 0;
+    try {
+      const rows = await items(2);
+      const type = { id: 'write', op: 'core.dom.write', args: { ...PAGE, value: 'sesame-{{item.n}}' } };
+      const { approvals, errors } = await run(through(rows, type), rows);
+      expect(errors).toEqual([]);
+      expect(approvals).toHaveLength(1);
+      for (const shown of [approvals[0]!.text, approvals[0]!.plain, approvals[0]!.rows]) {
+        expect(shown).not.toContain('sesame-');
+        expect(shown.match(/Not shown/g)).toHaveLength(2);
+      }
+      expect(typed).toEqual(rows.map(({ n }) => 'sesame-' + n));
     } finally { secret = false; }
   });
 

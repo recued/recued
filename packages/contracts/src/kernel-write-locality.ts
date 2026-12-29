@@ -128,6 +128,8 @@ export const kernelWriteStaysInRecued = (
   if (entry === undefined || opId === undefined) return false;
 
   if (ALWAYS_LOCAL_ENTITIES.has(entry.entity)) return true;
+  // This updates the private review from an accepted delivery. It never writes to GitHub.
+  if (opId === 'core.webhook.conversation.track') return true;
   if (LOCAL_MAIL_WRITES.has(opId) || LOCAL_QUOTE_WRITES.has(opId) || LOCAL_MONEY_WRITES.has(opId)) return true;
   if (opId === KITCHEN_DRAFT_IMPORT_OP || opId === KITCHEN_DRAFT_UPDATE_OP || opId === KITCHEN_DRAFT_FROM_JOB_OP) return true;
 

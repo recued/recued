@@ -13,6 +13,7 @@ import {
   type MessengerMediaFileSink,
 } from '@recued/messenger';
 import { type TransportVendor } from '@recued/transport';
+import { ownerTypesHere } from '../../chat-notices.js';
 import type { ChatOrchestrator } from '../../chat-orchestrator.js';
 import { detectMailAttachmentMimeType } from '../../collections/mail/provider.js';
 import { looksLikeAudio } from '../../collections/file/audio-magic.js';
@@ -289,6 +290,8 @@ export const composeMessengerTurnIngest = (
       // D-408 slice 7 — only the connection's enrolled owner (D-238) may be answered with a reply draft. A
       // conversation is not a person: anyone else in a group, or a connection that bound no owner, is not offered one.
       const ownerVerified = credential.expected_sender !== undefined && parsed?.from === credential.expected_sender;
+      // 2026-12-27 (D-343 §10.68) — and only what the owner types may answer the evening's question without quoting it.
+      const fromOwner = ownerVerified || (credential.expected_sender === undefined && ownerTypesHere({ vendor, recipient: credential.recipient }));
       // 2026-12-24 — the first thing an owner ever wrote on Telegram was a reply to "Close the day". No conversation held
       // that message, so the model read "Posted the parcel, …" and not what it answered, and the day was not recorded.
       const keepOwn = async (id: string) => {
@@ -319,6 +322,7 @@ export const composeMessengerTurnIngest = (
           ...(saved !== undefined ? { fixed_answer: saved } : {}),
           ...(parsed?.thread_id ? { native_thread_id: parsed.thread_id } : {}),
           ...(ownerVerified ? { owner_verified: true as const } : {}),
+          ...(fromOwner ? { from_owner: true as const } : {}),
         });
       } finally { stopTyping(); }
     });

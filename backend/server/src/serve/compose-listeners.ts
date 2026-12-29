@@ -28,11 +28,13 @@ import { verifiedInvoiceBook } from '../ai-automation/verified-invoices.js';
 import { createProtectedTime } from '../ai-automation/protected-time.js';
 import { calendarInterval, readMeeting } from '../ai-automation/meeting-monitor.js';
 import { growthReception } from '../ai-automation/growth-reception.js';
+import { createGithubConversations, githubInstalled } from '../ai-automation/github-conversations.js';
 import { createGrowth } from '../ai-automation/growth.js';
 import { growthPack } from '../ai-automation/growth-sources.js';
 import { createAutomationRequests } from '../ai-automation/automation-requests.js';
 import { createGatedReadGrantResolver } from '../read-grant-checker.js';
 import { createSignInMailPage, GMAIL_LIVE_READS } from '../sign-in-mail-view.js';
+import { createAnswerInTheApp } from '../answer-in-the-app.js';
 import { createAppCalls } from '../app-calls.js';
 import { createKitchenDraftStore, describeKitchenDraftOrigin } from '../kitchen-draft-store.js';
 import { createKitchenPackSourceStore } from '../ingredient-authoring/kitchen-pack-source-store.js';
@@ -271,6 +273,7 @@ import { withRunAbortContext } from '../execution/run-abort-context.js';
 import { createTaskHandoffs } from '../task-handoffs.js';
 import { createTaskPendingTitleReview } from '../task-pending-title.js';
 import { composeTelegramCallbackAck } from '../composition/bin/wire-telegram-callback-ack.js';
+import { composeDiscordPressReply } from '../composition/bin/wire-discord-press-reply.js';
 import { composeSlackPressReply } from '../composition/bin/wire-slack-press-reply.js';
 import { createMessengerIngressStateStore } from '../storage/messenger-ingress-state-store.js';
 import {
@@ -362,6 +365,7 @@ import { recoverPendingAsksOnceRunning } from '../composition/bin/wire-notificat
 import { composeApprovalAhead } from './compose-approval-ahead.js';
 import type { ArchiveRpcDeps } from '../archive/archive-handler.js';
 import { createHostnameSniBindingLookup, createNamedPrograms } from '../hostname/index.js';
+import { createStaffProgramStore } from '../storage/staff-program-store.js';
 import { createReceptionProgramStore } from '../storage/reception-program-store.js';
 import { onHostnamesChanged } from '../storage/hostname-registry.js';
 import type { CollectionContext } from './compose-collection-context.js';
@@ -392,6 +396,7 @@ import { createReceptionClosureReview } from '../reception-closure-calendars.js'
 import type { EventTriggerDispatcher } from '../triggers/dispatcher.js';
 import { switchOffUserTriggers } from '../triggers/handler.js';
 import { arrivalOpDepsOf, composeArrivalOffers } from './compose-arrival-offers.js';
+import { automationConflictsOnServer } from './compose-automation-conflicts.js';
 import { composeArrivalSuggestions } from './compose-arrival-suggestions.js';
 import type { PollManagerHandle } from '../watch/poll-manager.js';
 import {
@@ -1270,6 +1275,8 @@ export const composeListeners = async (
     ...(telegramAck ? { telegramAck } : {}),
     // D-325 §5.1 — a press on a Slack reminder that already closed says so.
     slackPressReply: composeSlackPressReply(),
+    // D-177 N.10 — and one in Discord what its message cannot show.
+    discordPressReply: composeDiscordPressReply(),
     ...(messengerTurnIngest ? { messengerTurnIngest } : {}),
     ...(messengerLiveControl ? { messengerLiveControl } : {}),
     // D-335 slice Z — a sign-in code a browser step waits for, typed in a chat app the ask reached:
@@ -2186,22 +2193,9 @@ export const composeListeners = async (
           ...(execution.executeDeps.emailedCodes !== undefined ? { emailedCodeIn: execution.executeDeps.emailedCodes.codeIn } : {}),
           // D-335 slice Z — the secret a browser step waits for, given from its ask's card.
           giveSecret: (ask_id: string, value: string, remember: boolean) => browserSecrets.give(ask_id, value, remember),
-          // D-169 P2 Slice 3 — the bridge approval card's submit funnel.
-          // The wire layer owns the `via` channel decision (the interactive
-          // answer arrives on the `ui` inbound path; the first-class
-          // `bridge` channel is notify-only), so the handler stays
-          // channel-agnostic.
-          submitAnswer: async (ask_id: string, option_id: string, note?: string) => {
-            await execution.notificationBlock!.submitAnswer({
-              ask_id,
-              option: option_id,
-              via: 'ui',
-              // D-234 § 234.4e — forwarded verbatim; the block decides whether
-              // this ask invited a note, caps it, and refuses a missing required
-              // one. Nothing here re-judges any of that.
-              ...(note !== undefined ? { note } : {}),
-            });
-          },
+          // D-169 P2 Slice 3 — the approval card's submit funnel, the app's and the Bridge's. The wire layer owns the
+          // `via` channel decision, so the handler stays channel-agnostic.
+          submitAnswer: createAnswerInTheApp(execution.notificationBlock),
         }
       : {}),
   };
@@ -4457,6 +4451,10 @@ export const composeListeners = async (
     const sync = app.workEntitySourceSyncStateRef;
     const growthDb = storage.db;
     execution.executeDeps.automationRequests = createAutomationRequests({
+      github: createGithubConversations({
+        db: growthDb, workspace: storage.serverInstanceId, key: app.keys.keyProvider('chat'),
+        installed: githubInstalled(app.contractStoreRef,execution.executeDeps.recipeStore),
+      }),
       growth: createGrowth({
         db: growthDb, workspace: storage.serverInstanceId, key: app.keys.keyProvider('chat'),
         ...growthPack(app.contractStoreRef,execution.executeDeps.recipeStore),
@@ -4839,6 +4837,14 @@ export const composeListeners = async (
           triggers: eventTriggersBundle.triggersDeps, timers: rpc.autoRunDeps })),
     } : undefined;
 
+  // D-432 — where the owner's automations get in each other's way, for an automation's page and before one is switched on.
+  if (dishDeps && eventTriggersBundle) {
+    dishDeps.conflicts = automationConflictsOnServer({
+      execution, collection, dishes: dishDeps.store, triggers: eventTriggersBundle, schedules: scheduleDeps, timers: rpc.autoRunDeps,
+      rehearsal: automationRehearsalDeps?.store,
+    });
+  }
+
   // D-348 §8 slice 2 — path 1's offers: made from what the scan kept, armed as a switched-off trigger with a
   // rehearsal saved for the owner's review (`arrival-offers.ts`). Arming needs the dishes, the triggers and rehearsal.
   const expectedFiles = app.keys && app.clientTokensRef && storage.auditLog && execution.notificationBlock
@@ -5003,13 +5009,13 @@ export const composeListeners = async (
         // asks in the owner's asks. The composed test's server takes the same function.
         ...aiAutomationInvoiceRemindersInputs({
           ...(invoiceClaims && {claims:invoiceClaims}),
-          records: storage.recordsStore, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
+          records: storage.recordsStore, eventBus: storage.eventBus, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
         }),
         // D-410 slice 12e, its second part — tenants' requests: Rental Book's tenants and tenancies, read from the owner's
         // records as getting paid reads Invoice Book. The composed test's server takes the same function. Its third part —
         // and the asks its contractor's email and its day told to the tenant ask in (ruling 34).
         ...aiAutomationTenantRequestsInputs({
-          records: storage.recordsStore, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
+          records: storage.recordsStore, eventBus: storage.eventBus, block: execution.notificationBlock, executeDeps: () => execution.executeDeps,
         }),
         // D-410 slice 12c — errands: the owner's bills and renewals from the work-entity store, Keep it and Paid closed as
         // the owner's own close closes one, and the asks in the owner's asks.
@@ -5317,6 +5323,8 @@ export const composeListeners = async (
   // the same pause switch as Reception itself, on every visit.
   const receptionPrograms = storage.db && exposureDeps && receptionRpcDeps
     ? createReceptionProgramStore(storage.db, receptionRpcDeps.now) : undefined;
+  const staffPrograms = storage.db && exposureDeps && receptionRpcDeps
+    ? createStaffProgramStore(storage.db, storage.hostnameRegistryStore, receptionRpcDeps.getPepper) : undefined;
   const receptionPaused = () => app.serverState?.isPaused() ?? receptionPortDeps?.isPaused?.() ?? false;
 
   const serverHandlerSet = createServerHandlerSet({
@@ -6781,7 +6789,7 @@ export const composeListeners = async (
           ...(app.fileSourceSyncStateRef ? { syncState: app.fileSourceSyncStateRef } : {}) },
       } : {}),
       // D-106 follow-up — a watched folder's file brought into Chat as a copy.
-      ...(storage.db ? { folderAttachments: { db: storage.db } } : {}),
+      ...(storage.db ? { folderAttachments: { db: storage.db, ...(storage.fileStack ? { instances: storage.fileStack.instances } : {}) } } : {}),
       getFileReadDeps: () => {
         if (!app.cacheBlobs) return undefined;
         // D-192 remote byte-fetch — when the file-source mirror + its connection
@@ -6821,6 +6829,7 @@ export const composeListeners = async (
       // failed bind when needed, but a path of its own never opens the port.
       ...(receptionPrograms && exposureDeps ? { programs: {
         store: receptionPrograms,
+        ...(staffPrograms ? { staff: staffPrograms } : {}),
         ownPorts,
         status: async (action) => {
           const machine = exposureDeps.getMachine();
@@ -7349,6 +7358,9 @@ export const composeListeners = async (
         }
       : {}),
     named_programs: namedPrograms,
+    ...(staffPrograms ? { staff_programs: {
+      any: staffPrograms.any, target: staffPrograms.target, isPaused: receptionPaused,
+    } } : {}),
     ...(receptionPrograms && receptionPortDeps ? { reception_programs: {
       portFor: receptionPrograms.portFor,
       isPaused: receptionPaused,
@@ -7405,7 +7417,7 @@ export const composeListeners = async (
   let openForPrograms: boolean | undefined;
   const stopFollowingNames = storage.db
     ? onHostnamesChanged(storage.db, () => {
-        const wanted = namedPrograms.any();
+        const wanted = namedPrograms.any() || staffPrograms?.any() === true;
         if (wanted === openForPrograms) return;
         openForPrograms = wanted;
         settlePublicPort().catch((err: unknown) => {

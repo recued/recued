@@ -4,7 +4,7 @@
  *
  *  ⛔ An automatic reply ("I am away until Monday") is no answer, and neither is a newsletter from the same address. */
 
-import type { CollectionRecord, MailSendClaim } from '@recued/contracts';
+import { aiAutomationAddressOf, collectionSourceFreshnessOf, type CollectionRecord, type MailSendClaim } from '@recued/contracts';
 
 import { storedDeliveryReport } from '../collections/mail/delivery-report.js';
 import { mailRecordIdForSource, type MailCollection } from '../collections/mail/mail-collection.js';
@@ -18,9 +18,11 @@ const RETURNS_WITHIN_MS = 6 * DAY;
 /** An email's time is its sender's own clock, in whole seconds. One that names an email came after it, whatever it says: Gmail
  *  reports a mistyped address back within a second. */
 const CLOCKS_APART_MS = DAY;
+/** How many of the last emails the owner's side sent are looked through for a later one to the same person. */
+const LATER_SENT_MAX = 200;
 
 export interface GoalRepliesDeps {
-  readonly mailboxes: () => readonly Pick<MailCollection, 'slug' | 'accountEmail' | 'get' | 'list' | 'newestFrom' | 'inThreads' | 'findReplyOriginal'>[];
+  readonly mailboxes: () => readonly Pick<MailCollection, 'slug' | 'accountEmail' | 'receiveCapable' | 'health' | 'get' | 'list' | 'newestFrom' | 'inThreads' | 'findReplyOriginal'>[];
   readonly claimOf: (reconciliation_id: string) => Pick<MailSendClaim, 'sender_slug' | 'provider_message_id' | 'sent_at'> | null;
   readonly now: () => number;
 }
@@ -65,7 +67,7 @@ const conversationOf = (deps: GoalRepliesDeps, sent: GoalSentEmail) => {
   };
   const came = (slug: string, row: CollectionRecord): GoalCameBack => ({ slug, record_id: row.record_id, received_at: row.received_at,
     subject: field(row, 'subject'), from: addressOf(field(row, 'from')), ...(failed(row) ? { undelivered: true as const } : slug === box?.slug && answers(row) ? { answers_it: true as const } : {}) });
-  return { boxes, box, since, threads, message_id, theirs, kind, failed, answers, came };
+  return { boxes, box, since, threads, message_id, ours, theirs, kind, failed, answers, came };
 };
 
 /** Whether an email just stored came back to one the goal sent. Asked by whoever else would answer it. */
@@ -91,4 +93,20 @@ export const createGoalReplies = (deps: GoalRepliesDeps) => (sent: GoalSentEmail
     return row !== null && theirs(row) && kind(row) === 'unmarked' ? [came(one.slug, row)] : [];
   });
   return [...inConversation, ...returned, ...direct].sort((a, b) => b.received_at - a.received_at)[0];
+};
+
+/** Since when it has had no answer: from the last email that the owner's side wrote to that address, by hand or by an
+ *  automation. Nothing, once anything at all came from there. ⛔ An automatic reply too: who is away until January is not
+ *  asked again after five days. ⛔ And nothing while that is not known: the mailbox it went from only sends, or is behind, and
+ *  an answer may be waiting in it. */
+export const createGoalSilence = (deps: GoalRepliesDeps) => {
+  const cameBack = createGoalReplies(deps);
+  return (sent: GoalSentEmail): number | undefined => {
+    const { boxes, box, since, threads, ours, theirs } = conversationOf(deps, sent);
+    if (box === undefined || !box.receiveCapable || collectionSourceFreshnessOf(() => box.health(), deps.now()).stale) return undefined;
+    if (cameBack(sent) !== undefined || boxes.some((one) => (one.newestFrom(sent.to)?.received_at ?? 0) > since) || box.inThreads(threads, since).some(theirs)) return undefined;
+    const to = (row: CollectionRecord): boolean => [row.hot_fields.to, row.hot_fields.cc].flat().some((one) => aiAutomationAddressOf(one) === sent.to);
+    return Math.max(since, ...boxes.flatMap((one) => one.list({ platform: 'mail', slug: one.slug, filters: { direction: 'outbound' }, since, limit: LATER_SENT_MAX })
+      .filter((row) => ours(row) && to(row)).map((row) => row.received_at)));
+  };
 };

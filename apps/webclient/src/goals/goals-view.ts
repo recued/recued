@@ -12,7 +12,7 @@ import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import { mountGoalForm, type GoalFormMount } from './goal-form.js';
 import { goalIdeaAt, isNewGoal } from './goal-links.js';
 import { GOAL_REFRESH_MS, mountGoalPage, type GoalPageMount } from './goal-page.js';
-import { GOALS_RETRY_ATTR, renderGoalsOverview, type GoalsOverviewState } from './goals-overview.js';
+import { GOALS_RETRY_ATTR, GOAL_EXAMPLE_ATTR, renderGoalsOverview, type GoalsOverviewState } from './goals-overview.js';
 
 /** Where the page puts them (value: `overview` or `page`). */
 export const GOALS_SLOT_ATTR = 'data-goals-slot';
@@ -22,6 +22,8 @@ export interface GoalsOptions {
   readonly subscribe?: BroadcastSubscriber['on'];
   /** A change on its way, which the app waits for before it leaves this server. */
   readonly beginWork: () => () => void;
+  /** Opens Chat with this sentence in its box, for the owner to change and send. */
+  readonly say?: (words: string) => void;
   /** Shows a goal's page in place of what is shown, or the Overview once its goal was deleted. */
   readonly open: (goal_id: string | null) => void;
   readonly startsOf: (dish_id: string) => readonly TriggerPreapprovalTrigger[] | undefined;
@@ -57,7 +59,7 @@ export const createGoals = (doc: Document, options: GoalsOptions): GoalsView => 
 
   const paint = (): void => {
     list.hidden = absent || (state.goals === undefined && state.error === undefined);
-    const html = list.hidden ? '' : renderGoalsOverview(state, now());
+    const html = list.hidden ? '' : renderGoalsOverview({ ...state, chat: options.say !== undefined }, now());
     if (html === painted) return;
     painted = html;
     const open = list.querySelector('details')?.open === true;
@@ -88,7 +90,12 @@ export const createGoals = (doc: Document, options: GoalsOptions): GoalsView => 
     if (disposed || absent || soon !== undefined || !list.isConnected) return;
     soon = setTimeout(() => { soon = undefined; void read(); }, GOAL_REFRESH_MS);
   };
-  list.addEventListener('click', (event) => { if ((event.target as Element | null)?.closest?.(`[${GOALS_RETRY_ATTR}]`)) void read(); });
+  list.addEventListener('click', (event) => {
+    const at = event.target as Element | null;
+    if (at?.closest?.(`[${GOALS_RETRY_ATTR}]`)) void read();
+    const example = at?.closest?.(`[${GOAL_EXAMPLE_ATTR}]`)?.getAttribute(GOAL_EXAMPLE_ATTR);
+    if (example) options.say?.(example);
+  });
   // What waits in a goal's automations changes as approvals come and go, between two looks of the server's.
   const stops = options.subscribe === undefined ? [] : [
     options.subscribe('records', event => {

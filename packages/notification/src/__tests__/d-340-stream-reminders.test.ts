@@ -64,7 +64,7 @@ describe('D-340 slice 3 — reminders inside the stream, in a messenger', () => 
     const r = messenger({ prepare });
     const f = fixture(r.channel);
     await f.block.askBundle(input([telegram, { id: 'ui', channel: 'ui' }]));
-    expect(prepare).toHaveBeenCalledWith({ vendor: 'telegram', recipient: 'private-chat', token: 'bot-token', message: LEAD });
+    expect(prepare).toHaveBeenCalledWith({ vendor: 'telegram', recipient: 'private-chat', expected_sender: 'owner', token: 'bot-token', message: LEAD });
     expect(r.prompts).toHaveLength(1);
     expect(r.prompts[0]).toMatchObject({ title: 'Notice · Your day · Sat 7 Nov', text: `${LEAD.text}\n\nRule line.` });
     expect(r.prompts[0]!.options.map(option => option.label)).toEqual(['1 Later', '1 Not needed', '2 Later', '2 Not needed']);

@@ -53,6 +53,8 @@ export interface GoalMail {
   readonly cameBack: (sent: GoalSentEmail) => GoalCameBack | undefined;
   /** Whether an email the owner got came back to one the goal sent: an answer to it, or a report on it. */
   readonly answers: (sent: GoalSentEmail, ref: { readonly slug: string; readonly record_id: string }) => boolean;
+  /** Since when one the goal sent has had no answer; nothing once anything at all came from there. */
+  readonly silentSince: (sent: GoalSentEmail) => number | undefined;
   /** A person's name in the owner's contacts. */
   readonly nameOf: (address: string) => string | undefined;
   readonly send: (slug: string, mail: MailSendInput) => Promise<MailSendResult>;

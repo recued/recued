@@ -9,7 +9,7 @@ import {
   GOAL_OUT_OF_REACH_MAX, GOAL_WHY_MAX, goalAmountText, isYesNoGoal, type Goal, type GoalAtBest, type GoalOutOfReach, type GoalStanding,
 } from '@recued/contracts';
 
-import { goalPace, goalTargetMet } from './goal-standing.js';
+import { goalPace, goalTargetMet, type GoalStill } from './goal-standing.js';
 
 const exact = (value: number): number => Math.round(value * 1e6) / 1e6;
 const sum = (said: readonly GoalOutOfReach[]): number => exact(said.reduce((total, one) => total + (one.amount ?? 0), 0));
@@ -25,10 +25,10 @@ export const goalAtBest = (goal: Goal, { kind, now }: GoalStanding, said: readon
 /** Where it stands with that. Its pace goes to how near it can still come. ⛔ LIVE, 2026-12-25: held to the 0 that a goal had
  *  said the day before it could not reach, it fell behind on Christmas morning, and a turn with nothing to do asked for an email
  *  that its owner had ruled out. */
-export const withAtBest = (goal: Goal, standing: GoalStanding, said: readonly GoalOutOfReach[] | undefined, timeZone: string): GoalStanding => {
+export const withAtBest = (goal: Goal, standing: GoalStanding, said: readonly GoalOutOfReach[] | undefined, timeZone: string, quiet?: GoalStill): GoalStanding => {
   const at_best = goalAtBest(goal, standing, said); const { from, now } = standing;
   return at_best === undefined ? standing
-    : { ...standing, ...(at_best.value !== undefined && from !== undefined && now !== undefined ? goalPace(goal, { from, now }, at_best.value, timeZone) : {}), at_best };
+    : { ...standing, ...(at_best.value !== undefined && from !== undefined && now !== undefined ? goalPace(goal, { from, now }, at_best.value, timeZone, quiet) : {}), at_best };
 };
 
 /** The least amount that is looked for in a text: a smaller one stands in any page, as a day or a count. */
@@ -53,14 +53,30 @@ const addsUp = (sentence: string, value: number): boolean => {
 };
 const sentencesOf = (text: string): string[] => text.split(/(?<=[.!?…。！？][)\]*_"”’»]*)\s+|\n+/u);
 
+/** What a goal's record has of its own earlier pages and notes: an amount there is one it wrote, not one it read. One in a task
+ *  it gave counts, since its owner was sent to look for it. */
+const OWN_WORDS: ReadonlySet<string> = new Set(['note_from_your_last_turn', 'results_you_kept', 'lately']);
+/** Whether an amount stands in something a turn read, as a number, as a book writes one ("1250.5000") or in words: what is left
+ *  of one invoice, what a client writes that they paid. */
+export const readsAmount = (read: unknown, value: number): boolean => {
+  if (typeof read === 'number') return exact(read) === value;
+  if (typeof read === 'string') return /^\d+(?:\.\d+)?$/u.test(read) ? exact(Number(read)) === value : amountsIn(read).includes(value);
+  if (Array.isArray(read)) return read.some((one) => readsAmount(one, value));
+  return read !== null && typeof read === 'object' && Object.entries(read).some(([key, one]) => !OWN_WORDS.has(key) && readsAmount(one, value));
+};
+
 /** What can still come in, where one of these texts names it on a goal that comes down: the figure its AI took for how near
  *  the goal can come. A sentence that has the parts beside it says what they come to, and is right. ⛔ LIVE, 2026-12-24: such
  *  a sentence was stopped, and its AI took it out. Told to leave it when it is right, 23 of 24 wrote their page again all the
- *  same. Of 85 sentences that had it the wrong way round, one had the parts beside it. */
-export const wrongWayRound = (goal: Pick<Goal, 'target'>, { now }: GoalStanding, best: number | undefined, texts: readonly string[]): number | undefined => {
+ *  same. Of 85 sentences that had it the wrong way round, one had the parts beside it.
+ *
+ *  `stands`: whether the turn read that amount somewhere. Then it is somebody's own amount and no sum of its AI's. ⛔ LIVE,
+ *  2026-12-26: with one payment left that could still come, its amount was the figure. All four turns that wrote a page that
+ *  morning were stopped, none of them wrong, and three pages lost what their owner had to look for in the bank. */
+export const wrongWayRound = (goal: Pick<Goal, 'target'>, { now }: GoalStanding, best: number | undefined, texts: readonly string[], stands: (amount: number) => boolean): number | undefined => {
   if (best === undefined || now === undefined || goal.target.way !== 'down') return undefined;
   const comes = exact(now.value - best);
-  return comes >= NAMED_MIN && texts.some((text) => sentencesOf(text).some((one) => namesAmount(one, comes) && !addsUp(one, comes))) ? comes : undefined;
+  return comes >= NAMED_MIN && texts.some((text) => sentencesOf(text).some((one) => namesAmount(one, comes) && !addsUp(one, comes))) && !stands(comes) ? comes : undefined;
 };
 
 /** Whether its number came nearer by as much as one part that was said not to come in time: it may have come after all. */

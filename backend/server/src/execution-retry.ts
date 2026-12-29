@@ -1,8 +1,10 @@
 import {
+  HIDDEN_SECRET_VALUE,
   deriveRecipeTargeting,
   isAssetDate,
   isEphemeralDishId,
   recipeMailboxSettings,
+  withoutSecrets,
   type ExecutionPrepareRetryResponse,
   type RecipeDefinition,
   type VariableDefault,
@@ -30,8 +32,12 @@ export const ownerEntryRefusal = (run: AuditEntry, client?: WsClient): boolean =
 
 type RetryValue = string | number | boolean;
 
+/** ⛔ With the value too: `token_prefix` names no secret, and a whole token in it is one. */
+const isSecret = (name: string, value: unknown): boolean =>
+  isSecretShapedKey(name) || withoutSecrets(name, value) === HIDDEN_SECRET_VALUE;
+
 const reusableValue = (key: string, definition: VariableDefault, value: unknown): value is RetryValue => {
-  if (isSecretShapedKey(key) || ['__proto__', 'prototype', 'constructor'].includes(key)) return false;
+  if (isSecret(key, value) || ['__proto__', 'prototype', 'constructor'].includes(key)) return false;
   if (typeof value !== 'string' && typeof value !== 'boolean' && typeof value !== 'number') return false;
   if (Array.isArray(definition)) return typeof value === 'string' && definition.includes(value);
   if (definition === null) return false;
@@ -39,7 +45,7 @@ const reusableValue = (key: string, definition: VariableDefault, value: unknown)
     return typeof definition === typeof value && (typeof value !== 'number' || Number.isFinite(value));
   }
   const hint = definition;
-  if (hint.page_binding || (typeof hint.label === 'string' && isSecretShapedKey(hint.label.replace(/\s+/gu, '_')))) return false;
+  if (hint.page_binding || (typeof hint.label === 'string' && isSecret(hint.label.replace(/\s+/gu, '_'), value))) return false;
   switch (hint.type as string) {
     case 'boolean': return typeof value === 'boolean';
     case 'number': return typeof value === 'number' && Number.isFinite(value);

@@ -47,7 +47,7 @@ describe('normalizeAnswerText', () => {
 describe('matchTextAnswer — what it accepts', () => {
   it('answers on the option label, typed alone', () => {
     expect(matchTextAnswer('Approve', one)).toEqual({
-      kind: 'answer', ask_id: 'ask-1', option: 'approve',
+      kind: 'answer', ask_id: 'ask-1', option: 'approve', in_words: true,
     });
   });
 
@@ -55,7 +55,7 @@ describe('matchTextAnswer — what it accepts', () => {
    *  differ only in case, so the sibling refusal below is what proves the rule. */
   it('returns the option ID while matching on the label', () => {
     expect(matchTextAnswer('Deny', one)).toEqual({
-      kind: 'answer', ask_id: 'ask-1', option: 'deny',
+      kind: 'answer', ask_id: 'ask-1', option: 'deny', in_words: true,
     });
   });
 
@@ -75,17 +75,34 @@ describe('matchTextAnswer — what it accepts', () => {
     expect(matchTextAnswer('no', [hidden])).toEqual({ kind: 'ignored', reason: 'no_match' });
     // The label still works, and still returns the id.
     expect(matchTextAnswer('Hold it', [hidden])).toEqual({
-      kind: 'answer', ask_id: 'ask-9', option: 'no',
+      kind: 'answer', ask_id: 'ask-9', option: 'no', in_words: true,
     });
   });
 
   it('answers on a 1-based position, the way a person answers a list', () => {
     expect(matchTextAnswer('1', one)).toEqual({
-      kind: 'answer', ask_id: 'ask-1', option: 'approve',
+      kind: 'answer', ask_id: 'ask-1', option: 'approve', in_words: false,
     });
     expect(matchTextAnswer('2', one)).toEqual({
-      kind: 'answer', ask_id: 'ask-1', option: 'deny',
+      kind: 'answer', ask_id: 'ask-1', option: 'deny', in_words: false,
     });
+  });
+
+  /** 2026-12-26 — an answer that must be typed out has to be typable: a keyboard
+   *  has no key for the curly apostrophe or the dot between two words. */
+  it('takes the marks of an answer as a keyboard writes them', () => {
+    const asked: OpenAsk = { ask_id: 'ask-1', options: [
+      { id: 'chat', label: 'Don’t ask in this chat', confirm: 'Sure?' },
+      { id: 'any', label: 'Advanced · Always allow any file', confirm: 'Sure?' },
+      { id: 'date', label: 'Move to 2026-12-28', confirm: 'Sure?' },
+    ] };
+    const picked = (text: string) => { const out = matchTextAnswer(text, [asked]); return out.kind === 'answer' ? out.option : out.reason; };
+    for (const text of ["Don't ask in this chat", 'Don’t ask in this chat', 'don‘t ask in this chat']) expect(picked(text)).toBe('chat');
+    for (const text of ['Advanced · Always allow any file', 'Advanced - always allow any file', 'Advanced – Always allow any file',
+      'Advanced — Always allow any file', 'Advanced Always allow any file']) expect(picked(text)).toBe('any');
+    // ⛔ A dash inside a word or a date is part of it.
+    expect(picked('Move to 2026 12 28')).toBe('no_match');
+    expect(picked('Dont ask in this chat')).toBe('no_match');
   });
 
   it('tolerates the punctuation a person actually types', () => {
@@ -100,6 +117,21 @@ describe('renderAnswerHint — what is SHOWN is what is ACCEPTED', () => {
 
   it('renders nothing for an ask with no options', () => {
     expect(renderAnswerHint([])).toBe('');
+  });
+
+  /** 2026-12-26 — a `2` typed for a `1` would allow more than was meant. */
+  it('gives no number to an answer whose wrong tap would last: its words, each on a line to copy', () => {
+    const session = { id: 'session', label: 'Allow this session', confirm: 'Sure?' };
+    const always = { id: 'always', label: 'Always allow', confirm: 'Sure?' };
+    const [approve, deny] = APPROVE_DENY.options;
+    const options = [approve!, session, always, deny!];
+    expect(renderAnswerHint(options)).toBe('Reply with: 1 = Approve, 2 = Deny\nOr with one of these, word for word:\nAllow this session\nAlways allow');
+    expect(renderAnswerHint([always])).toBe('Reply with one of these, word for word:\nAlways allow');
+    const picked = (text: string) => { const out = matchTextAnswer(text, [{ ask_id: 'ask-1', options }]); return out.kind === 'answer' ? [out.option, out.in_words] : out.reason; };
+    expect(picked('1')).toEqual(['approve', false]);
+    expect(picked('2')).toEqual(['deny', false]);
+    expect(picked('3')).toBe('no_match');
+    expect(picked('Always allow')).toEqual(['always', true]);
   });
 
   /** ⛔ THE INVARIANT, asserted in both directions. Every token the hint shows

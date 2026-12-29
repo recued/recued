@@ -16,8 +16,17 @@ export const mailDraftRecipeConfig = (content: MailDraftContent): Record<string,
   const { follow_up: _preference, undo_send: _tick, ...message } = content;
   return message;
 };
+/** The last email that went out from a saved draft: when (ISO 8601), and the version of the draft it was written from.
+ *  A draft at a later revision has been changed since.
+ *  ⛔ `at` is text because an AI reads it too. Given the milliseconds, agnes-3.0-flash told the owner a wrong time in every
+ *  answer; given the time with their zone's offset, as the draft operations write it, the right one in 10 of 10. */
+export interface MailDraftSent { at: string; revision: number }
+/** The version of a saved draft that the composer's email is written from. */
+export interface MailDraftSource { draft_id: string; revision: number }
 export interface MailDraft {
   draft_id: string; incarnation: string; revision: number; content: MailDraftContent;
+  /** `null`: no email went out from it. Absent: this server keeps no track of it. */
+  sent?: MailDraftSent | null;
   /** Derived from the server's original draft save key, never from content. */
   reply_watch_id?: string;
   delivery_replacement?: true;
@@ -100,6 +109,10 @@ export const parseMailDraftCreate = (value: unknown): MailDraftCreateRequest => 
   const row = object(value, ['idempotency_key', 'content']);
   if (typeof row.idempotency_key !== 'string' || !row.idempotency_key.length || row.idempotency_key.length > 128) bad('A draft save request key is required.');
   return { idempotency_key: row.idempotency_key as string, content: parseMailDraftContent(row.content) };
+};
+export const parseMailDraftSource = (value: unknown): MailDraftSource => {
+  const row = object(value, ['draft_id', 'revision']);
+  return { draft_id: parseMailDraftId(row.draft_id), revision: revision(row.revision) };
 };
 export const parseMailDraftGet = (value: unknown): { draft_id: string } => {
   const row = object(value, ['draft_id']); return { draft_id: parseMailDraftId(row.draft_id) };

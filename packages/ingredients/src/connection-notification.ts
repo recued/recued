@@ -99,6 +99,7 @@
 
 import {
   CONNECTION_API_TIMEOUT_MS,
+  MESSENGER_PRINCIPAL_CONFIG_KEY,
   NOTIFICATION_SUBTYPES,
   stripCorePrefix,
 } from '@recued/contracts';
@@ -242,6 +243,8 @@ export interface ConnectionNoticeHook {
   prepare(input: {
     readonly vendor: string;
     readonly recipient: string;
+    /** The connection's enrolled owner (D-238), when it names one. */
+    readonly expected_sender?: string;
     readonly token: string;
     readonly message: { readonly text: string; readonly title?: string; readonly link_url?: string };
   }): Promise<{ readonly title: string; readonly text: string; sent(vendor_message_id: string | undefined): Promise<void> } | undefined>;
@@ -535,11 +538,13 @@ const buildSlackBody = (
  *  notice, never the notification (as in the remote channel). */
 const noticeFor = async (
   notices: ConnectionNoticeHook | undefined,
-  input: { vendor: string; recipient: string; token: string; text: string; title: string | undefined; link_url: string | undefined },
+  input: { vendor: string; recipient: string; config: Record<string, unknown>; token: string; text: string; title: string | undefined; link_url: string | undefined },
 ): Promise<ConnectionNotice | undefined> => {
   if (notices === undefined) return undefined;
+  const owner = input.config[MESSENGER_PRINCIPAL_CONFIG_KEY];
   try {
-    return await notices.prepare({ vendor: input.vendor, recipient: input.recipient, token: input.token, message: {
+    return await notices.prepare({ vendor: input.vendor, recipient: input.recipient,
+      ...(typeof owner === 'string' && owner.trim() !== '' ? { expected_sender: owner.trim() } : {}), token: input.token, message: {
       text: input.text,
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.link_url !== undefined ? { link_url: input.link_url } : {}),
@@ -586,7 +591,7 @@ const sendSlack = async (
     : undefined;
   const channel = recipientOverride
     ?? requireString(config.channel_id, 'channel_id', record, "config field 'channel_id'");
-  const notice = await noticeFor(notices, { vendor: 'slack', recipient: channel, token, text, title, link_url });
+  const notice = await noticeFor(notices, { vendor: 'slack', recipient: channel, config, token, text, title, link_url });
 
   const body = buildSlackBody(channel, notice ? notice.text : text, notice ? notice.title : title, link_url);
   const bodyBytesOut = new TextEncoder().encode(body).byteLength;
@@ -673,7 +678,7 @@ const sendTelegram = async (
       { name: record.name },
     );
   }
-  const notice = await noticeFor(notices, { vendor: 'telegram', recipient: String(chatIdRaw), token, text, title, link_url });
+  const notice = await noticeFor(notices, { vendor: 'telegram', recipient: String(chatIdRaw), config, token, text, title, link_url });
   const heading = notice ? notice.title : title;
   const message = notice ? notice.text : text;
   const composed = heading
@@ -767,7 +772,7 @@ const sendDiscord = async (
     : (typeof params.recipient === 'number' ? String(params.recipient) : undefined);
   const channel = recipientOverride
     ?? requireString(config.channel_id, 'channel_id', record, "config field 'channel_id'");
-  const notice = await noticeFor(notices, { vendor: 'discord', recipient: channel.trim(), token, text, title, link_url });
+  const notice = await noticeFor(notices, { vendor: 'discord', recipient: channel.trim(), config, token, text, title, link_url });
   const heading = notice ? notice.title : title;
   const message = notice ? notice.text : text;
   // Discord markdown: a bold title heading, the body, then the deep link on its

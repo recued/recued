@@ -56,14 +56,25 @@ import {
   approvalValueLabel,
   askDetailLabel,
   BROWSER_PASS_SESSION_TTL_MS,
+  browserActCallUploads,
+  UPLOAD_FOLDER_OPTION,
+  UPLOAD_JOB_OPTION,
   browserPassActsOf,
+  ALLOW_SESSION_OPTION_ID,
+  ASK_TITLE_CANNOT_BE_UNDONE,
+  ASK_TITLE_CHANGES_ACCESS,
+  NEVER_ASK_OPERATION_OPTION_ID,
+  RELAX_OPERATION_TO_ASK_OPTION_ID,
   browserPassKindOfOption,
   BROWSER_REQUEST_PASS_TTL_MS,
   browserPassOffersJob,
   browserPassOffersRequest,
   browserPassOptions,
+  browserUploadFolder,
+  optionsForBrowserPass,
   isApprovalWorkflowOperation,
   isBrowserPassOptionId,
+  stripCorePrefix,
   readBrowserPassOffer,
   readTypedFrom,
   describeTriggerPreapprovalOffer,
@@ -123,6 +134,7 @@ import {
 } from '@recued/contracts';
 import type {
   ApprovalValueLabels,
+  LastingAnswerId,
   BatchedApprovalItem,
   Checkpoint,
   ListedCall,
@@ -165,6 +177,12 @@ export const PREFLIGHT_HANDLER_KIND: AskHandlerKind = 'gateway.preflight';
  *  payload; its answer is given to each in turn (`createGatheredPreflightAnswerHandler`). */
 export const PREFLIGHT_GATHERED_HANDLER_KIND: AskHandlerKind = 'gateway.preflight.gathered';
 
+/** 2026-12-26 — an answer a held call offers: a plain yes or no, or one of contracts' `LASTING_ANSWER_IDS`, before which
+ *  every place the owner answers in asks again. ⛔ An id that is neither does not compile here: decide which it is. */
+type HeldAnswer = AskOption & {
+  readonly id: 'approve' | 'deny' | typeof HELD_BATCH_RELEASE_OPTION_ID | typeof HELD_BATCH_HOLD_OPTION_ID | LastingAnswerId;
+};
+
 /** The two answers a preflight ask always offers (A.2):
  *   - `approve` — admit the gated call; the run re-instantiates from
  *                 the checkpoint and continues PAST the gate.
@@ -174,7 +192,7 @@ export const PREFLIGHT_GATHERED_HANDLER_KIND: AskHandlerKind = 'gateway.prefligh
  *  want a retry, per the no-auto-resume invariant). D-177 P3 adds a
  *  CONDITIONAL third option (`ALLOW_SESSION_ASK_OPTION`) when the host
  *  resolved a session-grant offer for the hold — see `buildPreflightAsk`. */
-export const PREFLIGHT_ASK_OPTIONS: readonly AskOption[] = [
+export const PREFLIGHT_ASK_OPTIONS: readonly HeldAnswer[] = [
   { id: 'approve', label: 'Approve' },
   { id: 'deny', label: 'Deny' },
 ];
@@ -185,7 +203,7 @@ export const PREFLIGHT_ASK_OPTIONS: readonly AskOption[] = [
  *  (`holdEach`). The owner's ruling, 2026-12-08: "Each waits for you". */
 export const HELD_BATCH_RELEASE_OPTION_ID = 'release';
 export const HELD_BATCH_HOLD_OPTION_ID = 'hold';
-export const PREFLIGHT_HELD_BATCH_OPTIONS: readonly AskOption[] = [
+export const PREFLIGHT_HELD_BATCH_OPTIONS: readonly HeldAnswer[] = [
   { id: HELD_BATCH_RELEASE_OPTION_ID, label: 'Release' },
   { id: HELD_BATCH_HOLD_OPTION_ID, label: 'Hold' },
 ];
@@ -207,15 +225,14 @@ export const isHeldBatchAsk = (
  *  simply absent otherwise); the D-158 block validates an inbound answer
  *  against the offered options, so an `allow_session` reply on a binary ask
  *  never reaches the handler. */
-export const ALLOW_SESSION_ASK_OPTION: AskOption = {
-  id: 'allow_session',
+export const ALLOW_SESSION_ASK_OPTION: HeldAnswer = {
+  id: ALLOW_SESSION_OPTION_ID,
   label: 'Allow this session',
 };
 
-export const NEVER_ASK_OPERATION_OPTION_ID = 'approve_never_ask_op';
-export const RELAX_OPERATION_TO_ASK_OPTION_ID = 'approve_relax_to_ask';
+export { NEVER_ASK_OPERATION_OPTION_ID, RELAX_OPERATION_TO_ASK_OPTION_ID } from '@recued/contracts';
 
-const overrideAskOption = (offer: PreflightOverrideOffer): AskOption =>
+const overrideAskOption = (offer: PreflightOverrideOffer): HeldAnswer =>
   offer.kind === 'never_ask'
     ? {
         id: NEVER_ASK_OPERATION_OPTION_ID,
@@ -230,7 +247,7 @@ const overrideAskOption = (offer: PreflightOverrideOffer): AskOption =>
  *  session-grant offer: Approve / Allow this session / Deny ("deny last" —
  *  both affirmative answers sit together; the destructive refusal anchors
  *  the end). */
-export const PREFLIGHT_ASK_OPTIONS_WITH_SESSION: readonly AskOption[] = [
+export const PREFLIGHT_ASK_OPTIONS_WITH_SESSION: readonly HeldAnswer[] = [
   PREFLIGHT_ASK_OPTIONS[0],
   ALLOW_SESSION_ASK_OPTION,
   PREFLIGHT_ASK_OPTIONS[1],
@@ -667,8 +684,10 @@ const heldBrowserLine = (
   if (key !== undefined) return `${head} What the key does there cannot be undone.`;
   if (doing === 'clicks') return `${head} A click cannot be undone.`;
   if (typeof args?.value !== 'string') return head;
-  if (read.protected === true) {
-    return `${head} The text is not shown here, because the field is for a password, a sign-in code or a card.`;
+  if (read.protected !== false || typeof read.unread === 'string') {
+    return `${head} The text is not shown here, ` + (read.protected === true
+      ? 'because the field is for a password, a sign-in code or a card.'
+      : 'because the field could not be read to tell whether it is for a password.');
   }
   const submit = typeof args.submit_selector === 'string' && args.submit_selector !== ''
     ? '\nIt then presses Enter to send it.' : '';
@@ -1245,6 +1264,22 @@ const renderExactGrantBlock = (offer: { ttl_ms: number; max_uses: number }, acto
  *  out (`splitSessionGrantTerms` takes only "'Allow this session' lets …"): every surface
  *  shows it, since "Always allow" does not end by itself. */
 const renderBrowserPassBlock = (offer: BrowserPassOffer): string => {
+  const { upload, site } = offer.key;
+  if (upload) {
+    const where = offer.key.browser ? ' in the selected browser' : '';
+    // Begin with the exact label so the shared card also shows these
+    // terms beside a condensed review, where the full message is folded.
+    const terms = optionsForBrowserPass(offer).map(option => {
+      const label = '“' + option.label + '” ';
+      if (option.id === UPLOAD_JOB_OPTION) return label + 'covers files this app can read until its job ends or one hour after it started.';
+      if (option.id === UPLOAD_FOLDER_OPTION && upload.kind === 'folder') {
+        return label + 'covers saved copies from “' + browserUploadFolder(upload) + '”, excluding subfolders.';
+      }
+      return label + 'covers all files the app can read now or later, without asking again.';
+    });
+    return oneLine(terms.join(' ') + ' These permissions apply to ' + site + where
+      + ', including other accounts on that site. End them in Contracts.');
+  }
   // D-423 P3b — for a sign-in code the one answer is for its sender's codes on this site.
   if (offer.key.code_from !== undefined) {
     return oneLine(`“${browserPassOptions(offer.host, { code_from: offer.key.code_from })[0]!.label}” lets `
@@ -1332,9 +1367,9 @@ const tierTitleWords = (tier: string | undefined, clause: string | undefined): s
   clause === LOCAL_WRITE_CLAUSE
     ? ''
     : tier === 'destructive'
-    ? ' — cannot be undone'
+    ? ASK_TITLE_CANNOT_BE_UNDONE
     : tier === 'admin'
-      ? ' — changes account settings or access'
+      ? ASK_TITLE_CHANGES_ACCESS
       : '';
 
 /** Recipe ids a person wrote are short (`send-email`, `sync-deals`) and are
@@ -1475,9 +1510,15 @@ export const buildPreflightAsk = (args: {
   // D-335 slice F — a held browser write offers a pass on its site in place of D-177's
   // "Allow this session", whose exact grant matched the page handle and the ref and so never
   // covered a second write. One call only: a batch or a foreach cover is many.
-  const browserPass = freshReview || listed !== undefined || cover !== undefined
+  const allArgs = coveredCallArgs(checkpoint, listed, cover);
+  const [heldArgs, ...moreArgs] = allArgs;
+  const uploads = (named === 'core.dom.act' || stripCorePrefix(context.tool_slug ?? named ?? '') === 'dom-act')
+    && allArgs.some(browserActCallUploads);
+  const sitePass = freshReview || listed !== undefined || cover !== undefined
     ? undefined
     : readBrowserPassOffer(checkpoint.preflight_context?.browser_pass);
+  // A re-raised question from before D-430 can have a generic offer stored on an upload.
+  const browserPass = uploads && !sitePass?.key.upload ? undefined : sitePass;
   // D-423 P3b — where a number it types came from. One call only: a list of calls says it on each one's own ask.
   const typedFrom = listed !== undefined || cover !== undefined ? undefined : readTypedFrom(checkpoint.preflight_context?.typed_from);
   // D-341 slice B2 — a held write a trigger's run made offers its pre-approval on that trigger,
@@ -1485,12 +1526,12 @@ export const buildPreflightAsk = (args: {
   // next post, morning or event brings new ones. One call only, as a site pass; or a round's
   // gathered calls of one op (D-177 §N.15.9), whose trigger and op are every member's: a
   // scheduled prompt's gathered writes keep the one answer that stops it asking next time.
-  const triggerOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const triggerOffer = freshReview || uploads || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readTriggerPreapprovalOffer(checkpoint.preflight_context?.trigger_preapproval);
   // D-409 ruling 16 — a recipe's held call the learner now holds offers "Always allow (30 days / 100 uses)", beside a
   // trigger's forever one: one call only, never a gathered round, a loop's cover, a review or a site answer.
-  const chainOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const chainOffer = freshReview || uploads || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readChainRuleAskOffer(checkpoint.preflight_context?.chain_rule_offer);
   // D-177 N.15 — a held write the owner's own conversation made offers "Allow in this chat" in
@@ -1498,16 +1539,16 @@ export const buildPreflightAsk = (args: {
   // only, and never on a review the owner gives each time. A send is no exception (§N.15.6: Q7's
   // "never an hour of sending" went with the by-name send lift; every op follows its setting).
   // D-423 P3b — nor for a sign-in code that has just come: "in this chat" would let the next ones go too.
-  const kindOffer = freshReview || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const kindOffer = freshReview || uploads || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
     || triggerOffer !== undefined || typedFrom?.sign_in_code === true || reviewedEachTime(context.authorization_provenance?.lift_reason)
     ? undefined
     : readKindGrantOffer(checkpoint.preflight_context?.kind_grant);
   // A gathered approval is many calls: an exact grant from one of them would match that one only.
-  const sessionGrant = freshReview || gathered !== undefined || browserPass !== undefined || triggerOffer !== undefined
+  const sessionGrant = freshReview || uploads || gathered !== undefined || browserPass !== undefined || triggerOffer !== undefined
     || kindOffer !== undefined || typedFrom?.sign_in_code === true
     ? undefined : context.session_grant;
   // A gathered approval keeps its three answers; an op's own setting is changed on one call's ask.
-  const overrideOffer = freshReview || gathered !== undefined ? undefined : context.owner_override_offer;
+  const overrideOffer = freshReview || uploads || gathered !== undefined ? undefined : context.owner_override_offer;
   // WHICH account this lands in — unless the op id already said so.
   const onConnection = connectionPhrase(context.connection_name, named);
 
@@ -1564,7 +1605,7 @@ export const buildPreflightAsk = (args: {
   const clause = tier1 !== undefined ? tier1.clause : heldConsequence(
     context.risk_tier,
     named,
-    coveredCallArgs(checkpoint, listed, cover),
+    allArgs,
     checkpoint,
   );
   // ⛔ THE SECOND LINE OF THE BODY, AND THE CARD READS IT THERE. The approval
@@ -1690,14 +1731,17 @@ export const buildPreflightAsk = (args: {
   // D-409 ruling 9 — a long value goes in at up to 4,096 characters first; below, it takes what is left of a Telegram
   // message once everything else is said.
   const recorded = renderHeldDetailsBlock(rows, LONG_VALUE_IN_MESSAGE_MAX, true);
+  // 2026-12-26 — with the action it is: what goes into one that makes a secret is hidden (`withoutSecretsOf`).
+  const callsOf = (items: readonly ListedCall[]): readonly ListedCall[] =>
+    items.map((item) => ({ ...item, ...(named !== undefined ? { action: named } : {}) }));
   const listedBlock = (): string => {
     // A hold recorded before its rows were. 2026-12-16 (D-342) — by the card's names for them ("Ended as", not "ended_as").
     if (tier1Shown !== undefined && gathered === undefined) {
       return `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels, undefined, tier1DetailLabel)}`;
     }
     // D-410 slice 10, part 3 — a held batch's tail says its answer covers every call: it is answered Release or Hold.
-    if (listed !== undefined) return `\n\n${renderBatchItemsBlock(listed.items, valueLabels, heldBatch ? 'your answer' : undefined)}`;
-    return cover?.items !== undefined ? `\n\n${renderBatchItemsBlock(cover.items, valueLabels)}` : '';
+    if (listed !== undefined) return `\n\n${renderBatchItemsBlock(callsOf(listed.items), valueLabels, heldBatch ? 'your answer' : undefined)}`;
+    return cover?.items !== undefined ? `\n\n${renderBatchItemsBlock(callsOf(cover.items), valueLabels)}` : '';
   };
   // D-429 §3.2 — a batch, a gathered approval and a loop keep their own lists. Only the indexed
   // warning precedes them, in both the approval page's text and the channels' plain version.
@@ -1710,7 +1754,6 @@ export const buildPreflightAsk = (args: {
   // populated pinned lines → the projection's pinned roots, the varies lines
   // → its clean roots). Null/blank pinned values remain enforced by the
   // projection and hash; only their redundant human-preview lines are omitted.
-  const [heldArgs, ...moreArgs] = coveredCallArgs(checkpoint, listed, cover);
   // Who "Allow this session" lets go ahead. A session grant is bound to the
   // recipe and its step, so a hold that recorded the recipe's title names it;
   // an older hold, or an agent's raw op, names the action as before.
@@ -1729,7 +1772,11 @@ export const buildPreflightAsk = (args: {
             },
           )}`
         : `\n\n${renderExactGrantBlock(sessionGrant, grantActor)}`;
-  const passBlock = browserPass === undefined ? '' : `\n\n${renderBrowserPassBlock(browserPass)}`;
+  const passBlock = browserPass !== undefined ? '\n\n' + renderBrowserPassBlock(browserPass)
+    : uploads && !heldBatch ? '\n\n“Approve” covers ' + (count > 1 ? 'these actions' : 'this upload')
+      + ' once. A site permission for clicks or typing does not cover files. '
+      + 'Remembering uploads requires an app with permission to read the files and a separate upload step on one site.'
+      : '';
   // A scheduled prompt is its own recipe (D-341 B3): "when it runs on its schedule", even where its
   // run is a recipe's, a Browser Toolkit action's (B5): the prompt is what runs on its schedule.
   const triggerBlock = triggerOffer === undefined ? ''
@@ -1802,7 +1849,7 @@ export const buildPreflightAsk = (args: {
   const aiArgs = readAiWrittenArgs(checkpoint.preflight_context);
   const byRecipe = (key: string): boolean =>
     context.raw_op === undefined && !aiArgs.some((arg) => key === arg || key.startsWith(`${arg}.`));
-  const callList = calls === undefined ? undefined : batchItemsPlainLister(calls, {
+  const callList = calls === undefined ? undefined : batchItemsPlainLister(callsOf(calls), {
     ...(valueLabels !== undefined ? { labels: valueLabels } : {}),
     ...(heldBatch ? { answering: 'your answer' } : {}),
     leave_out: (key) => byRecipe(key) && isRetryKey(key),
@@ -1929,7 +1976,7 @@ export const buildPreflightAsk = (args: {
         : {}),
     },
   };
-  const options: readonly AskOption[] = heldBatch ? PREFLIGHT_HELD_BATCH_OPTIONS
+  const options: readonly HeldAnswer[] = heldBatch ? PREFLIGHT_HELD_BATCH_OPTIONS
     : overrideOffer === undefined && browserPass === undefined && triggerOffer === undefined && kindOffer === undefined
       && chainOffer === undefined
       ? sessionGrant !== undefined
@@ -1939,9 +1986,7 @@ export const buildPreflightAsk = (args: {
           PREFLIGHT_ASK_OPTIONS[0],
           ...(sessionGrant !== undefined ? [ALLOW_SESSION_ASK_OPTION] : []),
           ...(browserPass !== undefined
-            ? browserPassOptions(browserPass.host, { request: browserPassOffersRequest(browserPass),
-              job: browserPassOffersJob(browserPass),
-              ...(browserPass.key.code_from !== undefined ? { code_from: browserPass.key.code_from } : {}) }) : []),
+            ? optionsForBrowserPass(browserPass) : []),
           // D-409 ruling 16 — the limited "always" before the forever one, as their terms read above them.
           ...(chainOffer !== undefined ? [chainRuleAskOption()] : []),
           ...(triggerOffer !== undefined ? [triggerPreapprovalOfferOption(triggerOffer)] : []),
@@ -2311,9 +2356,10 @@ export const createPreflightAnswerHandler = (deps: {
       // D-335 slice F — a site answer is approve PLUS the pass the hold offered, which the
       // resumer reads off the checkpoint, where the hold recorded it. An offer that no longer
       // reads degrades to a plain approve, as a malformed grant does above.
+      const passOffer = readBrowserPassOffer(checkpoint.preflight_context?.browser_pass);
       const pass =
         isBrowserPassOptionId(effectiveAnswer.option)
-        && readBrowserPassOffer(checkpoint.preflight_context?.browser_pass) !== undefined
+        && passOffer !== undefined && optionsForBrowserPass(passOffer).some(choice => choice.id === effectiveAnswer.option)
           ? browserPassKindOfOption(effectiveAnswer.option)
           : undefined;
       // D-341 slice B2 — "Always allow for this …" is approve PLUS the pre-approval the hold
@@ -2510,7 +2556,13 @@ export const buildGatheredPreflightAsk = (
   const listed = members.map((member, index) => {
     const shown = each?.[index];
     const tier1 = tier1HoldOf(member.checkpoint, member.context.risk_tier);
-    if (tier1 === undefined || shown === undefined) return { item: member.item, labels: member.checkpoint.preflight_context?.value_labels };
+    if (tier1 === undefined || shown === undefined) {
+      // A browser ref, or the same words typed twice, can mean different things on two pages.
+      const { browser_target, value_labels } = member.checkpoint.preflight_context ?? {};
+      if (member.item.labels !== undefined) return { item: member.item };
+      if (browser_target) return { item: { ...member.item, labels: value_labels ?? {} } };
+      return { item: member.item, labels: value_labels };
+    }
     // 2026-12-23 — each value by its own call's name for it: of two tasks moved to one day, both had the first one's old
     //   date. The people a call carries are named alike in every one.
     const args_preview = Object.fromEntries(Object.entries(shown.args)

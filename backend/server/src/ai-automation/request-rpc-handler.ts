@@ -13,8 +13,13 @@ export const makeAutomationRequestHandlers = (service: AutomationRequests | unde
   return {
     methods: ['ai_automation.request.check', 'ai_automation.request.preview', 'ai_automation.request.refine', 'ai_automation.request.rehearse', 'ai_automation.request.activate',
       'ai_automation.request.discard', 'ai_automation.request.control', 'ai_automation.request.status', 'ai_automation.request.reply',
-      'ai_automation.request.suggestions', 'ai_automation.request.history', 'ai_automation.request.monitor', 'ai_automation.request.growth'],
+      'ai_automation.request.suggestions', 'ai_automation.request.history', 'ai_automation.request.monitor', 'ai_automation.request.growth', 'ai_automation.request.github'],
     handlers: {
+      'ai_automation.request.github': async (raw, client) => {
+        service.owner(client);
+        if (!service.github) throw new RpcError('forbidden','GitHub Conversations is unavailable.',403);
+        return service.github.command(raw);
+      },
       'ai_automation.request.growth': async (raw, client) => {
         if (!service.growth) throw new RpcError('forbidden', 'Marketing & Audience Growth is unavailable.', 403);
         return service.growth.command(raw,()=>service.owner(client));

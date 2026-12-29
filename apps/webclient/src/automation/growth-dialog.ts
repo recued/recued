@@ -1,4 +1,4 @@
-import { growthContactBlocked, type GrowthDecision, type GrowthCase, type GrowthChannel, type GrowthCheck, type GrowthCommand, type GrowthProfile, type GrowthView } from '@recued/contracts';
+import { growthContactBlocked, growthRejections, type GrowthDecision, type GrowthCase, type GrowthChannel, type GrowthCheck, type GrowthCommand, type GrowthProfile, type GrowthView } from '@recued/contracts';
 import { e, type RunModal } from '@recued/ui-shared';
 import { WEBCLIENT_RUN_RPC_TIMEOUT_MS } from '../realtime/rpc-conn.js';
 import { openWordPressReview } from './growth-wordpress.js';
@@ -6,11 +6,16 @@ import { serializeShellRoute } from '../shell/route.js';
 import { aiAutomationModelChoices, type AiAutomationModelChoice } from './ai-automation-line.js';
 import type { FlowCall } from './flow-model.js';
 import { formSetup, openRecord, receipts } from './growth-reception.js';
-import { resultEditor, weekly } from './growth-results.js';
+import { recorded, resultEditor, weekly } from './growth-results.js';
 import { contribution, readDestination } from './growth-work.js';
 import { ideas, importPreview, readIdeaFile, selectedSections, sourcePicker } from './growth-ideas.js';
 import { covers, filters } from './growth-daily.js';
+import * as research from './growth-research.js';
+import * as standout from './growth-standout.js';
+import * as follow from './growth-follow.js';
+import * as story from './growth-story.js';
 import { button, explainModel, readSetup, setupForm } from './growth-setup.js';
+import { bindDiscovery, validDiscovery } from './growth-criteria.js';
 import { capture, caseDetail, handoff, history, review, samples, schedule, type GrowthDestinations } from './growth-review.js';
 
 const styles = `
@@ -38,6 +43,17 @@ const styles = `
 .growth-dialog :is(section,.growth-note,details) {border:1px solid var(--border);border-radius:13px;padding:14px}
 .growth-dialog .growth-note {background:color-mix(in srgb,var(--accent) 5%,var(--surface));gap:6px}
 .growth-dialog .growth-columns {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:12px}
+.growth-dialog [data-github] {display:grid;gap:8px}
+.growth-dialog [data-discovery] fieldset {display:grid;gap:10px;border:0;margin-inline:0;padding:0}
+.growth-dialog [data-discovery] fieldset fieldset {border-top:1px solid var(--border);padding-top:10px;margin-top:6px}
+.growth-dialog [data-discovery] legend {font-size:15px;font-weight:600;padding:0 8px 0 0;margin-bottom:6px}
+.growth-dialog .growth-word {display:grid;gap:8px;align-items:end;grid-template-columns:1fr 128px auto}
+.growth-dialog .growth-word+.growth-word {margin-top:10px}
+.growth-dialog [data-discovery] :is(input,select,textarea) {scroll-margin-block:90px}
+@media (max-width:560px) {
+  .growth-dialog .growth-word {grid-template-columns:1fr auto}
+  .growth-dialog .growth-word label:first-child {grid-column:1/-1}
+}
 .growth-dialog :is(button,input,select,textarea) {padding:9px 12px;border:1px solid var(--border);border-radius:9px;
  background:var(--surface);font:inherit;color:inherit;min-height:42px}
 .growth-dialog :is(button,summary) {cursor:pointer;font-weight:550;white-space:normal}
@@ -130,19 +146,27 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
     else if (!p || screen==='setup' || v.state==='changed')
       body = (v.state==='changed' ? '<p>Pack changed. Review the setup before saving again.</p>' : '')
         + setupForm(v,models,zone,formProfile)+(v.daily&&p?formSetup(v,p)+sourcePicker()+filters(v.daily,v.cases):'');
+    else if (screen==='research' && v.daily?.researchView) body=research.render(v,selected);
+    else if (screen==='standout' && v.daily?.standoutView) body=standout.render(v,selected);
+    else if (screen==='follow' && v.daily?.followView) body=follow.render(v,selected);
+    else if (screen==='story' && v.daily) body=story.render(v,selected);
     else if (screen==='history') body = (v.daily?weekly(v.daily,p)+receipts(v,p):'')+history(v,p,now);
     else if (screen==='result' && v.daily) body=resultEditor(v.daily,currentWork(),v.daily.results?.find(x=>x.id===correction));
     else if (screen==='schedule') body = schedule(preview ? {...v,next_checks:preview.next_checks} : v,p);
     else if (screen==='capture') body = capture();
     else if (screen==='work' && currentWork()) body=contribution(v,currentWork()!,p);
     else if (screen==='handoff' && currentWork() && currentDraft()) body=button('back-work','Back to draft')+
-      handoff(currentWork()!.route!,currentDraft()!,destinations,{...p,evidence:[currentWork()!.route!.proof]});
+      handoff(currentWork()!.route!,currentDraft()!,destinations,{...p,evidence:[currentWork()!.route!.proof]})+
+      (v.daily?.replyReporting && currentDraft()!.channel==='reply'?recorded(v.daily,currentWork()):'');
     else if (screen==='case' && item) body = caseDetail(item,p,channel,now,v);
     else if (screen==='handoff' && item && currentDraft()) body = button('back-case','Back to draft') + handoff(item,currentDraft()!,destinations,p);
     else body = review(v,p,now);
     unsaved=false;
     content.innerHTML = campaignPicker(v)+navigation+body;
-    if (form()) explainModel(form(),models);
+    if (form()) {
+      explainModel(form(),models);
+      bindDiscovery(form());
+    }
     dialog.scrollTop=0;
     const idea=focusIdea && [...content.querySelectorAll<HTMLElement>('[data-idea]')].find(el=>el.dataset.idea===focusIdea);
     focusIdea=undefined;
@@ -186,10 +210,13 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
     if (name==='refresh') { await load(); return; }
     const revision=v.revision;
     const id=selected;
-    const checkReview=async(recipient?:string)=>{
-      const current=currentWork()?await command({action:'work',work:id,revision,change:{kind:'check'}}):await command({action:'get'});
+    const requireCurrent=(current:GrowthView)=>{
       if (current.revision!==revision || current.state==='changed' || current.state==='unavailable' || current.running)
         throw new Error('The review changed. Reload before continuing.');
+    };
+    const checkReview=async(recipient?:string)=>{
+      const current=currentWork()?await command({action:'work',work:id,revision,change:{kind:'check'}}):await command({action:'get'});
+      requireCurrent(current);
       if(recipient && current.daily && growthContactBlocked(current.daily,recipient.split('@').pop()!.toLowerCase().replace(/^www\./,'')))
         throw new Error('This contact domain is blocked.');
     };
@@ -200,6 +227,32 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
       screen='review';
     };
     switch (kind) {
+      case 'story': {
+        // Recheck the private book. The claim, proof or permissions may have changed in another tab.
+        const fresh=await command({action:'get'});
+        requireCurrent(fresh);
+        v=fresh; selected=arg!; screen=kind; break;
+      }
+      case 'research': case 'standout': case 'follow':
+        selected=arg??''; screen=kind; break;
+      case 'save-research': {
+        const change=research.read(arg!,content,v,id);
+        if(!change) return false;
+        v=await command({action:'research',revision,change});
+        selected=''; announce(change.kind==='remove'?'Wording removed.':'Wording saved for this campaign.'); break;
+      }
+      case 'save-standout': {
+        const change=standout.read(arg!,content,v,id);
+        if(!change) return false;
+        v=await command({action:'standout',revision,change});
+        selected=''; announce(change.kind==='remove'?'Comparison removed.':'Comparison saved for this campaign.'); break;
+      }
+      case 'save-follow': {
+        const change=follow.read(arg!,content,v,id);
+        if(!change) return false;
+        v=await command({action:'follow',revision,change});
+        selected=''; announce(change.kind==='remove'?'Note removed.':change.kind==='done'?'Follow-up complete.':'Private follow-up saved.'); break;
+      }
       case 'switch':
         if((unsaved||formProfile||file) && !doc.defaultView?.confirm('Discard unsaved changes and switch campaigns?')) return false;
         await load(arg==='return'?previousCampaign:arg);
@@ -234,10 +287,13 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
         screen='result'; break;
       }
       case 'save-result': {
-        const outcome=value('result-kind') as import('@recued/contracts').GrowthResult['kind'];
+        const choice=value('result-kind');
+        if(!choice) throw new Error('Choose what happened first.');
+        const replyUse=choice==='as_written'||choice==='rewritten'?choice:undefined;
+        const outcome=replyUse?'action':choice as import('@recued/contracts').GrowthResult['kind'];
         if(outcome==='optout'&&!doc.defaultView?.confirm('Close this contribution and block the domain across daily campaigns for this site?')) return false;
         v=await command({action:'outcome',revision,...(correction&&{corrects:correction}),entry:{
-          kind:outcome,...(id&&{work:id}),date:value('result-date'),note:value('result-note'),...(value('result-url')&&{url:value('result-url')})}});
+          kind:outcome,...(replyUse&&{replyUse}),...(id&&{work:id}),date:value('result-date'),note:value('result-note'),...(value('result-url')&&{url:value('result-url')})}});
         correction=''; screen=id?'work':'history'; announce('Saved as an owner report.'); break;
       }
       case 'work': case 'back-work':
@@ -267,6 +323,10 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
         screen='work'; break;
       case 'publisher': await choose({kind,id:arg!,original:extra!}); break;
       case 'archive': await choose({kind,id:arg!}); announce('Archived. Read the saved source in History.'); break;
+      case 'reject':
+        if (!extra || !Object.hasOwn(growthRejections,extra)) return false;
+        await choose({kind,id:arg!,reason:extra as keyof typeof growthRejections});
+        break;
       case 'keep': case 'wrong': case 'undo': case 'split': case 'block':
         if(kind==='block' && !doc.defaultView?.confirm('Block '+covers(v.cases.find(c=>c.id===arg)!.url)+' across daily campaigns for this site? Undo in Setup.')) return false;
         await choose({kind,id:arg!}); break;
@@ -357,11 +417,20 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
       case 'edit':
         v=await command({action:'edit',revision,id,channel:channel!,title:value('draft-title'),text:value('draft-text')});
         announce('Edits saved privately.'); break;
+      case 'conversation': {
+        if (arg!=='needs_reply' && arg!=='waiting' && arg!=='promised' && arg!=='resolved') return false;
+        const note=value('conversation-note');
+        const days=Number(value('conversation-days'));
+        v=await command({action:'conversation',id,revision,change:{state:arg,...(note&&{note}),
+          ...((arg==='waiting'||arg==='promised') && {due:Date.now()+offset+days*86400000})}});
+        announce('Saved in this campaign. Nothing sent to GitHub.');
+        break;
+      }
       case 'watch': case 'unwatch': case 'reviewed': case 'dismiss':
         v=await command({action:kind,revision,id});
         if (kind==='reviewed' || kind==='dismiss') screen='review';
         break;
-      case 'result': v=await command({action:'result',revision,id,note:value('result')}); announce('Outcome recorded.'); break;
+      case 'result': v=await command({action:'result',revision,id,note:value('result')}); announce(v.daily?'Saved as a private case note.':'Outcome recorded.'); break;
       case 'follow_up': v=await command({action:'follow_up',revision,id,days:3}); announce('Reminder set for three days from now.'); break;
       case 'completed': v=await command({action:'completed',revision,id,channel:channel!,note:value('completed')});
         announce('Recorded as complete. Follow-up in 3 days.'); break;
@@ -419,6 +488,7 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
   }
   async function perform(name:string) {
     if (busy || !dialog.open) return;
+    if ((name==='save' || name==='rehearse') && !validDiscovery(form())) return;
     busy=true;
     alert.textContent='';
     status.textContent=name.startsWith('run/') || name.startsWith('draft/') ? 'Checking…' : '';

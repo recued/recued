@@ -35,9 +35,10 @@
 
 import { canonicalJSONStringify } from '@recued/crypto/canonical-json';
 import { sha256Hex } from '@recued/crypto/hash';
-import { ANY_ARGUMENT, approvalFieldLabel, approvalValueLabel, isIdKey, KNOWN_FIELD_NAMES, nameValuesIn, type ApprovalValueLabels } from './ask-detail-label.js';
+import { ANY_ARGUMENT, approvalFieldLabel, approvalValueLabel, isIdKey, KNOWN_FIELD_NAMES, mergeValueLabels, nameValuesIn, type ApprovalValueLabels } from './ask-detail-label.js';
 import { dueDayIso } from './due-day.js';
 import { describeEncodedEmail } from './encoded-email.js';
+import { HIDDEN_SECRET_VALUE, withoutSecretsOf } from './secret-fields.js';
 import { splitUnseen } from './unseen-letters.js';
 import { MAIL_SOURCE_LABEL, splitMailHtml } from './mail-compose/html-words.js';
 import type { Actor, Channel, ExecutionSource } from './commits.js';
@@ -115,6 +116,10 @@ export interface BatchedApprovalItem {
   /** In place of a preview too long to keep (`BATCH_ARGS_PREVIEW_MAX_BYTES`): every field of the call, a long one by how it
    *  begins (`heldArgsPreview`). */
   readonly args_brief?: ArgsBrief;
+  /** Names known only to this call. The same ref on another page may name a different button. */
+  readonly labels?: ApprovalValueLabels;
+  /** Keep these arguments beside their call. Two hidden values need not be the same. */
+  readonly per_call?: readonly string[];
 }
 
 /** 2026-12-25 — one field of a call whose arguments are too long to be kept beside it whole. */
@@ -124,10 +129,13 @@ export interface BriefField {
   readonly value?: unknown;
   /** A long one: how it begins, as a list says it (an HTML email by its words), and what it hides from a reader… */
   readonly begins?: string;
+  /** 2026-12-26 — a list or a group, and no text: what stands beside it is read by that. */
+  readonly of?: 'list' | 'group';
   readonly hides?: string;
   readonly html?: true;
-  /** …and a mark of the whole, by which two calls send the same or not. */
+  /** …and a mark of the whole, by which two calls send the same or not; and of how it is shown, where that hides something of it. */
   readonly whole?: string;
+  readonly shown?: string;
 }
 export type ArgsBrief = readonly BriefField[];
 
@@ -621,6 +629,8 @@ interface PreviewField {
   readonly named?: true;
   /** 2026-12-25 — an email's text written in HTML: it reads as its words, and its source is in Recued. */
   readonly html?: true;
+  /** A mark of how the value is shown, where that hides something of it. */
+  readonly shown?: string;
 }
 
 /** Flatten resolved args into labeled leaves, nested plain objects
@@ -634,9 +644,10 @@ interface PreviewField {
  *  address inside a calendar event. `value` stays the raw one. */
 const toFields = (
   args: Record<string, unknown>,
+  hide: ReturnType<typeof withoutSecretsOf>,
+  labels?: ApprovalValueLabels,
   path: readonly string[] = [],
   depth = 0,
-  labels?: ApprovalValueLabels,
 ): PreviewField[] => {
   const out: PreviewField[] = [];
   for (const [k, v] of Object.entries(args)) {
@@ -646,22 +657,25 @@ const toFields = (
       && isPlainRecord(v)
       && Object.keys(v).length > 0
     ) {
-      out.push(...toFields(v, next, depth + 1, labels));
+      out.push(...toFields(v, hide, labels, next, depth + 1));
       continue;
     }
     // An email written in HTML: `body_format` beside it says so.
-    out.push(leafField(next, v, labels, k === 'body' && args.body_format === 'html' && typeof v === 'string' && v.trim() !== ''));
+    out.push(leafField(next, v, hide, labels, k === 'body' && args.body_format === 'html' && typeof v === 'string' && v.trim() !== ''));
   }
   return out;
 };
 
 /** One leaf, by its RAW path. */
-const leafField = (path: readonly string[], v: unknown, labels?: ApprovalValueLabels, html = false): PreviewField => {
+const leafField = (path: readonly string[], v: unknown, hide: ReturnType<typeof withoutSecretsOf>, labels?: ApprovalValueLabels, html = false): PreviewField => {
   const key = path.at(-1) ?? '';
   const label = path.map(neutralize).join('.');
-  // A nested key's own labels are a top-level argument's, so only `ANY_ARGUMENT` names it.
-  const known = approvalValueLabel(labels, path.length === 1 ? key : ANY_ARGUMENT, v);
-  const inside = known === undefined ? nameValuesIn(v, labels) : v;
+  // 2026-12-26 — a secret has its name here and no value, as on the card of one call; so has one inside the value.
+  const bare = hide(path.join('.'), v);
+  // A nested key's own labels are a top-level argument's, so only `ANY_ARGUMENT` names it. A text is known by its exact words;
+  // of a list, those that nobody knows are said as they are.
+  const known = approvalValueLabel(labels, path.length === 1 ? key : ANY_ARGUMENT, typeof v === 'string' ? v : bare);
+  const inside = known === undefined ? nameValuesIn(bare, labels) : bare;
   let read: { readonly shown: unknown; readonly hidden?: string; readonly encoded?: string } | undefined;
   return {
     // `id` is the RAW path — identity must not be neutralized (two keys
@@ -674,9 +688,10 @@ const leafField = (path: readonly string[], v: unknown, labels?: ApprovalValueLa
     // members is decided on `value`, so two different uuids can never
     // hoist into "All N share" on the strength of a shared 8-char prefix.
     read: (max) => {
+      if (bare === HIDDEN_SECRET_VALUE) return { text: bare };
       read ??= {
         // 2026-12-25 — an email written in HTML reads as its words, several of them as one alone does (`mailHtmlWords`).
-        ...(html ? splitMailHtml(v as string) : splitUnseen(inside)),
+        ...(html ? splitMailHtml(bare as string) : splitUnseen(inside)),
         // D-336 (spec §42) — an encoded email reads as whom it goes to and its subject.
         encoded: known === undefined ? describeEncodedEmail(v, (address) => approvalValueLabel(labels, ANY_ARGUMENT, address)) : undefined,
       };
@@ -687,7 +702,8 @@ const leafField = (path: readonly string[], v: unknown, labels?: ApprovalValueLa
       };
     },
     ...(known === undefined ? blankOf(v) : {}),
-    ...(known !== undefined || inside !== v ? { named: true as const } : {}),
+    ...(known !== undefined || inside !== bare ? { named: true as const } : {}),
+    ...(bare !== v ? { shown: markOf(bare) ?? '' } : {}),
     ...(html ? { html: true as const } : {}),
   };
 };
@@ -706,17 +722,20 @@ const BRIEF_VALUE_MAX = 200;
 
 /** 2026-12-25 — what is kept of a held call's arguments, for whoever says yes to it among others: all of them, or in the same
  *  room (`BATCH_ARGS_PREVIEW_MAX_BYTES`) every field, a long one by how it begins. Nothing where even that has no room. */
-export const heldArgsPreview = (args: Record<string, unknown>): { readonly args_preview?: Record<string, unknown>; readonly args_brief?: ArgsBrief } => {
+export const heldArgsPreview = (
+  args: Record<string, unknown>, labels?: ApprovalValueLabels, action?: string,
+): { readonly args_preview?: Record<string, unknown>; readonly args_brief?: ArgsBrief } => {
   const fits = (kept: unknown): boolean => new TextEncoder().encode(JSON.stringify(kept)).length <= BATCH_ARGS_PREVIEW_MAX_BYTES;
   if (fits(args)) return { args_preview: args };
-  const fields = toFields(args).map((field) => ({ field, json: canonicalKey(field.value) }));
+  const fields = toFields(args, withoutSecretsOf(args, action), labels).map((field) => ({ field, json: canonicalKey(field.value) }));
   for (const max of [1_200, 600, 300, VALUE_CLIP]) {
     const brief = fields.map(({ field, json }): BriefField => {
       const path = JSON.parse(field.id) as string[];
       if (json !== undefined && json.length <= BRIEF_VALUE_MAX) return { path, value: field.value };
       const { text, hidden } = field.read(max);
-      return { path, begins: text, ...(hidden !== undefined ? { hides: clip(hidden, VALUE_CLIP) } : {}), ...(field.html === true ? { html: true as const } : {}),
-        ...(json !== undefined ? { whole: sha256Hex(json) } : {}) };
+      return { path, begins: text, ...(Array.isArray(field.value) ? { of: 'list' as const } : isPlainRecord(field.value) ? { of: 'group' as const } : {}),
+        ...(hidden !== undefined ? { hides: clip(hidden, VALUE_CLIP) } : {}), ...(field.html === true ? { html: true as const } : {}),
+        ...(json !== undefined ? { whole: sha256Hex(json) } : {}), ...(field.shown !== undefined ? { shown: field.shown } : {}) };
     });
     if (fits(brief)) return { args_brief: brief };
   }
@@ -724,29 +743,50 @@ export const heldArgsPreview = (args: Record<string, unknown>): { readonly args_
 };
 
 /** The short values of a brief, as the arguments they are. */
-export const briefShortArgs = (brief: ArgsBrief): Record<string, unknown> => {
+export const briefShortArgs = (brief: ArgsBrief): Record<string, unknown> => briefArgs(brief.filter(({ begins }) => begins === undefined));
+/** What stands for a value among its neighbours: a long one by how it begins, and a list or a group as one. ⛔ As a text, a long list
+ *  called "content" or "title" was what goes in, or a name, and the secrets beside it were shown. */
+export const briefValue = ({ value, begins, of }: BriefField): unknown =>
+  begins === undefined ? value : of === 'list' ? [begins] : of === 'group' ? { '': begins } : begins;
+
+/** All of a brief as arguments: what stands beside a value may be a long one, as a certificate beside its key. */
+export const briefArgs = (brief: ArgsBrief): Record<string, unknown> => {
   const args: Record<string, unknown> = {};
-  for (const { path, value, begins } of brief) {
-    if (begins !== undefined) continue;
+  for (const field of brief) {
+    const { path } = field;
     let into = args;
-    for (const key of path.slice(0, -1)) into = (Object.hasOwn(into, key) ? into[key] : into[key] = {}) as Record<string, unknown>;
-    into[path.at(-1) ?? ''] = value;
+    // Each its own, `__proto__` included.
+    const put = (key: string, one: unknown): unknown => { Object.defineProperty(into, key, { value: one, enumerable: true, configurable: true, writable: true }); return one; };
+    for (const key of path.slice(0, -1)) into = (Object.hasOwn(into, key) ? into[key] : put(key, {})) as Record<string, unknown>;
+    put(path.at(-1) ?? '', briefValue(field));
   }
   return args;
 };
 
 /** The fields of one call of a list; undefined where nothing of its arguments is known. */
-const fieldsOf = (item: Pick<BatchedApprovalItem, 'args_preview' | 'args_brief'>, labels?: ApprovalValueLabels): PreviewField[] | undefined =>
-  item.args_preview !== undefined ? toFields(item.args_preview, [], 0, labels)
-    : !Array.isArray(item.args_brief) ? undefined
-    : item.args_brief.map(({ path, value, begins, hides, html, whole }: BriefField) => begins === undefined ? leafField(path, value, labels) : {
+const fieldsOf = (item: Omit<ListedCall, 'summary'>, shared?: ApprovalValueLabels): PreviewField[] | undefined => {
+  const labels = item.labels === undefined ? shared : mergeValueLabels(item.labels, shared);
+  if (item.args_preview !== undefined) return toFields(item.args_preview, withoutSecretsOf(item.args_preview, item.action), labels);
+  if (!Array.isArray(item.args_brief)) return undefined;
+  const hide = withoutSecretsOf(briefArgs(item.args_brief), item.action);
+  return item.args_brief.map((field: BriefField) => {
+    const { path, value, begins, hides, html, whole, shown } = field;
+    if (begins === undefined) return leafField(path, value, hide, labels);
+    // Kept by a version that did not hide it yet.
+    const secret = hide(path.join('.'), briefValue(field)) === HIDDEN_SECRET_VALUE;
+    return {
       id: JSON.stringify(path),
       label: path.map(neutralize).join('.'),
       value: undefined,
-      read: (max) => ({ text: clip(neutralize(begins), max), ...(hides !== undefined ? { hidden: hides } : {}) }),
+      read: (max) => secret ? { text: HIDDEN_SECRET_VALUE } : { text: clip(neutralize(begins), max), ...(hides !== undefined ? { hidden: hides } : {}) },
       whole: whole ?? '',
+      // A long selector's beginning is its name here. Its mark still identifies the raw selector.
+      ...(path.length === 1 && item.labels?.[path[0]!] !== undefined ? { named: true as const } : {}),
       ...(html === true ? { html: true as const } : {}),
-    });
+      ...(secret ? { shown: markOf(HIDDEN_SECRET_VALUE)! } : shown !== undefined ? { shown } : {}),
+    };
+  });
+};
 
 /** One-line human rendering of a resolved-args object — the member
  *  `summary` (N.10 items), and the fallback line for any surface without
@@ -755,8 +795,11 @@ const fieldsOf = (item: Pick<BatchedApprovalItem, 'args_preview' | 'args_brief'>
 export const summarizeArgsPreview = (
   args: Record<string, unknown> | undefined,
   brief?: ArgsBrief,
+  labels?: ApprovalValueLabels,
+  action?: string,
 ): string => {
-  const fields = fieldsOf({ ...(args !== undefined ? { args_preview: args } : {}), ...(brief !== undefined ? { args_brief: brief } : {}) });
+  const fields = fieldsOf({ ...(args !== undefined ? { args_preview: args } : {}), ...(brief !== undefined ? { args_brief: brief } : {}),
+    ...(action !== undefined ? { action } : {}) }, labels);
   if (fields === undefined) return '(args unavailable)';
   if (fields.length === 0) return '(no args)';
   return clip(
@@ -898,11 +941,14 @@ const renderFieldLines = (fields: readonly PreviewField[], words: (label: string
  *  whole set the approval covers. */
 const commonFieldIds = (
   perItem: ReadonlyArray<readonly PreviewField[]>,
+  items: readonly ListedCall[],
 ): ReadonlySet<string> => {
   const [first, ...rest] = perItem;
   if (first === undefined) return new Set();
   const common = new Set<string>();
+  const separate = new Set(items.flatMap((item) => item.per_call ?? []));
   for (const field of first) {
+    if (separate.size && separate.has((JSON.parse(field.id) as string[])[0]!)) continue;
     // A value we cannot canonicalize is a value whose equality we cannot
     // prove — so it is not common, and it stays on every item line.
     // Hoisting fails toward showing MORE, never toward asserting a
@@ -918,6 +964,9 @@ const commonFieldIds = (
 
 /** Whether two calls send the same in a field: by their whole values, or by the mark kept of one (`BriefField`). */
 const sameValue = (a: PreviewField, b: PreviewField): boolean => {
+  if (a.named !== b.named || (a.named && a.read(Infinity).text !== b.read(Infinity).text)) return false;
+  // What is a secret in one call and none in another is a line of each: said once, it would show the secret by the other's words.
+  if (a.shown !== b.shown) return false;
   const marked = a.whole !== undefined || b.whole !== undefined;
   const keyOf = (field: PreviewField): string | undefined => {
     if (field.whole !== undefined) return field.whole === '' ? undefined : field.whole;
@@ -942,9 +991,11 @@ const canonicalKey = (value: unknown): string | undefined => {
     return undefined;
   }
 };
+const markOf = (value: unknown): string | undefined => { const key = canonicalKey(value); return key === undefined ? undefined : sha256Hex(key); };
 
-/** One call of a list: its line to fall back on, and its arguments, or how each of them begins. */
-export type ListedCall = Pick<BatchedApprovalItem, 'summary' | 'args_preview' | 'args_brief'>;
+/** One call of a list: its line to fall back on, and its arguments, or how each of them begins. `action`: its id, for what it
+ *  makes of them (`withoutSecretsOf`). */
+export type ListedCall = Pick<BatchedApprovalItem, 'summary' | 'args_preview' | 'args_brief' | 'labels' | 'per_call'> & { readonly action?: string };
 
 /** Render the batched-approval ask body (the N.10 items rendering).
  *  Returns the block appended to the base ask sentence; the caller owns
@@ -1011,7 +1062,7 @@ export const renderBatchItemsBlock = (
     return lines.join('\n');
   }
 
-  const common = commonFieldIds(perItem);
+  const common = commonFieldIds(perItem, items);
   const varying = perItem.map((fields) =>
     fields.filter((f) => !common.has(f.id)),
   );
@@ -1082,7 +1133,7 @@ export const batchItemsPlainLister = (
   const name = (field: PreviewField): string =>
     approvalFieldLabel(!Object.hasOwn(KNOWN_FIELD_NAMES, field.label) && typeof field.value === 'number' && isInstantKey(leafName(field.label))
       ? field.label.replace(/_at$/, '') : field.label);
-  const common = commonFieldIds(perItem);
+  const common = commonFieldIds(perItem, items);
   const shared = (perItem[0] as readonly PreviewField[]).filter((field) => common.has(field.id));
   const told = shared.filter((field) => blankWord(field) === undefined);
   const names = (fields: readonly PreviewField[]): string => [...new Set(fields.map(name))].join(', ');

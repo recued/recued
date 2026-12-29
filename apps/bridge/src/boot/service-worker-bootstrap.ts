@@ -1060,7 +1060,7 @@ export const bootBridgeServiceWorker = async (
           return;
         }
         try {
-          await rpcConnForSidePanel.call('notification.submitAnswer', {
+          const answered = await rpcConnForSidePanel.call('notification.submitAnswer', {
             ask_id,
             option_id,
             // D-234 § 234.4e — the LAST hop. Validated only for type: the server
@@ -1074,7 +1074,9 @@ export const bootBridgeServiceWorker = async (
           if (fetchAndSeedHistory !== null) {
             await fetchAndSeedHistory();
           }
-          sendResponse({ ok: true, ...busBuffer.snapshot() });
+          // D-177 N.10 — with what the owner is told, when their answer changed nothing.
+          const told = answered?.changed_nothing;
+          sendResponse({ ok: true, ...busBuffer.snapshot(), ...(typeof told === 'string' ? { changed_nothing: told } : {}) });
         } catch (err) {
           sendResponse({
             ok: false,

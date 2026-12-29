@@ -105,6 +105,21 @@ describe('D-325 durable reminder asks', () => {
     expect(r.sends).toHaveLength(0);
     expect(f.handled).toHaveBeenCalledTimes(1);
   });
+  /** 2026-12-26 — a chat app asks again before an answer that lasts or cannot be undone. A reminder is no approval (§15.7), and
+   *  its message carries the other reminders' buttons, which that question would take away. */
+  it('takes a reminder’s answer with one tap, whatever its title says', async () => {
+    const f = fixture(); const r = remoteFixture(); const plan = input();
+    const channel = r.channel(); const block = f.boot(channel);
+    await block.askBundle({ ...plan, asks: plan.asks.map(ask => ({ ...ask,
+      message: { ...ask.message, title: `${ask.message.title} — cannot be undone` }, options: [{ id: 'confirm', label: 'Confirm it' }, ...options] })) });
+    const reply = channel.parseInboundReply({ correlation_id: 'ask-day-one-1', option_id: 'confirm', from: 'owner', recipient: 'private-chat',
+      vendor_message_id: 'message-1' }, { name: 'private', enrolled_at: 100 });
+    expect(await block.submitAnswer(reply!)).toBe('answered');
+    expect(r.sends).toHaveLength(1);
+    // The one edit takes the answered one's buttons away and leaves the other's.
+    expect(r.edits).toHaveLength(1);
+    expect(new Set(r.edits[0]!.options.map(option => option.correlation_id))).toEqual(new Set(['ask-day-one-2']));
+  });
   it('does not recover an unreleased replacement, and rechecks closed questions when its flow releases it', async () => {
     const f = fixture(); const r = remoteFixture(); const plan = input();
     await f.boot(r.channel()).prepareAskBundle(plan);

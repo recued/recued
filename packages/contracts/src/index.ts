@@ -1,6 +1,10 @@
 export * from './automation-request.js';
 export * from './automation-monitor.js';
 export * from './automation-growth.js';
+export * from './growth-research.js';
+export * from './growth-standout.js';
+export * from './growth-follow.js';
+export * from './github-conversations.js';
 export * from './automation-capability.js';
 export * from './customer-refunds.js';
 export * from './ai-connections.js';
@@ -40,6 +44,8 @@ export * from './browser-secret.js';
 export * from './browser-trial.js';
 export * from './run-question.js';
 export * from './approval-ahead.js';
+// 2026-12-26 — what an answer to an ask means, and which take a second click.
+export * from './ask-answer.js';
 export type { LocalUpdateUndoReview, LocalUpdateUndoDecision, LocalUpdateUndoResult } from './local-update-undo.js';
 export { hasLocalUpdateResources, matchesLocalChangeHistory, LOCAL_CHANGE_SET_LIMITS } from './local-change-sets.js';
 export type { LocalChangeSetPrepare, LocalChangeSetUndoPrepare, LocalChangeSetRunUndoPrepare,
@@ -120,8 +126,8 @@ export {
   crmFieldPackTypeConforms,
   vendorEntitiesFromComposition,
 } from './connection-agnostic.js';
-export { hasUnknownMailDraftFields, parseMailDraftId, parseMailDraftContent, mailDraftRecipeConfig, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete, parseMailDraftList,
-  type MailDraft, type MailDraftContent, type MailDraftSummary, type MailDraftCreateRequest, type MailDraftUpdateRequest, type MailDraftDeleteRequest, type MailDraftListRequest } from './mail-drafts.js';
+export { hasUnknownMailDraftFields, parseMailDraftId, parseMailDraftContent, mailDraftRecipeConfig, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete, parseMailDraftList, parseMailDraftSource,
+  type MailDraft, type MailDraftSent, type MailDraftSource, type MailDraftContent, type MailDraftSummary, type MailDraftCreateRequest, type MailDraftUpdateRequest, type MailDraftDeleteRequest, type MailDraftListRequest } from './mail-drafts.js';
 export { normalizeMailReplyMessageId } from './mail-compose/message.js';
 export { isUnseenRowLabel, readUnseenLetters, rowsWithUnseenSaid, unseenLettersNote, withUnseenSaid, type UnseenLetters, type UnseenRow } from './unseen-letters.js';
 export type {
@@ -1893,6 +1899,7 @@ export {
   batchAskKeyMatches,
   batchItemsPlainLister,
   briefShortArgs,
+  briefValue,
   deriveOriginUnit,
   heldArgsPreview,
   projectBatchedApprovalPayload,
@@ -1902,6 +1909,9 @@ export {
   summarizeArgsPreview,
   namedMomentMs,
 } from './batched-approval.js';
+// 2026-12-26 — what an approval hides by its name, one rule for one call and for several.
+export { HIDDEN_SECRET_VALUE, isSecretShapedKey, withoutSecrets, withoutSecretsOf } from './secret-fields.js';
+export { COVERED } from './address-passwords.js';
 // D-270 — how an approval's detail rows name a field, shared by the server and the cards.
 export {
   ANY_ARGUMENT, approvalFieldLabel, approvalValueLabel, askDetailLabel, emptiesDetail, gatheredEmpties, gatheredWarnings, isApprovalWarning, isEmptiesDetail, messageGapDetail, humanizeAskField, isInternalReference, isRetryKey, sharedRecordName,
@@ -3950,6 +3960,7 @@ export * from './ai-automation-what-paid-documents.js';
 export * from './ai-automation-what-store-orders.js';
 // D-410 ruling 17 — the owner's recipes an AI automation's records start (§6.1).
 export * from './ai-automation-record-starts.js';
+export * from './automation-conflicts.js';
 // D-410 part 5b, step 2 — the CRMs a lead may go to, and how each makes one.
 export * from './ai-automation-lead-crm.js';
 
@@ -4518,6 +4529,7 @@ export type {
 } from './reception.js';
 
 // D-426 §§ 2, 5 — programs under Reception.
+export * from './staff-program.js';
 export { RECEPTION_OWN_WORDS, RECEPTION_PROGRAM_LIMIT, receptionProgramWordError } from './reception-program.js';
 export type {
   ReceptionProgram, ReceptionProgramStatus, ReceptionProgramWordError, ReceptionProgramErrorCode,
@@ -5497,6 +5509,8 @@ export {
   BRIDGE_CLICK_OUTPUT_KEYS,
   BRIDGE_GENERATED_DOWNLOAD_KEY,
   BRIDGE_GENERATED_DOWNLOADS_KEY,
+  BRIDGE_FRAME_WAIT_KEY,
+  isBridgeFrameWait,
   BRIDGE_FILL_OUTPUT_KEYS,
   BRIDGE_PASTE_OUTPUT_KEYS,
   BRIDGE_TEXT_MAX_CHARS,
@@ -5615,6 +5629,7 @@ export type {
   BridgeCapacityRemediation,
   BridgeCapabilityProfile,
   BridgeReadinessCheck,
+  BridgeFrameWait,
 } from './bridge.js';
 
 // D-145 PB8 / PC1 — Bridge platform classification (publishing-vs-
@@ -7994,6 +8009,7 @@ export { BODY_NUMBERS_DEFAULT_MODE, BODY_NUMBERS_MODES, BODY_NUMBERS_OPERATION_I
   isBodyNumbersMode } from './body-numbers.js';
 export type { BodyNumbersMode, HeldReadHooks } from './body-numbers.js';
 export * from './yours.js';
+export * from './pursuit-chat.js';
 // 2026-12-11 (D-342 §56) — a pursuit's target read as a number and what it measures: a total or a best.
 export * from './pursuit-target.js';
 export * from './asset-links.js';

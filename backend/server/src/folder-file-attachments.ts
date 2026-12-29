@@ -11,6 +11,9 @@
  *  automation wrote waits for the owner: sent by that id, it would carry whatever lies at the path when they say yes. */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { isBrowserUploadScope, type BrowserUploadScope } from '@recued/contracts';
+import type { CollectionInstanceStore } from './collections/instance-store.js';
+import { folderPathSourceRevision } from './collections/file/folder-path.js';
 import type Database from 'better-sqlite3';
 import {
   RpcError,
@@ -76,14 +79,41 @@ export const importedFolderFileOf = (db: Database.Database, record_id: string): 
   return row?.folder_record_id;
 };
 
+/** D-430. Bind imports to the enrollment, including its incarnation. Never
+ * put local paths or the connection configuration on a pass or question. */
+const uploadSourceRevision = (instances: CollectionInstanceStore | undefined, slug: string): string | undefined => {
+  const row = instances?.get('file', slug);
+  if (!instances || !row || row.adapter_type !== 'fs' || !instances.getIncarnation?.('file', slug)) return undefined;
+  return hash(folderPathSourceRevision(instances, row));
+};
+
+export const importedUploadFolder = (
+  db: Database.Database, instances: CollectionInstanceStore, recordId: string, selected: string,
+): Extract<BrowserUploadScope, { kind: 'folder' }> | undefined => {
+  // Old receipts remain usable for one-time uploads. Never guess their enrollment.
+  const columns = db.prepare('PRAGMA table_info(file_folder_imports)').all() as { name: string }[];
+  if (!columns.some(c => c.name === 'upload_source')) return undefined;
+  const receipt = db.prepare('SELECT folder_record_id, upload_source FROM file_folder_imports WHERE record_id=? AND selection_revision=? AND imported_at IS NOT NULL')
+    .get(recordId, selected) as { folder_record_id: string; upload_source: string | null } | undefined;
+  const file = receipt && parseWatchedFileRecordId(receipt.folder_record_id);
+  if (!file || !receipt?.upload_source || uploadSourceRevision(instances, file.slug) !== receipt.upload_source) return undefined;
+  const directory = file.path.split('/').slice(0, -1).join('/');
+  const scope = { kind: 'folder' as const, source: file.slug, directory, revision: receipt.upload_source };
+  return isBrowserUploadScope(scope) ? scope : undefined;
+};
+
 export const createFolderFileAttachments = (
   db: Database.Database,
   getReadDeps: () => FileReadDeps | undefined,
+  instances?: CollectionInstanceStore,
 ) => {
   db.exec(`CREATE TABLE IF NOT EXISTS file_folder_imports (
     import_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, folder_record_id TEXT NOT NULL,
     record_id TEXT NOT NULL, selection_revision TEXT, imported_at INTEGER
   )`);
+  if (!(db.pragma('table_info(file_folder_imports)') as { name: string }[]).some(c => c.name === 'upload_source')) {
+    db.exec('ALTER TABLE file_folder_imports ADD COLUMN upload_source TEXT');
+  }
   const flights = singleFlights.get(db) ?? new Map<string, { key: string; promise: Promise<FileAttachmentSelection> }>();
   singleFlights.set(db, flights);
   const reads = (): FileReadDeps => {
@@ -157,6 +187,7 @@ export const createFolderFileAttachments = (
       if (concurrent) return concurrent;
 
       const parsed = parseWatchedFileRecordId(args.record_id)!;
+      const uploadSource = uploadSourceRevision(instances, parsed.slug);
       const folder = read.registry.get('file', parsed.slug);
       if (!folder || !isWatchedFolderCollection(folder)) throw gone();
       let file: Awaited<ReturnType<typeof folder.readFile>>;
@@ -189,8 +220,9 @@ export const createFolderFileAttachments = (
           }
           const record = publish();
           const selected = lifecycle.selection(record.record_id);
-          db.prepare('UPDATE file_folder_imports SET selection_revision=?,imported_at=? WHERE import_id=?')
-            .run(selected.selection_revision, Date.now(), args.import_id);
+          const source = uploadSource && uploadSourceRevision(instances, parsed.slug) === uploadSource ? uploadSource : null;
+          db.prepare('UPDATE file_folder_imports SET selection_revision=?,imported_at=?,upload_source=? WHERE import_id=?')
+            .run(selected.selection_revision, Date.now(), source, args.import_id);
           created = true;
           return record;
         }).immediate());

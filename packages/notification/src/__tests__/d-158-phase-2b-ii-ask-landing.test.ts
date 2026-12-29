@@ -178,6 +178,17 @@ describe('D-158 P2b-ii ask landing renderer', () => {
     expect(handled).toContain('via ui');
   });
 
+  it('one that closed with no answer never says it was answered, and points to the newer one (D-177 N.10)', () => {
+    const replaced = renderLanding(createPendingAsk({ status: 'handled', replaced: true }));
+    const withdrawn = renderLanding(createPendingAsk({ status: 'handled' }));
+    for (const html of [replaced, withdrawn]) {
+      expect(html).toContain('No longer open');
+      expect(html).not.toMatch(/already (?:been )?answered|nothing for you to do|Response recorded|<form/iu);
+    }
+    expect(replaced).toContain('A newer approval has replaced this one and asks for this too, so an answer here changes nothing.');
+    expect(withdrawn).toContain('If a newer one asks for the same, please answer that one.');
+  });
+
   it('D-158 P2b-ii renders the verification phrase only when it is set', () => {
     const phrase = 'pair phrase 4271';
     const open = renderLanding(createPendingAsk(), {

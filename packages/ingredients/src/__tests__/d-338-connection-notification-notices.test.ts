@@ -72,6 +72,16 @@ describe('D-338 a notification to the owner\'s chat goes out as a notice and is 
     expect(recorded).toEqual(['1730000000.0001']);
   });
 
+  it('says whose chat it is, when the connection names its owner (D-338 §18)', async () => {
+    for (const [vendor, config, answer] of [['telegram', { chat_id: -3001 }, { ok: true, result: { message_id: 1 } }],
+      ['slack', { channel_id: 'C1' }, { ok: true, ts: '1.1', channel: 'C1' }], ['discord', { channel_id: '77' }, { id: '5' }]] as const) {
+      const { hook, asked } = noticing();
+      const handler = createConnectionNotificationHandler({ decodeAuth: async () => bearer('x'), fetchImpl: vendorAnswering(answer).fetchImpl, notices: hook });
+      for (const principal_id of [' U1 ', '  ']) await handler(row(vendor, { ...config, principal_id }), AGENDA, call);
+      expect(asked.map((input) => [input.vendor, input.expected_sender])).toEqual([[vendor, 'U1'], [vendor, undefined]]);
+    }
+  });
+
   it('Discord: the notice in the message, recorded under its id', async () => {
     const { hook, recorded, asked } = noticing();
     const vendor = vendorAnswering({ id: '991' });

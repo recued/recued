@@ -42,6 +42,13 @@ describe('D-169 P2 Slice 3 — handleSubmitAnswer', () => {
     expect(submitAnswer.mock.calls.at(-1)).toHaveLength(2);
   });
 
+  it('D-177 N.10 — hands on what whoever answered is told, and adds nothing when there is nothing to tell', async () => {
+    const answer = { ask_id: 'ask-1', option_id: 'yes' };
+    expect(await handleSubmitAnswer({ submitAnswer: async () => 'A newer one asks for this too.' }, answer))
+      .toStrictEqual({ ok: true, changed_nothing: 'A newer one asks for this too.' });
+    expect(await handleSubmitAnswer({ submitAnswer: async () => {} }, answer)).toStrictEqual({ ok: true });
+  });
+
   it('no-ops + resolves { ok: true } when the submitAnswer dep is absent', async () => {
     // Partially-composed boot (no notification block): the rpc must still
     // resolve, matching the read handlers' graceful-absent `[]` posture.

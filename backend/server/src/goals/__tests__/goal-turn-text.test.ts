@@ -22,11 +22,19 @@ describe('D-419 — what a goal\'s turn is told of its number', () => {
   });
   it.each<[string, Partial<GoalSeen>, string]>([
     ['what a number leaves out is said with it', { standing: { ...READ, now: { ...READ.now!, not_counted: 'Not counted: 200 USD.' } } }, 'It is 2,500 EUR now. Not counted: 200 USD. An even pace'],
-    ['too soon', { standing: { kind: 'early', days_left: 1, now: { value: 3_000, unit: 'EUR', at: NOW }, expected: 3_000 } }, 'by the end of 31 January 2027, which is today. It is 3,000 EUR now. It is too soon to tell how it goes.'],
+    ['too soon', { standing: { kind: 'early', days_left: 1, now: { value: 3_000, unit: 'EUR', at: NOW }, expected: 3_000 } }, 'and you do not work on it after that. It is 3,000 EUR now. It is too soon to tell how it goes.'],
     ['⛔ one that could not be read is never a zero', { standing: { kind: 'unread', days_left: 22 } as GoalStanding, unread: 'Invoice Book is not installed.' }, 'It has not been read yet. It could not be read just now: Invoice Book is not installed.'],
     ['one of an earlier day, with the pace of that day', { standing: { ...READ, now: { ...READ.now!, at: at('2027-01-04') } } }, 'It was 3,000 EUR on 1 January. It was last 2,500 EUR, on 4 January. An even pace would have been at 2,100 EUR then, so it was behind.'],
     ['its last one, when only today\'s read failed', { unread: 'It took too long.' }, 'It is 2,500 EUR now. An even pace would be at 2,100 EUR now, so it is behind. It could not be read just now: It took too long.'],
   ])('%s', (_name, over, said) => { expect(message(WORKS, over)).toContain(said); });
+  it('⛔ that the goal ends with its last day, for as long as a turn can plan past it: not weeks before, nor once it is over', () => {
+    const ends = ' The goal ends with that day: Recued then tells the user how it ended, and you do not work on it after that.';
+    const left = (days_left: number): string => message(WORKS, { standing: { ...READ, days_left } });
+    expect(left(1)).toContain(`by the end of 31 January 2027, which is today.${ends} It was 3,000 EUR on 1 January.`);
+    expect(left(7)).toContain(`with 7 days left, today included.${ends} It was`);
+    for (const days_left of [0, 8, 22]) expect(left(days_left)).not.toContain('The goal ends');
+    expect(message({ ...YES_NO, work: WORKS.work! } as GoalDraft, { standing: { kind: 'unread', days_left: 1 } as GoalStanding })).toContain(`which is today.${ends} They have not answered yet.`);
+  });
   it('one only its owner gives is theirs, and a yes or no has no amount', () => {
     expect(message({ ...OWN, work: WORKS.work! } as GoalDraft, { standing: { kind: 'on_track', days_left: 22, now: { value: 4, at: NOW }, expected: 3 } }))
       .toContain('It is measured by a number only the user gives: “How many have signed?”, which has to be at least 10 by the end of 31 January 2027');
@@ -44,12 +52,23 @@ describe('D-419 — what a goal\'s turn is told to do', () => {
     expect(message(WORKS, {}, ['answered', 'behind'])).toContain('It is Sun 10 Jan, 09:00 for the user. You work now because the user answered something the goal waited for; the goal fell behind an even pace.');
     for (const reason of GOAL_TURN_REASONS) { expect(message(WORKS, {}, [reason])).not.toContain('undefined'); expect(goalTurnShown([reason])).toMatch(/^Recued started to work on this goal: \S.+\.$/u); }
   });
+  it('that it was started again after it had ended, in place of its first turn', () => {
+    const told = (again: boolean): string => /You work now because (.*)$/mu.exec(goalTurnMessage(seen(goalOf(WORKS)), ['started', 'told'], TZ, [], again))![1]!;
+    expect(told(false)).toBe('the user just started this goal, and this is its first turn; the user told you something, which is in the record.');
+    expect(told(true)).toBe('the user started this goal again after it had ended: what you did before is in the record; the user told you something, which is in the record.');
+  });
   it.each<[string, GoalDraft, string]>([
     ['its mail', uses(['mail']), '- An email (goal.send_email), a suggestion about an automation (goal.suggest) never goes through at once'],
     ['everything', uses(['mail', 'calendar', 'files', 'contacts'], ['recued-core.hubspot']),
       '- An email (goal.send_email), a calendar event, a contact, a change in one of their apps, a suggestion about an automation (goal.suggest) never goes through at once'],
     ['files alone, which it only reads', uses(['files']), '- A suggestion about an automation (goal.suggest) never goes through at once'],
   ])('names what asks its owner first, of what it may use: %s', (_name, draft, said) => { expect(message(draft)).toContain(said); });
+  it('that nobody has answered: how many and for how long, ⛔ and no word of what to do about it', () => {
+    const told = (days: number[]): string => goalTurnMessage(seen(goalOf(WORKS)), ['check'], TZ, days).split('\n').find((line) => line.includes('You work now because'))!;
+    expect(told([])).toMatch(/You work now because [^,]+\.$/u);
+    expect(told([10])).toMatch(/, and an email you sent has had no answer for 10 days: the record says which\.$/u);
+    expect(told([10, 5, 7])).toMatch(/, and 3 emails you sent have had no answer for 5 days or more: the record says which\.$/u);
+  });
   it('⛔ that there may be nothing to do, and that whoever was written to gets a few days', () => {
     for (const draft of [uses([]), uses(['mail'])]) {
       expect(message(draft)).toContain('Often there is none, because nothing new has come and what is left waits for a day or for an answer. Then leave your pages as they are, ask for nothing and end the turn: that is a good turn too.');
@@ -96,6 +115,11 @@ describe('D-419 — a goal\'s record, as its turn reads it', () => {
     expect(new Set(you_asked.map((one) => one.answer)).size).toBe(states.length);
     expect(you_asked[2]).toMatchObject({ answer: 'they said no', note: 'Call them instead' });
     expect(you_asked[4]!.answer).toBe('they said yes, but nothing says whether it was done: look first with what you may read, or leave the user a task to look');
+  });
+  it('for how long an email has had no answer, beside that email alone', () => {
+    const act = (act_id: string) => ({ act_id, goal_id: 'g', wake_id: 'w', at: NOW, kind: 'ask' as const, state: 'done' as const, ref: act_id, text: `Email ${act_id}`, targets: [] });
+    const { you_asked } = view({ acts: [act('a'), act('b')], silent: new Map([['b', 10]]) }) as { you_asked: Record<string, unknown>[] };
+    expect(you_asked.map((one) => one.it_has_had_no_answer_for)).toEqual([undefined, '10 days']);
   });
   it('all that still waits, and of the rest the latest', () => {
     const { you_asked } = view({ acts: [...Array.from({ length: 30 }, (_, n) => act(n)), act(99, { state: 'waiting', text: 'The oldest of all' })] }) as { you_asked: { what: string }[] };

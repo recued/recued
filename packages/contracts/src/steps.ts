@@ -65,12 +65,22 @@ export interface StepOptions {
  *  Records search fails at dispatch rather than ignoring it. */
 export type StepPages = 'all';
 
+/** D-430. A live guard for one browser upload. Only the gateway supplies
+ * it, after a matching pass. Never part of a recipe, checkpoint or command. */
+export interface BrowserUploadPermit {
+  readonly site: string;
+  readonly page: string;
+  readonly files: readonly { ref: string; hash: string; filename: string; size: number; mime_type: string }[];
+  readonly stillAllowed: () => boolean;
+}
+
 /** Per-call step metadata the engine threads through the IngredientExecutor
  *  chain. D-113 uses it to attribute pending approvals back to the
  *  originating step and to honour step-level `timeout_ms` + `on_timeout`
  *  fields. Middleware that doesn't care (cache, dispatch) forwards it
  *  unchanged. */
 export interface StepMeta {
+  browser_upload?: BrowserUploadPermit;
   /** Opaque host-issued budget proof for this kernel read dispatch. The
    * gateway replaces inherited values; authored step JSON never supplies it. */
   contract_dispatch_reservation?: object;

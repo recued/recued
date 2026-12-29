@@ -35,8 +35,8 @@ export type ApprovalsBody =
    *  fault once approvals led the panel. */
   | 'empty'
   /** No items, and this bridge does not answer approvals. The copy names the
-   *  remedy, which is why a reviewer with the mode off is not left guessing:
-   *  "Enable Approval mode in Settings → Notifications to opt in." */
+   *  remedy ({@link approvalsSwitchedOff}), which is why a reviewer with the
+   *  mode off is not left guessing. */
   | 'empty-opt-in'
   /** Items, no handler → visible but not answerable. */
   | 'read-only'
@@ -54,6 +54,15 @@ export const approvalsBody = (input: {
   if (input.itemCount === 0) return input.loading ? 'loading' : input.canAnswer ? 'empty' : 'empty-opt-in';
   return input.canAnswer ? 'interactive' : 'read-only';
 };
+
+/** Whether to say how approvals are answered here: "turn on Approvals for this Bridge".
+ *
+ *  2026-12-26 — it was said only while nothing waited. The approval itself then stood there with "Options: Approve /
+ *  Deny" as text, no buttons and no word on why, and a Bridge that is installed again starts with the switch off.
+ *
+ *  ⛔ Only when the server has said that it is off. Until it is read, and when it cannot be, it may well be on. */
+export const approvalsSwitchedOff = (mode: { approval: boolean; read?: true }): boolean =>
+  mode.read === true && !mode.approval;
 
 /** Which body the notifications section shows.
  *

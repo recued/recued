@@ -489,6 +489,18 @@ describe('handleExecute D-177 catalog session-grant closures', () => {
     ]);
   });
 
+  it('⛔ an offer that keeps what a call puts into a secret names it and does not show it, for a pack\'s action and for one of its own', async () => {
+    const operation_id = 'pub/catalog.secret.create', own = 'pub/secret-create', args = { payload: 'made-up-1' }, authority_args = ['payload'];
+    const ctx = await runAndCaptureEngineContext(buildRecipe('open-projection-of-a-secret'), {
+      deps: { sessionGrantResolver: fakeSessionGrantResolver() },
+      manifests: [buildManifest(), buildManifest({ slug: own, input: { payload: null }, authority_args }),
+        buildCatalogManifest({ operations: { [operation_id]: { operation_id, risk_tier: 'write', groups: ['make'], authority_args } } })],
+    });
+    const pinned = [{ label: 'payload', value: '"Hidden: this looks like a secret"' }];
+    expect(ctx.catalogSessionGrants?.resolveOpenProjection?.({ ingredient_slug: CATALOG_SLUG, operation_id, args })?.preview.pinned).toEqual(pinned);
+    await expect(ctx.ingredientExecutor(own, args, {}, undefined, { step_id: STEP_ID, run_id: 'r1' } as never)).rejects.toMatchObject({ open_projection_preview: { pinned } });
+  });
+
   it('returns undefined for catalog open walks without op opt-in or without a known slug', async () => {
     const resolver = fakeSessionGrantResolver();
     const noAuthorityCatalog = buildCatalogManifest({

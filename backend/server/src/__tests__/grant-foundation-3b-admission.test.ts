@@ -660,6 +660,7 @@ describe('OWNER-default-only sensitive surfaces (D-187 slice 3b) — owner ON, e
     // …but the owner-only override fail-closes the sensitive ones (the "off for others").
     expect(gate.isOpGranted(door(id), ENGAGEMENTS_OP)).toBe(false);
     expect(gate.isOpGranted(door(id), WEBHOOK_OP)).toBe(false);
+    expect(gate.isOpGranted(door(id), 'core.webhook.conversation.track')).toBe(false);
     expect(gate.isOpGranted(door(id), FORM_RESPONSE_OP)).toBe(false);
     expect(gate.isOpGranted(door(id), WORK_READ_OP)).toBe(false);
     // the read-grant verb-op seam agrees (no drift).

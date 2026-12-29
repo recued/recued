@@ -142,8 +142,13 @@ export interface SituationPursuitPace {
    *  its target. A time to beat has none. 2026-12-22 (D-342 §95) — to the nearest grain, at least one past the best,
    *  and all that is left once less than a grain would be left after it. 2026-12-23 (D-342 §98) — a long race's aims
    *  at its `peak` by `peak_by`, and is none once it is reached or while easing off, nor (2026-12-24, §100) while
-   *  coming back from a very long run. */
+   *  coming back from a very long run. 2026-12-26 (D-342 §109) — for one the owner goes about more than once a week, on
+   *  one day a week; `easier` on its others. */
   next_best?: number;
+  /** 2026-12-26 (D-342 §109) — on the morning's read, for such a best on a day that is not the week's one for a try at
+   *  `next_best` (or `long_run`), or in the last three days before its own date: an easier one, in `unit`, two-thirds of
+   *  its best so far. */
+  easier?: number;
   /** 2026-12-23 (D-342 §98; the owner chose "Teach a race build-up") — on the morning's read, a best that builds up to
    *  a distance longer than a half marathon, a long race on its date: its longest run before the day (`peak`, in
    *  `unit`: four-fifths of the distance, to the grain of its numbers; never the whole distance) and the day to reach
@@ -198,7 +203,7 @@ export type SituationPursuitPaceState = 'on_track' | 'behind' | 'far_behind' | '
  *  it. 2026-12-21 (D-342 §95) — twice the days from the last session to the step due after it, not its How often: four
  *  weeks for a weekly one stepped every other week, two in its date's last stretch. 2026-12-24 (D-342 §102) — for a best in
  *  a distance or a time, no session that names one for that long: the exercises of a sprained ankle are no run. */
-export interface SituationStepDue { how_often: 'daily' | 'weekly' | 'monthly'; last_done?: string; after_break?: true;
+export interface SituationStepDue { how_often: Exclude<import('./pursuit-chat.js').PursuitHowOftenRead, 'off'>; last_done?: string; after_break?: true;
   /** 2026-12-22 (D-342 §39 amended a third time; the owner chose "Fix day-before step") — its own date is today or
    *  tomorrow, for a pursuit with no number to reach: the step gets it done by then, after a bad night or a break
    *  too. */

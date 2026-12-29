@@ -9,7 +9,7 @@
  *  executor injects {@link checkPageElement}, one check, every
  *  {@link PAGE_WAIT_POLL_MS}, and keeps the clock itself. */
 
-import { isBrowserConditionMatchCounts, type BrowserConditionMatchCounts, type BridgeErrorCode } from '@recued/contracts';
+import { isBrowserConditionMatchCounts, type BrowserConditionMatchCounts, type BridgeErrorCode, type BridgeFrameWait } from '@recued/contracts';
 
 import type { ActionExecutorOutcome } from '../queue/dispatcher.js';
 
@@ -44,10 +44,24 @@ export type PageWaitCheckAnswer =
 /** One check of the document it runs in. Injected, so self-contained. A shown
  *  element is one a person could see: the same test `inspectPage` uses. `text`
  *  matches case-insensitively, with runs of white space read as one space. */
-export const checkPageElement = (check: PageWaitCheck, expectedUrl?: string): PageWaitCheckAnswer => {
+export const checkPageElement = (check: PageWaitCheck, expectedUrl?: string, frame?: BridgeFrameWait): PageWaitCheckAnswer => {
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
+  // A visible banner in a hidden or detached frame is not a receipt. Follow
+  // the owning slots upwards, never search siblings for matching text.
+  if (frame) {
+    let child: Document = document;
+    for (let i = 0; i < frame.depth; i++) {
+      const slot: Element | null | undefined = child.defaultView?.frameElement;
+      if (!slot?.isConnected || !slot.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })
+        || slot.closest('[aria-hidden="true"]') || slot.ownerDocument.documentElement?.hasAttribute('data-recued-owner-surface')) {
+        return { blocked: true };
+      }
+      child = slot.ownerDocument;
+    }
+    if (child.URL !== frame.owner_url) return { blocked: true };
+  }
   let matches: Element[];
   try {
     matches = [...document.querySelectorAll(check.selector)];
@@ -109,7 +123,9 @@ export const checkPageElement = (check: PageWaitCheck, expectedUrl?: string): Pa
       if (onTop.has(at)) break;
       if (at.getAttribute('aria-hidden') === 'true') return false;
     }
-    return element.checkVisibility({ checkVisibilityCSS: true })
+    // A receipt can occupy space at opacity zero until the form succeeds.
+    // Use the same visibility rule before the action and while waiting.
+    return element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })
       || getComputedStyle(element).display === 'contents';
   };
   let visible = 0, textMatched = 0;

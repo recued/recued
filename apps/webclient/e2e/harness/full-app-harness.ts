@@ -2294,7 +2294,7 @@ const buildFakeTransport = (
   const attentionAsk = {
     ask_id: 'ask-attention-1',
     title: searchParams.get('approvals_text') === 'long'
-      ? `Send${'T'.repeat(240)} (write)`
+      ? `Send${'T'.repeat(240)} — cannot be undone`
       : 'Send the customer follow-up?',
     text: searchParams.get('approvals_text') === 'long'
       ? `Destination${'E'.repeat(240)}`
@@ -8165,6 +8165,9 @@ const buildFakeTransport = (
         // Left unanswered, it would hold every rule or dish switched on. `record-starts-warning.spec.ts` answers it
         // through `__connectionsFixture` below.
         if (rpc.method === 'ai_automation.record_starts.preview') error = { code: 'unknown_method', message: 'The warning before a change is not enabled in this fixture.' };
+        // D-432 — what a change would put in the way of another automation, asked beside it and with an automation's page: as an
+        // older server too, so neither waits for an answer that never comes.
+        if (rpc.method === 'dishes.conflicts' && result === undefined && error === undefined) error = { code: 'unknown_method', message: 'Automations are not compared in this fixture.' };
         // D-410 slice 4b — the Set up page's line for each AI automation, as a server with none has them. Left
         // unanswered, its summary said "Checking…" for good (setup.spec.ts, since 7ea3aa41c7).
         if (rpc.method === 'ai_automation.setup' && result === undefined && error === undefined) result = { automations: [] };

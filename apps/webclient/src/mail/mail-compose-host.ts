@@ -72,7 +72,7 @@ import {
   normalizeMailReplyMessageId,
   readUnseenLetters,
   type ComposeDispatchHooks, type MailComposeValues,
-  type MailDraft, type MailDraftContent, type ServerRpcRegistry, type PreparePreapproval, type ScheduledMailEdit,
+  type MailDraft, type MailDraftContent, type MailDraftSource, type ServerRpcRegistry, type PreparePreapproval, type ScheduledMailEdit,
   type MailComposeAttachment,
   type MailComposeState,
   type MailMessageRef,
@@ -89,6 +89,7 @@ import { mailRecoveryStatusText, parseMailRecovery, type MailRecoveryEntry, type
 import { contactContextHref, readSelectedContactContext, type SelectedContactContext } from '../contacts/contact-context.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { openAvailableTimesPicker, type MailCalendarTimeCallers } from './available-times-picker.js';
+import { mailDraftSentNotice } from './mail-draft-search.js';
 import { readMailReplyChanges, type MailConversationRead, type MailReplyReviewAnchor, type MailReplyReviewMessage } from './reply-send-review.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -139,6 +140,7 @@ export type MailComposeExecuteCaller = (args: {
   recipe_id: string;
   config: Record<string, unknown>;
   mail_follow_up?: MailFollowUpSendRequest;
+  mail_draft?: MailDraftSource;
 }) => Promise<unknown>;
 
 /** Prompt the owner for files to attach. The host does not own a file browser;
@@ -747,6 +749,7 @@ export const mountMailCompose = (
           : taskContextLoading || taskContextError ? { taskTrackingStatus: taskContextLoading ? 'Checking linked task…' : taskContextError } : {}),
         ...((pendingFollowUp || recoveredFollowUpId) && recoveryLocked ? { pendingHref: mailFollowUpHref('mfw_' + (pendingFollowUp?.request.request_id ?? recoveredFollowUpId)) } : {}) } } : {}),
       ...(deps.drafts ? { savedDraft: { status: draftStatus, scheduling: scheduleVisible, runAt: scheduleTime,
+        ...(saved?.sent ? { sent: mailDraftSentNotice(saved) } : {}),
         ...(isPurchaseOrderMailReference(saved?.content.reconciliation_id) ? { purchaseOrder: true } : {}),
         ...(isIntakeReplyMailReference(saved?.content.reconciliation_id) ? { keepInRecued: true } : {}),
         ...(scheduledEdit ? { scheduledEdit: true } : {}),
@@ -1207,11 +1210,15 @@ export const mountMailCompose = (
         if (!pendingFollowUp || pendingFollowUp.signature !== signature) pendingFollowUp = { signature, request: { request_id: crypto.randomUUID(), ...followUp } };
       }
       attempt = startAttempt();
+      const draft = saved;
       const response = await deps.runExecute({
         recipe_id: SEND_COMPOSED_MAIL_RECIPE_ID,
         config, ...(followUp && pendingFollowUp ? { mail_follow_up: pendingFollowUp.request } : {}),
+        // A server that marks a sent draft says so on the draft: `sent` is there, null before the first time.
+        ...(draft?.sent !== undefined ? { mail_draft: { draft_id: draft.draft_id, revision: draft.revision } } : {}),
       });
       const nextOutcome = mailComposeSubmitOutcomeFromExecuteResponse(response);
+      if (draft && nextOutcome === 'sent') deps.drafts?.changed?.();
       if (!destroyed && generation === draftGeneration && followUp) {
         const intent = (response as { mail_follow_up?: MailFollowUpSendIntent } | null)?.mail_follow_up;
         if (!intent || !parseMailFollowUpAddress(['reply-watch', intent.id])) throw new Error('The reply watch request could not be confirmed. Check Reply watches before trying to send again.');

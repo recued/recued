@@ -954,6 +954,19 @@ ${ASSET_FILE_STYLES}
 [data-recued-yours] [data-yours-pursuit-overview] [data-yours-cited-episode]>.yours-actions {display:contents}
 [data-recued-yours] [data-yours-pursuit-overview] [data-yours-cited-episode]>.yours-actions>button {align-self:flex-start}
 [data-recued-yours] [data-yours-pursuit-editor] :is(.yours-pursuit-direction,.yours-pursuit-update,.yours-pursuit-count,.yours-pursuit-settings,.yours-pursuit-preferences) {display:contents}
+/* The first three choices and the two in More belong to one question. */
+[data-recued-yours] .yours-pursuit-start {min-width:0;grid-column:1/-1}
+[data-recued-yours] .yours-pursuit-start>.yours-pursuit-rhythm {margin-top:22px}
+[data-recued-yours] .yours-pursuit-rhythm {display:grid;gap:8px}
+[data-recued-yours] .yours-pursuit-rhythm>p {font-weight:650;margin:0 0 2px;font-size:14px}
+[data-recued-yours] .yours-pursuit-rhythm>label {display:flex;align-items:flex-start;gap:10px;cursor:pointer;border:1px solid var(--border-strong);border-radius:var(--wc-radius,9px);padding:10px 12px}
+[data-recued-yours] .yours-pursuit-rhythm>label:has(:checked) {background:color-mix(in srgb,var(--accent) 6%,var(--surface));border-color:var(--accent)}
+[data-recued-yours] .yours-pursuit-rhythm input[type=radio] {flex:none;width:18px;height:18px;min-height:18px;margin:2px 0 0;padding:0;accent-color:var(--accent)}
+[data-recued-yours] .yours-pursuit-rhythm span {display:grid;gap:2px}
+[data-recued-yours] .yours-pursuit-rhythm small {font-weight:400;font-size:12px;line-height:1.65}
+[data-recued-yours] .yours-pursuit-start>small {display:block;margin:8px 0 18px;font-size:13px}
+[data-recued-yours] [data-yours-pursuit-editor] label>[role=status] {font-weight:400;font-size:13px;line-height:1.5}
+[data-recued-yours] .yours-pursuit-fields {display:grid;gap:20px;min-width:0}
 /* 2026-12-05 — a pursuit's Days of week: a box a day, one row where it fits, its legend read as the labels beside it. */
 [data-recued-yours] [data-yours-pursuit-editor] fieldset.yours-pursuit-days {border:0;padding:0;margin:0;display:flex;flex-wrap:wrap;gap:0 18px;min-width:0}
 [data-recued-yours] [data-yours-pursuit-editor] fieldset.yours-pursuit-days>legend {padding:0 0 6px;font-size:13px;font-weight:550}
@@ -977,6 +990,11 @@ ${ASSET_FILE_STYLES}
  [data-recued-yours] [data-yours-pursuit-overview] [data-yours-cited-episode]>.yours-event-date+.yours-muted {text-align:end}
  [data-recued-yours] [data-yours-pursuit-overview] [data-yours-cited-episode]>.yours-actions {display:flex}
  [data-recued-yours] [data-yours-pursuit-editor] {max-width:1120px;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px;padding:18px 22px}
+ [data-recued-yours] .yours-pursuit-start>:is(label,.yours-pursuit-rhythm,small,details:not([open])),
+ [data-recued-yours] .yours-pursuit-more>.yours-pursuit-rhythm {width:calc(50% - 12px)}
+ [data-recued-yours] .yours-pursuit-fields {grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 24px}
+ [data-recued-yours] .yours-pursuit-fields>.yours-pursuit-settings,
+ [data-recued-yours] .yours-pursuit-fields>.yours-pursuit-direction>label {grid-column:1/-1}
  [data-recued-yours] [data-yours-pursuit-editor]>:is(h2,p,.yours-pursuit-settings,[data-yours-editor-actions]) {grid-column:1/-1}
  [data-recued-yours] [data-yours-pursuit-editor] :is(.yours-pursuit-direction,.yours-pursuit-update,.yours-pursuit-count,.yours-pursuit-preferences) {display:grid;align-content:start;gap:8px;min-width:0}
  [data-recued-yours] [data-yours-pursuit-editor] textarea {min-height:72px}

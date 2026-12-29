@@ -12,6 +12,21 @@ import { goalDateWords, goalDaysLeftWords, goalPathWords, goalWaitWords, goalWhe
 /** On each goal's line: its id. */
 export const GOAL_LINE_ATTR = 'data-goal-line';
 export const GOALS_RETRY_ATTR = 'data-goals-retry';
+/** On an example's button: the sentence it opens Chat with. */
+export const GOAL_EXAMPLE_ATTR = 'data-goal-example';
+
+/** A sentence for a first goal, one of each kind: a number one of the owner's packs reads, a number only they know, and a yes
+ *  or no. Each has what Chat would else ask for, and a day that is still to come.
+ *  ⛔ The yes or no waits on somebody else: what only its owner can bring about is a pursuit (§3), and Chat makes it one. */
+export const goalExamples = (now: number): readonly { readonly label: string; readonly words: string }[] => {
+  const today = new Date(now);
+  const month = (after: number): string => new Intl.DateTimeFormat('en-GB', { month: 'long' }).format(new Date(today.getFullYear(), today.getMonth() + after, 1));
+  return [
+    { label: 'Get paid by a date', words: `Set a goal: everything customers owe me is paid by the end of ${month(1)}.` },
+    { label: 'Win new customers', words: `Set a goal: 10 new customers by the end of ${month(3)}. I have 2 so far.` },
+    { label: 'Get something finished by a date', words: `Set a goal: my new website is finished by the end of ${month(2)}. My web designer is building it, so keep after them.` },
+  ];
+};
 
 const share = (value: number): string => String(Math.round(Math.min(1, Math.max(0, value)) * 1000) / 10);
 /** How far its number has come from where it started to its target, with a mark where an even pace would be. */
@@ -47,9 +62,11 @@ export interface GoalsOverviewState {
   readonly ideas?: readonly GoalIdea[];
   /** Why the last read failed. */
   readonly error?: string;
+  /** Chat can be opened with a sentence ready in its box. */
+  readonly chat?: boolean;
 }
 
-export const renderGoalsOverview = ({ goals, ideas = [], error }: GoalsOverviewState, now: number): string => {
+export const renderGoalsOverview = ({ goals, ideas = [], error, chat = false }: GoalsOverviewState, now: number): string => {
   const open = (goals ?? []).filter(({ goal }) => goal.state !== 'ended');
   const ended = (goals ?? []).filter(({ goal }) => goal.state === 'ended');
   const list = (some: readonly GoalSummary[]): string => `<ul class="goals-list">${some.map((summary) => renderLine(summary, now)).join('')}</ul>`;
@@ -63,5 +80,9 @@ export const renderGoalsOverview = ({ goals, ideas = [], error }: GoalsOverviewS
     ${ideas.length === 0 ? '' : `<ul class="goals-list goal-ideas" aria-label="Suggested goals">${ideas.map(idea =>
       `<li><div><strong>${e(idea.reason)}</strong><p>${idea.kind === 'quotes' ? 'How many do you want to win this month?' : 'Choose a day to have them all confirmed.'}</p></div>
         <a class="automation-button" href="${e(newGoalHref(idea.kind))}" aria-label="Set a goal for ${idea.kind === 'quotes' ? 'quotes' : 'client documents'}">Set a goal</a></li>`).join('')}</ul>`}
+    ${!chat || error !== undefined || goals === undefined || goals.length > 0 ? '' : `<p class="automation-section-hint" id="goal-examples">${
+      ideas.length === 0 ? 'Say' : 'Or say'} it in Chat. Try one of these:</p>
+      <div class="goal-examples" role="group" aria-labelledby="goal-examples">${goalExamples(now).map(({ label, words }) =>
+        `<button type="button" class="automation-button" ${GOAL_EXAMPLE_ATTR}="${e(words)}">${e(label)}</button>`).join('')}</div>`}
     ${ended.length === 0 ? '' : `<details class="goals-ended"><summary>Ended (${String(ended.length)})</summary>${list(ended)}</details>`}`;
 };

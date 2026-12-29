@@ -64,8 +64,10 @@ export const makeYoursHandlers = (service?: YoursService): HandlerSlice<ServerRp
         && (args.confirm_retirement !== undefined || args.patch?.class_id !== undefined))) {
         throw new RpcError('resource_changed', 'Reload the webclient to review this asset before saving.', 409);
       }
-      // A cached observation form has no field revision or retry identity.
-      if (args?.action === 'asset.update' && (args.patch?.readings || args.patch?.observations)) {
+      // A cached observation form has no field revision or retry identity. A pursuit's form sends the Progress it
+      // showed (2026-12-27), which the service checks against the saved one.
+      if (args?.action === 'asset.update' && (args.patch?.observations
+        || (args.patch?.readings && (args.expected_progress === undefined || Object.keys(args.patch.readings).join() !== 'progress')))) {
         throw new RpcError('resource_changed', 'Reload the webclient to review this observation before saving.', 409);
       }
       // Older editors and Mute both sent an entire cached rule, sometimes with an unconditional confirmation.

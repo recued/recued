@@ -147,8 +147,9 @@ export interface HistoryDeps {
    *  `NotificationBlock.submitAnswer`; the wire layer closes over the
    *  `via: 'ui'` channel (the interactive inbound path) so the handler
    *  never names a channel or holds the block. Absent (partially-composed
-   *  boot) → the rpc is a no-op that still resolves `{ ok: true }`. */
-  submitAnswer?: (ask_id: string, option_id: string, note?: string) => Promise<void>;
+   *  boot) → the rpc is a no-op that still resolves `{ ok: true }`.
+   *  Resolves to what whoever answered is told when it changed nothing. */
+  submitAnswer?: (ask_id: string, option_id: string, note?: string) => Promise<string | void>;
   /** D-335 slice Z — give the secret a browser step waits for (`browserSecrets.give`). True when
    *  a step took it. Absent ⇒ no step ever takes one. */
   giveSecret?: (ask_id: string, value: string, remember: boolean) => Promise<boolean>;
@@ -777,14 +778,16 @@ const actionNameOf = (deps: HistoryDeps, ask: PendingAsk): { action_name?: strin
  *  silent no-op on an unknown / already-answered ask or an option the ask
  *  never offered, so this always resolves `{ ok: true }`: the rpc
  *  acknowledges receipt, and the card converges via the
- *  `notification.ask_closed` bus frame + the next history re-fetch. An
+ *  `notification.ask_closed` bus frame + the next history re-fetch. It adds
+ *  `changed_nothing` for an answer to a request that had closed with none
+ *  (`answer-in-the-app.ts`). An
  *  absent `submitAnswer` dep (partially-composed boot) is a no-op that
  *  still resolves `{ ok: true }`, matching the read handlers' `[]`
  *  graceful-absent posture. */
 export const handleSubmitAnswer = async (
   deps: HistoryDeps,
   req: { ask_id: string; option_id: string; note?: string },
-): Promise<{ ok: true }> => {
+): Promise<{ ok: true; changed_nothing?: string }> => {
   // Defensive shape guard (Codex Slice-3 LOW ×2): only forward well-formed,
   // non-empty string ids into the block. A malformed wire payload becomes a
   // no-op `{ ok: true }` rather than reaching the ask store with a bad key —
@@ -815,9 +818,10 @@ export const handleSubmitAnswer = async (
     // reason it MATTERS beyond tests is that a dep typed `(a, b) => …` may still
     // read `arguments.length`.
     const note = typeof args.note === 'string' && args.note !== '' ? args.note : undefined;
-    await (note === undefined
+    const told = await (note === undefined
       ? deps.submitAnswer(args.ask_id, args.option_id)
       : deps.submitAnswer(args.ask_id, args.option_id, note));
+    if (typeof told === 'string') return { ok: true, changed_nothing: told };
   }
   return { ok: true };
 };

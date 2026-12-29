@@ -9,9 +9,11 @@ import { createRecipeStore } from '../../recipe-store.js';
 import { createManifestRegistry } from '../../manifest-loader.js';
 import { createPreflightResumer } from '../../preflight-resumer.js';
 import { createMailFollowUpSendStore } from '../../storage/mail-follow-up-send-store.js';
-import { createMailFollowUpSendService } from '../../mail-follow-up-send-service.js';
+import { createMailDraftSends } from '../../mail-draft-sends.js';
+import { createMailFollowUpSendService, dispatchMailWithReplyWatch } from '../../mail-follow-up-send-service.js';
 import { createMailFollowUpFixture, type MailFollowUpFixture } from './mail-follow-up-fixture.js';
 import { mailRecordIdForSource, type MailSendResult } from '../../collections/mail/mail-collection.js';
+import type { WsClient } from '../../ws-server.js';
 
 /** Real execute handler, engine, kernel normalizer, approval gate, owner answer,
  * resumer, and encrypted watch stores. The fixture's send policy can require
@@ -36,22 +38,24 @@ export const createMailComposeFollowUpFixture = (base?: MailFollowUpFixture, req
   // stricter fixture declares the ordinary destructive always-ask floor.
   if (requireApproval) manifests.register({ ...manifests.get('mail-send')!, risk_tier: 'destructive' });
   const delivered: Array<{ input: NormalizedMailSend; result: MailSendResult }> = [];
+  const provider = { fails: false };
   const deps: ExecuteHandlerDeps = {
     recipeStore, baseVault: {}, instanceId: 'compose-watch-fixture', auditLog, checkpointStore, commitStore, preflightNotifier: block,
     approvalResumeAuthority: { resolve: ({ execution_source }) => ({ admitted: true, execution_source }) },
-    executorConfig: { manifests, kernelDispatchers: { mailSend: async input => {
-      const observed = await service.beforeSend(input); if (observed?.cached) return observed.cached;
+    mailDraftSends: createMailDraftSends({ store: f.drafts, ownerId: f.principal.owner_id }),
+    executorConfig: { manifests, kernelDispatchers: { mailSend: input => dispatchMailWithReplyWatch(input, service, async () => {
+      if (provider.fails) throw new Error('The provider refused the email.');
       const source = 'composed-provider-' + String(delivered.length + 1), result: MailSendResult = {
         source_id: source, message_id: source, sent_at: f.now(), _id: null, _collection: 'data.mail', thread_id: 'composed-thread-' + String(delivered.length + 1),
       };
       delivered.push({ input: structuredClone(input), result });
-      if (observed) await service.afterSend(observed.id, result); return result;
-    } } },
+      return result;
+    }, undefined, deps.mailDraftSends) } },
     listSendCapableMailboxes: () => [{ name: 'work', address: 'owner@example.test', provider: 'Fixture' }],
   } as ExecuteHandlerDeps;
   registerPreflightHandler(block, { checkpointStore, resumer: createPreflightResumer({ getExecuteDeps: () => deps, auditLog }) });
-  const client = { client_kind: 'webclient', client_token_id: 'paired-owner', user_id: 'owner' } as never;
-  const execute = (args: ServerRpcRegistry['execute']['request']) => makeExecuteHandlers(deps, { service: f.service, send: service, authorize: () => { f.principal.validate(); return 'paired-owner'; } })!
+  const browser = { client_kind: 'webclient', client_token_id: 'paired-owner', user_id: 'owner', instance_id: 'compose-watch-browser' } as WsClient;
+  const execute = (args: ServerRpcRegistry['execute']['request'], client = browser) => makeExecuteHandlers(deps, { service: f.service, send: service, authorize: () => { f.principal.validate(); return 'paired-owner'; } })!
     .handlers.execute(args, client);
   const syncSent = (index = delivered.length - 1, patch: Partial<CollectionRecord> = {}): CollectionRecord => {
     const { input, result } = delivered[index]!;
@@ -66,6 +70,6 @@ export const createMailComposeFollowUpFixture = (base?: MailFollowUpFixture, req
     if (!open.options.some(item => item.id === option)) throw Error('The send does not offer ' + option + ': ' + open.options.map(item => item.id).join(','));
     await block.submitAnswer({ ask_id: open.ask_id, option, via: 'ui' });
   };
-  return { ...f, sendStore: store, send: () => service, execute, delivered, asks, answer, syncSent,
+  return { ...f, sendStore: store, send: () => service, execute, browser, delivered, provider, asks, answer, syncSent,
     restartSend() { service = makeSend(); }, deps };
 };

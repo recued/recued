@@ -22,16 +22,13 @@
  *      at boot. Runs AFTER `commitStore.sweepPendingToInDoubt()`.
  */
 
+import { answerAuditAction } from '../../answer-audit-action.js';
 import { registerRunQuestionHandler } from '../../run-question.js';
 import type { OwnerAskAdvisor } from '../../owner-ask-advice.js';
 import { preparedInboxApprovalActivity } from '../../reception-inbox-prepared-answer.js';
 import { createPreparedInboxRejectionRecorder } from '../../reception-inbox-prepared-rejection.js';
 import { createReceptionInboxSubviewStore } from '../../storage/reception-inbox-subview-store.js';
 import {
-  CHAIN_RULE_OPTION_ID,
-  isBrowserPassOptionId,
-  TRIGGER_PREAPPROVAL_OPTION_ID,
-  KIND_GRANT_OPTION_ID,
   mayHoldAskForQuietHours,
   resolveQuietHoursOccurrence,
   resolveServerTimeZone,
@@ -79,12 +76,7 @@ import {
   type RemoteChannel,
 } from '@recued/notification';
 import {
-  HELD_BATCH_HOLD_OPTION_ID,
-  HELD_BATCH_RELEASE_OPTION_ID,
-  NEVER_ASK_OPERATION_OPTION_ID,
-  RELAX_OPERATION_TO_ASK_OPTION_ID,
   readPreflightOverrideOffer,
-  isHeldBatchAsk,
   isPreflightApprovalKind,
   preflightAskHolds,
   raiseInDoubtAsks,
@@ -109,6 +101,7 @@ import {
 import { createPausedAnswerRefusal } from '../../pause-approval.js';
 import { createHeldBatchHold } from '../../ai-automation/held-batch-hold.js';
 import {
+  BATCH_REPLACED_NOTE,
   createBatchApprovalCoordinator,
   type BatchApprovalCoordinator,
 } from '../../batch-approval.js';
@@ -426,46 +419,6 @@ export const buildAnswerActivity = (record: AnswerAuditRecord): ActivityEntry =>
 export const buildAnswerActivities = (record: AnswerAuditRecord): ActivityEntry[] => {
   const approval = preparedInboxApprovalActivity(record);
   return [...(approval ? [approval] : []), buildAnswerActivity(record)];
-};
-
-/** Map an answered option id to its activity code.
- *
- *  ⛔ Deliberately NOT `option === 'deny' ? deny : allow`. The block audits
- *  EVERY ask kind, not just `gateway.preflight`, and a non-preflight ask's
- *  options are arbitrary pack strings — reading an unknown option as
- *  `approval_allow` would record consent the user never expressed. Only the
- *  two known affirmative ids map to allow; everything else, including any
- *  unrecognised option, records as `approval_deny`, which is the safe
- *  direction for a record of what someone agreed to.
- *  ⚠ The detail line always carries the RAW option, so an unusual answer is
- *  never misread as a plain denial by a human reading the row.
- *
- *  D-410 slice 10, part 3 — a held batch's two answers, on a held batch's ask only (another ask's "release" or "hold"
- *  is a pack's string): Release lets every call go, and Hold decides none of them (`approval_hold`), each kept waiting
- *  with an approval of its own whose answer is recorded as its own. */
-const answerAuditAction = (
-  option: string,
-  ask: { readonly handler_kind: string; readonly handler_payload?: Record<string, unknown> },
-): ActivityAction => {
-  if (isHeldBatchAsk({ handler_kind: ask.handler_kind, handler_payload: ask.handler_payload ?? {} })) {
-    if (option === HELD_BATCH_RELEASE_OPTION_ID) return 'approval_allow';
-    if (option === HELD_BATCH_HOLD_OPTION_ID) return 'approval_hold';
-  }
-  return option === 'approve'
-  || option === 'allow_session'
-  // D-335 slice F — "Allow on <site> for this session" / "Always allow on <site>".
-  || isBrowserPassOptionId(option)
-  // D-341 slice B2 — "Always allow for this webhook / schedule / trigger".
-  || option === TRIGGER_PREAPPROVAL_OPTION_ID
-  // D-177 N.15 — "Allow in this chat".
-  || option === KIND_GRANT_OPTION_ID
-  // D-409 ruling 16 — "Always allow (30 days / 100 uses)": a learned chain rule, minted as the call goes. It was missing
-  // here, so the owner's yes was kept as a denial and decided as a refusal (found 2026-12-08, building part 3).
-  || option === CHAIN_RULE_OPTION_ID
-  || option === NEVER_ASK_OPERATION_OPTION_ID
-  || option === RELAX_OPERATION_TO_ASK_OPTION_ID
-    ? 'approval_allow'
-    : 'approval_deny';
 };
 
 export const withBeforePreflightResume = (
@@ -948,6 +901,7 @@ export const composeNotificationBlock = (
     notifier: block,
     listUnresolvedAsks: () => block.listUnresolvedAsks(),
     cancelAsk: (ask_id) => block.cancelAsk(ask_id),
+    replaceAsk: (ask_id, take) => block.replaceAsk(ask_id, take, { note: BATCH_REPLACED_NOTE }),
     ...(deps.sessionGrantResolver !== undefined
       ? { sessionGrantResolver: deps.sessionGrantResolver }
       : {}),

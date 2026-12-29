@@ -8,7 +8,7 @@
 
 import {
   GOAL_AUTOMATIONS_TOOL, GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_RECORD_TOOL, GOAL_RESULT_TOOL, GOAL_SUGGEST_TOOL, GOAL_TASK_TOOL,
-  assetDateAt, goalAmountText, goalTurnWhyWords, isYesNoGoal,
+  GOAL_WAIT_DAYS_MAX, assetDateAt, goalAmountText, goalTurnWhyWords, isYesNoGoal,
   type Goal, type GoalActState, type GoalEntry, type GoalPointer, type GoalResult, type GoalStanding, type GoalTurnReason, type GoalUseKind, type GoalUses,
 } from '@recued/contracts';
 
@@ -61,19 +61,31 @@ const WHY: Readonly<Record<GoalTurnReason, string>> = {
   returned: 'an email you sent did not arrive, and the record says which',
   came_after_all: 'its number moved by as much as you had said cannot come in time, so look whether that still holds',
 };
+/** `started`, for a goal that had ended and has left something before. */
+const STARTED_AGAIN = 'the user started this goal again after it had ended: what you did before is in the record';
+
+/** That nothing is done for a goal after its last day, as a turn is told it.
+ *  ⛔ LIVE, 2026-12-27, 22:12: told only that its last day "is today", a goal wrote on its page "On 3 January I look again at your
+ *  invoice book and your mail". It ended the next morning, and nothing looks again (internal design notes). */
+const ENDS = 'Recued then tells the user how it ended, and you do not work on it after that.';
+/** What a turn that plans for a later day is told, once. */
+export const goalPlansPastEnd = (target_on: string): string =>
+  `The goal ends with ${longDay(target_on)}: ${ENDS} Leave until out, and promise nothing in then for a later day.`;
 
 /** Its number in words: what it was, is and has to be. */
 const numberText = ({ goal, standing, unread, at }: GoalSeen, zone: string): string => {
   const { now, from, expected, days_left, at_best } = standing;
-  const by = `by the end of ${longDay(goal.target_on)}, ${days_left === 0 ? 'which is over' : days_left === 1 ? 'which is today' : `with ${String(days_left)} days left, today included`}`;
+  // Said while a turn can plan past it: it waits for a week at most.
+  const ends = days_left > 0 && days_left <= GOAL_WAIT_DAYS_MAX ? ` The goal ends with that day: ${ENDS}` : '';
+  const by = `by the end of ${longDay(goal.target_on)}, ${days_left === 0 ? 'which is over' : days_left === 1 ? 'which is today' : `with ${String(days_left)} days left, today included`}.${ends}`;
   const failed = unread === undefined ? '' : ` It could not be read just now: ${unread}`;
   if (isYesNoGoal(goal)) {
-    return `It is reached when the user answers yes to their own question, “${goalMeasureText(goal)}”, ${by}. ${now === undefined ? 'They have not answered yet.' : `Their latest answer: ${now.value === 1 ? 'yes' : 'not yet'}, on ${goalDayText(now.at, zone)}.`}${
+    return `It is reached when the user answers yes to their own question, “${goalMeasureText(goal)}”, ${by} ${now === undefined ? 'They have not answered yet.' : `Their latest answer: ${now.value === 1 ? 'yes' : 'not yet'}, on ${goalDayText(now.at, zone)}.`}${
       at_best === undefined ? '' : ' By what you said before, it cannot be a yes in time: the record has why.'}`;
   }
   const amount = (value: number): string => goalAmountText(value, now?.unit);
   const measured = goal.number.kind === 'owner' ? `It is measured by a number only the user gives: “${goalMeasureText(goal)}”` : `It is measured by “${goalMeasureText(goal)}”`;
-  const target = `${measured}, which has to be ${goal.target.way === 'down' ? 'at most' : 'at least'} ${amount(goal.target.value)} ${by}.`;
+  const target = `${measured}, which has to be ${goal.target.way === 'down' ? 'at most' : 'at least'} ${amount(goal.target.value)} ${by}`;
   if (now === undefined) return `${target} It has not been read yet.${failed}`;
   const was = from === undefined || from.at === now.at ? '' : ` It was ${amount(from.value)} on ${goalDayText(from.at, zone)}.`;
   // Its pace is of the day it was read: one the user gives once a week says where it stood that day.
@@ -98,8 +110,19 @@ export const readsText = (uses: GoalUses | undefined): string => {
 /** What the goal's Chat shows its owner in the message's place. */
 export const goalTurnShown = (why: readonly GoalTurnReason[]): string => `Recued started to work on this goal: ${goalTurnWhyWords(why)}.`;
 
+/** What a turn is told of emails nobody has answered, by the days each has waited: how many, and since when. The record says
+ *  which, since a name has no place in this message.
+ *  ⛔ And no word of what to do about it. Told to "ask them again now if the goal still waits for something from them",
+ *  agnes-3.0-flash wrote in 8 of 36 replays to somebody who owed no answer: one who had paid weeks ago, one who had got her
+ *  invoice the day before. Told only this, in none of 36 (internal design notes). */
+const silentText = (days: readonly number[]): string => {
+  const [first] = days;
+  if (first === undefined) return '.';
+  return `, and ${days.length === 1 ? `an email you sent has had no answer for ${String(first)} days` : `${String(days.length)} emails you sent have had no answer for ${String(Math.min(...days))} days or more`}: the record says which.`;
+};
+
 /** The turn's message: the owner's goal, its number, why it works now, and how to work. */
-export const goalTurnMessage = (seen: GoalSeen, why: readonly GoalTurnReason[], zone: string): string => {
+export const goalTurnMessage = (seen: GoalSeen, why: readonly GoalTurnReason[], zone: string, silent: readonly number[] = [], again = false): string => {
   const { goal } = seen;
   const kinds = goal.work?.uses.kinds ?? []; const reads = readsText(goal.work?.uses);
   const asks = [...(kinds.includes('mail') ? [`an email (${GOAL_EMAIL_TOOL})`] : []), ...kinds.flatMap((kind) => CHANGES[kind] ?? []),
@@ -109,7 +132,7 @@ export const goalTurnMessage = (seen: GoalSeen, why: readonly GoalTurnReason[], 
     '',
     `Their goal, in their own words: “${goal.words}”`,
     `${numberText(seen, zone)}${goal.number.kind === 'owner' ? ' They answer that on the goal\'s page by themselves, so leave no task that only asks it.' : ''}`,
-    `It is ${clock(seen.at, zone)} for the user. You work now because ${why.map((reason) => WHY[reason]).join('; ')}.`,
+    `It is ${clock(seen.at, zone)} for the user. You work now because ${why.map((reason) => (reason === 'started' && again ? STARTED_AGAIN : WHY[reason])).join('; ')}${silentText(silent)}`,
     '',
     'How to work:',
     `- Its record was just read for you with ${GOAL_RECORD_TOOL}. Start from it: what changed, what waits, what you asked before and what came of it. What you read now is right where a note of yours says otherwise.`,
@@ -254,6 +277,8 @@ export const goalRecordView = (from: {
   readonly acts: readonly GoalActKept[];
   /** What somebody it wrote to, or asked to write to, has sent the user since. */
   readonly answered?: (act: GoalActKept) => GoalCameBack | undefined;
+  /** For how many days its emails have had no answer, by the act: those this turn is told of. */
+  readonly silent?: ReadonlyMap<string, number>;
   readonly results: readonly GoalResult[];
   readonly trail: readonly GoalEntry[];
   /** When its last turn began, before this one. */
@@ -284,7 +309,8 @@ export const goalRecordView = (from: {
     return last.from === goalTargetAddress(act.targets) ? { they_wrote_to_the_user_since: { ...email, ...yours } } : { answered_by_somebody_else_there: { from: last.from, ...email, ...yours } };
   };
   const asked = shown('ask').map((act) => ({ ...id(act), what: act.text, asked: when(act.at), answer: ASKED[act.state],
-    ...(act.settled_at !== undefined ? { answered: when(act.settled_at) } : {}), ...(act.note !== undefined ? { note: act.note } : {}), ...since(act) }));
+    ...(act.settled_at !== undefined ? { answered: when(act.settled_at) } : {}), ...(act.note !== undefined ? { note: act.note } : {}), ...since(act),
+    ...(from.silent?.has(act.act_id) === true ? { it_has_had_no_answer_for: `${String(from.silent.get(act.act_id))} days` } : {}) }));
   const tasks = shown('task').map((act) => ({ ...id(act), task: act.text, given: when(act.at), state: GIVEN[act.state], ...(act.settled_at !== undefined ? { since: when(act.settled_at) } : {}) }));
   const fresh = (result: GoalResult): boolean => result.web === true && (from.since === undefined || result.at >= from.since);
   const found = from.results.filter(fresh).map((result) => ({ question: result.title, found: result.text.length <= ANSWER_GIVEN ? result.text

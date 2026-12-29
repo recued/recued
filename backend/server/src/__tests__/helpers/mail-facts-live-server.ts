@@ -574,13 +574,13 @@ export const bootMailFactsServer = async (
       }),
       // D-410 slice 12b — getting paid, through the server's own wiring (`aiAutomationInvoiceRemindersInputs`).
       ...aiAutomationInvoiceRemindersInputs({
-        records: opts.invoiceRecords ?? storage.recordsStore, block: execution.notificationBlock,
+        records: opts.invoiceRecords ?? storage.recordsStore, eventBus: storage.eventBus, block: execution.notificationBlock,
         executeDeps: () => execution.executeDeps,
       }),
       // D-410 slice 12e, its second part — tenants' requests, through the server's own wiring
       // (`aiAutomationTenantRequestsInputs`): Rental Book's tenants and tenancies.
       ...aiAutomationTenantRequestsInputs({
-        records: opts.tenantRecords ?? storage.recordsStore, block: execution.notificationBlock,
+        records: opts.tenantRecords ?? storage.recordsStore, eventBus: storage.eventBus, block: execution.notificationBlock,
         executeDeps: () => execution.executeDeps,
       }),
       // D-410 slice 12c — errands, through the server's own wiring (`aiAutomationErrandsInputs`): the owner's bills and

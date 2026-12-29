@@ -87,7 +87,7 @@ const errorMessage = (error: unknown): string =>
 /** Runner errors become durable-ish health detail and operator logs. Vendors,
  * fetch shims, and network stacks are allowed to echo request material, so
  * scrub every representation of the credential before surfacing it. */
-const redactCredential = (message: string, credential: string): string => {
+export const redactCredential = (message: string, credential: string): string => {
   const renderings = [credential];
   try { renderings.push(encodeURI(credential)); } catch { /* raw still covered */ }
   try { renderings.push(encodeURIComponent(credential)); } catch { /* raw still covered */ }

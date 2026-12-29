@@ -28,6 +28,7 @@ const keeps = (title: string, text = 'Acme: 3 invoices.'): Turned => async (_tur
   await call(GOAL_END_TOOL, WAIT);
 };
 const waits: Turned = async (_turn, call) => { await call(GOAL_END_TOOL, WAIT); };
+const HELD = { name: 'Remind clients', on: true, stuck: [], waiting: [wait({ text: 'Send a reminder to Acme', targets: ['to:billing@acme.example'] })] };
 /** What looks things up on the web here. */
 const WEB = { packs: ['recued-core.tavily'], reads: ['recued-core/read-web-address'] };
 const EMAIL = { to: 'billing@acme.example', subject: 'Invoice 2031', text: 'Hello, invoice 2031 was due on 3 January. Could you tell me when it will be paid?' };
@@ -297,7 +298,7 @@ describe('D-419 §5.7 — it wakes up', () => {
 
 describe('D-419 §5.4 — an email it sent is answered', () => {
   const FROM = EMAIL.to; const LINE = `${FROM} answered its email: “We pay on Friday”.`;
-  /** A goal whose email went out with its owner's yes, and that waits for an answer: two turns so far. */
+  /** A goal whose email went out with its owner's yes, and that waits for an answer: one turn so far, since a yes starts none. */
   const sentOne = async (draft: GoalDraft = WORKS) => {
     const one = world(); let asked: string | undefined; const records: Record<string, unknown>[] = [];
     one.state.turn = async (_turn, call) => {
@@ -305,7 +306,7 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
       asked ??= (await call(GOAL_EMAIL_TOOL, EMAIL)).asked; await call(GOAL_END_TOOL, WAIT);
     };
     await one.started(draft); await one.tick(); await one.answer(asked!, true); await one.settled();
-    expect(one.box.sent).toHaveLength(1); expect(one.state.turns.length).toBeGreaterThan(0);
+    expect(one.box.sent).toHaveLength(1); expect(one.state.turns).toHaveLength(1);
     one.state.now += 10 * 60_000;
     /** Somebody's email comes in, and the mailbox says so. */
     const comes = async (over: Partial<GoalCameBack> = {}): Promise<void> => {
@@ -320,17 +321,17 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
 
   it('its next turn starts at once, not at its next look, and the answer is said once', async () => {
     const { state, service, comes, settled, tick, trail, records, store } = await sentOne();
-    expect(state.turns).toHaveLength(2);
     await comes();
-    expect(state.turns).toHaveLength(3);
-    expect(state.turns[2]).toMatchObject({ shown: 'Recued started to work on this goal: somebody answered an email it sent.', message: expect.stringContaining('You work now because somebody answered an email you sent, and the record says where that answer is.') });
-    expect(records[2]).toMatchObject({ you_asked: [{ what: `Email to ${FROM}: Invoice 2031`, they_wrote_to_the_user_since: { subject: 'We pay on Friday', slug: 'work', record_id: 'mail:20' } }],
+    expect(state.turns).toHaveLength(2);
+    expect(state.turns[1]).toMatchObject({ shown: 'Recued started to work on this goal: somebody answered an email it sent.', message: expect.stringContaining('You work now because somebody answered an email you sent, and the record says where that answer is.') });
+    // The turn has their yes too, which had started none.
+    expect(records[1]).toMatchObject({ you_asked: [{ what: `Email to ${FROM}: Invoice 2031`, answer: 'they said yes, and it is done', they_wrote_to_the_user_since: { subject: 'We pay on Friday', slug: 'work', record_id: 'mail:20' } }],
       lately: expect.arrayContaining([expect.stringContaining(LINE)]) });
     expect(trail().slice(-2)).toEqual([LINE, 'It worked, and left nothing new.']);
     expect(store.trail('goal_00001', 2)[1]).toMatchObject({ kind: 'reply', would_start: 'replied' });
     // Other mail comes in, and an hour goes by: nothing more to say of it, nor to do.
     service.mailCame(); await settled(); await tick(HOUR);
-    expect(state.turns).toHaveLength(3); expect(trail().filter((line) => line === LINE)).toHaveLength(1);
+    expect(state.turns).toHaveLength(2); expect(trail().filter((line) => line === LINE)).toHaveLength(1);
   });
 
   // Live, 2026-12-23: a turn began for a bounce the turn before it had read and dealt with, and had nothing to decide.
@@ -361,7 +362,7 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
     const mine = (more: { readonly received_at?: number } = {}) => service.handlesMail({ ...ref, ...more });
     expect([mine(), service.writesMail()]).toEqual([false, true]);
     await comes({ answers_it: true });
-    expect(records[2]).toMatchObject({ you_asked: [{ they_wrote_to_the_user_since: { record_id: 'mail:20', nobody_else_answers_it: expect.stringContaining('leave it to you') } }] });
+    expect(records[1]).toMatchObject({ you_asked: [{ they_wrote_to_the_user_since: { record_id: 'mail:20', nobody_else_answers_it: expect.stringContaining('leave it to you') } }] });
     expect([mine(), mine({ received_at: state.now }), service.handlesMail({ ...ref, record_id: 'mail:21' })]).toEqual([true, true, false]);
     // A mailbox is read for the first time: what is older than the goal answers nothing of it.
     expect(mine({ received_at: goal().started_at! - 1 })).toBe(false);
@@ -375,19 +376,19 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
 
   it('one they sent by itself, in no answer to its email, stays the owner\'s automations\' to answer, and is not called its own', async () => {
     const { comes, records } = await sentOne(); await comes();
-    expect(JSON.stringify(records[2])).not.toContain('nobody_else_answers_it');
+    expect(JSON.stringify(records[1])).toContain('mail:20'); expect(JSON.stringify(records[1])).not.toContain('nobody_else_answers_it');
   });
 
   it('⛔ mail that answers nothing of its starts nothing, and does not even make it look', async () => {
     const { state, service, settled } = await sentOne(); const { changed } = state;
     service.mailCame(); await settled();
-    expect([state.turns.length, state.changed]).toEqual([2, changed]);
+    expect([state.turns.length, state.changed]).toEqual([1, changed]);
   });
 
   it('⛔ within its turns for the day: past them its owner is asked, as for any other turn', async () => {
-    const { state, comes, tick, trail, standing } = await sentOne(quota(2, 'ask'));
+    const { state, comes, tick, trail, standing } = await sentOne(quota(1, 'ask'));
     await comes(); await tick();
-    expect(state.turns).toHaveLength(2); expect(trail()).toContain(LINE);
+    expect(state.turns).toHaveLength(1); expect(trail()).toContain(LINE);
     expect(await standing()).toMatchObject({ state: 'next', held_back: 'quota' }); expect(state.goOn).toHaveLength(1);
   });
 
@@ -397,7 +398,7 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
     state.turn = async (turn, call) => { said.push((await call(GOAL_EMAIL_TOOL, { ...EMAIL, text: 'Hello again.' })).refused); await before(turn, call); };
     await comes({ from: 'ana@acme.example', subject: 'Re: Invoice 2031' });
     expect(trail()).toContain(`ana@acme.example answered its email to ${FROM}: “Re: Invoice 2031”.`);
-    expect(records[2]).toMatchObject({ you_asked: [{ answered_by_somebody_else_there: { from: 'ana@acme.example', subject: 'Re: Invoice 2031', slug: 'work', record_id: 'mail:20' } }] });
+    expect(records[1]).toMatchObject({ you_asked: [{ answered_by_somebody_else_there: { from: 'ana@acme.example', subject: 'Re: Invoice 2031', slug: 'work', record_id: 'mail:20' } }] });
     expect(said).toEqual([expect.stringMatching(/^Not asked yet\. ana@acme\.example, who answered for billing@acme\.example, wrote to the user on .+ mail\.read, slug "work", record_id "mail:20"\./u)]);
   });
 
@@ -405,12 +406,12 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
     const { state, comes, records, trail } = await sentOne();
     await comes({ from: 'mailer-daemon@acme.example', subject: 'Undeliverable', undelivered: true });
     expect(trail()).toContain(`Its email to ${FROM} did not arrive.`);
-    expect(state.turns[2]!.message).toContain('You work now because an email you sent did not arrive, and the record says which.');
-    expect(records[2]).toMatchObject({ you_asked: [{ it_did_not_arrive: { subject: 'Undeliverable', slug: 'work', record_id: 'mail:20' } }] });
+    expect(state.turns[1]!.message).toContain('You work now because an email you sent did not arrive, and the record says which.');
+    expect(records[1]).toMatchObject({ you_asked: [{ it_did_not_arrive: { subject: 'Undeliverable', slug: 'work', record_id: 'mail:20' } }] });
   });
 
   it('⛔ a goal that may read mail no more, or only watches, is told of none', async () => {
-    for (const [change, turns] of [[with_({ uses: { kinds: [], packs: [] } }), 3], [DRAFT, 2]] as const) {
+    for (const [change, turns] of [[with_({ uses: { kinds: [], packs: [] } }), 2], [DRAFT, 1]] as const) {
       const { state, service, comes, goal, trail, settled, tick } = await sentOne();
       await service.save({ goal_id: 'goal_00001', revision: goal().revision, draft: change }); await settled(); const so_far = state.turns.length;
       await comes(); await tick(HOUR);
@@ -422,7 +423,76 @@ describe('D-419 §5.4 — an email it sent is answered', () => {
     const { state, comes, tick, trail } = await sentOne();
     state.unlocked = false; await comes(); state.unlocked = true;
     expect(trail()).not.toContain(LINE);
-    await tick(HOUR); expect(trail()).toContain(LINE); expect(state.turns).toHaveLength(3);
+    await tick(HOUR); expect(trail()).toContain(LINE); expect(state.turns).toHaveLength(2);
+  });
+});
+
+// Live, 2026-12-23 to 26: ten turns of thirty started for nothing but a plain yes or no, and eight of those only wrote it on the
+// goal's page. The goal had ten a day, and used eight or nine of them on three days of four.
+describe('D-419 §5.5 — a plain yes or no', () => {
+  const to = (name: string): readonly [string, Record<string, unknown>] => [GOAL_EMAIL_TOOL, { ...EMAIL, to: `billing@${name}.example` }];
+  /** Its first turn asks for these; each later one reads its record. */
+  const asked = async (asks: readonly (readonly [string, Record<string, unknown>])[], end: Record<string, unknown> = WAIT) => {
+    const one = world(); const records: Record<string, unknown>[] = []; let first = true;
+    one.state.turn = async (_turn, call) => {
+      if (first) { first = false; for (const ask of asks) expect((await call(...ask)).asked).toBeDefined(); } else records.push((await call(GOAL_RECORD_TOOL)).result!);
+      await call(GOAL_END_TOOL, end);
+    };
+    await one.started(WORKS); await one.tick(); return { ...one, records };
+  };
+  const ANSWERED = 'Recued started to work on this goal: you answered something it waited for.';
+
+  it('⛔ starts no turn: the next morning one takes up all of them, and until then the page has by when', async () => {
+    const { answer, settled, tick, state, standing, records, trail } = await asked([to('acme'), to('bolt'), to('cove')]);
+    await answer('run_goal_1', true); await answer('run_goal_2', false); await answer('run_goal_3', true); await settled(); await tick(HOUR);
+    expect(trail()).toEqual(expect.arrayContaining(['You said yes, and it is done: Email to billing@acme.example: Invoice 2031.', 'You said no: Email to billing@bolt.example: Invoice 2031.']));
+    expect(state.turns).toHaveLength(1); expect(await standing()).toMatchObject({ state: 'waiting', turns_today: 1, takes_up_by: at('2027-01-02', '08:00') });
+    state.now = at('2027-01-02', '07:30'); await tick(); expect(state.turns).toHaveLength(1);
+    await tick(HOUR); expect(state.turns.slice(1).map((turn) => turn.shown)).toEqual([ANSWERED]); expect(await standing()).not.toHaveProperty('takes_up_by');
+    expect(records).toEqual([expect.objectContaining({ you_asked: ['cove', 'bolt', 'acme'].map((name) => expect.objectContaining({
+      what: `Email to billing@${name}.example: Invoice 2031`, answer: expect.stringMatching(name === 'bolt' ? /^they said no/u : /^they said yes, and it is done$/u) })) })]);
+    await tick(DAY); expect(state.turns).toHaveLength(2);
+  });
+
+  it('⛔ any turn before that takes it up, and none starts for it again', async () => {
+    const { answer, settled, tick, state, standing, records, service } = await asked([to('acme')]);
+    await answer('run_goal_1', true); await settled(); expect(await standing()).toHaveProperty('takes_up_by');
+    await service.tell('goal_00001', 'Bolt is slow.'); await tick(); expect(state.turns).toHaveLength(2);
+    expect(records).toEqual([expect.objectContaining({ you_asked: [expect.objectContaining({ answer: 'they said yes, and it is done' })] })]); expect(await standing()).not.toHaveProperty('takes_up_by');
+    await tick(DAY); expect(state.turns).toHaveLength(2);
+  });
+
+  it('is taken up with its next check, when that comes sooner than the morning', async () => {
+    const { answer, settled, tick, state, standing } = await asked([to('acme')], { ...WAIT, until: '2027-01-01T17:00' });
+    await answer('run_goal_1', true); await settled(); expect(await standing()).toMatchObject({ takes_up_by: at('2027-01-01', '17:00') });
+    state.turn = waits; state.now = at('2027-01-01', '17:00'); await tick(); expect(state.turns).toHaveLength(2);
+    await tick(DAY); expect(state.turns).toHaveLength(2);
+  });
+
+  it('⛔ one given while a turn runs starts none right after it, and is not lost', async () => {
+    const { answer, settled, tick, state, service, store } = await asked([to('acme')]);
+    state.turn = async (turn, call) => { await answer('run_goal_1', false); await vi.waitFor(() => { expect(store.acts('goal_00001', 'waiting')).toEqual([]); }); await waits(turn, call); };
+    await service.tell('goal_00001', 'Bolt is slow.'); await settled(); await tick(HOUR); expect(state.turns).toHaveLength(2);
+    state.turn = waits; state.now = at('2027-01-02', '08:30'); await tick(); expect(state.turns.slice(2).map((turn) => turn.shown)).toEqual([ANSWERED]);
+  });
+
+  it('⛔ nothing takes one up in a goal that ended, so its page names no day', async () => {
+    const { answer, settled, standing, service, goal } = await asked([to('acme')]); await answer('run_goal_1', true); await settled();
+    expect(await standing()).toHaveProperty('takes_up_by'); await service.end('goal_00001', goal().revision); expect(await standing()).not.toHaveProperty('takes_up_by');
+  });
+
+  it('while its owner has paused it nothing takes it up, so the page names no day; it does once they let it go on', async () => {
+    const { answer, settled, tick, state, standing, service, goal } = await asked([to('acme')]);
+    await answer('run_goal_1', true); await settled(); await service.pause('goal_00001', goal().revision, true);
+    expect(await standing()).toMatchObject({ held_back: 'paused' }); expect(await standing()).not.toHaveProperty('takes_up_by');
+    await tick(DAY); expect(state.turns).toHaveLength(1);
+    await service.pause('goal_00001', goal().revision, false); await tick(); expect(state.turns).toHaveLength(2);
+    await tick(DAY); expect(state.turns).toHaveLength(2);
+  });
+
+  it.each([['a yes', true, 'Next time in German'], ['a no', false, 'Too harsh']] as const)('⛔ with a note, %s starts one at once', async (_what, yes, note) => {
+    const { answer, settled, state } = await asked([to('acme')]); await answer('run_goal_1', yes, note); await settled();
+    expect(state.turns.slice(1).map((turn) => turn.shown)).toEqual([ANSWERED]);
   });
 });
 
@@ -451,7 +521,7 @@ describe('D-419 §5.7 — a server that stopped', () => {
     await next.tick();
     expect(next.state.turns).toHaveLength(1);
     expect(next.state.turns[0]!.shown).toBe('Recued started to work on this goal: its last turn was cut short; you started it.');
-    expect(next.state.turns[0]!.message).toContain('your last turn was cut short');
+    expect(next.state.turns[0]!.message).toContain('your last turn was cut short'); expect(next.state.turns[0]!.message).toContain('this is its first turn');
     expect(next.trail()).toContain('Recued stopped in the middle of its turn. What that turn had left is kept.');
     expect(record).toMatchObject({ results_you_kept: [{ title: 'Who owes what' }], tasks_you_gave: [{ task: 'Call Acme about invoice 2031', state: 'not done yet' }] });
     expect(did).toEqual([{ result: { result_id: expect.any(String), unchanged: expect.any(String) } }, { result: { unchanged: expect.any(String) } }]);
@@ -469,19 +539,22 @@ describe('D-419 §5.7 — a server that stopped', () => {
     await first.service.dispose();
 
     const next = world({}, file); next.state.now = at('2027-01-02'); next.state.own = state.own; next.held.set(run!, first.held.get(run!)!);
-    let record: Record<string, unknown> | undefined;
-    next.state.turn = async (_turn, call) => { record = (await call(GOAL_RECORD_TOOL)).result; await call(GOAL_END_TOOL, WAIT); };
     await next.tick();
     // It waits as before: a restart is no news.
     expect(next.state.turns).toEqual([]);
     expect(await next.standing()).toMatchObject({ acts: [{ kind: 'ask', state: 'waiting' }] });
     await next.answer(run!, true); await next.settled(); await next.settled();
     expect(next.box.sent.map((mail) => [mail.to, mail.subject, mail.reconciliation_id])).toEqual([[['billing@acme.example'], 'Invoice 2031', expect.stringMatching(/^goal:/u)]]);
-    expect(next.state.turns.map((turn) => turn.shown)).toEqual(['Recued started to work on this goal: you answered something it waited for.']);
-    expect(record).toMatchObject({ you_asked: [{ what: 'Email to billing@acme.example: Invoice 2031', answer: 'they said yes, and it is done' }] });
     // The same yes again, as a server that stopped after sending would run it: nothing goes twice.
     await next.answer(run!, true);
     expect(next.box.sent).toHaveLength(1);
+    // A yes alone starts no turn, and is not forgotten when the server stops again: the next morning one takes it up.
+    expect(next.state.turns).toEqual([]); await next.service.dispose();
+    const last = world({}, file); last.state.now = at('2027-01-03', '07:30'); let record: Record<string, unknown> | undefined;
+    last.state.turn = async (_turn, call) => { record = (await call(GOAL_RECORD_TOOL)).result; await call(GOAL_END_TOOL, WAIT); };
+    await last.tick(); expect(last.state.turns).toEqual([]);
+    await last.tick(HOUR); expect(last.state.turns.map((turn) => turn.shown)).toEqual(['Recued started to work on this goal: you answered something it waited for.']);
+    expect(record).toMatchObject({ you_asked: [{ what: 'Email to billing@acme.example: Invoice 2031', answer: 'they said yes, and it is done' }] });
   });
 
   it('a server that is locked starts no turn, and goes on once it is unlocked', async () => {
@@ -901,7 +974,6 @@ describe('D-419 §5.9 — pauses', () => {
 });
 
 describe('D-419 §5.11 — ⛔ it never goes around an approval', () => {
-  const HELD = { name: 'Remind clients', on: true, stuck: [], waiting: [wait({ text: 'Send a reminder to Acme', targets: ['to:billing@acme.example'] })] };
   it('does not ask for what an automation already asks for, nor for another person at the same company', async () => {
     const { started, state, tick, box } = world();
     state.automations['dish:dsh_remind'] = HELD; const got: unknown[] = [];
@@ -1057,6 +1129,87 @@ describe('D-419 §5.10 — what its owner tells it', () => {
   });
 });
 
+describe('D-419 §5.7 — ⛔ somebody who does not answer', () => {
+  it('is what the first turn after five days is told of, which alone reads in the record who it is, and no other until as long again', async () => {
+    const { started, state, service, tick, box, answer, goal } = world(); let run: string | undefined; let record: { you_asked?: Record<string, unknown>[] } | undefined;
+    state.turn = async (_turn, call) => { run = (await call(GOAL_EMAIL_TOOL, EMAIL)).asked; await call(GOAL_END_TOOL, WAIT); };
+    await started({ ...WORKS, target_on: '2027-03-31' }); await tick(); await answer(run!, true); box.silent[EMAIL.to] = state.now; const sent = state.now;
+    state.turn = async (_turn, call) => { record = (await call(GOAL_RECORD_TOOL)).result; await call(GOAL_END_TOOL, { ...WAIT, until: '2027-03-20' }); };
+    /** What a turn so many days after the email is told, and what it reads of it. */
+    const after = async (days: number): Promise<unknown[]> => {
+      state.now = sent + days * 24 * HOUR; await service.tell('goal_00001', `Day ${String(days)}.`); await tick();
+      const { message } = state.turns.at(-1)!; expect(message).toContain('You work now because'); expect(message).not.toContain('acme.example');
+      return [/an email you sent has had no answer for (\d+ days)/u.exec(message)?.[1], record!.you_asked![0]!.it_has_had_no_answer_for];
+    };
+    expect([await after(2), await after(5), await after(6), await after(10)]).toEqual([[undefined, undefined], ['5 days', '5 days'], [undefined, undefined], ['10 days', '10 days']]);
+    // One of its automations waits for the owner's yes to write to them.
+    const dish = state.automations['dish:dsh_remind']!; const step = { id: 'case_1', ask_id: 'ask_1', text: 'Remind Acme', since: state.now, automation: 'dish:dsh_remind', targets: [`to:${EMAIL.to}`] };
+    state.automations['dish:dsh_remind'] = { ...dish, waiting: [step] }; expect(await after(15)).toEqual([undefined, undefined]); state.automations['dish:dsh_remind'] = dish;
+    // Somebody answered; and a goal that may use the owner's email no more could not write again.
+    const since = box.silent[EMAIL.to]!; delete box.silent[EMAIL.to]; expect(await after(20)).toEqual([undefined, undefined]);
+    box.silent[EMAIL.to] = since; await service.save({ goal_id: 'goal_00001', revision: goal().revision, draft: { ...with_({ uses: { ...WORKS.work!.uses, kinds: [] } }), target_on: '2027-03-31' } });
+    expect(await after(25)).toEqual([undefined, undefined]);
+  });
+});
+
+describe('D-419 §5.7 — ⛔ a turn that never heard who does not answer', () => {
+  it('leaves it to the next one: the turn failed, its owner stopped it, or its mailbox was not being read that morning', async () => {
+    const { started, state, service, tick, box, answer } = world(); let run: string | undefined;
+    state.turn = async (_turn, call) => { run = (await call(GOAL_EMAIL_TOOL, EMAIL)).asked; await call(GOAL_END_TOOL, WAIT); };
+    await started({ ...WORKS, target_on: '2027-03-31' }); await tick(); await answer(run!, true); const sent = state.now;
+    const after = async (days: number, turn: typeof state.turn): Promise<string | undefined> => {
+      state.turn = turn; state.now = sent + days * 24 * HOUR; await service.tell('goal_00001', `Day ${String(days)}.`); await tick();
+      return /an email you sent has had no answer for (\d+ days)/u.exec(state.turns.at(-1)!.message)?.[1];
+    };
+    const ends: typeof state.turn = async (_turn, call) => { await call(GOAL_END_TOOL, { ...WAIT, until: '2027-03-20' }); };
+    expect(await after(5, ends)).toBeUndefined(); box.silent[EMAIL.to] = sent;
+    expect(await after(6, async () => { throw new Error('The model did not answer.'); })).toBe('6 days');
+    expect(await after(6.5, async () => ({ kind: 'stopped' }))).toBe('6 days');
+    expect([await after(7, ends), await after(8, ends), await after(11.9, ends), await after(12.1, ends)]).toEqual(['7 days', undefined, undefined, '12 days']);
+  });
+});
+
+describe('D-419 §5.6 — ⛔ no turn plans past the end of its goal', () => {
+  const OVER = at('2027-01-04', '08:00');
+  /** A turn that ends with this `until`, twice when it is told not to: what it was told, and when its goal looks again. */
+  const ended = async (until: string | undefined, now = at('2027-01-01'), target_on = '2027-01-03'): Promise<[told: string[], until: number | undefined]> => {
+    const { started, state, tick, standing } = world(); const told: string[] = []; const end = { next: 'wait', then: 'See who has paid', ...(until !== undefined ? { until } : {}) };
+    state.turn = async (_turn, call) => { for (let left = 2; left > 0; left -= 1) { const { refused } = await call(GOAL_END_TOOL, end); if (refused === undefined) return; told.push(refused); } };
+    state.now = now; await started({ ...WORKS, target_on }); await tick();
+    return [told, (await standing())?.pointer?.until];
+  };
+  const PAST = 'The goal ends with 3 January 2027: Recued then tells the user how it ended, and you do not work on it after that. Leave until out, and promise nothing in then for a later day.';
+
+  it.each<[string, string | undefined, string[], number]>([
+    ['a later day is refused, once', '2027-01-06', [PAST], OVER],
+    ['the morning after its last day is when it is over', '2027-01-04', [], OVER],
+    ['an hour later is past it', '2027-01-04T09:00', [PAST], OVER],
+    ['none given', undefined, [], OVER],
+    ['a time before it stays', '2027-01-03T18:00', [], at('2027-01-03', '18:00')],
+    ['the last hour of its last day, when no look comes any more', '2027-01-03T23:59', [], OVER],
+  ])('%s', async (_name, until, told, looks) => { expect(await ended(until)).toEqual([told, looks]); });
+
+  it('on its last day, that day means until it is over, and any other time that has passed is still refused', async () => {
+    const evening = at('2027-01-03', '22:12'); const passed = 'That time has passed: it is 2027-01-03T22:12 for the user. Give a later one, or leave until out.';
+    expect(await ended('2027-01-03', evening)).toEqual([[], OVER]);
+    expect((await ended('2027-01-03T18:00', evening))[0]).toEqual([passed, passed]); expect((await ended('2027-01-02', evening))[0]).toEqual([passed, passed]);
+  });
+
+  it('with weeks to go it looks again within the week, whatever day it names', async () => {
+    const week = (told: string[]) => [told, expect.closeTo(at('2027-01-08'), -5)];
+    expect(await ended('2027-01-20', undefined, '2027-01-31')).toEqual(week([]));
+    expect(await ended('2027-02-10', undefined, '2027-01-31')).toEqual(week([PAST.replace('3 January', '31 January')]));
+  });
+
+  it('one its owner stopped waits a week at most, and not past the end', async () => {
+    const stopped = async (target_on: string): Promise<number | undefined> => {
+      const { started, state, tick, standing } = world(); state.turn = async (_turn, call) => { await call(GOAL_END_TOOL, { next: 'work', then: 'The next one' }); return { kind: 'stopped' }; };
+      await started({ ...WORKS, target_on }); await tick(); return (await standing())?.pointer?.until;
+    };
+    expect(await stopped('2027-01-03')).toBe(OVER); expect(await stopped('2027-01-31')).toBeLessThan(at('2027-01-08', '08:05')); expect(await stopped('2027-01-31')).toBeGreaterThan(at('2027-01-07', '08:00'));
+  });
+});
+
 describe('D-419 — what it leaves its owner', () => {
   it('a task goes on their own list once, says which goal it is for, and its goal hears when it is done', async () => {
     const { started, state, tick, trail } = world();
@@ -1075,6 +1228,42 @@ describe('D-419 — what it leaves its owner', () => {
     expect(state.turns).toHaveLength(2);
     expect(trail()).toContain('You did what it asked of you: Call Acme about invoice 2031.');
     expect(record).toMatchObject({ tasks_you_gave: [{ task: 'Call Acme about invoice 2031', state: 'done' }] });
+  });
+
+  it('⛔ one they tick off is seen within seconds, the next in the same minute with it or after it, and no other task of theirs is followed', async () => {
+    const { started, state, service, tick, trail } = world();
+    state.turn = async (_turn, call) => { for (const title of ['Call Acme', 'Call Bolt', 'Call Cobb']) await call(GOAL_TASK_TOOL, { title }); await call(GOAL_END_TOOL, WAIT); };
+    await started(WORKS); await tick();
+    const [acme, bolt, cobb] = state.list.map((task) => `task:${task.key}`); const settle = () => new Promise((done) => { setTimeout(done, 30); });
+    state.turn = async (_turn, call) => { await call(GOAL_END_TOOL, WAIT); };
+    state.now += 60_000; const looked = state.changed;
+    service.taskChanged('task:theirs'); await settle();
+    expect(state.changed).toBe(looked);
+    state.tasks[acme!] = 'done'; service.taskChanged(acme!);
+    await expect.poll(trail).toContain('You did what it asked of you: Call Acme.');
+    await expect.poll(() => state.turns).toHaveLength(2);
+    // It looked just now: two more within the minute are one look, as the minute is up.
+    state.tasks[bolt!] = 'done'; service.taskChanged(bolt!); await settle();
+    expect(trail()).not.toContain('You did what it asked of you: Call Bolt.');
+    state.now += 60_000; state.tasks[cobb!] = 'gone'; service.taskChanged(cobb!);
+    await expect.poll(trail).toContain('You did what it asked of you: Call Bolt.');
+    expect(trail()).toContain('A task it gave you is off your list: Call Cobb.');
+    await expect.poll(() => state.turns).toHaveLength(3);
+    // Of one that is settled, nothing more is news.
+    state.now += 60_000; await settle(); const last = state.changed; service.taskChanged(acme!); await settle();
+    expect(state.changed).toBe(last);
+  });
+
+  it('⛔ a task that changes while Recued is locked, or after its goal has ended, stops nothing and starts nothing', async () => {
+    const { started, state, service, tick, goal } = world();
+    state.turn = async (_turn, call) => { await call(GOAL_TASK_TOOL, { title: 'Call Acme' }); await call(GOAL_END_TOOL, WAIT); };
+    await started(WORKS); await tick();
+    const id = `task:${state.list[0]!.key}`; const settle = () => new Promise((done) => { setTimeout(done, 30); }); const seen = async (): Promise<number> => { state.now += 60_000; const was = state.changed; service.taskChanged(id); await settle(); return state.changed - was; };
+    expect(await seen()).toBeGreaterThan(0);
+    state.unlocked = false;
+    expect(await seen()).toBe(0);
+    state.unlocked = true; await service.end('goal_00001', goal().revision);
+    expect(await seen()).toBe(0);
   });
 
   it('a result is written over by its id, read whole, and deleted by its owner', async () => {
@@ -1215,7 +1404,7 @@ describe('D-419 §5.6 — what it asked or gave no longer holds', () => {
       const [ask] = one.store.acts('goal_00001').filter((act) => act.kind === 'ask').map((act) => act.act_id);
       for (const args of [{ id: 'someone-elses', why: 'x' }, { id: ask, why: ' ' }, { id: ask, why: 'x'.repeat(301) }, { id: ask, why: 'x' }]) said.push((await call(GOAL_BACK_TOOL, args)).refused);
     });
-    await one.answer('run_goal_1', false); await one.tick();
+    await one.answer('run_goal_1', false, 'Not now'); await one.tick();
     expect(said).toEqual(['You asked or gave nothing with that id. goal.record has the ids of what waits.', ...Array.from({ length: 2 }, () => 'Say why it no longer holds, in up to 300 characters.'),
       'Not taken back. It does not wait for the user any more. The record says what became of it.']);
     expect(one.state.withdrawn).toEqual([]);
@@ -1273,6 +1462,31 @@ describe('D-419 — it is over', () => {
     expect(goal().paused).toBeUndefined();
     expect(state.turns).toHaveLength(2);
     expect(await standing()).toMatchObject({ results: [{ title: 'From the first time' }] });
+    expect(state.turns.map((turn) => turn.message.includes('this is its first turn'))).toEqual([true, false]);
+    expect(state.turns[1]!.message).toContain('You work now because the user started this goal again after it had ended');
+  });
+
+  it('⛔ started again, it still knows what its owner told it and said no to, with what they say as they start it', async () => {
+    const { started, state, tick, service, goal, store } = world(); let record: Record<string, unknown> | undefined;
+    state.automations['dish:dsh_remind'] = HELD;
+    state.turn = async (_turn, call) => { record = (await call(GOAL_RECORD_TOOL)).result; await call(GOAL_TASK_TOOL, { title: 'Call Acme' }); await call(GOAL_END_TOOL, WAIT); };
+    await started(WORKS); await tick(); await service.tell('goal_00001', 'Leave Bolt to me.'); await tick();
+    state.automations['dish:dsh_remind'] = { ...HELD, waiting: [] }; state.outcomes.run_1 = { outcome: 'no', note: 'They paid already' };
+    service.askClosed('ask_1'); await new Promise((resolve) => { setTimeout(resolve, 10); }); await tick();
+    const kept = store.workOf('goal_00001'); expect([kept.told?.length, kept.refused?.length]).toEqual([1, 1]);
+    await service.end('goal_00001', goal().revision); await service.start('goal_00001', goal().revision, undefined, 'Bolt has paid.'); await tick();
+    expect(record).toMatchObject({ the_user_told_you: [{ what: 'Leave Bolt to me.' }, { what: 'Bolt has paid.' }], they_said_no_in_an_automation: [{ what: 'Send a reminder to Acme' }] });
+    // What it had planned is of the time before: the first turn plans anew.
+    expect(record).not.toHaveProperty('note_from_your_last_turn');
+    expect(state.turns.at(-1)!.message).toContain('the user started this goal again after it had ended');
+  });
+
+  it('started again, it keeps as much of what it was told as ever, the newest', async () => {
+    const { started, service, goal, store } = world(); await started(WORKS);
+    for (let one = 1; one <= GOAL_TOLD_KEPT; one += 1) await service.tell('goal_00001', `Word ${String(one)}`);
+    await service.end('goal_00001', goal().revision); await service.start('goal_00001', goal().revision, undefined, 'The last word');
+    const kept = store.workOf('goal_00001').told!.map((one) => one.text);
+    expect([kept.length, kept[0], kept.at(-1)]).toEqual([GOAL_TOLD_KEPT, 'Word 2', 'The last word']);
   });
 });
 

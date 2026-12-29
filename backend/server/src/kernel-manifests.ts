@@ -124,7 +124,7 @@ const MANIFESTS = [
       : action === 'update' ? { draft_id: null, expected_revision: null, content: null }
       : { draft_id: null, expected_revision: null },
     output: action === 'delete' ? { deleted: 'deleted' } : { draft_id: 'draft_id', incarnation: 'incarnation',
-      revision: 'revision', content: 'content', origin_contract_id: 'origin_contract_id', created_at: 'created_at', updated_at: 'updated_at' },
+      revision: 'revision', content: 'content', sent: 'sent', origin_contract_id: 'origin_contract_id', created_at: 'created_at', updated_at: 'updated_at' },
   })),
   // D-264 — the fifth draft verb, and deliberately NOT part of the map above.
   // Those four say "cannot send, schedule or approve" and touch nothing outside
@@ -3613,6 +3613,24 @@ const MANIFESTS = [
     }
   },
   {
+    "slug": "webhook-conversation-track",
+    "name": "Track a GitHub conversation",
+    "description": "Use the event that started this recipe to update a private review for one GitHub repository. Pass the webhook event reference and the project as owner/name. Returns only whether the event was accepted. Nothing is sent to GitHub.",
+    "author": "recued",
+    "kind": "storage",
+    "version": 1,
+    "category": "action",
+    "risk_tier": "write",
+    "tags": ["kernel", "webhook", "github"],
+    "input": {
+      "event_ref": null,
+      "project": null
+    },
+    "output": {
+      "accepted": "accepted"
+    }
+  },
+  {
     "slug": "webhook-event-get",
     "name": "Fetch one accepted webhook event for the active recipe run",
     "description": "Return one decoded accepted webhook event through the D-201 consumer-binding gate. The authored input carries only an opaque event_ref; the engine supplies the recipe_id and run_id out of unforgeable StepMeta. Authorization requires the current installed binding, exact recipe trigger, scoped_read grant, active dispatch, and payload pin both before and after decryption. It never returns raw request bytes, signature headers, credentials, or sibling batch events.",
@@ -3841,7 +3859,7 @@ const MANIFESTS = [
   {
     "slug": "file-set-scan-status",
     "name": "Report a file's virus-scan verdict",
-    "description": "Patch a data.file.received record's scan_status hot field to a local virus scanner's verdict ('clean' / 'flagged'; 'pending' / 'unscanned' are also accepted) and emit an `updated` event. The reception inbox reads scan_status back, so a 'flagged' upload surfaces a sharper warning at approve while a 'clean' one clears the advisory scan-gate (D-173 P5). Idempotent: re-reporting the same verdict is a no-op (no spurious `updated`). Driven by the ClamAV scanner pack's reactive recipe after a local clamdscan over a freshly-ingested file. MCP-RESERVED: this kernel ingredient (author 'recued') is never exposed as an agent tool, so an external AI agent can never forge a 'clean' verdict on a malicious file — only the local scan recipe writes here. Gated under the data.file scope like file-persist / data-file-read.",
+    "description": "Patch a data.file.received record's scan_status hot field to a local virus scanner's verdict ('clean' / 'flagged'; 'pending' / 'unscanned' are also accepted) and emit an `updated` event. The reception inbox reads scan_status back, so a 'flagged' upload surfaces a sharper warning at approve while a 'clean' one clears the advisory scan-gate (D-173 P5). Idempotent: re-reporting the same verdict is a no-op (no spurious `updated`). Each scan speaks for itself: a file one scan flagged stays flagged when another calls it clean, and only the recipe that flagged it takes that back, by a later verdict of its own; the returned `scan_status` is what the file has now. Driven by the ClamAV scanner pack's reactive recipe after a local clamdscan over a freshly-ingested file. MCP-RESERVED: this kernel ingredient (author 'recued') is never exposed as an agent tool, so an external AI agent can never forge a 'clean' verdict on a malicious file — only the local scan recipe writes here. Gated under the data.file scope like file-persist / data-file-read.",
     "author": "recued",
     "kind": "storage",
     "version": 1,

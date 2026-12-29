@@ -11,7 +11,7 @@ import {
 import { serializeShellRoute } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { readStoredMailDraftContent, type MailDraft, type MailDraftSummary, type MailFollowUpAddress } from '@recued/contracts';
-import { readMailDraftPage, mailDraftRecipients } from './mail-draft-search.js';
+import { readMailDraftPage, mailDraftRecipients, mailDraftSentText } from './mail-draft-search.js';
 import { createMailFollowUpSurface, type MailFollowUpCallers } from './mail-follow-up-surface.js';
 import { mailRecoveryStatusText } from './compose-recovery.js';
 
@@ -61,6 +61,7 @@ ${MAIL_COMPOSE_STYLES}
 [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-row-notice { grid-column:1 / -1; }
 [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-open { display:block; max-width:100%; padding:4px 0; border:0; background:none; color:var(--accent); text-align:left; font:inherit; font-weight:600; cursor:pointer; overflow-wrap:anywhere; }
 [${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-context { min-width:0; margin:0; color:var(--fg-muted); font-size:13px; overflow-wrap:anywhere; }
+[${MAIL_ROUTE_HOST_ATTR}] .mail-route-draft-sent { color:var(--fg); font-weight:600; }
 [${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action] { min-block-size:40px; }
 [${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action][aria-disabled="true"] { opacity:.6; cursor:default; }
 [${MAIL_ROUTE_HOST_ATTR}] [data-mail-draft-action]:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
@@ -424,6 +425,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
       time.textContent = formatClientDateTime(row.updated_at, { includeSeconds: false }); edited.append(time);
       const recipients = mailDraftRecipients(row);
       summary.append(open);
+      if (row.sent) summary.append(context('sent', mailDraftSentText(row)));
       if (recipients) summary.append(context('recipients', recipients));
       item.append(summary, from, edited);
       open.setAttribute('aria-describedby', contextIds.join(' '));

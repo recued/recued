@@ -40,7 +40,7 @@ export interface FileReadRpcDeps {
   cloudAttachments?: CloudFileAttachmentDeps;
   /** D-106 follow-up — where a watched folder's file is brought into Chat as a
    *  copy; its import receipts live in this database. */
-  folderAttachments?: { db: Database.Database };
+  folderAttachments?: { db: Database.Database; instances?: import('./collections/instance-store.js').CollectionInstanceStore };
   conversions?: FilePreviewConversionDeps;
   diskRoom?: () => DiskRoom;
   downloadLinks?: FileDownloadLinks;
@@ -106,7 +106,7 @@ export const makeFileReadRpcHandlers = (
   let folder: ReturnType<typeof createFolderFileAttachments> | undefined;
   const folderFiles = () => {
     if (!deps.folderAttachments) throw new RpcError('not_configured', 'Watched folders cannot be brought into Chat here.', 503);
-    return folder ??= createFolderFileAttachments(deps.folderAttachments.db, deps.getFileReadDeps);
+    return folder ??= createFolderFileAttachments(deps.folderAttachments.db, deps.getFileReadDeps, deps.folderAttachments.instances);
   };
   /** A file in a folder Recued watches is brought into Chat the way a connected
    *  source's file is, over the same two calls, by its own importer. */

@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { newDishAiAutomation, newSupportCaseLife, type Dish, type EventTrigger } from '@recued/contracts';
+import { RpcError, newDishAiAutomation, newSupportCaseLife, type AutomationConflict, type Dish, type EventTrigger, type RecipeDefinition } from '@recued/contracts';
 import { validateRecipe } from '@recued/recipes';
 import { noticeRecipe, pauseChange } from '../flow-changes.js';
 import { gridDiff, gridEdit, simulateCell } from '../flow-preview.js';
 import { caseFlow } from '../flow-case-history.js';
 import { aiPlan } from '../flow-ai-plan.js';
 import { caseStarts, offersCaseSteps } from '../flow-case-options.js';
-import type { FlowCall, FlowSource } from '../flow-model.js';
+import { flowDiagram } from '../flow-diagram.js';
+import { readFlowSource, type FlowCall, type FlowSource } from '../flow-model.js';
 import { recordedOutcome, ruleActivity } from '../flow-run-history.js';
 import { plannedFlow } from '../flow-plan.js';
 
@@ -186,5 +187,92 @@ describe('Automation flow', () => {
     expect(choices(false)).not.toContain('Act if allowed');
     expect(choices(true)).toContain('Act if allowed');
     expect(plannedFlow({ ...source, enabled: false }).warnings.join(' ')).toMatch(/paused/i);
+  });
+});
+
+describe('D-432 — another automation in the way, on the step it is about', () => {
+  const recipe = { recipe_id: 'orders', version: 1, metadata: { name: 'Orders', author: 'me', description: '' }, variables: {},
+    prefetch_steps: [{ id: 'look', op: 'acme.crm.deal.read', args: {} }],
+    steps: [{ id: 'set_stage', op: 'acme.crm.deal.update', args: {} }, ...Array.from({ length: 12 }, (_, at) => ({ id: `more_${at}`, op: 'acme.crm.deal.read', args: {} }))],
+    output: { sections: [] } } as unknown as RecipeDefinition;
+  const other = { dish_id: receipts.dish_id, name: 'Receipts <1>' };
+  const conflict = (text: string, more: Partial<AutomationConflict> = {}): AutomationConflict => ({ kind: 'same_field', text, others: [other], ...more });
+  const planned = (conflicts: AutomationConflict[], more: Partial<FlowSource> = {}) => plannedFlow({ ...source, recipe, conflicts, ...more });
+  const met = (flow: ReturnType<typeof plannedFlow>) => flow.steps.flatMap(({ title, meets }) => (meets ?? []).map(({ text }) => [title, text]));
+
+  it('stands on its own step, with the way to the other; what starts it, and a step not shown, on the start', () => {
+    const flow = planned([conflict('sets the stage', { step_id: 'set_stage' }), conflict('reads it', { step_id: 'look' }), conflict('takes emails first'), conflict('gone', { step_id: 'no_such_step' })]);
+    const start = flow.steps[0]!.title;
+    expect(met(flow)).toEqual([[start, 'takes emails first'], [start, 'gone'], ['Look', 'reads it'], ['Set stage', 'sets the stage']]);
+    expect(flow.steps.find(({ title }) => title === 'Set stage')!.meets![0]!.links).toEqual([{ label: 'View “Receipts <1>”', href: `#automation/flow/dishes/${receipts.dish_id}` }]);
+    expect(met(planned([]))).toEqual([]);
+  });
+
+  it('is drawn on the step, the rest counted, and opens the group it is in', () => {
+    const drawn = (conflicts: AutomationConflict[]) => flowDiagram(planned(conflicts), false, () => '', true).html;
+    const html = drawn([conflict('A <b> also sets it', { step_id: 'set_stage' }), conflict('C too', { step_id: 'set_stage' }), conflict('D too', { step_id: 'set_stage' })]);
+    expect(html).toContain('<span class="af-meets">A &lt;b&gt; also sets it <b>2 more</b></span>');
+    expect(html).not.toContain('C too');
+    expect(html.match(/<details class="af-group"( open)?>/gu)).toEqual(['<details class="af-group" open>', '<details class="af-group">']);
+    expect(drawn([]).match(/<details class="af-group"( open)?>/gu)).toEqual(['<details class="af-group">', '<details class="af-group">']);
+    expect(drawn([])).not.toContain('af-meets');
+  });
+
+  it('stands on a check the timer makes before it starts a run', () => {
+    const checked = { ...recipe, trigger_steps: [{ id: 'is_new', op: 'acme.crm.deal.read', args: {} }] } as unknown as RecipeDefinition;
+    const timers = [{ dish_id: orders.dish_id, recipe_id: orders.recipe_id }] as unknown as FlowSource['timers'];
+    const gate = planned([conflict('moves it away', { step_id: 'is_new' })], { recipe: checked, timers }).steps.find(({ paths }) => paths?.some(({ meets }) => meets));
+    expect(gate!.paths!.map(({ title, meets }) => [title, meets?.map(({ text }) => text)])).toEqual([['Is new', ['moves it away']]]);
+  });
+
+  it('is told in full in the step\'s details, each with its links', () => {
+    const inspector = { innerHTML: '', hidden: false, scrollTop: 0 };
+    const button = { setAttribute: () => undefined, closest: () => null };
+    const host = { clientWidth: 1200, querySelector: (selector: string) => (selector === '#af-inspect' ? inspector : selector === '[data-step="2"]' ? button : null) } as unknown as HTMLElement;
+    const flow = planned([conflict('A <b> also sets it', { step_id: 'set_stage' }), conflict('C too', { step_id: 'set_stage' })]);
+    expect(flow.steps[2]!.title).toBe('Set stage');
+    flowDiagram(flow, false, () => '', true).select(host, 2);
+    const link = `<div class="af-links"><a href="#automation/flow/dishes/${receipts.dish_id}"`;
+    expect(inspector.innerHTML).toContain('<section class="af-meeting" aria-label="Another automation">');
+    expect(inspector.innerHTML).toContain('<p class="af-meets">A &lt;b&gt; also sets it</p>');
+    expect(inspector.innerHTML).toContain('<p class="af-meets">C too</p>');
+    expect(inspector.innerHTML.split(link)).toHaveLength(3);
+    expect(inspector.innerHTML).toContain('View “Receipts &lt;1&gt;”');
+  });
+
+  it('leaves those an AI automation holds back to its Related automations', () => {
+    const ai: Dish = { ...orders, ai_automation: { ...newDishAiAutomation(), switched_over: true } };
+    const both = [conflict('starts on new emails too', { kind: 'goes_first' }), conflict('answers them too', { kind: 'same_person' })];
+    expect(met(planned(both, { dish: ai })).map(([, text]) => text)).toEqual(['answers them too']);
+    expect(met(planned(both)).map(([, text]) => text)).toEqual(['starts on new emails too', 'answers them too']);
+  });
+
+  it('is asked for with the page; a server that cannot tell says nothing, a failure is said', async () => {
+    const read = async (conflicts: () => unknown) => {
+      const asked: unknown[] = [];
+      const call = (async (method: string, args: unknown) => {
+        switch (method) {
+          case 'dishes.list': return { dishes: [orders] };
+          case 'triggers.list': return { triggers: [] };
+          case 'schedules.list': return { schedules: [] };
+          case 'auto_run.list': return { entries: [] };
+          case 'recipe.get': return { recipe: { recipe } };
+          case 'dishes.conflicts': asked.push(args); return conflicts();
+          default: throw new RpcError('unknown_method', method);
+        }
+      }) as FlowCall;
+      return { asked, source: await readFlowSource({ section: 'dishes', id: orders.dish_id }, call) };
+    };
+    const line = conflict('sets the stage', { step_id: 'set_stage' });
+    const told = await read(() => ({ automations: [{ dish_id: orders.dish_id, name: 'orders', conflicts: [line] }] }));
+    expect(told.asked).toEqual([{ dish_id: orders.dish_id }]);
+    expect(told.source!.conflicts).toEqual([line]);
+    const warned = (warnings: readonly string[]) => warnings.filter((text) => text.includes('another automation'));
+    for (const refused of [new RpcError('unknown_method', 'Unknown rpc method: dishes.conflicts'), new RpcError('not_configured', 'This server cannot compare automations.')]) {
+      const older = await read(() => { throw refused; });
+      expect(older.source!.conflicts).toBeUndefined();
+      expect(warned(older.source!.warnings)).toEqual([]);
+    }
+    expect(warned((await read(() => { throw new Error('busy'); })).source!.warnings)).toEqual(['Could not check whether another automation works on the same things. Refresh to try again.']);
   });
 });

@@ -1,3 +1,4 @@
+import { entityForReader } from './pursuit-model.js';
 import { NoteEditConflictError, noteEditRevision } from './note-edit-revision.js';
 /** D-145 PA3 — Kernel CRUD ingredient dispatcher composition.
  *
@@ -107,7 +108,8 @@ import {
   PURSUIT_CLASS_ID,
   TASK_PURSUITS_MAX,
   PURSUIT_ENDINGS,
-  PURSUIT_HOW_OFTEN,
+  PURSUIT_RHYTHM_NEW,
+  pursuitRhythmSettings,
   PURSUIT_HOW_OFTEN_CHOICES,
   isPursuitDays,
 } from '@recued/contracts';
@@ -3138,6 +3140,20 @@ const aiWriteSource = (input: AssetCreateInput | AssetUpdateInput, factSource: A
   // 2026-12-01 — and a setting only to set a pursuit's How often, with the owner's yes: at the AI's rank it would fill a
   // setting nobody set.
   if (ai !== undefined && ai.owner_approved !== true && input.settings !== undefined) throw new AssetValidationError('`settings` are the owner\'s to change', 'settings');
+  // Raw recipes have no trusted second argument. On a saved pair, changing just how_often
+  // would reuse every_time and could turn an unapproved weekly default into every day.
+  const settings = input.settings;
+  if (settings && (prior?.class_id === PURSUIT_CLASS_ID || input.class_id === PURSUIT_CLASS_ID)) {
+    const each = Object.hasOwn(settings, 'every_time');
+    const often = Object.hasOwn(settings, 'how_often');
+    const changesPair = each || (often && prior && Object.hasOwn(prior.settings, 'every_time'));
+    if (changesPair && factSource.kind !== 'owner' && ai?.owner_approved !== true) {
+      throw new AssetValidationError("`settings` is the owner's to change", 'settings');
+    }
+    if (each && (!often || !PURSUIT_OWNER_SETTINGS.how_often!(settings.how_often) || !PURSUIT_OWNER_SETTINGS.every_time!(settings.every_time))) {
+      throw new AssetValidationError("`settings` is the owner's to change", 'settings');
+    }
+  }
   if (ai?.owner_approved !== true || factSource.kind !== 'extracted') return { source: factSource };
   const control = endsPursuit(input, prior) ? undefined
     : assetPatchFields.find((name) => !AI_WRITTEN_FACTS.has(name) && input[name] !== undefined
@@ -3163,6 +3179,8 @@ const endsPursuit = (input: AssetCreateInput | AssetUpdateInput, prior: Asset | 
 const PURSUIT_OWNER_SETTINGS: Readonly<Record<string, (value: unknown) => boolean>> = {
   // 2026-12-08 (D-342 §50) — Off among them, and Milestone ideas, true or false (§47).
   how_often: (value) => (PURSUIT_HOW_OFTEN_CHOICES as readonly unknown[]).includes(value),
+  // 2026-12-26 (D-342 §109) — and whether each of its days brings a step, kept with it as one choice (`pursuitRhythmSettings`).
+  every_time: (value) => value === true || value === null,
   days: (value) => value === null || isPursuitDays(value),
   evening: (value) => typeof value === 'boolean',
   sensitive: (value) => typeof value === 'boolean',
@@ -3188,7 +3206,11 @@ const assetCreate = (deps: WorkEntityIngredientDeps) => async (input: AssetCreat
   if (source.source_kind !== 'builtin' || !source.write_capable) throw new WorkEntityWriteCapabilityError(source.id, 'asset', 'create');
   const keyed = idempotentCreateKey('asset', input.idempotency_key, source.id);
   const patch = type ? typedAssetFacts(type, assetPatchOf(input)) : assetPatchOf(input);
-  const write = { ...patch, source_id: source.id, ...aiWriteSource(input, factSource, ai) };
+  // The server supplies the default only after validating the caller's own settings. A contract
+  // can create a pursuit without asking to change an owner control. Checks and writes agree.
+  const write = { ...patch, source_id: source.id, ...aiWriteSource(input, factSource, ai),
+    ...(ai && input.class_id === PURSUIT_CLASS_ID && input.settings?.how_often === undefined
+      ? { settings: { ...patch.settings, ...pursuitRhythmSettings(PURSUIT_RHYTHM_NEW) } } : {}) };
   // Both writes a create makes, its type's included: a reading in a unit the type's
   // rules do not read would cost the asset its reminders, which a run only logs.
   if (ai?.check) {
@@ -3741,6 +3763,7 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
   },
   workEntityList: async (input: {
     kind: WorkEntityKind;
+    origin_execution_source?: ExecutionSource;
     source_id?: string;
     sync_states?: readonly import('@recued/contracts').SyncState[];
     include_deleted?: boolean;
@@ -3788,11 +3811,11 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
     // over-reporting more residue than was observed.
     const total = deps.store.countByKind(input.kind, query)
       - (rows.length - entities.length);
-    return { entities, total };
+    return { entities: entities.map(row => entityForReader(row, input.origin_execution_source)), total };
   },
-  workEntityGet: async (input: { kind: WorkEntityKind; id: string }) => {
+  workEntityGet: async (input: { kind: WorkEntityKind; id: string; origin_execution_source?: ExecutionSource }) => {
     const entity = readWorkEntityInput(deps, input.kind, input.id);
-    return { entity, found: entity !== null };
+    return { entity: entity && entityForReader(entity, input.origin_execution_source), found: entity !== null };
   },
   // The approval service commits the local transition with its durable receipt.
   // Publish the same completion/state events after that transaction commits.

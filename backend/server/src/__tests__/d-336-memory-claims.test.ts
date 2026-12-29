@@ -362,6 +362,31 @@ describe('memory.write — a claim beside the summary', () => {
       .toBe('Mia, daughter of, you');
   });
 
+  // 2026-12-27 — a month of evenings played in advance: "sunday is a good day for it" was put to the owner with "Provenance entity
+  //   ids: asset-idempotent-7965…", which was the pursuit it is about.
+  it('names what a fact to save is about: a thing of theirs, a contact, and an id nothing knows as it is', async () => {
+    const f = fixture();
+    const book = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, name: 'Write my book' });
+    f.contacts.upsertManual({ email: 'dana@example.test', name: 'Dana Whitfield' });
+    const deps = { ...f.deps, getWorkEntityCrudDeps: () => ({ store: f.work, resolver: createWorkEntityResolver(f.work) }) as never };
+    const { tier1AskLabels } = buildChatToolRegistryInputs(deps);
+    const about = async (ids: unknown, labelled = true) => {
+      const args = { summary: 'Sunday is a good day for it', provenance_entity_ids: ids };
+      return tier1CallDetails('memory.write', args, labelled ? await tier1AskLabels['memory.write'](args, ctx()) : undefined).args;
+    };
+    expect(await about([book.id])).toEqual({ summary: 'Sunday is a good day for it', About: 'Write my book' });
+    const page = f.work.writeTask({ source_id: 'recued.task', title: 'Write page 12' } as never);
+    expect(await about([book.id, page.id, 'Dana@Example.test', 'nobody@example.test', 'run-9']))
+      .toEqual({ summary: 'Sunday is a good day for it', About: 'Write my book, Write page 12, Dana Whitfield, nobody@example.test, run-9' });
+    // Without a name for it (an older server's card) the id stays, never dropped: nothing a yes saves is left out.
+    expect(await about([book.id], false)).toEqual({ summary: 'Sunday is a good day for it', About: book.id });
+    // None given: no row.
+    expect(await about([])).not.toHaveProperty('About');
+    // Beside a claim, both are named.
+    const both = { ...savedClaim("Mia is Dana Whitfield's daughter", { ...DAUGHTER, object: { contact: 'dana@example.test' } }), provenance_entity_ids: [book.id] };
+    expect(await tier1AskLabels['memory.write'](both, ctx())).toEqual({ claim: { 'dana@example.test': 'Dana Whitfield' }, provenance_entity_ids: { [book.id]: 'Write my book' } });
+  });
+
   // 2026-12-23 — asked to forget a fact, the owner saw "Memory id: 5f3c1a2b-…" and could not tell which.
   it('names the saved facts a call forgets, replaces or saves again by their words', async () => {
     const f = fixture(), { tier1AskLabels } = buildChatToolRegistryInputs(f.deps);

@@ -10,7 +10,7 @@ import { renderGoalChart } from '../goal-chart.js';
 import { goalDraftOf, goalFormState, renderGoalForm } from '../goal-form.js';
 import { renderGoalAsk, renderGoalAutomations, renderGoalHead, renderGoalNumber, renderGoalTell, renderGoalTrail, renderGoalWork } from '../goal-page-parts.js';
 import { goalOwnWorkWords, goalPathWords, goalResultCopied, goalTurnsWords, goalUnreadWords, goalWaitWords, goalWhere, goalWorkWords } from '../goal-words.js';
-import { renderGoalsOverview } from '../goals-overview.js';
+import { goalExamples, renderGoalsOverview } from '../goals-overview.js';
 
 const at = (day: string, time = '09:00'): number => new Date(`${day}T${time}:00`).getTime();
 const NOW = at('2027-01-05');
@@ -101,6 +101,8 @@ describe('Recued’s own work on it, in words', () => {
     ['one starts', { state: 'next' }, 'It is about to work on it.'],
     ['one that failed is tried again later', { state: 'next', next_at: at('2027-01-05', '13:30') }, 'It goes on 5 January, 13:30.'],
     ['it waits', { pointer: POINTER }, 'It waits for: Acme to answer. Then: See who has paid. It looks again on 8 January, or sooner when something happens.'],
+    ['⛔ its owner answered since, and its last turn\'s words may still ask for it', { pointer: { ...POINTER, waiting_for: 'your yes to the email to Acme' }, takes_up_by: at('2027-01-06', '08:00') },
+      'You have answered something since its last turn. It takes that up when it works on this again, on 6 January at the latest.'],
     ['the owner paused it', { held_back: 'paused', pointer: POINTER }, 'You paused its work. Recued still watches its number and its automations.'],
     ['it failed too often', { held_back: 'failures' }, 'It stopped after three turns in a row that failed.'],
     ['its turns are used up', { held_back: 'quota' }, 'It used its 10 AI turns for today. It goes on tomorrow morning, or today if you let it.'],
@@ -280,6 +282,23 @@ describe('the list at the top of Automation', () => {
     const kept = text(renderGoalsOverview({ goals: [page()], error: 'Recued could not be reached.' }, NOW));
     expect(kept).toContain('Your goals could not be read. Recued could not be reached. Try again'); expect(kept).toContain('Everything owed is paid');
     expect(text(renderGoalsOverview({ goals: [] }, NOW))).toBe('Goals Set a goal Say what you want to reach, and by when. Recued follows its number, shows how your automations are getting you there, and can work on it in between.');
+  });
+  it('offers examples that open Chat until its owner has a goal, and only where Chat can be opened with one', () => {
+    const shown = renderGoalsOverview({ goals: [], chat: true }, NOW);
+    expect(text(shown)).toMatch(/in between\. Say it in Chat\. Try one of these: Get paid by a date Win new customers Get something finished by a date$/u);
+    expect(shown).toContain('data-goal-example="Set a goal: everything customers owe me is paid by the end of February."');
+    // Beside a suggestion it is the other way to start.
+    const idea = { kind: 'quotes' as const, reason: '3 open quotes', words: 'Win more', number: { kind: 'recipe' as const, recipe_id: 'r', measure: 'm', config: {} }, target: { way: 'up' as const, value: 3 }, target_on: '2027-01-31' };
+    expect(text(renderGoalsOverview({ goals: [], ideas: [idea], chat: true }, NOW))).toContain('Or say it in Chat. Try one of these:');
+    const over = page({ goal: goal({ state: 'ended', ended_why: 'owner', ended_at: NOW }) });
+    for (const none of [{ goals: [] }, { goals: [page()], chat: true }, { goals: [over], chat: true }, { chat: true }, { goals: [], chat: true, error: 'Recued could not be reached.' }]) {
+      expect(renderGoalsOverview(none, NOW)).not.toContain('data-goal-example');
+    }
+  });
+  it('an example names a month still to come, also on the last day of one and in the last month of a year', () => {
+    const months = (now: number): string[] => goalExamples(now).map(({ words }) => / by the end of (\w+)\./u.exec(words)![1]!);
+    expect(months(at('2027-01-31'))).toEqual(['February', 'April', 'March']);
+    expect(months(at('2026-12-31'))).toEqual(['January', 'March', 'February']);
   });
 });
 

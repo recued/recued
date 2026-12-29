@@ -29,6 +29,7 @@ import {
   isPatternWithinGrantedOrigins,
   type BridgeErrorCode,
   type BridgeFormData,
+  type BridgeFormObservation,
   type BridgeFormControls,
   type BridgeMediaTranscript,
   type BridgeProtectedKind,
@@ -124,6 +125,7 @@ interface ObservedPageTable {
 }
 
 export interface PageFormReceipt {
+  form_observation?: BridgeFormObservation;
   sent?: true;
   submitted?: true;
   submit_attempted?: true;
@@ -10087,7 +10089,7 @@ export type EmbeddedFrameOwner = HTMLIFrameElement | HTMLFrameElement | HTMLObje
  *  sign-in code or card field. Injected, so self-contained. */
 export const describePageElement = (target: PageInspectScope, expectedUrl?: string | null,
   rules?: SelectorRules | null, messages?: PageMessageRules | null, focusToken?: string | null,
-  navigationToken?: string | null): PageDescribeAnswer => {
+  navigationToken?: string | null, errorSignal?: string | null): PageDescribeAnswer => {
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
@@ -10286,10 +10288,11 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
     // Verify the element and the inherited owner again when the action runs.
     const realm = child.defaultView as Window & PageInteractionWorld;
     const reference = new WeakRef(receiver);
+    const original = new WeakRef(child);
     const binding: NonNullable<PageInteractionWorld['recuedFrameTarget']> = {
       token, element: reference, ...(owner ? { inline: true as const } : {}),
       current: node => {
-        if (node !== reference.deref() || !node.isConnected || node.ownerDocument.URL !== liveAddress
+        if (node !== reference.deref() || !node.isConnected || node.ownerDocument !== original.deref() || node.ownerDocument.URL !== liveAddress
           || node.ownerDocument.documentElement?.hasAttribute('data-recued-owner-surface')) return false;
         if (!ownerRef) return true;
         const liveOwner = inlineOwner(node.ownerDocument);
@@ -10320,12 +10323,33 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
   if (inertOf(element)) return { inert: true };
   // The action preflight prepares the same bounded observer for pointer and
   // keyboard activation. Its listeners live only around the dispatched action.
-  world.recuedObserveFormSubmission ??= (form, success) => {
+  world.recuedObserveFormSubmission = (form, success) => {
     const doc = form.ownerDocument;
     const view = doc.defaultView;
     if (!view) return () => undefined;
     const root = form.getRootNode();
     let submission: SubmitEvent | undefined;
+    const observation: BridgeFormObservation = { submit_events: 0 };
+    // Only count an uncaught exception during propagation of this form's
+    // submit event. A click handler, resource error or later timer is unrelated.
+    const scriptError = () => {
+      if (submission && submission.eventPhase !== Event.NONE) observation.script_error = true;
+    };
+    const requiredControls = () => {
+      // Read validity flags without calling checkValidity (which fires events).
+      // Use native accessors even when a form contains a field named elements.
+      const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')!.get!.call(form) as HTMLFormControlsCollection;
+      if (controls.length > 512) return;
+      let total = 0, missing = 0;
+      for (const element of Array.from(controls)) {
+        if (!['input', 'select', 'textarea'].includes(element.localName)) continue;
+        const field = element as HTMLInputElement;
+        if (!field.required || !field.willValidate) continue;
+        total++;
+        if (field.validity.valueMissing) missing++;
+      }
+      if (total) observation.required_controls = { total, missing };
+    };
     let accepted: SubmitEvent | undefined;
     let multiple = false;
     let dialog: HTMLDialogElement | null = null;
@@ -10402,6 +10426,7 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
       rememberCompleted();
       if (event.type === 'submit') {
         submission = event as SubmitEvent;
+        if (++observation.submit_events === 1) requiredControls();
         const ancestor = form.closest<HTMLDialogElement>('dialog');
         dialog = ancestor?.open ? ancestor : null;
       } else if (accepted && accepted === submission) {
@@ -10424,10 +10449,16 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
       } catch { /* Only a browser-reported address can identify this submission. */ }
     };
     root.addEventListener('submit', observe, true);
+    if (errorSignal) view.addEventListener(errorSignal, scriptError, true);
     root.addEventListener('formdata', observe, true);
     view.addEventListener('securitypolicyviolation', policy, true);
     return () => {
       root.removeEventListener('submit', observe, true);
+      if (errorSignal) {
+        view.removeEventListener(errorSignal, scriptError, true);
+        // Pointer down and click may each open a separate observation.
+        if (submission) view.dispatchEvent(new Event(errorSignal + '-end'));
+      }
       root.removeEventListener('formdata', observe, true);
       rememberCompleted();
       const stop = () => {
@@ -10436,7 +10467,7 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
       };
       if (!accepted || !form.isConnected || form.ownerDocument !== doc) {
         stop();
-        return submission ? { submit_attempted: true } : undefined;
+        return submission ? { submit_attempted: true, form_observation: observation } : undefined;
       }
       const attr = (node: Element | null, name: string): string | null =>
         node && Element.prototype.getAttribute.call(node, name);
@@ -10445,7 +10476,7 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
       if (method === 'dialog') {
         stop();
         return dialog && dialog === form.closest('dialog') && !dialog.open
-          ? { form_dialog_closed: true } : { submit_attempted: true };
+          ? { form_dialog_closed: true } : { submit_attempted: true, form_observation: observation };
       }
       get = method !== 'post';
       try {
@@ -10475,7 +10506,7 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
       const addressEvidence = destination ? { form_destination: destination } : {};
       if (multiple || !webRoute) {
         stop();
-        return { [success]: true, ...addressEvidence };
+        return { [success]: true, form_observation: observation, ...addressEvidence };
       }
       blocked ||= early.some(matches);
       early.length = 0;
@@ -10495,7 +10526,7 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
         return !multiple && navigation?.checked && !navigation.superseded && !navigation.event.signal?.aborted ? 'started' : null;
       };
       formWatches.pending.set(id, { outcome, release });
-      return { [success]: true, form_outcome_watch: id, ...addressEvidence };
+      return { [success]: true, form_outcome_watch: id, form_observation: observation, ...addressEvidence };
     };
   };
   world.recuedCaptureDownloads ??= async (target, { maxBytes, maxFiles, waitMs, linked }, dispatch) => {
@@ -11230,6 +11261,20 @@ export const executeInChromeDocument = (scripting: DocumentScripting) => async (
   return first && typeof first.documentId === 'string'
     ? { document_id: first.documentId, result: first.result, ...(typeof first.frameId === 'number' ? { frame_id: first.frameId } : {}) }
     : null;
+};
+
+/** Chrome delivers uncaught page exceptions only in the page world. Relay
+ * an empty signal to the isolated submit observer. No page globals, handler
+ * replacements, exception data or authority over success or failure. */
+export const observePageScriptErrors = (expectedUrl: string, signal: string, lifetime: number): void => {
+  if (location.href !== expectedUrl || document.documentElement.hasAttribute('data-recued-owner-surface')) return;
+  const controller = new AbortController();
+  const options = { capture: true, passive: true, signal: controller.signal };
+  const timer = setTimeout(() => controller.abort(), lifetime);
+  window.addEventListener(signal + '-end', () => { clearTimeout(timer); controller.abort(); }, options);
+  window.addEventListener('error', event => {
+    if (event.isTrusted && event.target === window && event instanceof ErrorEvent) window.dispatchEvent(new Event(signal));
+  }, options);
 };
 
 /** Consume the browser's form outcome evidence in the document that performed the write. Injected. */

@@ -97,7 +97,7 @@ export const createApprovalWinnerFixture = async (requiredNote = false, batched 
     batchStore = createBatchAskStore(createSQLiteCollection(db, 'batch_asks'));
     const batches = createBatchApprovalCoordinator({ batchAskStore: batchStore, checkpointStore: checkpoints, resumer,
       notifier: { ask: async () => { throw new Error('Unexpected fixture batch raise'); }, notify: async () => {}, registerAskHandler: () => {} },
-      listUnresolvedAsks: async () => [], cancelAsk: async () => 'cancelled', now: () => now, recordPreparedDenial });
+      listUnresolvedAsks: async () => [], cancelAsk: async () => 'cancelled', replaceAsk: async (_id, take) => (await take() ? 'replaced' : 'kept'), now: () => now, recordPreparedDenial });
     block.registerAskHandler('gateway.preflight', createPreflightAnswerHandler({ checkpointStore: checkpoints,
       resumer, batchApprovals: batches.hooks, recordPreparedDenial }));
     inbox = { auditLog: audit, checkpointStore: checkpoints,

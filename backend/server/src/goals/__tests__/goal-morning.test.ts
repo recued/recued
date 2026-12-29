@@ -47,6 +47,47 @@ describe('D-419 §5.5 — what a new day brings waits for the morning', () => {
     await one.settled(); expect(state.turns).toHaveLength(2);
   });
 
+  // Live, 2026-12-26: an email that had nothing to do with the goal ended a run at 2:34. Its number was read for that and held to
+  // the new day, so the goal fell behind and an AI turn worked at 2:42, for a page that said what the evening's had said.
+  it('⛔ a run that ends in the night has its number read, and judged by the day before: it falls behind in the morning', async () => {
+    const one = world(); const { started, state, look, trail, service } = one; state.turn = keeps(one); await started(WORKS); await one.tick();
+    for (const day of ['2027-01-02', '2027-01-03']) await look(at(day, '08:30'));
+    await one.settled(); const reads = state.reads.length;
+    state.automations['dish:dsh_remind'] = { ...state.automations['dish:dsh_remind']!, moved_at: at('2027-01-04', '02:34') };
+    expect(await look(at('2027-01-04', '02:42'))).toEqual([]); await one.settled();
+    expect([state.reads.length, state.turns.length]).toEqual([reads + 1, 1]);
+    // An even pace is at 2,900 EUR on the 3rd and at 2,800 EUR on the 4th.
+    expect((await service.page('goal_00001')).standing).toMatchObject({ kind: 'early', expected: 2_900 });
+    // The morning reads the new day's, though the night's was read on the same date.
+    await look(at('2027-01-04', '08:30')); await one.settled();
+    expect([state.reads.length, state.turns.length]).toEqual([reads + 3, 2]);
+    expect(trail()).toContain('Behind: it is at 3,000 EUR, and an even pace would be at 2,800 EUR.');
+  });
+
+  it('⛔ and so does a goal whose pace goes to what can still be reached, as the live one\'s did', async () => {
+    const one = world(); const { started, state, look, trail, service } = one;
+    state.turn = async (_turn, call) => { await call(GOAL_END_TOOL, { ...WAIT, out_of_reach: [{ amount: 1_200, why: 'Cove is closed until February.' }] }); };
+    await started(WORKS); await one.tick(); state.read = { state: 'read', value: 2_500, unit: 'EUR', by: 'recipe' };
+    for (const day of ['2027-01-09', '2027-01-10']) { await look(at(day, '08:30')); await one.settled(); }
+    // An even pace to 1,200 EUR is at 2,520 EUR on the 10th and at 2,460 EUR on the 11th.
+    const turns = state.turns.length;
+    state.automations['dish:dsh_remind'] = { ...state.automations['dish:dsh_remind']!, moved_at: at('2027-01-11', '02:34') };
+    await look(at('2027-01-11', '02:42')); await one.settled(); expect(state.turns).toHaveLength(turns);
+    expect((await service.page('goal_00001')).standing).toMatchObject({ kind: 'on_track', expected: 2_520, at_best: { value: 1_200 } });
+    await look(at('2027-01-11', '08:30')); await one.settled(); expect(state.turns).toHaveLength(turns + 1);
+    expect(trail()).toContain('Behind: it is at 2,500 EUR, and an even pace to 1,200 EUR would be at 2,460 EUR.');
+  });
+
+  it('⛔ its last number is the morning\'s after its last day, also when one was read in the night between', async () => {
+    const one = world(); const { started, state, look, goal } = one; state.turn = keeps(one); await started(WORKS); await one.tick();
+    await look(at('2027-01-31', '08:30')); await one.settled(); const told = state.told.length;
+    state.automations['dish:dsh_remind'] = { ...state.automations['dish:dsh_remind']!, moved_at: at('2027-02-01', '02:34') };
+    await look(at('2027-02-01', '02:42')); await one.settled(); expect([goal().state, state.told.length]).toEqual(['running', told]);
+    state.read = { state: 'read', value: 500, unit: 'EUR', by: 'recipe' };
+    await look(at('2027-02-01', '08:30')); expect([goal().state, goal().ended_why]).toEqual(['ended', 'date']);
+    expect(state.told.slice(told)).toEqual(['Everything clients owe us, paid by 31 January — Its date has passed. Still owed: 500 EUR, and the goal was 0 EUR.']);
+  });
+
   it('⛔ what it prepared the afternoon before is told in the morning', async () => {
     const one = world(); const { started, state, service, tick } = one; state.turn = keeps(one); await started(WORKS); await tick();
     expect(state.told).toEqual([`${WORKS.words} — It prepared “List 1”.`]);

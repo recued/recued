@@ -38,7 +38,7 @@ const signature = { server_kind: 'recued' as const, version: '1', instance_id: '
 /** What the Agenda sends (`scheduled-situations.ts`): a title, the day, and the app's own link. */
 const AGENDA = { title: 'Agenda · Sat 7 Nov', text: '09:00  Run 5 km\n18:00  Spanish lesson', ui_link_url: '#today' };
 
-const server = async (chatId: number) => {
+const server = async (chatId: number, config: Record<string, unknown> = {}, bound = '3001') => {
   const db = new Database(':memory:'); ensureChatSchema(db);
   const getKey = () => new Uint8Array(32).fill(7);
   const store = createChatStore(db, getKey);
@@ -46,7 +46,7 @@ const server = async (chatId: number) => {
   const bridge = createChatMessengerBridge({ db, store, getKey, pollMs: 5, minSendIntervalMs: 0 });
   cleanups.push(() => db.close(), () => bridge.close());
   // The owner's chat with Recued, bound to the bot the connection sends with.
-  bridge.bind('telegram', '3001', 'telegram:999', 's');
+  bridge.bind('telegram', bound, 'telegram:999', 's');
   const accountFor = vi.fn(async () => 'telegram:999');
   const notices = createChatNotices({ db, chatStore: store, accountFor, keyReady: () => true, signature });
 
@@ -59,14 +59,14 @@ const server = async (chatId: number) => {
   }));
   const connectionStore = createConnectionStore(db);
   connectionStore.upsert({ kind: 'notification', name: 'telegram', subtype: 'telegram', display_name: 'Telegram',
-    config_json: JSON.stringify({ chat_id: chatId }),
+    config_json: JSON.stringify({ chat_id: chatId, ...config }),
     auth_ciphertext: await encodeAuthForStorage({ type: 'bearer', token: 'BOT-TOKEN' }, { kind: 'notification', name: 'telegram' }),
     enrolled_at: 1, updated_at: 1 });
   const { channelDispatchers } = composeConnectionNotification({
     connectionStore, keys: undefined, eventBus: createEventBus(), collectionRegistry: {} as CollectionRegistry, notices,
   });
 
-  return { db, store, bridge, telegram, accountFor, send: () => handleNotificationSend({ dispatchers: channelDispatchers! }, AGENDA) };
+  return { db, store, bridge, telegram, accountFor, send: (message = AGENDA) => handleNotificationSend({ dispatchers: channelDispatchers! }, message) };
 };
 
 describe('D-338 the Agenda in the owner\'s chat with Recued is a notice', () => {
@@ -82,6 +82,15 @@ describe('D-338 the Agenda in the owner\'s chat with Recued is a notice', () => 
     // The owner replies to message 102 on Telegram: it resolves to the notice, with what they saw.
     expect(await s.bridge.nativeReply('s', 'telegram', '102'))
       .toEqual({ message_id: notice[0]!.id, role: 'notice', text: `${AGENDA.title}\n${AGENDA.text}` });
+  });
+
+  it('the evening\'s question says that a typed answer counts, in a chat of two or where the connection names its owner', async () => {
+    const question = { title: 'Close the day · Sat 7 Nov', text: 'Reply to this with what you did.', ui_link_url: '#today' };
+    for (const [chat, config, typed] of [[3001, {}, true], [-3001, {}, false], [-3001, { principal_id: ' 42 ' }, true]] as const) {
+      const s = await server(chat, config, String(chat)); await s.send(question);
+      expect(s.telegram[0]!.text.endsWith(typed ? 'Tonight, just type your answer. Later, reply to this message.' : 'The chat sees it once you reply to it.')).toBe(true);
+      expect((await s.store.listMessages('s')).find((m) => m.role === 'notice')).toMatchObject({ content: question.text });
+    }
   });
 
   it('to a chat the owner does not chat with Recued in, it goes as before and nothing is kept', async () => {

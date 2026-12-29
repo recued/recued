@@ -15,7 +15,7 @@ const ASKED: GoalStoredEmail = { subject: 'Your invoice', rfc_message_id: 'm1@ac
 const mail = (over: Partial<GoalMail> = {}, boxes: readonly GoalMailbox[] = [ME]) => {
   const sent: [string, MailSendInput][] = []; const unsure: string[] = [];
   const it: GoalMail = {
-    mailboxes: () => boxes, email: ({ record_id }) => (record_id === 'r1' ? ASKED : undefined), newestFrom: () => undefined, cameBack: () => undefined, answers: () => false, nameOf: (address) => (address === 'billing@acme.example' ? 'Acme Billing' : undefined),
+    mailboxes: () => boxes, email: ({ record_id }) => (record_id === 'r1' ? ASKED : undefined), newestFrom: () => undefined, cameBack: () => undefined, answers: () => false, silentSince: () => undefined, nameOf: (address) => (address === 'billing@acme.example' ? 'Acme Billing' : undefined),
     send: async (slug, message) => { sent.push([slug, message]); return { message_id: 'x' } as never; }, claim: () => null, unsure: async (id) => { unsure.push(id); }, ...over,
   };
   return { mail: it, sent, unsure };

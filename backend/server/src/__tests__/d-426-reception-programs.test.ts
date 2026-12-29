@@ -13,6 +13,8 @@ import { createPreviewHashStore } from '../ports/reception/preview-hash.js';
 import { makeReceptionHandlers } from '../reception-rpc-handler.js';
 import { createPublicEndpointRegistryStore } from '../storage/public-endpoint-registry-store.js';
 import { createReceptionProgramStore } from '../storage/reception-program-store.js';
+import { createStaffProgramStore } from '../storage/staff-program-store.js';
+import { createHostnameRegistryStore } from '../storage/hostname-registry.js';
 import { ensureReceptionSchema } from '../storage/reception-store.js';
 
 const client = { ws: {}, instance_id: 'paired', realm: 'owner', display_name: 'owner', connected_at: 1 };
@@ -26,6 +28,10 @@ const open = (path = ':memory:') => {
   databases.push(db);
   ensureReceptionSchema(db);
   const endpoints = createPublicEndpointRegistryStore(db);
+  const names = createHostnameRegistryStore(db);
+  names.upsert({ hostname: 'one.example.test', enabled: true, ownership_status: 'verified', server_identity_id: 's',
+    cert_source: 'byo_uploaded', cert_fingerprint: 'ready' });
+  const staff = createStaffProgramStore(db, names, () => Buffer.alloc(32));
   let time = 100;
   const now = () => time;
   const { handlers, methods } = makeReceptionHandlers({
@@ -34,13 +40,13 @@ const open = (path = ':memory:') => {
     auditLog: createAuditLogStore(createInMemoryCollection<AuditEntry>(), createInMemoryCollection<ActivityEntry>()),
     broadcast: () => undefined, now,
     programs: {
-      store: createReceptionProgramStore(db, now),
+      store: createReceptionProgramStore(db, now), staff,
       ownPorts: () => [4711, 8443],
-      status: async () => ({ reception_public: false, public_port: { port: 8443, listening: false } }),
+      status: async () => ({ reception_public: false, public_port: { port: 8443, listening: staff.any() } }),
     },
   })!;
   return {
-    db, handlers, methods,
+    db, handlers, methods, staff, names,
     tick: () => { time += 1; },
     set: (args: ReceptionProgramSetInput) => handlers['reception.program.set'](args, client),
     list: () => handlers['reception.program.list']({}, client),
@@ -61,6 +67,33 @@ it('keeps all three settings available during a pause, paired only and off MCP',
   await expect(handlers['reception.program.set']({ word: 'shop', port: 8080 }, unpaired))
     .rejects.toMatchObject({ code: 'permission_denied' });
   await expect(handlers['reception.program.remove']({ word: 'shop' }, unpaired)).rejects.toMatchObject({ code: 'permission_denied' });
+});
+
+it('registers staff separately, hands the installation key only to the local owner and removes only that binding', async () => {
+  const { handlers, staff, names, stop } = open();
+  const local = { ...client, ws: { _socket: { remoteAddress: '127.0.0.1' } } };
+  const input = { word: 'photos', hostname: 'one.example.test', port: 18653, public_port: 8443, id: 'a'.repeat(32) };
+  const set = handlers['reception.staff.set'];
+  await expect(set(input, client)).rejects.toMatchObject({ code: 'permission_denied' });
+  await expect(set(input, { ...local, instance_id: null })).rejects.toMatchObject({ code: 'permission_denied' });
+  for (const change of [{ port: 8443 }, { public_port: 443 }, { word: '' }, { hostname: 'other.example.test' }]) {
+    await expect(set({ ...input, ...change }, local)).rejects.toMatchObject({ code: 'bad_request' });
+  }
+  const { secret } = await set(input, local);
+  expect(secret).toHaveLength(64);
+  expect(staff.target(input.hostname, input.word)?.secret).toBe(secret);
+  const { programs } = await handlers['reception.staff.list']({}, local);
+  expect(programs).toEqual([{ word: 'photos', hostname: input.hostname, port: input.port, id: input.id }]);
+  await expect(set({ ...input, id: 'b'.repeat(32) }, local)).rejects.toMatchObject({ code: 'bad_request' });
+  const remove = handlers['reception.staff.remove'];
+  expect(await remove({ ...input, id: 'b'.repeat(32) }, local)).toEqual({ removed: false });
+  names.setProgramPort(input.hostname, 7001);
+  expect(staff.target(input.hostname, input.word)).toBeNull();
+  names.setProgramPort(input.hostname, null);
+  expect(await remove(input, local)).toEqual({ removed: true });
+  expect((await set(input, local)).secret).not.toBe(secret);
+  await stop();
+  expect(staff.any()).toBe(false);
 });
 
 it('checks the exact word, port and switch before saving', async () => {

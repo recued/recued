@@ -429,6 +429,24 @@ section h2 {
   min-height: 32px;
 }
 
+.answer-here {
+  margin: 0;
+  padding: 2px 0 9px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.card:not(.card-empty) > .answer-here {
+  border-bottom: 1px solid var(--border);
+}
+
+.answer-here a {
+  color: var(--accent);
+  font-weight: 600;
+  text-underline-offset: 2px;
+}
+
 .active-controls {
   gap: 7px;
   padding: 2px 0 8px;

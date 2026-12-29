@@ -791,6 +791,7 @@ import {
   withWebhookDoorNotices,
   type WebhookDoorToast,
 } from './webhook-door-notices.js';
+import { withAnswerNotices } from './approvals/answer-notices.js';
 import { withRecordStartsWarning } from './automation/record-starts-warning.js';
 import { withOwnRecipeQuestion } from './shell/replace-own-recipes.js';
 import {
@@ -3661,9 +3662,12 @@ export const bootstrapWebclient = async (
   // mounts further down; it is read when a result arrives. D-410 ruling 17 —
   // and a change that would let an AI automation's records start one of the
   // owner's recipes names them first, whichever screen made it, with Continue
-  // or Cancel (`automation/record-starts-warning.ts`). Inside it, an install or
+  // or Cancel (`automation/record-starts-warning.ts`); D-432, so does one that
+  // would put an automation in the way of another. Inside it, an install or
   // an update that would replace a recipe the owner wrote or changed asks before
-  // it does (`shell/replace-own-recipes.ts`).
+  // it does (`shell/replace-own-recipes.ts`). D-177 N.10 — an answer to an
+  // approval that changed nothing is said so, whichever screen sent it
+  // (`approvals/answer-notices.ts`).
   const pageDocument = (): Document | undefined => options.document ?? (globalThis as { document?: Document }).document;
   const asking = (conn: WebclientRpcConn<ServerRpcRegistry>) =>
     withRecordStartsWarning(withOwnRecipeQuestion(conn, pageDocument), pageDocument);
@@ -3671,7 +3675,8 @@ export const bootstrapWebclient = async (
     createWebclientRpcConn({ ws, connectionStatus, ...(options.rpcMaxInFlight !== undefined ? { max_in_flight: options.rpcMaxInFlight } : {}), nonReplayMethods: new Set(['server.archive.import', 'server.archive.export', 'server.archive.unattended.save', 'server.archive.drill.start', 'server.archive.drill.cancel', 'server.archive.drill.cleanup', 'server.archive.health.save', 'server.archive.integrity.save', 'server.archive.watchdog.save', 'server.archive.watchdog.drill.start', 'server.archive.watchdog.drill.update']) }),
     (toast) => presentWebhookDoor(toast),
   );
-  const rpcConn = asking(serverConn);
+  const rpcConn = asking(withAnswerNotices(serverConn,
+    { push: (toast) => notifyToasts?.push(toast), dismiss: (id) => notifyToasts?.dismiss(id) }));
   // A self-`pair.revoke` intentionally closes this session. Keep that known
   // retirement out of the generic rejected-credential recovery funnel: the
   // Account action owns revoke → durable local removal → reload. If the
@@ -13746,7 +13751,9 @@ export const bootstrapWebclient = async (
         rehearsalCall: rpcConn.call,
         beginRehearsalWork: () => switchWorkTracker.begin({ label: 'Updating automation rehearsal and configuration', returnHref: activeHash }),
         // D-419 — the owner's goals, at the top of the Overview, and each one's page.
-        goals: { call: rpcConn.call, beginWork: () => switchWorkTracker.begin({ label: 'Changing a goal', returnHref: activeHash }) },
+        goals: { call: rpcConn.call, beginWork: () => switchWorkTracker.begin({ label: 'Changing a goal', returnHref: activeHash }),
+          // An example nobody has changed is no draft of theirs: leaving Chat does not ask about it.
+          say: words => { recordChatDeps.go(serializeShellRoute('chat', 'new'), { text: words, protected: false, modelSourceId: null }); } },
         // A timer's window opens on the server's clock (D-269).
         serverTimeZone: getServerTimeZone,
         ...(options.document !== undefined ? { document: options.document } : {}),

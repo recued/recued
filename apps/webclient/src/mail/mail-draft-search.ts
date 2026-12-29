@@ -1,4 +1,5 @@
-import { parseMailDraftId, type MailDraftSummary } from '@recued/contracts';
+import { parseMailDraftId, type MailDraft, type MailDraftSummary } from '@recued/contracts';
+import { formatClientDateTime } from '@recued/ui-shared';
 import type { MailDraftCallers } from './mail-compose-host.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -8,6 +9,16 @@ type DraftPage = Awaited<ReturnType<MailDraftListCaller>>;
 export const mailDraftRecipients = (draft: MailDraftSummary): string =>
   (['to', 'cc', 'bcc'] as const).flatMap(key => draft[key]?.length
     ? [`${key === 'to' ? 'To' : key === 'cc' ? 'Cc' : 'Bcc'}: ${draft[key].join(', ')}`] : []).join(' · ');
+
+type SentDraft = Pick<MailDraft, 'sent' | 'revision'>;
+/** Its email has gone out, and it has not been changed since. */
+export const mailDraftIsSent = (draft: SentDraft): boolean => !!draft.sent && draft.sent.revision >= draft.revision;
+/** "Sent 26 Dec 2026, 14:05", or '' for a draft no email went out from. */
+export const mailDraftSentText = (draft: SentDraft): string => draft.sent
+  ? `Sent ${formatClientDateTime(draft.sent.at, { includeSeconds: false })}${mailDraftIsSent(draft) ? '' : ', changed since'}` : '';
+/** What the composer says of such a draft: the owner may be about to send it a second time. */
+export const mailDraftSentNotice = (draft: SentDraft): string => draft.sent
+  ? `An email from this draft was sent on ${formatClientDateTime(draft.sent.at, { includeSeconds: false })}. Sending it again sends another one.` : '';
 
 /** An encrypted scan may advance without finding a match. Continue those
  * pages before claiming an empty result, checking the view after every await. */

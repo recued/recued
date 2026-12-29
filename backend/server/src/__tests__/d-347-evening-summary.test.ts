@@ -17,7 +17,7 @@ import { planApproval } from '@recued/gateway';
 import { closingFollowUpNote, withoutDayNotice } from '../chat-closing-day.js';
 import { __clearWordsToRead, clearWordsToRead, RECORDED_DAY_INSTRUCTION, RECORDED_DAY_INTENT, wordsToRead, keepWordsToRead, noteWithRecordedDay,
   parseRecordedDay } from '../chat-recorded-day.js';
-import { APP_DAY_SESSION_ID } from '../chat-notices.js';
+import { APP_DAY_SESSION_ID, appendNotice } from '../chat-notices.js';
 import { createChatOrchestrator, HELD_RESULT_TURN_NOTE } from '../chat-orchestrator.js';
 import { __clearSessionBriefs, __clearUnfoldedUserMessages, NO_NEW_MESSAGE_BRIEF_GUIDANCE, OWN_REQUEST_BRIEF_GUIDANCE, UNFOLDED_MESSAGE_BYTES,
   UNFOLDED_MESSAGE_LIMIT } from '../chat-rolling-brief.js';
@@ -46,7 +46,7 @@ const NOTE = { intent: 'Compare the two boiler quotes', constraints: ['Never cal
 
 let conversations = 0;
 const conversation = (base: string = TELEGRAM, options: { holdNotes?: boolean; holdReadings?: boolean; recordRuns?: boolean; lookup?: string; approvals?: boolean;
-  keeps?: readonly unknown[] } = {}) => {
+  keeps?: readonly unknown[]; noticesHere?: boolean } = {}) => {
   // The app's own day chat is told by its id; any other is a session of its own, as what waits is kept by session.
   const sid = base === APP_DAY_SESSION_ID ? base : `${base}-${String(++conversations)}`;
   const db = new Database(':memory:'); ensureChatSchema(db);
@@ -84,7 +84,7 @@ const conversation = (base: string = TELEGRAM, options: { holdNotes?: boolean; h
   const orchestratorOf = () => createChatOrchestrator({ chatStore: store, registry, mintId: () => `id-${String(++id)}`, now: () => (clock += 1),
     serverTimeZone: () => 'Europe/Dublin', selfSignature: { server_kind: 'recued', version: 'test', instance_id: 'local' }, broadcast: { emit: hear },
     getClosingRecords: () => ({ recorded: (day: string) => (recorded.has(day) ? [{}] : []) }) as never,
-    ...(plans !== undefined ? { planApprovalStore: plans } : {}),
+    ...(plans !== undefined ? { planApprovalStore: plans } : {}), noticesHere: () => options.noticesHere === true,
     executeAiCall: async (_manifest, input, opts) => {
       const packet = JSON.parse(String(input['llm.prompt'])) as Record<string, unknown>;
       const reading = 'keep' in ((packet.emit ?? {}) as object);
@@ -120,6 +120,9 @@ const conversation = (base: string = TELEGRAM, options: { holdNotes?: boolean; h
     return send(`${HELD_RESULT_TURN_NOTE}\nApproved: Record your day.`, does, { held_results: [done(call)] });
   };
   return { sid, store, send, approve, waiting: () => (plans?.listPending(sid) ?? []).map((plan) => plan.tool), notes, readings, recorded, shown, at: (iso: string) => { clock = at(iso); },
+    /** The evening's question goes out, as Telegram's one conversation holds it. */
+    asks: async (day: string) => { await appendNotice({ chatStore: store, signature: { server_kind: 'recued', version: 'test', instance_id: 'local' } }, sid, 'telegram',
+      { title: `Close the day · ${day}`, text: 'Reply to this with what you did.' }, clock); },
     /** Until every turn so far has closed, note or none. */
     closed: async () => { await Promise.all(running); },
     /** How many turns ran a closing step. */
@@ -251,6 +254,22 @@ describe('D-347 §18 — an evening in a messenger\'s one conversation writes no
     await c.closed();
     expect([c.notes, c.readings]).toEqual([[], []]);
     expect(await c.kept()).toBeNull();
+    await c.end();
+  });
+
+  // 2026-12-27 (D-343 §10.68) — the evening's question stands and they type, quoting nothing: a message about something else is a turn
+  //   like any other, and one that answers it closes the day as a quoted one does.
+  it('typed to its question: what a message about something else looked up gets its note, the answer\'s turn writes none', async () => {
+    const c = conversation(TELEGRAM, { noticesHere: true });
+    c.at('2026-11-07T21:00:00Z'); await c.asks('Sat 7 Nov');
+    await c.send('What is on tomorrow?', { rounds: [[READ]], says: 'The dentist.' }); await c.closed();
+    expect(c.notes).toHaveLength(1); expect(await c.rides()).toEqual([]);
+    const answer = await c.send('did the big shop', { rounds: [[READ], [record('2026-11-07')]] }); await c.closed();
+    expect(String(answer[0]!.user_message)).toContain('Recued asked them this evening how their day went');
+    expect([c.notes.length, c.readings.length]).toEqual([1, 0]); expect(await c.rides()).toEqual(['situation.query', 'episode.record']);
+    await c.approve(record('2026-11-07'), { says: 'Saturday is recorded.' });
+    await vi.waitFor(() => expect(c.readings).toHaveLength(1)); expect(c.readings[0]!.packet.pending_user_statements).toEqual(['did the big shop']);
+    await c.closed(); expect(c.notes).toHaveLength(1); expect(await c.rides()).toEqual([]);
     await c.end();
   });
 

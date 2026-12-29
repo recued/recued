@@ -111,6 +111,9 @@ export const NOTIFY_FIRST_CLOSED_NOTES = {
  *  owner may still approve what it asked (§7). */
 export const NOTIFY_FIRST_HANDED_OVER = 'the case is yours now';
 
+/** 2026-12-27 — why a reply asks instead when the customer wrote again and no turn is left to answer both emails (§4.1). */
+export const NOTIFY_FIRST_WROTE_AGAIN = 'the customer wrote again after the email it answers';
+
 /** Why an item asks instead when its notice cannot reach the owner but in the app (§4.1). */
 export const NOTIFY_FIRST_APP_ONLY = 'Recued tells you only in the app, where nothing would reach you in time';
 

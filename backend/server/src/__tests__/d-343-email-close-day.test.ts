@@ -185,7 +185,8 @@ describe('a reply to the day\'s email closes it', () => {
 
   it('a legacy closed ask does not swallow a day report or repeat its already-answered option', async () => {
     const ask: PendingAsk = { ask_id: 'ask-7', message: { text: 'Your day' }, options: [{ id: 'done', label: 'Done' }],
-      handler_kind: 'test', handler_payload: {}, fanout_channels: ['email'], status: 'handled', created_at: 0 };
+      handler_kind: 'test', handler_payload: {}, fanout_channels: ['email'], status: 'handled', created_at: 0,
+      answer: { option: 'done', answered_at: 0 } };
     const reported = harness({ ask });
     await reported.deliver(reply({ subject: 'Re: Your day · Fri 13 Nov [#ask-7]' }));
     expect(reported.turns).toHaveLength(1); expect(reported.submitAnswer).not.toHaveBeenCalled();

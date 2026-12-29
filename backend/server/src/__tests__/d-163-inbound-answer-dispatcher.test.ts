@@ -26,10 +26,12 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { listMessengerVendors } from '@recued/contracts';
+import { closedUnansweredWords } from '@recued/notification';
 import type {
   NotificationBlock,
   RemoteChannel,
   SubmitAnswerOutcome,
+  PendingAsk,
 } from '@recued/notification';
 
 import { composeInboundAnswerDispatcher, HOUSEHOLD_ONLY_RECEIVES, REMINDER_ALREADY_CLOSED } from '../composition/bin/wire-inbound-answer-dispatcher.js';
@@ -241,6 +243,26 @@ describe('D-325 §5.1 — a press on a reminder that already closed says so', ()
       await dispatch(slackEvent(slackBlockActionsPayload('ask-1', 'done')));
     }
     expect(slackPressReply.mock.calls.map(call => call.slice(1))).toEqual([['slack', REMINDER_ALREADY_CLOSED], ['slack']]);
+  });
+});
+
+describe('D-177 N.10 — a press on a request that closed with no answer says so', () => {
+  it.each<[string, Partial<PendingAsk>, string[]]>([
+    ['a newer one replaced it', { status: 'handled', replaced: true }, [closedUnansweredWords({ replaced: true })]],
+    ['it was withdrawn', { status: 'handled' }, [closedUnansweredWords({})]],
+    // The message shows the answer that counted.
+    ['another answer had settled it', { status: 'handled', answer: { option: 'approve', answered_at: 1 } }, []],
+  ])('%s', async (_why, ask, notice) => {
+    const block = stubBlock(async () => 'closed');
+    block.getAsk = vi.fn(async () => ask) as unknown as NotificationBlock['getAsk'];
+    const telegramAck = vi.fn(async () => {}), slackPressReply = vi.fn(async () => {});
+    const { messengerDispatchers: { telegram, slack } } = composeInboundAnswerDispatcher({ block, telegramAck, slackPressReply,
+      messengerChannels: { telegram: stubTelegramChannel(), slack: stubSlackChannel() } });
+    const press = telegramCallbackQueryPayload('ask-1', 'approve');
+    await telegram(telegramUpdate(press));
+    await slack(slackEvent(slackBlockActionsPayload('ask-1', 'approve')));
+    expect(telegramAck).toHaveBeenCalledExactlyOnceWith(press, 'telegram', ...notice);
+    expect(slackPressReply.mock.calls.map((call) => call.slice(1))).toEqual([['slack', ...notice]]);
   });
 });
 
@@ -612,7 +634,7 @@ describe('D-163 polish — composeInboundAnswerDispatcher telegramAck integratio
     expect(block.submitAnswer).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith(
       'warn',
-      'messenger inbound (telegram) — answerCallbackQuery failed',
+      'messenger inbound (telegram) — the reply to a press failed',
       {
         ask_id: 'ask-77',
         connection_name: 'telegram',

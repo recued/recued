@@ -1989,6 +1989,14 @@ export const composeChatOrchestrator = (
     getWorkEntityCrudDeps?.()?.store.noteProcedures.use(ref, now) ?? null;
   // D-342 §70 — one watch for the owner's model calls: the turns start them, the queue says who waits on them.
   const modelCallWatch = createChatModelCallWatch();
+  // D-406 — an email the owner picked for a message: the stored email in its mailbox, with the sender, subject and date it
+  // holds, or null when the mailbox or the email is gone (`chat.send` then refuses in words).
+  const pickedMail: NonNullable<ChatRpcDeps['pickedMail']> = (ref) => {
+    const record = getCollectionRegistry()?.get('mail', ref.slug)?.get(ref.record_id);
+    if (record === null || record === undefined) return null;
+    return chatMailRefsOf([{ slug: ref.slug, record_id: ref.record_id, from: record.hot_fields.from,
+      subject: record.hot_fields.subject, received_at: record.received_at }])[0] ?? null;
+  };
   const executionOrchestrator = withChatSessionBusy(createChatOrchestrator({
     chatStore,
     readChatProcedure,
@@ -2475,6 +2483,15 @@ export const composeChatOrchestrator = (
     // D-410 §6 — which earlier emails of its conversation a case's turn may open, and the one opened for it.
     aiAutomationReadsEarlier: (attached, ref) => deps.getAiAutomation?.()?.readsEarlier(attached, ref) === true,
     aiAutomationAnsweredEmail: (attached) => deps.getAiAutomation?.()?.answeredEmail(attached),
+    // …or, in a reminder's turn, the reply it follows up.
+    aiAutomationRepliedEmail: (source, attached) => deps.getAiAutomation?.()?.repliedEmail(source, attached),
+    // D-410 §4.1 — what a case's turn is told and given as it begins, which may be long after it was queued.
+    aiAutomationTurnBegins: async (input) => {
+      const begun = await deps.getAiAutomation?.()?.turnBegins(input);
+      // Its own email stays first: the reply answers the first attached.
+      return begun === undefined ? undefined
+        : { message: begun.message, mail_refs: [...input.attached.slice(0, 1), ...begun.earlier.flatMap((ref) => pickedMail(ref) ?? [])] };
+    },
     // D-410 slice 4a — a case's call, filled in from the case before the gate (a reply's recipient and its email).
     aiAutomationPrepareCall: async (input) => deps.getAiAutomation?.()?.prepareCall({
       ...input,
@@ -2636,14 +2653,7 @@ export const composeChatOrchestrator = (
     hints: chatHintStore,
     // D-405 slice 4 — the Set up page: mail, a calendar, files, connected or not.
     setupFeatures: setupFeatureConnected,
-    // D-406 — an email the owner picked for a message: the stored email in its mailbox, with the sender, subject
-    // and date it holds, or null when the mailbox or the email is gone (`chat.send` then refuses in words).
-    pickedMail: (ref) => {
-      const record = getCollectionRegistry()?.get('mail', ref.slug)?.get(ref.record_id);
-      if (record === null || record === undefined) return null;
-      return chatMailRefsOf([{ slug: ref.slug, record_id: ref.record_id, from: record.hot_fields.from,
-        subject: record.hot_fields.subject, received_at: record.received_at }])[0] ?? null;
-    },
+    pickedMail,
     // D-406 (Q4) — a calendar event the owner picked: the stored event in its calendar, with its title and start,
     // or null when the calendar or the event is gone (`chat.send` then refuses in words).
     pickedCalendar: (ref) => {

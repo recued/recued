@@ -83,6 +83,8 @@ import type {
 import { mergeSpellingChecks, type FtsSpellingCorrection } from '@recued/fts';
 import {
   assetDateAt,
+  PURSUIT_CLASS_ID,
+  pursuitChatHowOften,
   formatMinorAmount,
   isOwnersOwnCall,
   isWorkEntitySourceDeclarableKind,
@@ -94,6 +96,7 @@ import {
   WORK_ENTITY_KINDS,
 } from '@recued/contracts';
 
+import { assetForModel } from './pursuit-model.js';
 import { sourceCitation, sourceCitationHint, sourceReadVersion } from './chat-source-citations.js';
 import { PEOPLE_HINT } from './chat-people-hint.js';
 import { assetSearchableText, workEntitySearchableText } from './work-entity-searchable-text.js';
@@ -740,10 +743,14 @@ const projectItem = (
       item.__entity = 'asset'; item.name = entity.name; item.title = entity.name;
       item.status = entity.status;
       if (entity.class_id) item.class_id = entity.class_id;
+      if (!opts.assetDetail && entity.class_id === PURSUIT_CLASS_ID) {
+        item.settings = { how_often: pursuitChatHowOften(entity.settings) };
+      }
       if (opts.assetDetail) {
+        const detail = assetForModel(entity);
         const fields = ['holder_contact', 'belongs_to', 'document_number', 'serial_number', 'exact_address', 'audience', 'sphere', 'sphere_override',
           'dates', 'readings', 'observations', 'values', 'anchors', 'attributes', 'settings', 'rules', 'retirement', 'field_sources'] as const;
-        Object.assign(item, Object.fromEntries(fields.filter(key => entity[key] !== undefined).map(key => [key, entity[key]])));
+        Object.assign(item, Object.fromEntries(fields.filter(key => detail[key] !== undefined).map(key => [key, detail[key]])));
         if (item.anchors) item.anchors = item.anchors.map(anchor => ({ ...anchor, __entity: 'asset_anchor' as const }));
         // D-339 slice 6 — a Body set to "AI reads the numbers only when you allow it": names, never values.
         const withheld = withheldValuesOf(entity);

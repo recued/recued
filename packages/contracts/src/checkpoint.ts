@@ -23,7 +23,7 @@
  */
 
 import type { ApprovalValueLabels } from './ask-detail-label.js';
-import type { ArgsBrief } from './batched-approval.js';
+import type { ListedCall } from './batched-approval.js';
 import type { BrowserPassOffer } from './browser-pass.js';
 import type { ContractSnapshot, ExecutionSource } from './commits.js';
 import {
@@ -80,12 +80,7 @@ export interface PreflightApprovedTarget {
 export interface PreflightForeachCover {
   /** How many calls. With `items` it is exact; without, an upper bound. */
   readonly total: number;
-  readonly items?: ReadonlyArray<{
-    readonly summary: string;
-    readonly args_preview?: Record<string, unknown>;
-    /** Of a call whose arguments were too long to be kept here, in place of them. */
-    readonly args_brief?: ArgsBrief;
-  }>;
+  readonly items?: ReadonlyArray<ListedCall>;
 }
 
 export interface PreflightCheckpointContext {

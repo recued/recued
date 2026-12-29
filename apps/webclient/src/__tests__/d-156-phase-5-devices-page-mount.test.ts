@@ -1006,6 +1006,57 @@ describe('mountDevicesPage — live pair.list_changed subscription', () => {
     mount.dispose();
   });
 
+  it('a Bridge that is removed from Chrome no longer says "Online now", and one that connects does', async () => {
+    const fakeHost = makeFakeHost();
+    let connected = true;
+    const runPairList = vi.fn(async () => ({
+      devices: [buildDevice({ kind: 'bridge', connected, last_seen_at: FIXED_NOW / 1000 - 60 })],
+    }));
+    const sub = makeFakeSubscribe();
+    const mount = mountDevicesPage({
+      host: fakeHost.host,
+      runPairList,
+      runPairRevoke: vi.fn(),
+      subscribe: sub.subscribe,
+      now: () => FIXED_NOW,
+    });
+    await flush();
+    expect(fakeHost.getHtml()).toContain('Online now');
+
+    connected = false;
+    sub.fire('pair.list_changed', { kind: 'pair.list_changed', op: 'presence', cursor: 1 });
+    await flush();
+    expect(fakeHost.getHtml()).not.toContain('Online now');
+    expect(fakeHost.getHtml()).toContain('Last used');
+
+    connected = true;
+    sub.fire('pair.list_changed', { kind: 'pair.list_changed', op: 'presence', cursor: 2 });
+    await flush();
+    expect(fakeHost.getHtml()).toContain('Online now');
+    mount.dispose();
+  });
+
+  it('a night of comings and goings, handed over at once, is not a read for each', async () => {
+    const fakeHost = makeFakeHost();
+    const runPairList = vi.fn(async () => ({ devices: [buildDevice({})] }));
+    const sub = makeFakeSubscribe();
+    const mount = mountDevicesPage({
+      host: fakeHost.host,
+      runPairList,
+      runPairRevoke: vi.fn(),
+      subscribe: sub.subscribe,
+      now: () => FIXED_NOW,
+    });
+    await flush();
+    for (let cursor = 1; cursor <= 200; cursor += 1) {
+      sub.fire('pair.list_changed', { kind: 'pair.list_changed', op: 'presence', cursor });
+    }
+    await flush();
+    // The mount's, the first event's, and one for the rest.
+    expect(runPairList).toHaveBeenCalledTimes(3);
+    mount.dispose();
+  });
+
   it('dispose() unsubscribes — a later event does not re-fetch', async () => {
     const fakeHost = makeFakeHost();
     const runPairList = vi.fn(async () => ({ devices: [] as ServerPairedDevice[] }));

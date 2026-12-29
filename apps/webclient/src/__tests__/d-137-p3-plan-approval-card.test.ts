@@ -98,7 +98,7 @@ interface FakeEl {
   attrs: Map<string, string>;
   children: FakeEl[];
   parent: FakeEl | null;
-  listeners: Map<string, Array<() => void>>;
+  listeners: Map<string, Array<(event?: Event) => void>>;
   /** Inline styles the shared Undo control sets (D-348 §7.8). */
   style: Record<string, string>;
   readonly firstChild: FakeEl | null;
@@ -111,8 +111,9 @@ interface FakeEl {
   replaceChildren(...children: FakeEl[]): void;
   removeChild(c: FakeEl): FakeEl;
   remove(): void;
-  addEventListener(type: string, fn: () => void): void;
-  click(): void;
+  addEventListener(type: string, fn: (event?: Event) => void): void;
+  /** With an event where the time and the place of the click matter. */
+  click(event?: Event): void;
 }
 
 interface FakeDoc {
@@ -200,9 +201,9 @@ const makeFakeEl = (tag: string): FakeEl => {
       list.push(fn);
       el.listeners.set(type, list);
     },
-    click() {
+    click(event) {
       if (el.disabled) return;
-      for (const fn of el.listeners.get('click') ?? []) fn();
+      for (const fn of el.listeners.get('click') ?? []) fn(event);
     },
   };
   return el;
@@ -1404,8 +1405,8 @@ describe('D-137 P3 plan-approval chat route', () => {
     expect(allText(requireChildClass(named, 'chat-plan-card-tool'))).toBe('Change a thing you own');
     // Named as what it is, and its kind left to the title (2026-10-27): it read "Kind: asset"
     // and "Id: Family car".
-    // 2026-12-23 — a reading's parts are rows, as in a message; it showed as JSON.
-    expect(rows(named)).toEqual([['Thing', 'Family car'], ['Readings odometer value', expect.any(String)], ['Readings odometer unit', expect.any(String)]]);
+    // 2026-12-27 — a reading is one row, as in a message; it was two ("Readings odometer value"), and JSON before 2026-12-23.
+    expect(rows(named)).toEqual([['Thing', 'Family car'], ['Odometer', '12,400 km']]);
     expect(allText(requireChildClass(named, 'chat-plan-card-details'))).not.toContain('e1a798e8');
     expect(allText(requireChildClass(named, 'chat-plan-card-args'))).toContain('e1a798e8');
     const unnamed = requirePlanCard(h.root, 'plan_unnamed');
@@ -2746,6 +2747,7 @@ describe('D-341 — "Always allow" on a held write\'s card, where its ask offers
   };
   const buttons = (h: RouteHarness) => requireChildClass(requirePlanCard(h.root, 'plan_task'), 'chat-plan-card-actions')
     .children.filter((child) => child.tagName === 'BUTTON').map((child) => child.textContent);
+  const answersSent = (h: RouteHarness) => h.connSpy.mock.calls.filter(([method]) => method.startsWith('chat.plan.'));
 
   it('carries the offer from the live proposal and a reload; a plain card takes none', () => {
     const live = reduceChatThreadEvent(hydrated(), offered());
@@ -2772,6 +2774,16 @@ describe('D-341 — "Always allow" on a held write\'s card, where its ask offers
     expect(buttons(h)).toEqual(['Say yes, once', ALWAYS, 'Don’t approve']);
     // Under its buttons, what "Always allow" lets happen, as its ask says it.
     expect(actionNote(h)).toBe(NOTE);
+    // Room for its longer label from the start: the button stays where it was clicked.
+    expect(collectByAttr(h.root, 'data-recued-asks-again').map((button) => button.getAttribute('data-recued-asks-again')))
+      .toEqual([`Confirm: ${ALWAYS}`]);
+    expect(CHAT_ROUTE_STYLES).toContain('content: attr(data-recued-asks-again);');
+    // It allows more than this one time, so the first click only asks whether that is meant (2026-12-26).
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
+    await tick();
+    expect(answersSent(h)).toEqual([]);
+    expect(buttons(h)).toEqual(['Say yes, once', `Confirm: ${ALWAYS}`, 'Don’t approve']);
+    expect(actionNote(h)).toBe(`This allows more than this one time. Confirm only if you mean it. ${NOTE}`);
     collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
     await tick();
     expect(h.connSpy).toHaveBeenCalledWith('chat.plan.approve', { plan_id: 'plan_task', always_allow: true });
@@ -2789,6 +2801,77 @@ describe('D-341 — "Always allow" on a held write\'s card, where its ask offers
       resolved_at: 4_000, hold: { run_id: 'run-1', always_allow: ALWAYS } }) });
     await vi.waitFor(() => expect(requirePlanCard(h.root, 'plan_task').getAttribute('data-status')).toBe('approved'));
     expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)).toHaveLength(0);
+    h.route.dispose();
+  });
+
+  it('the plain yes stays one click, also after "Always allow" was clicked once', async () => {
+    const h = mountChatRoute({ approvePlan: () => new Promise(() => {}) });
+    await stage(h);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click();
+    await tick();
+    expect(answersSent(h)).toEqual([['chat.plan.approve', { plan_id: 'plan_task' }]]);
+    h.route.dispose();
+  });
+
+  it('a plain yes the server refuses leaves "Always allow" as it was: it asks for its second click again', async () => {
+    const h = mountChatRoute({ approvePlan: async () => { throw new Error('Not now.'); } });
+    await stage(h);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click();
+    await vi.waitFor(() => expect(collectByAttr(h.root, CHAT_ROUTE_ERROR_ATTR)[0]?.textContent).toBe('Not now.'));
+    expect(buttons(h)).toEqual(['Say yes, once', ALWAYS, 'Don’t approve']);
+    h.route.dispose();
+  });
+
+  it('two quick clicks on one spot do not allow it, and do not answer the card that comes up there', async () => {
+    const h = mountChatRoute({ approvePlan: async () => ({ plan: chatPlan({ plan_id: 'plan_task', turn_id: 'turn_task', status: 'approved' }) }) });
+    await stage(h);
+    const spot = (timeStamp: number) => ({ detail: 1, clientX: 640, clientY: 500, timeStamp }) as unknown as Event;
+    vi.spyOn(performance, 'now').mockReturnValue(9_001_000);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click(spot(9_000_000));
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click(spot(9_000_150));
+    expect(answersSent(h)).toEqual([]);
+    expect(buttons(h)).toEqual(['Say yes, once', `Confirm: ${ALWAYS}`, 'Don’t approve']);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click(spot(9_000_800));
+    await tick();
+    expect(answersSent(h)).toEqual([['chat.plan.approve', { plan_id: 'plan_task', always_allow: true }]]);
+    // The next one asked for, its yes and its no where the answered card had them.
+    h.publish(offered({ plan_id: 'plan_other', turn_id: 'turn_other', args: { kind: 'task', title: 'Water the plants' }, cursor: 9 }));
+    h.publish(messageComplete('turn_other', assistantMessage('msg_other', 'And to add this one.')));
+    await tick();
+    const last = (attr: string) => collectByAttr(h.root, attr).at(-1)!;
+    last(CHAT_ROUTE_PLAN_APPROVE_ATTR).click(spot(9_001_400));
+    last(CHAT_ROUTE_PLAN_CANCEL_ATTR).click(spot(9_001_950));
+    expect(answersSent(h)).toHaveLength(1);
+    last(CHAT_ROUTE_PLAN_APPROVE_ATTR).click(spot(9_002_600));
+    await tick();
+    expect(answersSent(h).at(-1)).toEqual(['chat.plan.approve', { plan_id: 'plan_other' }]);
+    vi.restoreAllMocks();
+    h.route.dispose();
+  });
+
+  it('each card keeps its own question, and opening another chat ends them', async () => {
+    const h = mountChatRoute({ sessionGet: async (_call, sessionId) => ({ ...chatSession(sessionId), messages: [], plans: [] }) });
+    await stage(h);
+    h.publish(offered({ plan_id: 'plan_other', turn_id: 'turn_other', args: { kind: 'task', title: 'Water the plants' }, cursor: 9 }));
+    h.publish(messageComplete('turn_other', assistantMessage('msg_other', 'And to add this one.')));
+    await tick();
+    const labels = () => collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR).map((button) => button.textContent);
+    expect(labels()).toEqual([ALWAYS, ALWAYS]);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
+    expect(labels()).toEqual([`Confirm: ${ALWAYS}`, ALWAYS]);
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[1]!.click();
+    // The first one's line stays: gone, it would move the card below it away from the pointer.
+    expect(labels()).toEqual([`Confirm: ${ALWAYS}`, `Confirm: ${ALWAYS}`]);
+    await h.route.openSession('chat_2');
+    expect(labels()).toEqual([]);
+    await h.route.openSession('chat_1');
+    h.publish(offered());
+    h.publish(messageComplete('turn_task', assistantMessage('msg_task', 'I asked to add it.')));
+    await tick();
+    expect(labels()).toEqual([ALWAYS]);
+    expect(answersSent(h)).toEqual([]);
     h.route.dispose();
   });
 
@@ -2814,6 +2897,7 @@ describe('D-341 — "Always allow" on a held write\'s card, where its ask offers
     const h = mountChatRoute({ approvePlan: () => approve.promise });
     await stage(h);
     collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
     await tick();
     approve.reject(new Error('It no longer offers to always allow it; say yes once instead.'));
     await vi.waitFor(() => {
@@ -2822,7 +2906,8 @@ describe('D-341 — "Always allow" on a held write\'s card, where its ask offers
     });
     expect(requirePlanCard(h.root, 'plan_task').getAttribute('data-status')).toBe('proposed');
     const always = collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!;
-    expect(always.textContent).toBe(ALWAYS);
+    // Confirmed already, so one click tries it again.
+    expect(always.textContent).toBe(`Confirm: ${ALWAYS}`);
     expect(always.getAttribute('aria-disabled')).toBeNull();
     expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.getAttribute('aria-disabled')).toBeNull();
     h.route.dispose();
@@ -2900,6 +2985,8 @@ describe("D-336 slice E — a held save's relationship, changed on its card as p
     const h = mountChatRoute({ approvePlan: heldApproval });
     await stage(h, held({ always_allow: 'Always allow for this scheduled prompt' }));
     typeIn(h, 'claim-relation', 'stepdaughter of');
+    // The second click carries what was typed before the first.
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
     collectByAttr(h.root, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
     await vi.waitFor(() => expect(approved(h)).toHaveLength(1));
     expect(approved(h)[0]).toMatchObject({
@@ -3769,6 +3856,24 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s held writes of one kind are one c
     expect(rows(done).map((row) => row.getAttribute('data-status'))).toEqual(['completed', 'completed', 'completed']);
     expect(collectByAttr(done, CHAT_ROUTE_PLAN_RUN_ATTR)).toHaveLength(3);
     expect(collectByAttr(done, CHAT_ROUTE_PLAN_APPROVE_ATTR)).toHaveLength(0);
+    h.route.dispose();
+  });
+
+  it('"Allow in this chat" for all of them takes a second click, and is sent through the first', async () => {
+    const h = mountChatRoute({ approvePlan: () => new Promise(() => {}) });
+    await stage(h, [task(1), task(2)]);
+    expect(collectByAttr(groupCards(h)[0]!, 'data-recued-asks-again')).toHaveLength(1);
+    // The second of two quick clicks is no second click.
+    const spot = (timeStamp: number) => ({ detail: 1, clientX: 640, clientY: 500, timeStamp }) as unknown as Event;
+    collectByAttr(groupCards(h)[0]!, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click(spot(9_100_000));
+    collectByAttr(groupCards(h)[0]!, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click(spot(9_100_150));
+    await tick();
+    expect(h.connSpy.mock.calls.filter(([method]) => method.startsWith('chat.plan.'))).toEqual([]);
+    expect(buttonsOf(groupCards(h)[0]!)).toEqual(['Say yes to all 2', `Confirm: ${ALLOW}`, 'Don’t approve']);
+    expect(allText(groupCards(h)[0]!)).toContain(`This allows more than this one time. Confirm only if you mean it. ${NOTE}`);
+    collectByAttr(groupCards(h)[0]!, CHAT_ROUTE_PLAN_ALWAYS_ATTR)[0]!.click();
+    await tick();
+    expect(h.connSpy).toHaveBeenCalledWith('chat.plan.approve', { plan_id: 'plan_t1', always_allow: true });
     h.route.dispose();
   });
 

@@ -9,6 +9,7 @@ import { followUpHash } from './storage/mail-follow-up-store.js';
 import type { MailFollowUpSendStore, StoredFollowUpSend } from './storage/mail-follow-up-send-store.js';
 import { MailFollowUpTaskContinuationChanged, type MailFollowUpService } from './mail-follow-up-service.js';
 import { currentPreapprovalIo } from './preapproval-io-context.js';
+import type { MailDraftSends } from './mail-draft-sends.js';
 import type { Collection } from './collections/types.js';
 import type { PreparedFutureExecution } from './preapproval-model.js';
 
@@ -307,23 +308,27 @@ export const createMailFollowUpSendService = (deps: {
 export type MailFollowUpSendService = ReturnType<typeof createMailFollowUpSendService>;
 
 /** The native collection rechecks this guard after preparation and immediately
- * before handing the message to the provider. Use the same path in fixtures. */
+ * before handing the message to the provider. Use the same path in fixtures.
+ * `drafts` marks the saved draft an email was written from, once it has gone out. */
 export const dispatchMailWithReplyWatch = async (
   input: { instance: string },
   followUp: MailFollowUpSendService | undefined,
   dispatch: (guard?: () => void) => Promise<MailSendResult>,
   beforeDispatch?: () => void,
+  drafts?: MailDraftSends,
 ): Promise<MailSendResult> => {
   const io = currentPreapprovalIo();
   const raw = input as Record<string, unknown>;
   const scheduled = io?.scheduledMailFollowUp?.(raw);
   if (scheduled && !followUp) throw new RpcError('not_configured', 'The reviewed scheduled reply watch is unavailable.', 503);
   const watched = await followUp?.beforeSend(input, scheduled);
-  if (watched?.cached) return watched.cached;
+  const markDraft = async (result: MailSendResult) => drafts?.sent(raw, result.sent_at, io?.mailDraft?.());
+  if (watched?.cached) { await markDraft(watched.cached); return watched.cached; }
   const conditional = await io?.prepareMailCondition?.(input.instance, raw);
   const guard = conditional ? () => { beforeDispatch?.(); conditional.assertAllowed(); } : beforeDispatch;
   try {
     const result = await dispatch(guard);
+    await markDraft(result);
     if (watched) await followUp!.afterSend(watched.id, result);
     return result;
   } catch (error) {

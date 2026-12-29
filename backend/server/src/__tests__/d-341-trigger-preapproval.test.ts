@@ -614,6 +614,9 @@ describe('D-341 slice B1 — a triggered run\'s held write goes through under it
     const row = uploads.grant(SCHEDULE, { writes: ['dom-act'] });
     expect((await uploads.run(scheduled())).awaiting_approval).toBe(true);
     expect(uploads.triggerPreapprovals.get(row.id)?.uses).toBe(0);
+    // D-430. The owner cannot remember a transfer for a schedule.
+    expect(uploads.asks[0]).toContain('covers this upload once');
+    expect(uploads.asks[0]).not.toContain('Always allow');
     // The same pre-approval lets a batch that only clicks through.
     const clicks = executeFixture([act([{ do: 'click', ref: 'e12' }])]);
     const kept = clicks.grant(SCHEDULE, { writes: ['dom-act'] });

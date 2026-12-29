@@ -34,6 +34,15 @@ describe('kernel adapter — file-set-scan-status', () => {
     expect(captured).toEqual({ record_id: RECORD_ID, status: 'clean' });
   });
 
+  it('says whose word it is by the recipe the engine names, never by one the step names', async () => {
+    const steps: unknown[] = [];
+    const adapter = createKernelAdapter({ fileSetScanStatus: async (_input, step) => { steps.push(step); return RESULT; } });
+    const input = { record_id: RECORD_ID, status: 'clean', recipe_id: 'another-scan', scan: 'another-scan' };
+    await adapter({ ...mkCall(input), stepMeta: { step_id: 'write', recipe_id: 'scan-inbound-file-clamav' } });
+    await adapter(mkCall(input));
+    expect(steps).toEqual([{ recipe_id: 'scan-inbound-file-clamav' }, {}]);
+  });
+
   it('throws SERVER_NOT_REACHABLE when the dispatcher is absent', async () => {
     const adapter = createKernelAdapter({});
     await expect(

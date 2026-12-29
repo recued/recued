@@ -201,6 +201,7 @@ export const KERNEL_REQUIRED_INPUTS: Record<string, readonly string[]> = {
   'task-mark-done': ['id'],
   'task-mark-reminder-fired': ['id'],
   'task-update': ['id'],
+  'webhook-conversation-track': ['event_ref', 'project'],
   'webhook-event-get': ['event_ref'],
   'work-entity-get': ['id'],
 };

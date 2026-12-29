@@ -13,10 +13,12 @@ import {
   type GoalWorkStanding, type PromptScheduleModel,
 } from '@recued/contracts';
 
+import { goalSilences } from './goal-acts.js';
 import { withoutMadeUpCodes } from './goal-codes.js';
-import { GOAL_MORNING_HOUR, goalDateText, goalToldLine, type GoalLine } from './goal-look.js';
+import { goalDateText, goalMorningAfter, goalOverBy, goalToldLine, type GoalLine } from './goal-look.js';
 import { goalAtBest, readOutOfReach, wrongWayRound } from './goal-reach.js';
-import type { GoalCameBack } from './goal-email.js';
+import { goalDayOf } from './goal-standing.js';
+import type { GoalCameBack, GoalSentEmail } from './goal-email.js';
 import type { GoalActKept, GoalStore, GoalWake, GoalWorkState } from './goal-store.js';
 import { GOAL_LOOK_UP_CALLS_MAX, goalLookUpMessage, goalLookUpShown, goalRecordSame, goalRecordView, goalSumWrong, goalTurnMessage, goalTurnShown, goalWebAnswer, type GoalSeen } from './goal-turn-text.js';
 
@@ -76,6 +78,8 @@ export interface GoalWorkDeps {
   readonly web: () => Promise<GoalWeb | undefined>;
   readonly runTurn: (turn: GoalTurn) => Promise<GoalTurnEnd>;
   readonly stopTurn: (session_id: string, turn_id: string) => Promise<void>;
+  /** Since when an email it sent has had no answer, or nothing once anything came back (`goal-replies.ts`). */
+  readonly silentSince: (sent: GoalSentEmail) => number | undefined;
   /** What holds a model back now, or nothing when it can be used. */
   readonly modelIssue: (model: PromptScheduleModel | undefined) => GoalModelIssue | undefined;
   readonly aiPaused: () => boolean;
@@ -119,6 +123,8 @@ interface Working {
   readonly pointed: Set<string>;
   /** It was told once not to leave its owner an id. */
   named?: true;
+  /** It was told once that its goal ends before the day it planned for. */
+  planned_past?: true;
   /** What had come from outside when the turn last read its record. */
   recorded?: string;
   /** The pointer it ended with, once it has, and what it said with it cannot come in time. */
@@ -129,10 +135,12 @@ interface Working {
   /** What had come back to its emails when it began, and the emails its model had read when it ended itself. */
   back?: ReadonlySet<string>;
   read?: ReadonlySet<string>;
+  /** Whether an amount stood in what its model had read by then, apart from its own pages. */
+  stands?: (amount: number) => boolean;
   /** The recipes it reads its packs with, as proven when it began. */
   reads?: ReadonlySet<string>;
   /** What it began from: the look, and what its goal's work was at. */
-  began?: { readonly seen: GoalSeen; readonly state: GoalWorkState; readonly since?: number };
+  began?: { readonly seen: GoalSeen; readonly state: GoalWorkState; readonly since?: number; readonly silent: ReadonlyMap<string, number> };
 }
 
 /** A goal Recued works on: one that ended or only watches does nothing more, an approved step included. */
@@ -157,10 +165,7 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
     deps.log?.(message, { goal_id, error: error instanceof Error ? error.message : String(error) });
   };
   const works = goalWorks;
-  const nextMorning = (at: number): number => {
-    const zone = deps.timeZone();
-    return (zonedWallClockToEpochMs(assetDateAt(at + DAY, zone), zone) ?? at + DAY) + GOAL_MORNING_HOUR * HOUR;
-  };
+  const nextMorning = (at: number): number => goalMorningAfter(at, deps.timeZone());
 
   // ── The line ──────────────────────────────────────────────────
 
@@ -195,10 +200,7 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
 
   /** The day its quota counts by, which goes on through the night after it: a turn that waited past the quota starts in the
    *  morning, not at midnight. */
-  const quotaDay = (): string => {
-    const at = now(); const zone = deps.timeZone(); const today = assetDateAt(at, zone); const midnight = zonedWallClockToEpochMs(today, zone) ?? at;
-    return at - midnight < DAY / 2 && deps.quiet(midnight) && deps.quiet(at) ? assetDateAt(midnight - 1, zone) : today;
-  };
+  const quotaDay = (): string => goalDayOf(now(), deps.timeZone(), deps.quiet);
   /** Its turns today and how many it has: the quota again for each time its owner let it go on. */
   const allowance = (goal: Goal, state: GoalWorkState): { readonly day: string; readonly used: number; readonly allowed: number } => {
     const day = quotaDay();
@@ -291,9 +293,12 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
     store.worked(goal_id, { at: now(), wakes: [wake], state: { ...state, chat_session_id: mine.session_id, ...(past ? { past: { day, times: 0, asked: true as const } } : {}) },
       ...(past ? { lines: [{ kind: 'quota' as const, text: `It is past its ${count(allowed, 'AI turn', 'AI turns')} for today, and keeps going as you set it.` }] } : {}) });
     const since = store.lastTurnAt(goal_id, wake.wake_id);
-    mine.began = { seen, state, ...(since !== undefined ? { since } : {}) }; mine.back = new Set(backOf(goal_id));
-    const message = goalTurnMessage(seen, wake.why, deps.timeZone());
     const { uses, model } = fresh.work;
+    const silent = goalSilences(uses.kinds.includes('mail') ? store.acts(goal_id) : [], deps.silentSince, { now: now(), days_left: seen.standing.days_left,
+      waiting: seen.automations.flatMap((one) => one.waiting.flatMap((wait) => wait.targets ?? [])) });
+    mine.began = { seen, state, silent, ...(since !== undefined ? { since } : {}) }; mine.back = new Set(backOf(goal_id));
+    const again = [...store.acts(goal_id), ...store.results(goal_id)].some((one) => one.at < (fresh.started_at ?? 0));
+    const message = goalTurnMessage(seen, wake.why, deps.timeZone(), [...silent.values()], again);
     mine.reads = new Set(await deps.reads(uses).catch((error: unknown) => { unsaid('what a goal reads its packs with is not known', goal_id)(error); return []; }));
     if (closed) return;
     const end = await deps.runTurn({
@@ -406,7 +411,7 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
     const pointer: GoalPointer = own === undefined
       ? { next: 'wait', until: tomorrow, then: end.kind === 'stopped' ? 'Go on from what this turn left: it was stopped before it was done.'
         : goalNote(end.kind === 'answered' ? end.text : undefined) ?? 'Go on from what this turn left.' }
-      : { ...own, next: goes ? 'work' : 'wait', ...(goes ? {} : { until: own.until ?? (nothing ? tomorrow : at + GOAL_WAIT_DAYS_MAX * DAY) }) };
+      : { ...own, next: goes ? 'work' : 'wait', ...(goes ? {} : { until: own.until ?? (nothing ? tomorrow : Math.min(at + GOAL_WAIT_DAYS_MAX * DAY, goalOverBy(goal, at, deps.timeZone()))) }) };
     // What it asked the web is looked up next, whatever it said comes next: not once its owner stopped it.
     const asked = end.kind !== 'stopped' && (state.questions ?? []).length > 0;
     const held = end.kind === 'stopped' && forAll(paused);
@@ -417,8 +422,10 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
     const replans = store.wakes(['queued'], goal_id)[0]?.why.includes('changed') === true;
     const reach = replans ? { state, lines: [] } : reachOf(goal, state, mine);
     const { pointer: _before, ...rest } = reach.state;
+    // Only a turn that came to its end has heard who does not answer: after one that failed or was stopped the next is told.
+    const heard = end.kind !== 'answered' ? [] : store.acts(goal_id).filter((act) => mine.began?.silent.has(act.act_id) === true);
     store.worked(goal_id, {
-      at, state: { ...rest, ...(replans ? {} : { pointer }), empty: goes ? empty : 0, failed: 0 },
+      at, acts: heard.map((act) => ({ ...act, silence_told_at: at })), state: { ...rest, ...(replans ? {} : { pointer }), empty: goes ? empty : 0, failed: 0 },
       wakes: [{ ...wake, state: 'done', ended_at: at, ...(own !== undefined ? { pointer: own } : {}) },
         ...(goes || asked || held ? [inLine(goal_id, [...(goes ? ['went_on' as const] : []), ...(asked ? ['looked_up' as const] : []), ...(held ? ['let_go_on' as const] : [])], at)] : [])],
       lines: [...reach.lines, { kind: 'turn', text, turn: { why: wake.why, pointer, ...(wake.turn_id !== undefined ? { turn_id: wake.turn_id } : {}) } }],
@@ -575,8 +582,10 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
       working.looked = true;
       return true;
     },
-    /** The emails the model of the turn that runs now had read when it ended that turn. */
-    ending: (source: GoalSourceContext, read: ReadonlySet<string>): void => { if (working?.wake_id === source.wake_id) working.read = read; },
+    /** The emails the model of the turn that runs now had read when it ended that turn, and whether an amount stood in what it read. */
+    ending: (source: GoalSourceContext, read: ReadonlySet<string>, stands: (amount: number) => boolean): void => {
+      if (working?.wake_id === source.wake_id) { working.read = read; working.stands = stands; }
+    },
     /** Whether the turn that runs now is pointed to an email it has not seen, or to a note beside a no. Said once for each in a turn. */
     pointed: (source: GoalSourceContext, id: string): boolean => {
       if (working?.wake_id !== source.wake_id || working.pointed.has(id)) return false;
@@ -587,6 +596,12 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
     named: (source: GoalSourceContext): boolean => {
       if (working?.wake_id !== source.wake_id || working.named === true) return false;
       working.named = true;
+      return true;
+    },
+    /** Whether the turn that runs now is told that its goal ends before the day it plans for. Said once in a turn. */
+    plansPast: (source: GoalSourceContext): boolean => {
+      if (working?.wake_id !== source.wake_id || working.planned_past === true) return false;
+      working.planned_past = true;
       return true;
     },
     /** What a turn left is kept as it is left, with its line, so a turn cut short loses nothing. A page it writes twice has
@@ -644,7 +659,7 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
       if ('problem' in read || read.said === undefined || mine.summed === true) return read;
       const best = goalAtBest(goal, seen.standing, read.said)?.value; const begun = store.wakes(['running'], goal.goal_id)[0]?.started_at ?? 0;
       const kept = store.results(goal.goal_id).filter((one) => one.web !== true && (one.changed_at ?? one.at) >= begun).map((one) => one.text);
-      const comes = wrongWayRound(goal, seen.standing, best, kept);
+      const comes = wrongWayRound(goal, seen.standing, best, kept, mine.stands ?? (() => false));
       if (best === undefined || comes === undefined) return read;
       mine.summed = true;
       return { problem: goalSumWrong(comes, best, seen.standing.now?.unit), summed: true };
@@ -697,6 +712,7 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
       const held = !works(goal) || busy ? undefined : next !== undefined ? heldBack(goal, state) : pausedBy(goal);
       const issue = held === 'model' ? deps.modelIssue(goal.work?.model) : undefined;
       const settled = acts.filter((act) => act.state !== 'waiting').slice(0, ACTS_SHOWN);
+      const answers_by = !works(goal) || held !== undefined ? undefined : store.watchOf(goal_id)?.answers_by;
       return {
         state: busy ? 'working' : next !== undefined ? 'next' : 'waiting', turns_today: used, turns_allowed: allowed, results,
         acts: acts.filter((act) => act.state === 'waiting' || settled.includes(act)).map(({ act_id, at, kind, text, ref, opens, state: is, note, settled_at }) => ({
@@ -705,6 +721,7 @@ export const createGoalWork = (deps: GoalWorkDeps) => {
         ...(!busy && next?.after !== undefined && next.after > now() ? { next_at: next.after } : {}),
         ...(held !== undefined ? { held_back: held } : {}), ...(issue !== undefined ? { model_issue: issue } : {}),
         ...(state.pointer !== undefined ? { pointer: state.pointer } : {}),
+        ...(answers_by !== undefined ? { takes_up_by: Math.min(answers_by, state.pointer?.until ?? answers_by) } : {}),
         ...(state.chat_session_id !== undefined ? { chat_session_id: state.chat_session_id } : {}),
       };
     },

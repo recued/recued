@@ -5,10 +5,25 @@
  *  is tested directly rather than through the composer. */
 
 import { describe, expect, it } from 'vitest';
+import {
+  AI_AUTOMATION_CONTRACTOR_ASK_OPTIONS, AI_AUTOMATION_ERRAND_ASK_KIND, AI_AUTOMATION_INVOICE_ASK_KIND, AI_AUTOMATION_INVOICE_ASK_OPTIONS,
+  AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND, AI_AUTOMATION_NOTIFY_FIRST_OPTIONS, AI_AUTOMATION_ORDER_ASK_KIND, AI_AUTOMATION_ORDER_ASK_OPTIONS,
+  AI_AUTOMATION_RENT_ASK_KIND, AI_AUTOMATION_RENT_ASK_OPTIONS, AI_AUTOMATION_TENANT_REQUEST_ASK_KIND, AI_AUTOMATION_TENANT_VISIT_ASK_OPTIONS,
+  BROWSER_SECRET_ALWAYS_OPTION, BROWSER_SECRET_ASK_KIND, BROWSER_SECRET_OFFER_OPTION, BROWSER_SECRET_STOP_OPTION, BROWSER_TRIAL_ASK_KIND,
+  BROWSER_TRIAL_DO_OPTION, BROWSER_TRIAL_STOP_OPTION, LASTING_ANSWER_IDS, RUN_QUESTION_ASK_KIND, UPDATE_APPROVALS_ASK_AGAIN,
+  UPDATE_APPROVALS_ASK_KIND, UPDATE_APPROVALS_KEEP, runQuestionOptions,
+} from '@recued/contracts';
 import { RESERVE_ACTIONS } from '@recued/storage';
 import type { AnswerAuditRecord } from '@recued/notification';
 
+import { AI_AUTOMATION_LEAD_ASK_KIND, AI_AUTOMATION_LEAD_OPTIONS } from '../ai-automation/lead.js';
 import { buildAnswerActivity } from '../composition/bin/wire-notification-block.js';
+import { MISSED_RUNS_ASK_KIND } from '../missed-run-ask.js';
+import { PEER_ADMISSION_ACCEPT_OPTION, PEER_ADMISSION_DECLINE_OPTION, PEER_ADMISSION_HANDLER_KIND } from '../peer-admission-ask.js';
+import { PEER_ASK_HANDLER_KIND } from '../peer-ask-receiver.js';
+import { GOAL_QUESTION_ASK_KIND, GOAL_QUOTA_ASK_KIND } from '../serve/compose-goals.js';
+import { CONTAINER_PICK_HANDLER_KIND } from '../work-entity-container-pick.js';
+import { CREATE_PLAN_APPROVE_OPTION, CREATE_PLAN_CANCEL_OPTION, CREATE_PLAN_HANDLER_KIND } from '../work-entity-create-plan.js';
 
 const NOW = 1_700_000_000_000;
 
@@ -71,6 +86,12 @@ describe('D-210 — buildAnswerActivity', () => {
     expect(entry.detail).toContain('(allow_learned)');
   });
 
+  it('D-430 — the three answers that let more uploads go are consent', () => {
+    for (const option of ['allow_upload_job', 'allow_upload_folder', 'allow_upload_any']) {
+      expect(buildAnswerActivity(record({ option })).action, option).toBe('approval_allow');
+    }
+  });
+
   it('D-410 slice 10, part 3 — a held batch\'s Release is consent and its Hold a hold; on any other ask they are a '
     + 'pack\'s strings', () => {
     const held = { handler_kind: 'gateway.preflight.gathered', handler_payload: { held_batch: true, members: [] } };
@@ -89,7 +110,47 @@ describe('D-210 — buildAnswerActivity', () => {
     }
   });
 
-  it('records an UNKNOWN option as a denial, never as consent', () => {
+  it('every answer that allows more than once is consent, a new one too: from the list every surface asks a second time by', () => {
+    for (const option of LASTING_ANSWER_IDS) expect(buildAnswerActivity(record({ option })).action, option).toBe('approval_allow');
+  });
+
+  // Until 2026-12-26 "Send it" and "Yes, this time" were kept as "Approval denied".
+  it.each<[string, string, ReadonlyArray<{ id: string }>, readonly string[]]>([
+    ['a run', RUN_QUESTION_ASK_KIND, runQuestionOptions(true), ['run_once', 'run_always', 'run_each_step']],
+    ['a code from an email', BROWSER_SECRET_ASK_KIND, [{ id: BROWSER_SECRET_OFFER_OPTION }, { id: BROWSER_SECRET_ALWAYS_OPTION },
+      { id: BROWSER_SECRET_STOP_OPTION }], [BROWSER_SECRET_OFFER_OPTION, BROWSER_SECRET_ALWAYS_OPTION]],
+    ['a step on a page', BROWSER_TRIAL_ASK_KIND, [{ id: BROWSER_TRIAL_DO_OPTION }, { id: BROWSER_TRIAL_STOP_OPTION }], [BROWSER_TRIAL_DO_OPTION]],
+    ['what may go on after an update', UPDATE_APPROVALS_ASK_KIND, [{ id: UPDATE_APPROVALS_KEEP }, { id: UPDATE_APPROVALS_ASK_AGAIN }], ['keep']],
+    ['a rent reminder', AI_AUTOMATION_RENT_ASK_KIND, AI_AUTOMATION_RENT_ASK_OPTIONS, ['yes']],
+    ['an invoice reminder', AI_AUTOMATION_INVOICE_ASK_KIND, AI_AUTOMATION_INVOICE_ASK_OPTIONS, ['yes']],
+    ['an order\'s document', AI_AUTOMATION_ORDER_ASK_KIND, Object.values(AI_AUTOMATION_ORDER_ASK_OPTIONS).flat(), ['yes']],
+    ['a contractor', AI_AUTOMATION_TENANT_REQUEST_ASK_KIND, [...AI_AUTOMATION_CONTRACTOR_ASK_OPTIONS, ...AI_AUTOMATION_TENANT_VISIT_ASK_OPTIONS], ['yes']],
+    ['a lead', AI_AUTOMATION_LEAD_ASK_KIND, AI_AUTOMATION_LEAD_OPTIONS, ['create_lead']],
+    ['a message about to go', AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND, AI_AUTOMATION_NOTIFY_FIRST_OPTIONS, []],
+    ['missed runs', MISSED_RUNS_ASK_KIND, [{ id: 'run' }, { id: 'skip' }], ['run']],
+    ['somebody new', PEER_ADMISSION_HANDLER_KIND, [PEER_ADMISSION_ACCEPT_OPTION, PEER_ADMISSION_DECLINE_OPTION], ['accept']],
+    ['a plan to create', CREATE_PLAN_HANDLER_KIND, [CREATE_PLAN_APPROVE_OPTION, CREATE_PLAN_CANCEL_OPTION], ['approve']],
+    ['a goal\'s turns for today', GOAL_QUOTA_ASK_KIND, [{ id: 'yes' }, { id: 'no' }], ['yes']],
+  ])('%s: its yes is kept as a yes and its other answers as a no', (_ask, handler_kind, options, yes) => {
+    for (const { id: option } of options) {
+      expect(buildAnswerActivity(record({ handler_kind, option })).action, option).toBe(yes.includes(option) ? 'approval_allow' : 'approval_deny');
+    }
+    expect(yes.every((id) => options.some((option) => option.id === id))).toBe(true);
+  });
+
+  it('an answer to a question is neither, and a pack\'s own words are never read as a yes', () => {
+    for (const [handler_kind, option] of [[GOAL_QUESTION_ASK_KIND, 'yes'], [GOAL_QUESTION_ASK_KIND, 'answer'], ['gateway.in_doubt', 'sent'],
+      [AI_AUTOMATION_ERRAND_ASK_KIND, 'paid'], [AI_AUTOMATION_ERRAND_ASK_KIND, 'keep'], [CONTAINER_PICK_HANDLER_KIND, 'list-7'],
+      [PEER_ASK_HANDLER_KIND, 'tuesday'], ['acme.survey', 'yes'], ['constructor', 'yes']] as const) {
+      expect(buildAnswerActivity(record({ handler_kind, option })).action, `${handler_kind} ${option}`).toBe('question_answer');
+    }
+    // "Approve" and "Deny" say what they are on any ask.
+    expect(buildAnswerActivity(record({ handler_kind: 'acme.survey', option: 'approve' })).action).toBe('approval_allow');
+    expect(buildAnswerActivity(record({ handler_kind: 'acme.survey', option: 'deny' })).action).toBe('approval_deny');
+    expect(RESERVE_ACTIONS.has('question_answer')).toBe(true);
+  });
+
+  it('records an UNKNOWN answer to a held call as a denial, never as consent', () => {
     // The block audits every ask kind, not just `gateway.preflight`, and a
     // non-preflight ask's options are arbitrary pack strings. Reading an
     // unrecognised option as `approval_allow` would record consent the user

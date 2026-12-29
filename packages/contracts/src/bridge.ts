@@ -448,7 +448,7 @@ export const BRIDGE_OPEN_OUTPUT_KEYS = ['page', 'url', 'title'] as const;
  *  A watch ends as soon as a CAPTCHA, a problem or the failure shows.
  *  `opened_tabs` holds the readable tabs Chrome observed opening during the action.
  *  `destination_tab` holds a readable existing tab that received the link navigation.
- *  `frame_ready` confirms the requested readiness check inside the verified inline action document. */
+ *  `frame_ready` confirms a new match inside the verified action frame. */
 export const BRIDGE_CLICK_OUTPUT_KEYS = ['clicked', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed',
   'sent', 'submit_attempted', 'form_dialog_closed', 'form_navigation_local', 'acted_on',
   'opened_tabs', 'destination_tab', 'frame_ready'] as const;
@@ -456,6 +456,28 @@ export const BRIDGE_CLICK_OUTPUT_KEYS = ['clicked', 'page', 'url', 'title', 'mov
 export const BRIDGE_GENERATED_DOWNLOAD_KEY = 'generated_download';
 /** Optional private click output for a set of files, with one shared Bridge file byte budget. */
 export const BRIDGE_GENERATED_DOWNLOADS_KEY = 'generated_downloads';
+/** Private handoff from an action to its own read-only success check. The
+ * containing page stays current. Only the child that received the action
+ * can supply additional evidence, while both documents are unchanged. */
+export const BRIDGE_FRAME_WAIT_KEY = 'frame_wait';
+export interface BridgeFrameWait {
+  page: string;
+  url: string;
+  owner_url: string;
+  depth: number;
+}
+export const isBridgeFrameWait = (value: unknown): value is BridgeFrameWait => {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 4) return false;
+  const frame = value as Partial<BridgeFrameWait>;
+  if (typeof frame.page !== 'string' || !/^\d{1,10}:[\w-]{1,128}$/.test(frame.page)
+    || typeof frame.url !== 'string' || typeof frame.owner_url !== 'string'
+    || typeof frame.depth !== 'number' || !Number.isSafeInteger(frame.depth) || frame.depth < 1 || frame.depth > 32) return false;
+  try {
+    const url = new URL(frame.url), owner = new URL(frame.owner_url);
+    return /^https?:$/.test(url.protocol) && url.origin === owner.origin && owner.protocol === url.protocol
+      && !url.username && !url.password && !owner.username && !owner.password;
+  } catch { return false; }
+};
 /** A fill can confirm a selection already matched without dispatching an input event. */
 export const BRIDGE_FILL_OUTPUT_KEYS = ['filled', 'challenge', 'acted_on', 'selection_unchanged'] as const;
 export const BRIDGE_PASTE_OUTPUT_KEYS = ['pasted', 'challenge', 'acted_on'] as const;

@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { FIXED_NOW, HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { invalidateTriage, openTriage, triage, triageApprove, triageCard, triageClear, triageDrain, triageFilter,
   triageNote, triageRefresh, triageSearch, triageSummary } from './helpers/approval-triage-fixture.js';
+import { untilRead } from './helpers/second-click.js';
 
 let external: string[] = [];
 const queueTab = (page: Page, key: string) => triage(page).locator(`[data-recued-approvals-queue-key="${key}"]`);
@@ -79,6 +80,7 @@ test('required reasons and held answer recovery preserve the shell navigation ow
   const args = { ask_id: 'ask-a', option_id: 'yes', note: 'Reviewed before answering.' };
   await triageNote(page).fill(args.note);
   await page.evaluate(args => window.__approvalTriage.expectedWrites.push({ method: 'notification.submitAnswer', args }), args);
+  await untilRead(page);
   await triageApprove(page).click(); await expect(triageApprove(page)).toBeDisabled();
   const dialogs: string[] = []; page.once('dialog', async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); });
   await page.evaluate(() => window.__app.setHash('#yours')); await expect.poll(() => dialogs.length).toBe(1);
@@ -90,6 +92,7 @@ test('required reasons and held answer recovery preserve the shell navigation ow
   await expect(triageCard(page, 'ask-a')).toBeHidden(); await triageClear(page).click();
   await expect(triageNote(page)).toHaveValue(args.note);
   await page.evaluate(args => window.__approvalTriage.expectedWrites.push({ method: 'notification.submitAnswer', args }), args);
+  await untilRead(page);
   await triageApprove(page).click(); await expect(triageCard(page, 'ask-a')).toHaveCount(0);
   await expect(triageFilter(page, 'all')).toHaveText('All (3)');
   expect(await page.evaluate(() => { const event = new Event('beforeunload', { cancelable: true }); dispatchEvent(event); return event.defaultPrevented; })).toBe(false);
@@ -119,6 +122,7 @@ test('a failed decision keeps its explanation and exact retry in reach on a shor
   await expect(triageCard(page, 'ask-a').getByRole('alert')).toBeInViewport({ ratio: 1 });
   await expect(answer).toBeInViewport({ ratio: 1 });
   await page.evaluate(args => window.__approvalTriage.expectedWrites.push({ method: 'notification.submitAnswer', args }), args);
+  await untilRead(page);
   await page.keyboard.press('Enter');
   await expect(triageCard(page, 'ask-b')).toBeFocused();
   await expect(triageCard(page, 'ask-b').getByRole('heading')).toBeInViewport();
@@ -148,6 +152,7 @@ test.describe('Touch input', () => {
     await expect(answer).toBeFocused();
     await expect(answer).toBeInViewport({ ratio: 1 });
     await expect(triageCard(page, 'ask-a').getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await untilRead(page);
     await send();
     await reason.fill('Still checking the request.');
     await fail();
@@ -210,6 +215,7 @@ test('the desktop queue submits only explicit decisions and focuses the next mat
   await triageFilter(page, 'all').click();
   expect(await page.evaluate(() => window.__approvalTriage.calls.filter(call => call.method === 'approval.resolve'))).toEqual([]);
   await page.evaluate(() => window.__approvalTriage.expectedWrites.push({ method: 'approval.resolve', args: { approval_id: 'gate-a', decision: 'approve' } }));
+  await untilRead(page);
   await gate.locator('[data-recued-approval-action="confirm"]').press('Enter');
   await expect(gate).toHaveCount(0); await expect(triageFilter(page, 'all')).toHaveText('All (3)');
   await expect(queueTab(page, 'plan:plan-a')).toHaveAttribute('aria-selected', 'true');
@@ -424,6 +430,7 @@ test.describe('pending decisions in Universal Search', () => {
       { method: 'notification.submitAnswer', args: { ask_id: 'ask-b', option_id: 'no' } },
     ));
     await triageCard(page, 'gate-a').locator('[data-recued-approval-action="arm"]').press('Enter');
+    await untilRead(page);
     await triageCard(page, 'gate-a').locator('[data-recued-approval-action="confirm"]').press('Enter');
     await expect(triageCard(page, 'plan-a')).toBeFocused(); await expect(remaining(page)).toContainText('3 matching decisions remaining');
     await expect(next(page)).toHaveAttribute('aria-disabled', 'false');
@@ -455,6 +462,7 @@ test.describe('pending decisions in Universal Search', () => {
     await expect(triageCard(page, 'ask-a').getByRole('alert')).toBeVisible();
     await expect(next(page)).toHaveAttribute('aria-disabled', 'false');
     await page.evaluate(() => { const f = window.__approvalTriage; f.expectedWrites.push(f.expectedWrites[0]!); });
+    await untilRead(page);
     await triageApprove(page).press('Enter'); await expect(triageCard(page, 'ask-b')).toBeFocused();
     await expect(remaining(page)).toContainText('1 matching decision remaining');
   });

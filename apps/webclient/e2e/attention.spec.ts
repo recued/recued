@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { untilRead } from './helpers/second-click.js';
 import {
   ACCOUNT_MENU_TRIGGER, ATTENTION_CLOSE, ATTENTION_DIALOG,
   HARNESS_URL, installFullAppHooks,
@@ -308,6 +309,7 @@ test('Attention keeps destructive confirmation armed while resolving', async ({ 
     name: "Cancel confirmation: Update Acme's account owner in HubSpot",
   });
   await expect(confirm).toBeFocused();
+  await untilRead(page);
   await page.keyboard.press('Enter');
   await expect.poll(() => page.evaluate(() =>
     window.__app.rpcCallCount('approval.resolve'))).toBe(1);

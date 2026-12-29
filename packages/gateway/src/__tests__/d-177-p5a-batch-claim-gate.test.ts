@@ -410,4 +410,15 @@ describe('wrapWithCommitGateway D-177 P5a batch claim path', () => {
     expect(signal.args_brief?.map(({ path, value, begins }) => [path[0], value, begins?.slice(0, 3)])).toEqual([
       ['body', undefined, 'xxx'], ['connection', 'gmail-primary', undefined]]);
   });
+
+  it('⛔ keeps no beginning of what goes into an action that makes a secret', async () => {
+    resetCommitStore();
+    const executor = wrapWithCommitGateway(async () => ({ ok: true }), deps({
+      evaluateAdmission: () => askDecision(),
+      resolveArgsForHash: () => ({ name: 'ledger', payload: 'made-up '.repeat(600) }),
+      genCommitId: sequence(['commit-secret']), genIdempotencyKey: sequence(['idem-secret']), now: sequence([DISPATCHED_AT]),
+    }));
+    const { args_brief } = await expectPreflightRequired(executor('pub.vault.secret.create', {}));
+    expect(args_brief).toEqual([{ path: ['name'], value: 'ledger' }, { path: ['payload'], begins: 'Hidden: this looks like a secret', whole: expect.any(String), shown: expect.any(String) }]);
+  });
 });

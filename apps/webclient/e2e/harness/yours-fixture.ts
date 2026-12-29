@@ -283,6 +283,8 @@ export const createYoursFixture = () => {
       ...(new URLSearchParams(location.search).has('pursuit_pace') ? { dates: { target_on: '2026-12-31' } } : {}),
       // 2026-12-08 (`&pursuit_off=1`, D-342 §47) — taken off: How often Off, and no milestone ideas.
       ...(new URLSearchParams(location.search).has('pursuit_off') ? { settings: { how_often: 'off', milestone_ideas: false } } : {}),
+      // A Daily pursuit saved before the owner could choose how to go about it.
+      ...(new URLSearchParams(location.search).has('pursuit_daily') ? { settings: { how_often: 'daily', days: ['sat'] } } : {}),
       // 2026-12-08 (`&pursuit_place=1`, D-342 §48) — where it is done.
       ...(new URLSearchParams(location.search).has('pursuit_place') ? { anchors: [{ kind: 'place' as const, name: 'The library on Main Street' }] } : {}) }));
     if (new URLSearchParams(location.search).has('pursuit_history')) {
@@ -458,6 +460,7 @@ export const createYoursFixture = () => {
       rule: { ...rule, id: 'habit_flowers', title: 'Buy flowers', enabled: false, consequence: 'routine', expiry_policy: 'strict_expire', when: { kind: 'expiry', field: 'next_on', offset: { amount: 2, unit: 'days' } }, schedule: { before: [{ amount: 1, unit: 'weeks' }], on_day: true } } } });
   }
   let failures = new URLSearchParams(location.search).has('yours_fail_once') ? 1 : 0;
+  let progressMeanwhile = new URLSearchParams(location.search).has('yours_progress_meanwhile');
   let loseMute = new URLSearchParams(location.search).has('yours_lose_rule_mute');
   let failRule = new URLSearchParams(location.search).has('yours_fail_rule_once');
   let proposalToFail = new URLSearchParams(location.search).get('yours_fail_proposal_once');
@@ -801,6 +804,8 @@ export const createYoursFixture = () => {
       ...(new URLSearchParams(location.search).has('pursuit_off') ? { pursuit_off: true as const } : {}),
       // 2026-12-11 (`&pursuit_kinds=1`, D-342 §56) — a server that reads a target as a total or a best.
       ...(new URLSearchParams(location.search).has('pursuit_kinds') ? { pursuit_target_kinds: true as const } : {}),
+      ...(new URLSearchParams(location.search).has('pursuit_rhythms') ? { pursuit_rhythms: true as const, pursuit_days: true as const,
+        pursuit_off: true as const, pursuit_target_kinds: true as const, close_day_on: new URLSearchParams(location.search).has('close_day_on') } : {}),
       ...(pursuit_history ? { pursuit_history, ...(pursuit_history_more ? { pursuit_history_more: true as const } : {}) } : {}),
       ...(input.include_derived && demo && (!input.episode_id || input.episode_id === derived.id)
         && !suppressions.some(row => row.kind === 'episode' && row.value === derived.id) ? { derived_episodes: [derived] } : {}),
@@ -847,7 +852,7 @@ export const createYoursFixture = () => {
   };
   const observationRace = new URLSearchParams(location.search).get('yours_observation_race');
   let interruptedObservation: string | undefined;
-  const change = (input: YoursCommand): { result?: unknown; error?: { code: string; message: string } } => {
+  const change = (input: YoursCommand): { result?: unknown; error?: { code: string; message: string; details?: Record<string, unknown> } } => {
     if (bodyRange && input.action === 'goal.set' && input.target !== undefined) {
       factWrites.push(structuredClone(input));
       const id = input.pursuit_id ?? workEntityIdFromIdempotencyKey('asset', input.idempotency_key ?? '');
@@ -1056,6 +1061,16 @@ export const createYoursFixture = () => {
     if (input.action === 'asset.fact.resolve') {
       const saved = savedFacts.has(input.request_id);
       return { result: { id: input.id, fact_resolution: saved ? 'saved' : 'stopped', message: saved ? 'Fact saved.' : 'The request was stopped.' } };
+    }
+    // 2026-12-27 — the server's own guard (`yours-handler.ts`): without it here, a form it refuses passed every test.
+    if (input.action === 'asset.update' && (input.patch.observations || (input.patch.readings && input.expected_progress === undefined)))
+      return { error: { code: 'resource_changed', message: 'Reload the webclient to review this observation before saving.' } };
+    // The evening's answer reached the server while the form was open.
+    if (input.action === 'asset.update' && input.patch.readings && progressMeanwhile) {
+      progressMeanwhile = false;
+      const current = assets.get(input.id)!; const progress = { value: 5, unit: 'books' };
+      assets.set(input.id, { ...current, readings: { ...current.readings, progress: { ...progress, as_of: time, evidence: [] } } });
+      return { error: { code: 'resource_changed', message: 'The progress changed while this form was open. Review it before saving.', details: { progress } } };
     }
     if (input.action === 'asset.update' || input.action === 'asset.edit' || input.action === 'asset.observation.record') factWrites.push(structuredClone(input));
     if (input.action === 'navigation.open') navigationOpens.push(structuredClone(input));
@@ -1356,7 +1371,7 @@ export const createYoursFixture = () => {
     else if (input.action === 'proposal.dismiss' || input.action === 'proposal.delete') proposals.delete(input.id);
     return { result: { message: 'Change saved.' } };
   };
-  return (method: string, raw: unknown): { result?: unknown; error?: { code: string; message: string } } | null => {
+  return (method: string, raw: unknown): { result?: unknown; error?: { code: string; message: string; details?: Record<string, unknown> } } | null => {
     if (method === 'chat.send' || method === 'chat.session.create') chatCalls.push({ method, args: structuredClone(raw as Record<string, unknown>) });
     if (assetQueue && method === 'chat.send') {
       const input = raw as { session_id: string; message: string };

@@ -6,9 +6,9 @@
  *  automations keep their own triggers and their own approvals (§5.4, §5.11). */
 
 import {
-  GOAL_MOMENTS_DAYS, GOAL_TOLD_MAX, GOAL_USE_WORDS, RpcError, goalAmountText, goalAutomationDraftOf, goalAutomationKey, parseGoalDraft, parseGoalNumber,
+  GOAL_MOMENTS_DAYS, GOAL_TOLD_KEPT, GOAL_TOLD_MAX, GOAL_USE_WORDS, RpcError, goalAmountText, goalAutomationDraftOf, goalAutomationKey, parseGoalDraft, parseGoalNumber,
   type Goal, type GoalAutomationLink, type GoalAutomationRef, type GoalAutomationStanding, type GoalChoices, type GoalConfigValue,
-  type GoalDraft, type GoalNumber, type GoalNumberOption, type GoalPackChoice, type GoalPage, type GoalReading, type GoalSummary, type GoalEntry,
+  type GoalDraft, type GoalNumber, type GoalNumberOption, type GoalPackChoice, type GoalPage, type GoalReading, type GoalStanding, type GoalSummary, type GoalEntry,
   type PromptModelOptions,
 } from '@recued/contracts';
 
@@ -32,8 +32,9 @@ const DAY = 86_400_000;
 const SOON_MS = 5_000;
 /** How often each running goal is looked at with nothing to hurry it (§5.5). */
 const LOOK_EVERY_MS = 3_600_000;
-/** The least between two looks that a change of its records brings: an import changes them for minutes. */
-const RECORDS_LOOK_MS = 60_000;
+/** The least between two looks that a change of its records, or of a task it gave, brings: an import changes records for
+ *  minutes, and who ticks one thing off often ticks the next. */
+const CHANGED_LOOK_MS = 60_000;
 export const GOAL_TRAIL_PAGE = 100;
 
 export interface GoalServiceDeps {
@@ -60,7 +61,7 @@ export interface GoalServiceDeps {
   /** The question of a number only the owner can give, asked as the app's other questions are: at most one open. */
   readonly question: { readonly ask: (goal: Goal) => Promise<void>; readonly close: (goal_id: string) => Promise<void> };
   /** Its own work (slice 3): its turns, what holds them back, and the question whether to go on past its quota. */
-  readonly work: Pick<GoalWorkDeps, 'reads' | 'web' | 'runTurn' | 'stopTurn' | 'modelIssue' | 'aiPaused' | 'question' | 'withdraw' | 'takeTask'>;
+  readonly work: Pick<GoalWorkDeps, 'reads' | 'web' | 'silentSince' | 'runTurn' | 'stopTurn' | 'modelIssue' | 'aiPaused' | 'question' | 'withdraw' | 'takeTask'>;
   /** The newest that came back to an email it sent. */
   readonly cameBack: GoalMail['cameBack'];
   readonly answers: GoalMail['answers'];
@@ -143,6 +144,9 @@ export const createGoalService = (deps: GoalServiceDeps) => {
   const ownAct = (goal_id: string, is: (act: GoalActKept) => boolean): GoalActKept | undefined =>
     deps.store.acts(goal_id, 'waiting').find((act) => act.kind === 'ask' && is(act));
   const day = (at: number): string => goalDayText(at, deps.timeZone());
+  /** Where it stands, by its own days, and by what its work said cannot come in time. */
+  const standingOf = (goal: Goal, readings: readonly GoalReading[], at: number, { out_of_reach }: Pick<GoalWorkState, 'out_of_reach'> = {}): GoalStanding =>
+    withAtBest(goal, goalStanding(goal, readings, at, deps.timeZone(), deps.quiet), out_of_reach, deps.timeZone(), deps.quiet);
 
   const readNumber = async (number: Extract<GoalNumber, { kind: 'recipe' }>, target_on: string): Promise<GoalReading> => {
     if (!deps.mayRun()) throw new RpcError('server_paused', 'Recued is paused, so its number cannot be read. Resume it first.', 409);
@@ -194,7 +198,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     // Its first look comes right after the reading it started from.
     const moved = watch !== undefined && !same(records, watch.records ?? {});
     const reading: GoalReading | undefined = cause.answer !== undefined ? { at: now(), state: 'read', value: cause.answer, by: 'owner' }
-      : goal.number.kind === 'recipe' && deps.mayRun() && (cause.turn === true || goalReadingDue(goal, kept, now(), zone, { endedAt: endedAt(goal_id, automations), moved, quiet: deps.quiet(now()) }))
+      : goal.number.kind === 'recipe' && deps.mayRun() && (cause.turn === true || goalReadingDue(goal, kept, now(), zone, { endedAt: endedAt(goal_id, automations), moved, quiet: deps.quiet }))
         ? await readNumber(goal.number, goal.target_on) : undefined;
     const at = now();
     const readings = reading === undefined ? kept : [...kept, reading];
@@ -208,9 +212,9 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     const quiet = deps.quiet(at);
     // Read again only now: what its work keeps meanwhile is not written over.
     const state = deps.store.workOf(goal_id);
-    const standing = withAtBest(goal, goalStanding(goal, readings, at, zone), state.out_of_reach, zone);
+    const standing = standingOf(goal, readings, at, state);
     const result = lookAtGoal({
-      goal, now: at, time_zone: zone, automations, readings, standing, quiet, outcomes,
+      goal, now: at, time_zone: zone, automations, readings, standing, quiet, outcomes, for_turn: cause.turn === true,
       own: { lines: [...settled.lines, ...back.lines], reasons: [...settled.reasons, ...back.reasons], waiting: [...asks.values()] }, ...(state.pointer !== undefined ? { pointer: state.pointer } : {}),
       ...(state.out_of_reach !== undefined ? { out_of_reach: state.out_of_reach } : {}),
       awaits_last: goalAwaitsLast(goal, readings, at, zone),
@@ -278,6 +282,9 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     soon.set(goal_id, { at, timer });
   };
 
+  /** Something of its owner's changed that it follows: it looks within seconds, and once a minute at most. */
+  const lookChanged = (goal_id: string): void => { lookSoon(goal_id, Math.max(soonMs, (looked.get(goal_id) ?? 0) + CHANGED_LOOK_MS - now())); };
+
   /** The running goals a step serves, by name: what an approval says it is for. One a goal asked itself serves that goal. */
   const servedBy = (automation: string, playbook: string | undefined): { readonly goal_id: string; readonly words: string }[] => {
     const own = goalOfOwnKey(automation);
@@ -303,7 +310,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     const last = readings.at(-1);
     const due = goalAnswerDueSince(goal, readings, at, zone);
     return {
-      goal, standing: withAtBest(goal, goalStanding(goal, readings, at, zone), deps.store.workOf(goal.goal_id).out_of_reach, zone),
+      goal, standing: standingOf(goal, readings, at, deps.store.workOf(goal.goal_id)),
       waiting: { count: waits.length, ...(waits.length > 0 ? { since: Math.min(...waits.map((wait) => wait.since)) } : {}) },
       ...(last !== undefined && last.state !== 'read' ? { unread: last } : {}),
       ...(due !== undefined ? { answer_due: due } : {}),
@@ -493,7 +500,9 @@ export const createGoalService = (deps: GoalServiceDeps) => {
         return have(goal.goal_id);
       }),
     /** Start it, or start one that ended again: from its number as it is now. `told`: what its owner said of it in Chat, in
-     *  its record before its first turn reads that. */
+     *  its record before its first turn reads that.
+     *  ⛔ LIVE, 2026-12-28: a goal whose date had passed was given a later one, and began without anything its owner had told it.
+     *  What they said, and what they said no to, holds on. */
     start: (goal_id: string, revision: number, value?: number, told?: string): Promise<Goal> => inTurn(goal_id, async () => {
       const prior = have(goal_id);
       if (prior.revision !== revision || prior.state === 'running') return conflict();
@@ -502,12 +511,13 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       const reading = await firstReading(prior, value);
       const at = reading?.at ?? now();
       const { ended_at: _at, ended_why: _why, paused: _paused, ...rest } = prior;
-      const { chat_session_id } = deps.store.workOf(goal_id);
+      const { chat_session_id, refused, told: before = [] } = deps.store.workOf(goal_id);
+      const holds = [...before, ...(said !== undefined ? [{ at, text: said }] : [])].slice(-GOAL_TOLD_KEPT);
       const goal: Goal = { ...rest, state: 'running', started_at: at, paced_from: at, updated_at: at, revision: prior.revision + 1 };
       const from = reading?.state === 'read' ? ` ${goalAmountText(reading.value, reading.unit)} on ${day(at)}, to ${goalAmountText(goal.target.value, reading.unit)} by ${goalDateText(goal.target_on)}.${notCounted(reading)}` : '';
       deps.store.save(goal, prior.revision, {
         at, watch: null, lines: [{ kind: 'started', text: `You started it.${from}` }, ...(said !== undefined ? [goalToldLine(said, true)] : [])], ...(reading !== undefined ? { reading } : {}),
-        work: { state: { ...GOAL_WORK_BEGUN, ...(chat_session_id !== undefined ? { chat_session_id } : {}), ...(said !== undefined ? { told: [{ at, text: said }] } : {}) } },
+        work: { state: { ...GOAL_WORK_BEGUN, ...(chat_session_id !== undefined ? { chat_session_id } : {}), ...(refused !== undefined ? { refused } : {}), ...(holds.length > 0 ? { told: holds } : {}) } },
       });
       deps.changed(goal_id);
       await lookAt(goal_id).catch(unsaid('a goal could not be looked at', goal_id));
@@ -518,7 +528,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       const prior = have(goal_id);
       if (prior.state !== 'running' || prior.revision !== revision) return conflict();
       const at = now();
-      const standing = goalStanding(prior, deps.store.readings(goal_id, sinceOf(prior)), at, deps.timeZone());
+      const standing = standingOf(prior, deps.store.readings(goal_id, sinceOf(prior)), at);
       const goal: Goal = { ...prior, state: 'ended', ended_at: at, ended_why: 'owner', updated_at: at, revision: revision + 1 };
       deps.store.save(goal, revision, { at, lines: [{ kind: 'ended', text: goalEndText(prior, standing, 'owner') }] });
       deps.changed(goal_id);
@@ -634,7 +644,15 @@ export const createGoalService = (deps: GoalServiceDeps) => {
      *  started finds out at its first. */
     recordsChanged: (pack: string): void => {
       for (const [goal_id, packs] of readFrom) {
-        if (packs.includes(pack)) lookSoon(goal_id, Math.max(soonMs, (looked.get(goal_id) ?? 0) + RECORDS_LOOK_MS - now()));
+        if (packs.includes(pack)) lookChanged(goal_id);
+      }
+    },
+    /** One of the owner's tasks was changed or taken off their list: the goal that gave it looks soon. ⛔ LIVE, 2026-12-24: one
+     *  they had ticked off stood on its page as still to do for an hour. */
+    taskChanged: (task_id: string): void => {
+      if (closed || !deps.unlocked()) return;
+      for (const { goal_id, state } of deps.store.states()) {
+        if (state === 'running' && deps.store.acts(goal_id, 'waiting').some((act) => act.ref === task_id)) lookChanged(goal_id);
       }
     },
     /** Whether an email the owner got came back to one that such a goal sent: it answers it then, and nobody else does (§5.4). */

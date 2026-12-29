@@ -171,7 +171,9 @@ test('a paired owner turns a private feature into a kept tutorial, then checks F
       generate:async()=>{writes.push('model'); throw new Error('No model');},
       fetch:async(read,term)=>{
         reads.push(read+' '+term);
-        return [{title:'Baking schedules for small shops',url:'https://news.example/planning',excerpt:'How early to start?'}];
+        return term.includes('news.example')
+          ? [{title:'Baking schedules for small shops',url:'https://news.example/planning',excerpt:'How early to start?'}]
+          : [{title:'How do baking schedules change on holidays?',url:'https://bakers.example/holiday',excerpt:'The shop opens late.'}];
       }});
     const owner:WsClient={ws:null,realm:'test',instance_id:'paired',client_kind:'webclient',display_name:'Owner',
       connected_at:at,client_token_id:'paired-test'};
@@ -258,6 +260,11 @@ test('a paired owner turns a private feature into a kept tutorial, then checks F
     await page.setViewportSize({width:375,height:780});
     await page.goto(HARNESS_URL+'?automation=rules#today');
     await page.getByRole('button',{name:'Review audience growth'}).click();
+    const repeat=dialog.locator('section').filter({hasText:'These questions share'}).last();
+    await expect(repeat.getByRole('link',{name:/Baking schedules for small shops/})).toHaveAttribute('href','https://news.example/planning');
+    await expect(repeat.getByRole('link',{name:/schedules change on holidays/})).toHaveAttribute('href','https://bakers.example/holiday');
+    await repeat.getByRole('button',{name:'Separate question'}).last().press('Enter');
+    await expect(repeat).toHaveCount(0);
     await click('Review contribution');
     await expect(dialog.getByLabel('Draft text')).toHaveValue(/first bake times/);
     await expect(dialog.getByLabel('Draft text')).not.toHaveValue(/private/i);
@@ -353,6 +360,64 @@ test('a paired owner turns a private feature into a kept tutorial, then checks F
   } finally { db.close(); }
 });
 
+test('the draft and its original find open the same reply history',async({page})=>{
+  const db=new Database(':memory:');
+  try {
+    ensureWorkEntitySchema(db);
+    const at=Date.parse('2026-12-21T07:30-08:00'),key=randomBytes(32),zone='America/Los_Angeles';
+    const growth=createGrowth({db,workspace:'own',key:()=>key,now:()=>at,installed:()=>4,
+      available:()=>true,reads:()=>true,activate:()=>true,ai:()=>false,
+      generate:async()=>{throw Error('No model');},fetch:async()=>{throw Error('No public reads');}});
+    const proof={fact:'We share a morning plan.',url:'https://baker.example/plan'};
+    let v=await growth.command({action:'save',revision:0,profile:{
+      review:{goal:'conversations',capacity:3,success:{kind:'reply',target:2}},business:'Baker',website:'https://baker.example',
+      audience:'Small shops',voice:'Plain English',topics:['baking'],competitors:[],sources:[],channels:['reply'],
+      evidence:[proof],model:'off',daily_calls:0,daily_tokens:0,time:'08:00',zone,responses:false,plan:false,performance:false}});
+    const url='https://forum.example/baking';
+    v=await growth.command({action:'capture',revision:v.revision,url,title:'Morning baking?',excerpt:'When to start?'});
+    v=await growth.command({action:'choose',revision:v.revision,decision:{kind:'keep',id:v.cases[0]!.id}});
+    const work=v.daily!.work[0]!.id;
+    v=await growth.command({action:'work',revision:v.revision,work,change:{kind:'destination',additional:false,
+      route:{name:'Morning forum',url,channel:'reply',policy:'assisted',audience:'Bakers',format:'text',rules:'Help first',step:'Check the plan',proof}}});
+    await growth.command({action:'work',revision:v.revision,work,change:{kind:'prepare'}});
+    const service=createAutomationRequests({db,work:createWorkEntityStore(db),workspace:'own',growth,key:()=>key,
+      owner:()=>{},now:()=>at,zone:()=>zone,allow:()=>true,mayRead:()=>true});
+    const handlers=makeAutomationRequestHandlers(service)!.handlers;
+    const owner:WsClient={ws:null,realm:'test',instance_id:'paired',client_kind:'webclient',display_name:'Owner',
+      connected_at:at,client_token_id:'paired-test'};
+    await page.context().exposeFunction('__growthReply',async(method:string,args:Record<string,unknown>)=>{
+      if(method==='packs.list') return {result:{packs:[],installed_versions:[]}};
+      if(Object.hasOwn(handlers,method)) return {result:await handlers[method as keyof typeof handlers](args as never,owner)};
+    });
+    await page.context().addInitScript(()=>{
+      window.__connectionsFixture=(window as unknown as {__growthReply:NonNullable<Window['__connectionsFixture']>}).__growthReply;
+    });
+    await page.setViewportSize({width:390,height:820});
+    await page.goto(HARNESS_URL+'?automation=rules#automation');
+    await page.getByRole('button',{name:/audience growth/i}).first().click();
+    const dialog=page.getByRole('dialog',{name:'Marketing & Audience Growth'});
+    const click=(name:string)=>dialog.getByRole('button',{name,exact:true}).click();
+    await click('Open contribution');
+    await click('Review next step');
+    await click('Record reply use');
+    const choice=dialog.getByRole('combobox',{name:'Result',exact:true});
+    await choice.selectOption({label:'Rewrote and posted'});
+    await dialog.getByLabel(/Private note/).fill('Shortened the instructions');
+    expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+    await click('Save result');
+    await click('Review source');
+    await expect(dialog.getByText('Rewrote and posted',{exact:true})).toBeVisible();
+    await page.setViewportSize({width:1280,height:840});
+    await click('Record a response');
+    await choice.selectOption({label:'Relevant reply'});
+    await dialog.getByLabel(/Private note/).fill('They asked about proofing');
+    await click('Save result');
+    await click('History');
+    await expect(dialog.getByText(/Relevant reply · 1 \/ 2 distinct actions/)).toBeVisible();
+    expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+  } finally { db.close(); }
+});
+
 test('AI sorts what a search in named GitHub projects finds, and the owner brings one back on a phone',async({page})=>{
   const db=new Database(':memory:');
   try {
@@ -361,7 +426,7 @@ test('AI sorts what a search in named GitHub projects finds, and the owner bring
     const asked:string[]=[];
     const issue=(n:number,title:string)=>({html_url:'https://github.com/acme/ovens/issues/'+n,title,body:'About baking.',state:'open',
       user:{type:'User'},created_at:new Date(at-n*3600000).toISOString()});
-    const growth=createGrowth({db,workspace:'own',key:()=>key,now:()=>at,installed:()=>3,supportsGithub:()=>true,
+    const growth=createGrowth({db,workspace:'own',key:()=>key,now:()=>at,installed:()=>3,supportsGithub:()=>true,supportsFeeds:()=>true,
       available:()=>true,reads:()=>true,activate:()=>true,ai:()=>true,
       generate:async(input,authorize)=>{
         authorize();
@@ -417,6 +482,22 @@ test('AI sorts what a search in named GitHub projects finds, and the owner bring
     await dialog.getByRole('button',{name:/^Review · /}).click();
     await expect(dialog.getByText('Answer it there · They want a morning plan.')).toBeVisible();
     await expect(dialog.getByText(/Set aside by AI/)).toHaveCount(0);
+    // A reason travels through the delegated click handler and the paired RPC, including on mobile.
+    const question=dialog.locator('section').filter({has:page.getByRole('link',{name:/When do you start baking/})}).last();
+    await question.getByText('Other reasons to pass').click();
+    await question.getByRole('button',{name:'Already answered'}).click();
+    await dialog.getByText(/Later, filtered and reviewed/).click();
+    await expect(dialog.getByText('Already answered',{exact:true}).filter({visible:true})).toHaveCount(1);
+    await click('Undo feedback');
+    await expect(question).toBeVisible();
+    // Recording a promise is a local decision even when the project disallows assisted replies.
+    await question.getByRole('button',{name:'Review',exact:true}).click();
+    await dialog.getByLabel('What did you say or promise?').fill('Check the timer on Monday');
+    await click('Record promise');
+    await expect(dialog.getByText('Saved in this campaign. Nothing sent to GitHub.')).toBeVisible();
+    const find=(await growth.command({action:'get'})).cases.find(c=>c.url.endsWith('/issues/2'));
+    expect(find?.conversation).toMatchObject({state:'promised',note:'Check the timer on Monday'});
+    expect(asked).toHaveLength(1);
     expect(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
   } finally { db.close(); }
 });

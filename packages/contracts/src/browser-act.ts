@@ -516,13 +516,12 @@ export const browserActStepWrites = (step: BrowserActStep): boolean =>
   //   (a reload can send a form again), as closing does.
   && step.do !== 'go';
 
-/** D-335 slice AQ — whether a batch puts one of the owner's files into a page, which is always asked
- *  about: no pass or switch stands in for a file leaving the owner's files. */
+/** D-335 slice AQ / D-430. A transfer requires its own review or upload permission. */
 export const browserActUploads = (steps: readonly BrowserActStep[]): boolean => steps.some((step) => step.do === 'upload');
 
 /** Slice AQ, for a gate holding the call's arguments: whether a `core.dom.act` call puts one of the
- *  owner's files into a page. No standing approval stands in for it either: a trigger's
- *  pre-approval (D-341 B1) leaves its ask standing, as a pass and the chat's switch do. Arguments
+ *  owner's files into a page. A trigger's pre-approval (D-341 B1), an ordinary site
+ *  pass and the chat switch cannot authorize a transfer. Arguments
  *  that do not parse are no batch to admit. */
 export const browserActCallUploads = (input: unknown): boolean => {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;

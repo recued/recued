@@ -478,6 +478,60 @@ describe('the email that comes back after Undo Send', () => {
   });
 });
 
+// 2026-12-27 — a draft stayed in the list as if its email had not gone out.
+describe('sending a saved draft', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  /** The window over a host that keeps its HTML, with the server's answer to Send. */
+  const open = async (sent: MailDraft['sent'], answer: unknown) => {
+    class Control { constructor(readonly action: string) {} closest(selector: string) { return selector === '[data-action]' ? this : null; }
+      getAttribute(name: string) { return name === 'data-action' ? this.action : null; } }
+    vi.stubGlobal('Element', Control);
+    const pressed = new Map<string, (event: unknown) => void>(), runs: Record<string, unknown>[] = [], changed = vi.fn();
+    const host = { innerHTML: '', ownerDocument: { activeElement: null, defaultView: null },
+      addEventListener(type: string, listener: (event: unknown) => void) { pressed.set(type, listener); }, removeEventListener() {},
+      querySelector: () => null, querySelectorAll: () => [] };
+    const draft: MailDraft = { draft_id: 'mad_1', incarnation: 'i1', revision: 4, origin_contract_id: null, created_at: 1, updated_at: 1,
+      ...(sent !== undefined ? { sent } : {}),
+      content: { sender_mail_instance: 'work', to: ['ella@parker.example'], subject: 'Party', body: 'It starts at 3 pm.', body_format: 'text' } };
+    const compose = mountMailCompose(host as unknown as HTMLElement, {
+      listMailInstances: async () => ({ instances: [{ slug: 'work', adapter_type: 'imap', send_capable: true, draft_capable: true,
+        account_email: 'owner@example.test' }] }),
+      runExecute: async args => { runs.push(args); return answer; },
+      drafts: { get: async () => draft, undoSend: async () => ({ available: false, kept: false }), changed } as never,
+    });
+    await compose.refresh();
+    expect(await compose.openSaved('mad_1')).toBe(true);
+    const html = host.innerHTML;
+    pressed.get('click')!({ target: new Control('submit-mail-compose'), preventDefault() {} });
+    await vi.waitFor(() => { expect(runs).toHaveLength(1); expect(compose.lastOutcome()).not.toBeNull(); });
+    return { html, runs, changed };
+  };
+
+  it('names the draft, so that the server can mark it, and has the lists read again once it is sent', async () => {
+    const f = await open(null, { success: true });
+    expect(f.runs[0]).toMatchObject({ recipe_id: SEND_COMPOSED_MAIL_RECIPE_ID, mail_draft: { draft_id: 'mad_1', revision: 4 } });
+    expect(f.html).not.toContain('data-mail-draft-sent');
+    expect(f.changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('has nothing to show yet while the send waits for approval', async () => {
+    const f = await open(null, { success: false, awaiting_approval: true });
+    expect(f.runs[0]).toHaveProperty('mail_draft');
+    expect(f.changed).not.toHaveBeenCalled();
+  });
+
+  it('names no draft to an older server, which would refuse the email for it', async () => {
+    const f = await open(undefined, { success: true });
+    expect(f.runs[0]).not.toHaveProperty('mail_draft');
+  });
+
+  it('says under its title that the draft was sent, before anybody sends it again', async () => {
+    const { html } = await open({ at: '2026-12-26T14:05:00.000Z', revision: 4 }, { success: true });
+    expect(html.split('</header>')[0]).toMatch(/data-mail-draft-sent>An email from this draft was sent on [^<]+\. Sending it again sends another one\.<\/p>/u);
+  });
+});
+
 // 2026-12-25 — the tick was gone in a draft opened again, so its email went out without the 20 seconds.
 describe('"Give me 20 seconds to undo sending" in a saved draft', () => {
   afterEach(() => { vi.unstubAllGlobals(); });

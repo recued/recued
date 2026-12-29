@@ -11,7 +11,7 @@
  *  the in-flight double-click guard, the reject → re-enable + inline-error
  *  path, the success path, the structural hooks, and textContent inertness. */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EVENT_PICKED_NOTES, MAIL_FACT_PICKED_NOTE, TRIGGER_PREAPPROVAL_AI_NOTE, UNCONFIRMED_SENDER_NOTES } from '@recued/contracts';
 
 import {
@@ -55,6 +55,7 @@ import {
   type ChatPlanCardModel,
   type ChatPlanCardOptions,
 } from '../approval-card/card.js';
+import { ASKS_AGAIN_ATTR, ASKS_AGAIN_STYLES } from '../approval-card/answer-clicks.js';
 
 describe('approval-card interaction styling', () => {
   it('gives handoff links and decision buttons full-size targets', () => {
@@ -64,6 +65,10 @@ describe('approval-card interaction styling', () => {
     expect(APPROVAL_CARD_STYLES).toContain(
       '.rx-approval-card-btn {\n  box-sizing: border-box;\n  min-height: 36px;',
     );
+  });
+
+  it('keeps room for the longer label of an answer that asks again', () => {
+    expect(ASK_CARD_STYLES).toContain(ASKS_AGAIN_STYLES);
   });
 
   it('contains long server-controlled card copy and option labels', () => {
@@ -109,14 +114,15 @@ interface FakeEl {
   title: string;
   attrs: Map<string, string>;
   children: FakeEl[];
-  listeners: Map<string, Array<() => void>>;
+  listeners: Map<string, Array<(event?: Event) => void>>;
   setAttribute(k: string, v: string): void;
   removeAttribute(k: string): void;
   getAttribute(k: string): string | null;
   appendChild(c: FakeEl): FakeEl;
-  addEventListener(type: string, fn: () => void): void;
+  addEventListener(type: string, fn: (event?: Event) => void): void;
   focus(): void;
-  click(): void;
+  /** With an event where the time and the place of the click matter. */
+  click(event?: Event): void;
 }
 
 interface FakeDoc {
@@ -171,11 +177,11 @@ const makeFakeDocument = (): FakeDoc => {
         focus() {
           doc.activeElement = el;
         },
-        click() {
+        click(event) {
           // A disabled button fires no click — mirror real DOM so the
           // in-flight guard test is meaningful.
           if (el.disabled) return;
-          for (const fn of el.listeners.get('click') ?? []) fn();
+          for (const fn of el.listeners.get('click') ?? []) fn(event);
         },
       };
       return el;
@@ -471,6 +477,15 @@ describe('D-169 P2 Slice 3 — renderAskCard', () => {
     expect(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)).toHaveLength(1);
   });
 
+  it('2026-12-26 — a step that sends nothing to list shows no list, not an empty box', () => {
+    const card = render(model({ title: 'Approve: Save the note', text: '"Save the note" is waiting for your approval.\n'
+      + 'Write actions change data outside Recued, so Recued held it for you.\nTechnical: recipe x, step s, action x-step.\n\nApprove?' }), vi.fn());
+    expect(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)).toHaveLength(0);
+    // What there is to say is still said.
+    expect(allTextOf(card)).toContain('Write actions change data outside Recued.');
+    expect(allTextOf(collectByAttr(card, ASK_CARD_DETAILS_ATTR)[0]!)).toContain('x-step');
+  });
+
   it('D-270 — an EMPTY details array is not "details" and falls back too', () => {
     const card = render(model({
       title: 'Approve mail-send (write)', text: projectedText, details: [],
@@ -585,19 +600,31 @@ describe('D-169 P2 Slice 3 — renderAskCard', () => {
     expect(collectByAttr(card, ASK_CARD_DETAILS_ATTR)).toHaveLength(1);
   });
 
-  it('requires a deliberate second click for an approving write answer', () => {
+  // 2026-12-26 — the owner: one click for a plain yes, a second one where a wrong click would last. Until then every
+  // yes to a write took two here and one in the list behind the bell.
+  it('answers a plain yes to a write with one click', () => {
     const onAnswer = vi.fn();
     const card = render(model({ title: 'Approve mail-send (write)' }), onAnswer);
+    optionButtons(card)[0]!.click();
+    expect(onAnswer).toHaveBeenCalledWith('yes');
+    expect(collectByAttr(card, ASK_CARD_CONFIRM_ATTR)[0]!.hidden).toBe(true);
+  });
+
+  it('asks a second click for what cannot be undone, saying why', () => {
+    const onAnswer = vi.fn();
+    const title = 'Approve: Remove an event — cannot be undone';
+    const card = render(model({ title }), onAnswer);
     const buttons = optionButtons(card);
     const confirm = collectByAttr(card, ASK_CARD_CONFIRM_ATTR)[0]!;
+    expect(confirm.hidden).toBe(true);
 
     buttons[0]!.click();
     expect(onAnswer).not.toHaveBeenCalled();
-    expect(buttons[0]!.textContent).toBe('Confirm Send');
-    expect(buttons[0]!.getAttribute('aria-label')).toBe(
-      'Confirm Send: Approve mail-send (write)',
-    );
+    expect(buttons[0]!.textContent).toBe('Confirm: Send');
+    expect(buttons[0]!.getAttribute('aria-label')).toBe(`Confirm: Send: ${title}`);
+    expect(buttons[0]!.className).toBe('rx-ask-card-btn rx-ask-card-btn--confirming');
     expect(confirm.hidden).toBe(false);
+    expect(confirm.textContent).toBe('This cannot be undone. Confirm only if you mean it.');
 
     buttons[0]!.click();
     expect(onAnswer).toHaveBeenCalledWith('yes');
@@ -607,10 +634,36 @@ describe('D-169 P2 Slice 3 — renderAskCard', () => {
     )).toBe(true);
     expect(buttons[0]!.getAttribute('aria-busy')).toBe('true');
     expect(buttons[0]!.textContent).toBe('Approving…');
-    expect(buttons[0]!.getAttribute('aria-label')).toBe(
-      'Approving…: Approve mail-send (write)',
-    );
+    expect(buttons[0]!.getAttribute('aria-label')).toBe(`Approving…: ${title}`);
     expect(buttons[1]!.className).toContain('rx-ask-card-btn--reject');
+  });
+
+  it('asks a second click for an answer that allows more than this one time, and lets the owner take another', () => {
+    const onAnswer = vi.fn();
+    const card = render(model({
+      title: 'Approve: Click a button on a page',
+      options: [{ id: 'approve', label: 'Approve' }, { id: 'allow_site_always', label: 'Always allow youtube.com' },
+        { id: 'approve_never_ask_op', label: 'Never ask for this op again' }, { id: 'deny', label: 'Deny' }],
+    }), onAnswer);
+    const buttons = optionButtons(card);
+    const confirm = collectByAttr(card, ASK_CARD_CONFIRM_ATTR)[0]!;
+    const labels = (): (string | null)[] => buttons.map((button) => button.textContent);
+    // Room for the longer label from the start: the button stays where it was clicked.
+    expect(buttons.map((button) => button.getAttribute(ASKS_AGAIN_ATTR)))
+      .toEqual([null, 'Confirm: Always allow youtube.com', 'Confirm: Never ask for this op again', null]);
+
+    buttons[1]!.click();
+    expect(labels()).toEqual(['Approve', 'Confirm: Always allow youtube.com', 'Never ask for this op again', 'Deny']);
+    expect(confirm.textContent).toBe('This allows more than this one time. Confirm only if you mean it.');
+    // Another lasting answer asks for itself; the first one's question is over.
+    buttons[2]!.click();
+    expect(labels()).toEqual(['Approve', 'Always allow youtube.com', 'Confirm: Never ask for this op again', 'Deny']);
+    expect(onAnswer).not.toHaveBeenCalled();
+    // The plain yes beside them is still one click.
+    buttons[0]!.click();
+    expect(confirm.hidden).toBe(true);
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith('approve');
   });
 
   it('fires onAnswer with the chosen option id on click', () => {
@@ -1333,19 +1386,18 @@ describe('the card says what the action changes in the composer\'s words', () =>
     expect(textsOf(card)).not.toContain('Nothing leaves this server.');
   });
 
-  it('the second-click confirmation repeats the clause', () => {
-    const card = render(model({
-      title: 'Approve booking-create (write)',
-      text: body('Write actions change your data in Recued, so Recued held it for you.'),
-    }), vi.fn());
-    optionButtons(card)[0]!.click();
-    expect(confirmOf(card).textContent).toBe('Say yes to this. Write actions change your data in Recued.');
-  });
-
-  it('keeps the hedge on a custom ask that carries no clause', () => {
-    const card = render(model({ title: 'Approve mail-send (write)' }), vi.fn());
-    optionButtons(card)[0]!.click();
-    expect(confirmOf(card).textContent).toBe('Say yes to this. It may change things outside Recued.');
+  it('takes the reason for a second click from the clause too, where the title names none', () => {
+    const asked = (line2: string): string | undefined => {
+      const onAnswer = vi.fn();
+      const card = render(model({ title: 'Approve booking-change', text: body(line2) }), onAnswer);
+      optionButtons(card)[0]!.click();
+      return onAnswer.mock.calls.length === 0 ? confirmOf(card).textContent ?? '' : undefined;
+    };
+    expect(asked('Destructive actions permanently remove data and cannot be undone, so Recued held it for you.'))
+      .toBe('This cannot be undone. Confirm only if you mean it.');
+    expect(asked('Admin actions change account settings or access, so Recued held it for you.'))
+      .toBe('This changes account settings or access. Confirm only if you mean it.');
+    expect(asked('Write actions change data outside Recued, so Recued held it for you.')).toBeUndefined();
   });
 
   it('heads a commitment by its statement and an event by its summary', () => {
@@ -1595,7 +1647,7 @@ describe('D-409 slice 2 — the card says its AI decides what it writes', () => 
     + `${rest}\n\nApprove?`;
 
   it('says so above the values, when the ask does', () => {
-    const card = render(model({ text: held(`\n\n${TRIGGER_PREAPPROVAL_AI_NOTE}`) }), vi.fn());
+    const card = render(model({ details: [{ label: 'To', value: 'dana@example.com' }], text: held(`\n\n${TRIGGER_PREAPPROVAL_AI_NOTE}`) }), vi.fn());
     const notes = collectByAttr(card, ASK_CARD_AI_NOTE_ATTR);
     expect(notes).toHaveLength(1);
     expect(notes[0]!.textContent).toBe(TRIGGER_PREAPPROVAL_AI_NOTE);
@@ -1610,7 +1662,7 @@ describe('D-409 slice 2 — the card says its AI decides what it writes', () => 
   });
 
   it('D-348 A10 — says the email picked the record, above the values, and only when the ask does', () => {
-    const card = render(model({ text: held(`\n\n${MAIL_FACT_PICKED_NOTE}`) }), vi.fn());
+    const card = render(model({ details: [{ label: 'To', value: 'dana@example.com' }], text: held(`\n\n${MAIL_FACT_PICKED_NOTE}`) }), vi.fn());
     const notes = collectByAttr(card, ASK_CARD_EMAIL_NOTE_ATTR);
     expect(notes).toHaveLength(1);
     expect(notes[0]!.textContent).toBe(MAIL_FACT_PICKED_NOTE);
@@ -1636,7 +1688,7 @@ describe('D-409 slice 2 — the card says its AI decides what it writes', () => 
 
   it('D-428 §5.3 — says that nothing confirms who sent the email, above the values, beside what the email picked', () => {
     for (const note of Object.values(UNCONFIRMED_SENDER_NOTES)) {
-      const card = render(model({ text: held(`\n\n${MAIL_FACT_PICKED_NOTE}\n\n${note}`) }), vi.fn());
+      const card = render(model({ details: [{ label: 'To', value: 'dana@example.com' }], text: held(`\n\n${MAIL_FACT_PICKED_NOTE}\n\n${note}`) }), vi.fn());
       const [line, ...more] = collectByAttr(card, ASK_CARD_SENDER_NOTE_ATTR);
       expect([line?.textContent, more.length, collectByAttr(card, ASK_CARD_EMAIL_NOTE_ATTR).length], note).toEqual([note, 0, 1]);
       expect(card.children.indexOf(line!)).toBeLessThan(card.children.indexOf(collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!));
@@ -1818,5 +1870,169 @@ describe('a held browser write — what it does, and where a number it types cam
       const { card } = renderWithDocument(model(over), () => {}, { emailHref: () => href });
       expect(collectByAttr(collectByAttr(card, ASK_CARD_TYPED_FROM_ATTR)[0]!, 'href')).toEqual([]);
     }
+  });
+});
+
+// 2026-12-26 — one click gives a plain yes, and the card that takes the answered one's place has its button in the same spot.
+describe('two quick clicks on one spot', () => {
+  let at = 0;
+  beforeEach(() => {
+    at += 1_000_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => at);
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+  const clickAfter = (ms: number, button: FakeEl): void => {
+    at += ms;
+    button.click({ detail: 1, clientX: 100, clientY: 100, timeStamp: at } as unknown as Event);
+  };
+  const settled = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 0); });
+
+  it('ask whether a lasting answer is meant, and do not give it', () => {
+    const onAnswer = vi.fn();
+    const card = render(model({ options: [{ id: 'allow_site_always', label: 'Always allow youtube.com' }] }), onAnswer);
+    const button = optionButtons(card)[0]!;
+    clickAfter(0, button);
+    clickAfter(150, button);
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(button.textContent).toBe('Confirm: Always allow youtube.com');
+    clickAfter(500, button);
+    expect(onAnswer).toHaveBeenCalledWith('allow_site_always');
+  });
+
+  // Its host draws a card again whenever another approval comes or goes.
+  it('a card drawn again while it asks still asks, and one drawn after the page was left does not', () => {
+    const onAnswer = vi.fn();
+    const drawn = (there: boolean): FakeEl => Object.assign(
+      render(model({ ask_id: 'drawn-again', options: [{ id: 'yes', label: 'Yes' }, { id: 'allow_site_always', label: 'Always allow youtube.com' }] }), onAnswer),
+      { isConnected: there },
+    );
+    const says = (card: FakeEl): unknown[] =>
+      [...optionButtons(card).map((button) => button.textContent), collectByAttr(card, ASK_CARD_CONFIRM_ATTR)[0]!.hidden];
+    const card = drawn(true);
+    optionButtons(card)[1]!.click();
+    const again = drawn(true);
+    expect(says(again)).toEqual(['Yes', 'Confirm: Always allow youtube.com', false]);
+    // The yes beside it ends the question, for a card drawn after that too.
+    optionButtons(again)[0]!.click();
+    expect(onAnswer.mock.calls).toEqual([['yes']]);
+    expect(says(drawn(true))).toEqual(['Yes', 'Always allow youtube.com', true]);
+    // Confirmed on the card drawn again.
+    const third = drawn(true);
+    optionButtons(third)[1]!.click();
+    optionButtons(drawn(true))[1]!.click();
+    expect(onAnswer.mock.calls).toEqual([['yes'], ['allow_site_always']]);
+    // Sent, so that question is over. Asked once more, and the page was left since.
+    const left = drawn(true);
+    optionButtons(left)[1]!.click();
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+    Object.assign(left, { isConnected: false });
+    expect(says(drawn(true))).toEqual(['Yes', 'Always allow youtube.com', true]);
+  });
+
+  it('answer one ask and not the next', async () => {
+    const answered = vi.fn();
+    const card = (ask_id: string): FakeEl => render(model({ ask_id }), (option) => { answered(ask_id, option); });
+    clickAfter(0, optionButtons(card('first'))[0]!);
+    await settled();
+    const next = optionButtons(card('second'))[0]!;
+    clickAfter(300, next);
+    expect(answered.mock.calls).toEqual([['first', 'yes']]);
+    clickAfter(700, next);
+    expect(answered.mock.calls).toEqual([['first', 'yes'], ['second', 'yes']]);
+  });
+
+  it('answer one held step and not the next', async () => {
+    const answered = vi.fn();
+    const card = (approval_id: string): FakeEl =>
+      renderApproval(approvalModel({ approval_id }), (decision) => { answered(approval_id, decision); });
+    clickAfter(0, approvalButton(card('first'), 'approve')!);
+    await settled();
+    const next = approvalButton(card('second'), 'approve')!;
+    clickAfter(300, next);
+    expect(answered.mock.calls).toEqual([['first', 'approve']]);
+    clickAfter(700, next);
+    expect(answered.mock.calls).toEqual([['first', 'approve'], ['second', 'approve']]);
+  });
+
+  it('wait for the server on both cards: the next one stands there once the answer went through, however long that took', async () => {
+    const answered = vi.fn();
+    let through = (): void => {};
+    const slow = (what: string) => (given: string): Promise<void> => {
+      answered(what, given);
+      return new Promise((resolve) => { through = resolve; });
+    };
+    const cards: ReadonlyArray<(id: string) => FakeEl> = [
+      (id) => optionButtons(render(model({ ask_id: id }), slow(id)))[0]!,
+      (id) => approvalButton(renderApproval(approvalModel({ approval_id: id }), slow(id)), 'approve')!,
+    ];
+    for (const [n, button] of cards.entries()) {
+      answered.mockClear();
+      clickAfter(5_000, button(`slow-${n}`));
+      // It took the server three seconds.
+      vi.spyOn(performance, 'now').mockReturnValue(at + 3_000);
+      through();
+      await settled();
+      const next = button(`next-${n}`);
+      clickAfter(3_300, next);
+      expect(answered).toHaveBeenCalledTimes(1);
+      clickAfter(1_100, next);
+      expect(answered).toHaveBeenCalledTimes(2);
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('do not confirm a held step that cannot be undone, and take it back at once', () => {
+    const onResolve = vi.fn();
+    const onArm = vi.fn();
+    const onDisarm = vi.fn();
+    const card = (armed: boolean): FakeEl => renderApprovalCard(makeFakeDocument() as unknown as Document,
+      approvalModel({ risk_tier: 'destructive' }), { onResolve, onArm, onDisarm }, { armed }) as unknown as FakeEl;
+    clickAfter(0, approvalButton(card(false), 'arm')!);
+    expect(onArm).toHaveBeenCalledTimes(1);
+    clickAfter(50, approvalButton(card(true), 'cancel')!);
+    expect(onDisarm).toHaveBeenCalledTimes(1);
+    // The host draws the card again, armed: "Confirm" stands where "Approve" stood.
+    const asked = card(true);
+    const confirm = approvalButton(asked, 'confirm')!;
+    // Why stands under it: above, it would push the buttons away from the pointer.
+    expect(asked.children.map((part) => part.className).filter((name) => /caution|actions/u.test(name)))
+      .toEqual(['rx-approval-card-actions', 'rx-approval-card-caution']);
+    clickAfter(150, confirm);
+    expect(onResolve).not.toHaveBeenCalled();
+    clickAfter(500, confirm);
+    expect(onResolve).toHaveBeenCalledWith('approve');
+  });
+
+  it('an answer turned down for want of a reason ends the question too, for a card drawn after it', () => {
+    const drawn = (): FakeEl => Object.assign(render(model({ ask_id: 'wants-why', note_prompt: 'required',
+      options: [{ id: 'yes', label: 'Yes' }, { id: 'allow_site_always', label: 'Always allow youtube.com' }] }), vi.fn()), { isConnected: true });
+    const card = drawn();
+    optionButtons(card)[1]!.click();
+    expect(optionButtons(card)[1]!.textContent).toBe('Confirm: Always allow youtube.com');
+    optionButtons(card)[0]!.click();
+    expect(optionButtons(drawn()).map((button) => button.textContent)).toEqual(['Yes', 'Always allow youtube.com']);
+  });
+
+  it('a held step that changes access asks twice as well, and a plain write does not', () => {
+    const card = (risk_tier: 'admin' | 'write', armed = false): FakeEl => renderApprovalCard(makeFakeDocument() as unknown as Document,
+      approvalModel({ risk_tier }), { onResolve: vi.fn(), onArm: vi.fn(), onDisarm: vi.fn() }, { armed }) as unknown as FakeEl;
+    expect(approvalButton(card('admin'), 'approve')).toBeUndefined();
+    expect(approvalButton(card('admin'), 'arm')).toBeDefined();
+    expect(card('admin', true).children.find((part) => part.className === 'rx-approval-card-caution')?.textContent)
+      .toBe('This changes account settings or access. Confirm only if you mean it.');
+    expect(approvalButton(card('write'), 'approve')).toBeDefined();
+  });
+
+  it('answer one of Chat’s and not the next', async () => {
+    const answered = vi.fn();
+    const card = (plan_id: string): FakeEl =>
+      renderChatPlanWithDocument(chatPlanModel({ plan_id }), (decision) => { answered(plan_id, decision); }).card;
+    clickAfter(0, chatPlanButton(card('first'), 'approve')!);
+    await settled();
+    const next = chatPlanButton(card('second'), 'approve')!;
+    clickAfter(300, next);
+    expect(answered.mock.calls).toEqual([['first', 'approve']]);
+    clickAfter(700, next);
+    expect(answered.mock.calls).toEqual([['first', 'approve'], ['second', 'approve']]);
   });
 });

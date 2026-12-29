@@ -13,7 +13,10 @@
  *    notice is not sent twice either.
  *  - The ONLY way in is a reply that quotes it. Its messenger message id is kept
  *    here, and a quoted reply resolves to it (`chat-messenger-bridge.ts`
- *    `nativeReply`), so the model gets its text with the reply.
+ *    `nativeReply`), so the model gets its text with the reply. ONE EXCEPTION
+ *    (2026-12-27, D-338 §18): the evening's question, "Close the day · …", is
+ *    also answered by what the owner types that evening. The model still does not
+ *    get the notice: its turn is told which day was asked about, and its items.
  *  - It looks different, so the owner can tell what the model can see: a last
  *    line saying it is Recued's and that the chat sees it once they reply to it.
  *    Chat replies never carry it. (It opened with "Notice · <title>" too, and
@@ -27,7 +30,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ChatMessage, RecuedServerSignature } from '@recued/contracts';
-import type { RemoteNoticeHook } from '@recued/notification';
+import { receivesOnly, type ChannelName, type RemoteNoticeHook } from '@recued/notification';
 import type { ChatStore } from './storage/chat-store.js';
 
 /** The messengers a chat with Recued runs on: the ones whose conversation is
@@ -41,11 +44,26 @@ export const noticeTitleLine = (title: string | undefined): string => {
   return trimmed ? trimmed : 'From Recued';
 };
 
+const EVENING_TITLE = /^Close the day · /u;
+/** 2026-12-27 (D-338 §18) — whether what the owner types in a linked chat can be told from anybody else's: its connection names
+ *  them (D-238), or nobody else writes there (`receivesOnly`, the rule a reminder is answered by). Not in a Slack channel or on
+ *  Discord: a colleague's "done" would have closed the owner's day. */
+export const ownerTypesHere = (chat: { readonly vendor: string; readonly recipient: string; readonly expected_sender?: string }): boolean =>
+  !receivesOnly({ channel: chat.vendor as ChannelName, recipient: chat.recipient,
+    ...(chat.expected_sender !== undefined ? { expected_sender: chat.expected_sender } : {}) });
 /** The last line every notice carries, and no chat reply does: whose it is, and that the chat sees
  *  it once the owner replies to it, in that messenger's words (on Slack, in its thread). */
-export const noticeRuleLine = (vendor: string): string => vendor === 'slack'
-  ? '— Sent by Recued. The chat sees it once you reply in its thread.'
-  : '— Sent by Recued. The chat sees it once you reply to it.';
+export const noticeRuleLine = (vendor: string, typed = false): string => {
+  const slack = vendor === 'slack';
+  // 2026-12-27 (D-338 §18) — the evening's question takes a typed answer until the night is over.
+  if (typed) return `— Sent by Recued. Tonight, just type your answer. Later, reply ${slack ? 'in its thread' : 'to this message'}.`;
+  return `— Sent by Recued. The chat sees it once you reply ${slack ? 'in its thread' : 'to it'}.`;
+};
+/** A notice's text as it went out, without the last line that only explains the rule. */
+export const withoutNoticeRule = (vendor: string, text: string): string => {
+  const rule = [false, true].map((typed) => `\n\n${noticeRuleLine(vendor, typed)}`).find((line) => text.endsWith(line));
+  return rule === undefined ? text : text.slice(0, -rule.length);
+};
 
 /** D-410 slice 10 (§4.1) — the day messages whose "Waiting to go" lists Notify first's calls. */
 const WAITING_TO_GO_TITLE = /^(?:Your day|Close the day) · /u;
@@ -251,7 +269,7 @@ export const createChatNotices = (deps: ChatNoticeDeps): RemoteNoticeHook => {
     'INSERT OR IGNORE INTO chat_notice_receipts (session_id, vendor, vendor_message_id, message_id) VALUES (?, ?, ?, ?)',
   );
   return {
-    async prepare({ vendor, recipient, token, message }) {
+    async prepare({ vendor, recipient, expected_sender, token, message }) {
       if (!NOTICE_VENDORS.has(vendor) || !deps.keyReady() || !anyBindingTo(deps.db, vendor, recipient)) return undefined;
       const account = await deps.accountFor(vendor, token);
       const binding = bindingFor(deps.db, vendor, recipient, account);
@@ -259,7 +277,8 @@ export const createChatNotices = (deps: ChatNoticeDeps): RemoteNoticeHook => {
       const session_id = binding.session_id;
       return {
         title: noticeTitleLine(message.title),
-        text: `${message.text}\n\n${noticeRuleLine(vendor)}`,
+        text: `${message.text}\n\n${noticeRuleLine(vendor, EVENING_TITLE.test(message.title?.trim() ?? '')
+          && ownerTypesHere({ vendor, recipient, ...(expected_sender !== undefined ? { expected_sender } : {}) }))}`,
         async sent(vendor_message_id) {
           const written = await appendNotice(deps, session_id, vendor, message, now());
           if (vendor_message_id !== undefined && vendor_message_id.length > 0) {

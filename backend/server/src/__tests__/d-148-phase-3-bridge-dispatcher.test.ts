@@ -8,7 +8,7 @@
  *   - listener resolves matching command_id
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createBridgeRegistry, type BridgeConnectionRecord } from '../bridges/registry.js';
 import {
   createBridgeDispatcher,
@@ -262,6 +262,52 @@ describe('D-148 P3 — server-side dispatcher', () => {
     const out = await result_promise;
     expect(out.kind).toBe('timeout');
   }, 20_000);
+
+  it('a list deadline retires its active waiter and asks the same Bridge to cancel that read', async () => {
+    const { registry, transport, listener, sent } = buildSetup([]);
+    registry.attach(buildRecord('tok-1', 1_000, undefined, { ...sample_capabilities, supported_actions: ['describe'] }));
+    const cancel = vi.spyOn(transport, 'cancel');
+    const dispatcher = createBridgeDispatcher({ registry, transport, listener, generateCommandId: () => 'held-read' });
+    const controller = new AbortController();
+    const pending = dispatcher.dispatch({
+      recipe_run_id: 'loop', step_id: 'field', ingredient: sample_ingredient, action: 'describe', args: { ref: 'e5' },
+      expects_output_keys: [], idempotency_key: 'read-1', browser_routing: true,
+      held_read: { signal: controller.signal, deadline: performance.now() + 6_000 },
+    });
+    expect(dispatcher.canResolve('held-read', 'tok-1')).toBe(true);
+    expect(sent).toHaveLength(1);
+    controller.abort();
+    expect(cancel).toHaveBeenCalledWith('tok-1', expect.objectContaining({ command_id: 'held-read' }));
+    expect((await pending).kind).toBe('timeout');
+    expect(dispatcher.canResolve('held-read', 'tok-1')).toBe(false);
+  });
+
+  it.each(['transport', 'worker'])('a list read cannot retry after its deadline when the %s queue is full', async (queue) => {
+    const { registry, transport, listener, sent } = buildSetup(Array(3).fill({ ok: false, reason: 'queue_full' }));
+    const waits = vi.spyOn(listener, 'awaitResult');
+    registry.attach(buildRecord('tok-1', 1_000, undefined, { ...sample_capabilities, supported_actions: ['describe'] }));
+    if (queue === 'worker') transport.send = async (_token, envelope) => {
+      sent.push(envelope);
+      if (envelope.kind === 'command') listener.resolveResult({
+        command_id: envelope.command.command_id, status: 'rejected', error: { code: 'queue_full', message: 'Busy' },
+        duration_ms: 0, bridge_version: '0.0.1', idempotency_key_seen: false,
+      });
+      return { ok: true };
+    };
+    let now = 0;
+    const dispatcher = createBridgeDispatcher({ registry, transport, listener, generateCommandId: () => 'held-retry',
+      initial_backoff_ms: 200, max_attempts: 3, monotonicNow: () => now, sleep: async (ms) => { now += ms; } });
+    const result = await dispatcher.dispatch({
+      recipe_run_id: 'loop', step_id: 'field', ingredient: sample_ingredient, action: 'describe', args: { ref: 'e5' },
+      expects_output_keys: [], idempotency_key: 'read-2', browser_routing: true,
+      held_read: { signal: new AbortController().signal, deadline: 300 },
+    });
+    expect(sent).toHaveLength(2);
+    expect(waits).toHaveBeenCalledTimes(2);
+    expect(sent.map((frame) => frame.kind === 'command' && frame.command.timeout_ms)).toEqual([300, 100]);
+    expect(result.kind).toBe('timeout');
+    expect(dispatcher.canResolve('held-retry', 'tok-1')).toBe(false);
+  });
 
   it('429 exhausting max_attempts → capacity_gap', async () => {
     const { registry, listener, transport } = buildSetup([

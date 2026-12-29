@@ -13,7 +13,7 @@ import {
   type ServerRpcRegistry,
 } from '@recued/contracts';
 import { randomUUID } from 'node:crypto';
-import type { NotificationBlock, PendingAsk } from '@recued/notification';
+import type { NotificationBlock, PendingAsk, SubmitAnswerOutcome } from '@recued/notification';
 import { createAskKindReader, type AskAiAutomationDeps } from '../history-handler.js';
 import type { WsClient } from '../ws-server.js';
 
@@ -27,7 +27,7 @@ export interface AiAutomationAsksApproval {
    *  that has none. */
   readonly kindOf: (ask: PendingAsk) => Promise<{ readonly kind: AiAutomationAskKind; readonly hold_run_id: string } | null>;
   /** Approve one ask, as its card's Approve does: `answered` when this approved it. */
-  readonly approve: (ask_id: string) => Promise<'answered' | 'closed' | 'ignored'>;
+  readonly approve: (ask_id: string) => Promise<SubmitAnswerOutcome>;
   /** Mark held writes approved together (`AiAutomationStore.markApprovedTogether`). */
   readonly markApprovedTogether: (hold_run_ids: readonly string[], group_id: string) => number;
   /** D-410 slice 7 — take the mark back from an ask this approval did not answer (`unmarkApprovedTogether`). */
@@ -125,7 +125,7 @@ export const makeAiAutomationAsksRpcHandlers = (
           // Each as its card's Approve: one answered first (another channel, another tab) keeps its answer, and its
           // mark is taken back. One that throws (the server paused meanwhile) stops the rest, which still wait; those
           // approved before it stand.
-          let answer: 'answered' | 'closed' | 'ignored' | undefined;
+          let answer: SubmitAnswerOutcome | undefined;
           try {
             answer = await approval.approve(each.ask_id);
           } finally {

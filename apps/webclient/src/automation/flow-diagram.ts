@@ -12,6 +12,8 @@ const node = (step: FlowStep, index: number, label: string): string => {
     <span class="af-copy">
       <span class="af-node-top"><strong>${e(step.title)}</strong>${step.tag ? `<small>${e(step.tag)}</small>` : ''}</span>
       <span class="af-description">${e(step.text)}</span>
+      ${step.meets?.length ? `<span class="af-meets">${e(step.meets[0]!.text)}${step.meets.length > 1
+        ? ` <b>${step.meets.length - 1} more</b>` : ''}</span>` : ''}
       ${step.timing ? `<span class="af-time">${e(step.timing)}</span>` : ''}
       ${step.at === undefined ? '' : `<span class="af-time">${e(when(step.at))}</span>`}
     </span>
@@ -26,6 +28,8 @@ const detail = (step: FlowStep, name: string, tools: string): string => {
     <h2>${e(step.title)}</h2><p>${e(step.text)}</p>
     ${tools ? `<div class="af-step-tools">${tools}</div>` : ''}
     ${step.at === undefined ? '' : `<p>${e(when(step.at))}</p>`}
+    ${step.meets?.length ? `<section class="af-meeting" aria-label="Another automation">${step.meets.map(({ text, links }) =>
+      `<p class="af-meets">${e(text)}</p><div class="af-links">${links.map(flowLink).join('')}</div>`).join('')}</section>` : ''}
     ${links.length ? `<div class="af-links">${links.map(flowLink).join('')}</div>` : ''}
     ${facts.length ? `<ul class="af-facts">${facts.map(text => `<li>${e(text)}</li>`).join('')}</ul>` : ''}
     ${step.paths?.length ? `<p class="af-hint">Select a path to check its details.</p>` : ''}`;
@@ -52,7 +56,7 @@ export const flowDiagram = (view: Flow, history: boolean, tools: (step: FlowStep
     let body = tree(view.steps.slice(0, first));
     for (let i = first; i < view.steps.length; i += 8) {
       const steps = view.steps.slice(i, i + 8);
-      body += `<details class="af-group"><summary>
+      body += `<details class="af-group"${steps.some(step => step.meets?.length) ? ' open' : ''}><summary>
         <span>Steps ${i + 1}${steps.length > 1 ? '–' + (i + steps.length) : ''}</span>
         <strong>${e(steps[0]!.title)}${steps.length > 1 ? ' → ' + e(steps.at(-1)!.title) : ''}</strong>
         </summary>${tree(steps, '', i)}</details>`;

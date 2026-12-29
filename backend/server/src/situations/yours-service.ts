@@ -2,10 +2,10 @@ import { createTripDetailsStore, tripAsBooked, tripFromSource } from '../storage
 import { createHash } from 'node:crypto';
 import { canonicalRecipeDefinition, canonicalJsonString } from '@recued/recipes';
 import type Database from 'better-sqlite3';
-import { isMentionOnlyEmail, occasionIsPrivate, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetConditionHolds, assetDocumentDetails, normalizeAssetDocumentDetails, isAssetDate, assetDateAt, calendarDayMs, kernelOpForBackingSlug, occasionNextDate, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, PURSUIT_OFF, pursuitHowOften, pursuitIsMilestone, YOURS_PURSUIT_HISTORY_DEFAULT, YOURS_PURSUIT_HISTORY_MAX, YOURS_PURSUIT_TASKS_MAX, shiftAssetDate, zonedWallClockToEpochMs, type Asset, type AssetCreateInput, type AssetPatch, type AssetReading, type AssetRule, type ExecutionSource,
+import { isMentionOnlyEmail, occasionIsPrivate, ASSET_DOCUMENT_DETAILS_ATTRIBUTE, assetConditionHolds, assetDocumentDetails, normalizeAssetDocumentDetails, isAssetDate, assetDateAt, calendarDayMs, kernelOpForBackingSlug, occasionNextDate, PROACTIVE_PROPOSAL_KINDS, PURSUIT_CLASS_ID, PURSUIT_OFF, pursuitHowOften, PURSUIT_RHYTHM_NEW, pursuitRhythmSettings, pursuitIsMilestone, YOURS_PURSUIT_HISTORY_DEFAULT, YOURS_PURSUIT_HISTORY_MAX, YOURS_PURSUIT_TASKS_MAX, shiftAssetDate, zonedWallClockToEpochMs, type Asset, type AssetCreateInput, type AssetPatch, type AssetReading, type AssetRule, type ExecutionSource,
   type ProactiveProposal, type SituationItem, type SituationRef, type TripDetails, type YoursAssetLendingAvailability, type YoursAssetLendingSearch, type YoursAssetSummary, type YoursCommand, type YoursCommandResult, type YoursReadRequest, type YoursSnapshot,
   BODY_CLASS_ID, WEARABLE_CLASS_ID, BODY_GOAL_SETTING, BODY_RANGES_SETTING, bodyGoalWay, isBodyGoalField, readBodyGoal, readBodyRanges, type BodyGoal, type BodyGoalField,
-  RpcError, workEntityIdFromIdempotencyKey, type BodyGoalProgress, type BodyRange } from '@recued/contracts';
+  pursuitProgressShown, type PursuitProgressShown, RpcError, workEntityIdFromIdempotencyKey, type BodyGoalProgress, type BodyRange } from '@recued/contracts';
 import type { ConnectionRow } from '@recued/contracts';
 import type { AssetReadingCorrectionReviewRequest, AssetReadingHistoryRequest } from '@recued/contracts';
 import type { Episode } from '@recued/contracts';
@@ -468,7 +468,9 @@ export const createYoursService = (deps: YoursServiceDeps) => {
     const goal: BodyGoal = { asset_id: body.id, reading: input.reading, target, unit: reading.unit, start: reading.value, start_day: readingDay(reading, goalZone()) };
     const created = await create({ idempotency_key: input.idempotency_key, name: name || `${goalReadingTitle(input.reading)} goal · ${body.name}`,
       // It takes the Body's privacy (D-342 §17): private in messages, its numbers held from a model's general reads.
-      settings: { [BODY_GOAL_SETTING]: goal, sensitive: body.settings.sensitive === true, values_on_request: body.settings.values_on_request === true },
+      // 2026-12-26 (D-342 §109) — and it starts at every week, as any new pursuit: this short form asks no question about it.
+      settings: { [BODY_GOAL_SETTING]: goal, sensitive: body.settings.sensitive === true, values_on_request: body.settings.values_on_request === true,
+        ...pursuitRhythmSettings(PURSUIT_RHYTHM_NEW) },
       ...(input.target_on ? { dates: { target_on: input.target_on } } : {}), ...(why ? { attributes: { why } } : {}) }, PURSUIT_CLASS_ID, owner);
     const saved = readBodyGoal(created.asset.settings);
     if (!saved || saved.asset_id !== body.id || saved.reading !== input.reading || saved.unit !== reading.unit
@@ -1288,6 +1290,20 @@ export const createYoursService = (deps: YoursServiceDeps) => {
         //   of it would hold off a no the owner gives just after.
         const lifted = input.patch.settings?.pause_lifted_at;
         const patch = typeof lifted === 'number' && lifted > now() ? { ...input.patch, settings: { ...input.patch.settings, pause_lifted_at: now() } } : input.patch;
+        // 2026-12-27 — a pursuit's form sends a changed Progress with the one it showed. Another saved meanwhile (the evening's
+        //   answer, an AI app) is told of, and nothing is written. One already saved (a lost reply, sent again) is not kept twice.
+        if (patch.readings && input.expected_progress !== undefined) {
+          if (previous.class_id !== PURSUIT_CLASS_ID) throw new RpcError('resource_changed', 'Reload the webclient to review this observation before saving.', 409);
+          const { readings = {}, ...facts } = patch;
+          const saved = pursuitProgressShown(previous.readings.progress); const typed = pursuitProgressShown(readings.progress);
+          const same = (a: PursuitProgressShown, b: PursuitProgressShown) => a?.value === b?.value && a?.unit === b?.unit;
+          if (!same(saved, typed) && !same(saved, input.expected_progress))
+            throw new RpcError('resource_changed', 'The progress changed while this form was open. Review it before saving.', 409, undefined, { progress: saved });
+          // Kept at this server's time, as a pause's end above: a device clock may be off.
+          await update(input.id, same(saved, typed) ? facts
+            : { ...facts, readings: { progress: typed && { ...typed, as_of: now(), evidence: [] } } }, owner);
+          return { id: input.id, message: 'Asset updated.' };
+        }
         await update(input.id, patch, owner); return { id: input.id, message: 'Asset updated.' };
       }
       // 2026-12-11 (D-342 §53; the owner: "yes go ahead with 1") — a pause started on a pursuit's page: the no until a day the
@@ -2426,6 +2442,9 @@ export const createYoursService = (deps: YoursServiceDeps) => {
       pursuit_days: true,
       // 2026-12-08 (D-342 §47) — said so an app offers How often's Off and Milestone ideas only to a server that reads them.
       pursuit_off: true,
+      // 2026-12-26 (D-342 §109) — said so an app asks how the owner goes about a pursuit only of a server that reads the answer.
+      pursuit_rhythms: true,
+      close_day_on: scheduled?.closeDaySettings().enabled ?? false,
       // 2026-12-11 (D-342 §56) — said so an app offers a target's total or best only to a server that reads it.
       pursuit_target_kinds: true,
       ...(episodePageOffset !== offset ? { episode_page_offset: episodePageOffset } : {}),

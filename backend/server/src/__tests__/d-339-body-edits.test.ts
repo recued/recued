@@ -44,15 +44,16 @@ const fixture = () => {
       expected: assetObservationBasis(work.readAsset(asset_id)!, 'readings', 'weight'),
       patch: { readings: { weight: reading(143, 'lb') } } });
   };
-  return { change, goal, range, read, savedRange, newer, pounds };
+  return { change, goal, range, read, savedRange, newer, pounds, settings: (id: string) => work.readAsset(id)!.settings };
 };
 
 describe('Body edits across tabs', () => {
   const conflict = { code: 'resource_changed' };
   it('keeps an older goal addressable and unique, including a retry after a lost reply', async () => {
-    const { change, goal, read, newer } = fixture();
+    const { change, goal, read, newer, settings } = fixture();
     const create = { ...goal, target: 63, idempotency_key: 'weight-goal-request-1' };
     const first = await change(create);
+    expect(settings(first.id!)).toMatchObject({ how_often: 'weekly', every_time: true, sensitive: true, values_on_request: true });
     for (let i = 0; i < 201; i++) newer();
     expect((await read()).goal_progress?.map(g => g.pursuit_id)).toEqual([first.id]);
     expect((await change(create)).id).toBe(first.id);
@@ -62,6 +63,17 @@ describe('Body edits across tabs', () => {
     await change({ ...edit, target: 64 });
     await expect(change({ ...edit, target: 62 })).rejects.toMatchObject(conflict);
     expect((await read()).goal_progress).toMatchObject([{ goal: { target: 64 }, target_on: '2027-04-15' }]);
+  });
+
+  it('changes an older Body goal without moving its Daily pursuit to Steadily', async () => {
+    const { change, goal, settings } = fixture();
+    const original = { asset_id: goal.asset_id, reading: goal.reading, target: 63, unit: 'kg', start: 65, start_day: '2026-12-17' };
+    const { id } = await change({ action: 'asset.create', class_id: 'pursuit', input: { name: 'Earlier goal',
+      settings: { goal: original, how_often: 'daily', days: ['sat'], evening: true, sensitive: true } } });
+    const before = settings(id!);
+    expect(before).not.toHaveProperty('every_time');
+    await change({ ...goal, pursuit_id: id, target: 64, expected: { unit: 'kg', goal: { unit: 'kg', target: 63, target_on: null } } });
+    expect(settings(id!)).toStrictEqual({ ...before, goal: { ...original, target: 64 } });
   });
 
   it('combines independent bounds, validates the pair and rejects stale reviews and removals', async () => {

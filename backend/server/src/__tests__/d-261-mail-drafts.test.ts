@@ -146,6 +146,34 @@ describe('D-261 encrypted governed draft storage', () => {
     expect(f.db.prepare('SELECT ciphertext, deleted_at FROM mail_drafts').get()).toMatchObject({ ciphertext: null, deleted_at: expect.any(Number) });
     await expect(other.create({ idempotency_key: 'save', content }, contract)).rejects.toMatchObject({ code: 'mail_draft_not_found' });
   });
+  it('marks a sent draft without disturbing a review of it, and only for the owner whose email it was', async () => {
+    const f = fixture();
+    const mine = await f.store.create({ idempotency_key: 'mine', content }, contract);
+    const copy = await f.store.create({ idempotency_key: 'copy', content }, owner);
+    const deleted = await f.store.create({ idempotency_key: 'deleted', content }, owner);
+    const elsewhere = { ...owner, owner_id: 'other-realm' };
+    const theirs = await f.store.create({ idempotency_key: 'theirs', content }, elsewhere);
+    f.store.delete({ draft_id: deleted.draft_id, expected_revision: 1 }, owner);
+    const reviewed = f.store.assertRevision(mine.draft_id, 1, contract);
+    f.store.bindSend('run-1', { draft_id: mine.draft_id, revision: 1 }, 'realm');
+    await f.store.markSent({ recipients: content.to, content_hash: preapprovalHash(content), sent_at: 5000 }, { run_id: 'run-1' }, 'realm');
+    for (const draft of [mine, copy]) {
+      expect(await f.store.get({ draft_id: draft.draft_id }, owner)).toEqual({ ...draft, sent: { at: '1970-01-01T00:00:05.000Z', revision: 1 } });
+    }
+    expect(f.store.assertRevision(mine.draft_id, 1, contract)).toEqual(reviewed);
+    expect(await f.store.get({ draft_id: theirs.draft_id }, elsewhere)).toEqual({ ...theirs, sent: null });
+    expect(f.db.prepare('SELECT sent_at, ciphertext FROM mail_drafts WHERE draft_id=?').get(deleted.draft_id)).toEqual({ sent_at: null, ciphertext: null });
+  });
+  it('opens a database from before sent drafts were marked: its drafts count as unsent, and can be marked', async () => {
+    const f = fixture();
+    const saved = await f.store.create({ idempotency_key: 'save', content }, owner);
+    for (const column of ['sent_at', 'sent_revision', 'send_run_id', 'send_revision']) f.db.exec(`ALTER TABLE mail_drafts DROP COLUMN ${column}`);
+    const updated = createMailDraftStore(f.db, f.codec);
+    expect((await updated.get({ draft_id: saved.draft_id }, owner)).sent).toBeNull();
+    updated.bindSend('run-1', { draft_id: saved.draft_id, revision: 1 }, 'realm');
+    await updated.markSent({ recipients: content.to, content_hash: null, sent_at: 5000 }, { run_id: 'run-1' }, 'realm');
+    expect((await updated.get({ draft_id: saved.draft_id }, owner)).sent).toEqual({ at: '1970-01-01T00:00:05.000Z', revision: 1 });
+  });
   it('rechecks authority after encryption and rejects approval-shaped fields', async () => {
     const f = fixture(); let live = true;
     const actor = { ...contract, validate() { if (!live) throw new Error('The contract was revoked'); } };

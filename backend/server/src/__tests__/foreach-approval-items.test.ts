@@ -213,6 +213,22 @@ describe('foreachApprovalCover', () => {
     expect(ofLong(other)).toEqual({ total: 3 });
   });
 
+  it('⛔ and as its action hides it: the gate kept a secret\'s name alone, and the same call is found by that (2026-12-26)', () => {
+    const list = ['a', 'b'].map((n) => ({ email: `${n}@x.example`, text: `made-up-${n} `.repeat(800) }));
+    const r = { steps: [{ id: 'send', ingredient: 'mail-send', foreach: '{{step.people}}', input: { to: ['{{item.email}}'], subject: 'Minutes', value: '{{item.text}}' } }] };
+    const stores = storesWith(list), operation_id = 'recued-core.x.secret.create', args = gatePreview(stores, r.steps[0]!.input, list[0]);
+    const of = (held: ReturnType<typeof heldArgsPreview>) => foreachApprovalCover({ recipe: r as never, gated_step_id: 'send', progress: progress(list), held: { ...held, operation_id }, stores, manifest: () => manifest });
+    const result = of(heldArgsPreview(args, undefined, operation_id));
+    expect(result?.items?.map(({ args_preview }) => args_preview?.to)).toEqual([['a@x.example'], ['b@x.example']]);
+    expect(result?.items?.map(({ summary }) => summary).join()).not.toContain('made-up');
+    expect(of(heldArgsPreview(args))).toEqual({ total: 2 });
+    // One that has no room to be kept whole is kept without its secret.
+    const three = ['a', 'b', 'c'].map((n) => ({ email: `${n}@x.example`, text: `made-up-${n} `.repeat(60_000) })), held = heldArgsPreview(gatePreview(storesWith(three), r.steps[0]!.input, three[0]), undefined, operation_id);
+    const kept = foreachApprovalCover({ recipe: r as never, gated_step_id: 'send', progress: progress(three), held: { ...held, operation_id }, stores: storesWith(three), manifest: () => manifest })?.items;
+    expect(kept?.map(({ args_preview }) => args_preview !== undefined)).toEqual([true, false, false]);
+    expect(JSON.stringify(kept?.slice(1))).toMatch(/^(?!.*made-up).*b@x\.example.*Hidden: this looks like a secret/u);
+  });
+
   it('past a million characters keeps the calls by how they begin, and still names every one of them', () => {
     const { list, cover: ofLong } = longMails(5, 340_000, String.fromCodePoint(...[...'pay me'].map((letter) => 0xe0000 + letter.codePointAt(0)!)));
     const items = ofLong()?.items ?? [];

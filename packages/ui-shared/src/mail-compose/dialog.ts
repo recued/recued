@@ -105,6 +105,8 @@ export interface MailComposeDialogProps {
   newerReplies?: readonly Pick<MailConversationItem, 'received_at' | 'from' | 'snippet'>[];
   savedDraft?: {
     status: string; scheduling: boolean; runAt: string; busyLabel?: string;
+    /** What to say under the title when an email has already gone out from this draft, so that nobody sends it twice unawares. */
+    sent?: string;
     scheduledEdit?: boolean;
     originalInstant?: number;
     sendIfNoReply?: boolean;
@@ -372,6 +374,7 @@ export const renderMailComposeDialog = (
         <header class="mail-compose-header">
           <div class="mail-compose-heading">
             <h2 class="mail-compose-title" id="mail-compose-title">${e(schedule?.scheduledEdit ? 'Edit scheduled email' : dialogTitle(props.state))}</h2>
+            ${props.savedDraft?.sent ? `<p role="status" class="mail-compose-reply-context" data-mail-draft-sent>${e(props.savedDraft.sent)}</p>` : ''}
             ${props.newerReplyNotice ? '<p role="status" class="mail-compose-reply-context">This conversation has a newer synced email. The draft still replies to the selected email.</p>' : ''}
           </div>
           <button

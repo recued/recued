@@ -336,9 +336,9 @@ export const createTelegramTransport = (
     // `callback_data` round-trips the correlation id + option id and
     // must fit Telegram's 64-byte cap; refuse a too-long payload up
     // front rather than let the vendor reject the whole send.
-    const inline_keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+    const inline_keyboard: Array<Array<{ text: string; callback_data: string; style?: 'danger' }>> = [];
     for (const opt of prompt.options) {
-      const callback_data = encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id);
+      const callback_data = encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id, opt.press);
       if (new TextEncoder().encode(callback_data).length > CALLBACK_DATA_MAX_BYTES) {
         return {
           ok: false,
@@ -350,7 +350,8 @@ export const createTelegramTransport = (
           },
         };
       }
-      inline_keyboard.push([{ text: opt.label, callback_data }]);
+      // Red, so it does not look like the first button it took the place of.
+      inline_keyboard.push([{ text: opt.label, callback_data, ...(opt.press === 'confirmed' ? { style: 'danger' } : {}) }]);
     }
     const outcome = await post(
       vendor_message_id === undefined ? 'sendMessage' : 'editMessageText',
@@ -499,11 +500,7 @@ export const createTelegramTransport = (
     const f = from as Record<string, unknown>;
     if (f.is_bot === true) return null;
     if (typeof f.id !== 'number' && typeof f.id !== 'string') return null;
-    const result: ParsedInboundChoice = {
-      correlation_id: choice.correlation_id,
-      option_id: choice.option_id,
-      from: String(f.id),
-    };
+    const result: ParsedInboundChoice = { ...choice, from: String(f.id) };
     // Who pressed, as Telegram shows them: a household join lists people by
     // name. `first_name` is always sent; `last_name` and `username` are optional.
     const name = [f.first_name, f.last_name]

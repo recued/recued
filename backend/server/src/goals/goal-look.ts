@@ -5,10 +5,11 @@
  *  ⛔ A turn starts only when something needs deciding. A mail automation can finish a hundred times a day, so a run
  *  that ended well is counted and never a reason. */
 
-import { assetDateAt, calendarDayMs, goalAmountText, localMinuteOfDay, shouldSuppressForQuietHours, type Goal, type GoalEndedWhy, type GoalEntry, type GoalEntryKind,
+import { assetDateAt, calendarDayMs, goalAmountText, localMinuteOfDay, shouldSuppressForQuietHours, zonedWallClockToEpochMs, type Goal, type GoalEndedWhy, type GoalEntry, type GoalEntryKind,
   type GoalOutOfReach, type GoalPointer, type GoalReading, type GoalStanding, type GoalStandingKind, type GoalTurnReason, type QuietHoursPolicy } from '@recued/contracts';
 
 import { cameAfterAll } from './goal-reach.js';
+import { goalDayOf, type GoalStill } from './goal-standing.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -30,6 +31,18 @@ export const GOAL_MORNING_HOUR = 8;
 export const goalQuiet = (policy: QuietHoursPolicy, at: number, timeZone: string): boolean =>
   (policy.enabled && policy.applies_to.includes('notification') ? shouldSuppressForQuietHours({ policy, instant: at, timeZone })
     : localMinuteOfDay(at, timeZone) < GOAL_MORNING_HOUR * 60);
+/** The first morning after a moment: for one in the night, the morning that ends it. By the calendar, since a day on which the
+ *  clocks change is not 24 hours. */
+export const goalMorningAfter = (at: number, timeZone: string): number => {
+  const day = calendarDayMs(assetDateAt(at, timeZone))!;
+  const morning = (days: number): number => zonedWallClockToEpochMs(`${assetDateAt(day + days * DAY, 'UTC')}T0${String(GOAL_MORNING_HOUR)}:00`, timeZone) ?? at + days * DAY;
+  const today = morning(0);
+  return at < today ? today : morning(1);
+};
+/** When a goal is over at the latest, whatever comes of it: the morning after its last day, or after that day the next one,
+ *  since a number its owner gives is waited for that long. No turn has anything to do past it. */
+export const goalOverBy = (goal: Pick<Goal, 'target_on'>, at: number, timeZone: string): number =>
+  goalMorningAfter(Math.max(zonedWallClockToEpochMs(`${goal.target_on}T12:00`, timeZone) ?? at, at), timeZone);
 
 /** A step of an automation that waits for the owner's yes. */
 export interface GoalWait {
@@ -90,6 +103,8 @@ export interface GoalWatch {
   /** How near the goal could still come, where that was not all the way: what `standing` was held to. */
   readonly at_best?: number;
   readonly check_at: number;
+  /** Its owner answered something with nothing in it to decide, and no turn has read it yet: when one starts for it. */
+  readonly answers_by?: number;
   /** The owner's day of its last reminder: one a day at most. */
   readonly reminded_on?: string;
   /** How often the records its number is read from had changed when it was last tried, by the pack that keeps them. */
@@ -102,6 +117,8 @@ export interface GoalLine {
   readonly text: string;
   readonly automation?: string;
   readonly would_start?: GoalTurnReason;
+  /** An answer of its owner's with nothing in it to decide: whatever turn comes next reads it. Not kept in the trail. */
+  readonly later?: true;
   readonly turn?: GoalEntry['turn'];
 }
 /** What its owner told it, on its page or, `in_chat`, with their yes to a call of Chat's. */
@@ -128,6 +145,8 @@ export interface GoalLookInput {
   readonly awaits_last?: boolean;
   /** It keeps still now (`goalQuiet`): a reminder, its check and its end wait for a later look. */
   readonly quiet?: boolean;
+  /** A turn starts from this look, and reads whatever its owner answered. */
+  readonly for_turn?: boolean;
   /** What became of what the goal itself asked and gave its owner to do (slice 3), and what of it still waits. */
   readonly own?: { readonly lines: readonly GoalLine[]; readonly reasons: readonly GoalTurnReason[]; readonly waiting: readonly GoalWait[] };
   /** The pointer its work left: its next check comes when that one's time does. */
@@ -161,18 +180,20 @@ const isRead = (reading: GoalReading): reading is Extract<GoalReading, { state: 
  *  counts has ended (`endedAt`) or the records it is read from changed, whoever changed them (`moved`). One that could not
  *  be read is tried again on the next looks, a few times a day.
  *  ⛔ A new day's waits while it is `quiet`. Its pace is judged by the day of its last number, so read at midnight it fell
- *  behind at midnight, and the turn that started could ask its owner for a yes at 0:03. */
+ *  behind at midnight, and the turn that started could ask its owner for a yes at 0:03. One read in the night for something
+ *  that happened then is of the day before ({@link goalDayOf}), so the morning reads the new day's all the same. */
 export const goalReadingDue = (goal: Goal, readings: readonly GoalReading[], now: number, timeZone: string,
-  { endedAt, moved, quiet }: { readonly endedAt?: number | undefined; readonly moved?: boolean; readonly quiet?: boolean } = {}): boolean => {
+  { endedAt, moved, quiet = () => false }: { readonly endedAt?: number | undefined; readonly moved?: boolean; readonly quiet?: GoalStill } = {}): boolean => {
   if (goal.number.kind !== 'recipe') return false;
   const since = goal.paced_from ?? goal.started_at ?? 0;
   const own = readings.filter((reading) => reading.at >= since);
   const last = own.reduce<GoalReading | undefined>((latest, reading) => (latest === undefined || reading.at > latest.at ? reading : latest), undefined);
   if (last === undefined || moved === true) return true;
   if (endedAt !== undefined && endedAt > last.at) return true;
-  if (quiet === true && own.some(isRead)) return false;
-  const today = assetDateAt(now, timeZone);
-  const tried = own.filter((reading) => assetDateAt(reading.at, timeZone) === today);
+  if (quiet(now) && own.some(isRead)) return false;
+  const today = goalDayOf(now, timeZone, quiet);
+  // No day of its goes further back, night and all.
+  const tried = own.filter((reading) => now - reading.at < 2 * DAY && goalDayOf(reading.at, timeZone, quiet) === today);
   return tried.length === 0 || (!isRead(last) && tried.filter((reading) => !isRead(reading)).length < GOAL_READ_TRIES_A_DAY);
 };
 
@@ -235,8 +256,8 @@ const sentence = (text: string): string => (/[.!?…]$/u.test(text) ? text : `${
 
 const automationLines = (facts: GoalAutomationFacts, seen: GoalAutomationSeen, outcomes: GoalLookInput['outcomes']): GoalLine[] => {
   const lines: GoalLine[] = []; const automation = facts.key;
-  const line = (text: string, would_start?: GoalTurnReason, kind: GoalEntryKind = 'automation'): void => {
-    lines.push({ kind, text, automation, ...(would_start !== undefined ? { would_start } : {}) });
+  const line = (text: string, would_start?: GoalTurnReason | 'later', kind: GoalEntryKind = 'automation'): void => {
+    lines.push({ kind, text, automation, ...(would_start === 'later' ? { later: true } : would_start !== undefined ? { would_start } : {}) });
   };
   const name = `“${facts.name ?? seen.name}”`;
   if (facts.name === undefined) {
@@ -266,9 +287,12 @@ const automationLines = (facts: GoalAutomationFacts, seen: GoalAutomationSeen, o
     const became = outcomes[id] ?? { outcome: 'unknown' as const };
     const what = sentence(text);
     const note = 'note' in became && became.note !== undefined ? ` Your note: ${sentence(became.note)}` : '';
-    if (became.outcome === 'yes') line(`You said yes: ${what}${note}`, 'answered', 'approval');
-    else if (became.outcome === 'no') line(`You said no: ${what}${note}`, 'answered', 'approval');
-    else if (became.outcome === 'answered') line(`You answered “${became.answer}”: ${what}${note}`, 'answered', 'approval');
+    // ⛔ LIVE, 2026-12-26: five turns in three days for a yes or a no to its automation, and all any of them did was to write
+    // the owner's own answer on its page. The step is the automation's. Only what they wrote beside it is for the goal.
+    const news = note === '' ? 'later' : 'answered';
+    if (became.outcome === 'yes') line(`You said yes: ${what}${note}`, news, 'approval');
+    else if (became.outcome === 'no') line(`You said no: ${what}${note}`, news, 'approval');
+    else if (became.outcome === 'answered') line(`You answered “${became.answer}”: ${what}${note}`, news, 'approval');
     else if (became.outcome === 'expired') line(`Nobody answered in time, so it was not done: ${what}`, 'answered', 'approval');
     else if (became.outcome === 'replaced') line(`A newer one took its place: ${what}`, undefined, 'approval');
     else line(`It waits for you no more: ${what}`, undefined, 'approval');
@@ -339,12 +363,19 @@ export const lookAtGoal = (input: GoalLookInput): GoalLookResult => {
     : standing.days_left === 0 && input.awaits_last !== true ? 'date' as const : undefined;
   // Its owner hears of its end as it ends. Until then nothing more is decided for it.
   const end = input.quiet === true ? undefined : over;
-  if (watch !== undefined && turn.size === 0 && over === undefined && input.quiet !== true && now >= watch.check_at) {
+  // Once its last day is over it only waits for its last number, and nothing a check could find changes that any more.
+  if (watch !== undefined && turn.size === 0 && over === undefined && standing.days_left > 0 && input.quiet !== true && now >= watch.check_at) {
     turn.add('check');
     const until = input.pointer?.next === 'wait' ? input.pointer.until : undefined;
     lines.push({ kind: 'check', would_start: 'check', text: until === undefined ? 'A week with nothing to decide. It still looks every hour.'
       : `It waited until ${goalDayText(until, input.time_zone)}, and now looks again.` });
   }
+  // An answer that waits for its next turn waits until the next morning at the longest, and not at all on the goal's last day,
+  // which has no next morning. A goal that only watches has no turn to take it up in.
+  const morning = goalMorningAfter(now, input.time_zone);
+  const answers_by = goal.work === undefined ? undefined
+    : watch?.answers_by ?? (!lines.some((line) => line.later === true) ? undefined : assetDateAt(morning, input.time_zone) > goal.target_on ? now : morning);
+  if (answers_by !== undefined && now >= answers_by && over === undefined && input.quiet !== true) turn.add('answered');
 
   const waiting = [...input.automations.flatMap((facts) => facts.waiting), ...input.own?.waiting ?? []];
   const late = waiting.filter((wait) => now - wait.since >= GOAL_REMIND_AFTER_MS);
@@ -372,10 +403,11 @@ export const lookAtGoal = (input: GoalLookInput): GoalLookResult => {
       }])),
       standing: standing.kind, ...(standing.at_best?.value !== undefined ? { at_best: standing.at_best.value } : {}),
       check_at: reasons.length > 0 || watch === undefined ? now + GOAL_CHECK_EVERY_MS : watch.check_at,
+      ...(answers_by === undefined || reasons.length > 0 || input.for_turn === true ? {} : { answers_by }),
       ...(reminded_on !== undefined ? { reminded_on } : {}), ...(records !== undefined ? { records } : {}),
       turns: [...(watch?.turns ?? []), ...(reasons.length > 0 ? [{ at: now, reasons }] : [])].slice(-TURNS_KEPT),
     },
-    lines, turn: reasons,
+    lines: lines.map(({ later: _later, ...line }) => line), turn: reasons,
     replan: input.changed === true || input.automations.some((facts) => facts.name === undefined && (watch?.automations[facts.key]?.name ?? '') !== ''
       && watch?.automations[facts.key]?.gone !== true),
     refused: Object.values(watch?.automations ?? {}).flatMap((seen) => Object.entries(seen.waiting))

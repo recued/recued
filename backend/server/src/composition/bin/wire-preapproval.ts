@@ -19,6 +19,7 @@ import type { ContractDefinitionStore } from '../../storage/contract-definition-
 import type { ChatInboundTokenStore } from '../../storage/chat-inbound-token-store.js';
 import { createPreapprovalMail } from '../../preapproval-mail.js';
 import { createPreapprovalCalendar } from '../../preapproval-calendar-create.js';
+import { createMailDraftSends } from '../../mail-draft-sends.js';
 import { createMailDraftService } from '../../mail-draft-service.js';
 import { createLocalUpdateUndo } from '../../local-update-undo.js';
 import { createLocalChangeSets } from '../../local-change-sets.js';
@@ -60,6 +61,7 @@ export const composePreapproval = (deps: {
     manifest: slug => deps.execution.executorConfig.manifests.get(slug) }) : undefined;
   const calendar = deps.calendar ? createPreapprovalCalendar({ ...deps.calendar, db: deps.sources.db }) : undefined;
   const drafts = createMailDraftService({ store: deps.storage.drafts, authority, gate: deps.execution.opAdmissionGate,
+    serverTimeZone: deps.serverTimeZone,
     origin: { ownerId: deps.ownerId, recipes: deps.sources.recipes, definitions: deps.definitions,
       clientTokens: deps.clientTokens, inboundTokens: deps.inboundTokens } });
   const validateLocalCall = (origin: PreapprovalOrigin, call: LocalUpdateCall): void => {
@@ -121,6 +123,7 @@ export const composePreapproval = (deps: {
   deps.execution.preapprovalRuntime = runtime;
   deps.execution.mailDraftForApproval = drafts.contentForUpdate;
   deps.execution.mailDraft = async (method, raw, meta) => drafts.kernel(method, raw, meta);
+  deps.execution.mailDraftSends = createMailDraftSends({ store: deps.storage.drafts, ownerId: deps.ownerId });
   // D-264 — wired only when the mail stack is up, because the export needs a
   // live collection registry to reach the mailbox. Absent ⇒ the kernel case
   // raises SERVER_NOT_REACHABLE like any unwired dispatcher, which is the

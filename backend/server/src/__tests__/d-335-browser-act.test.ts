@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BRIDGE_FILL_OUTPUT_KEYS,
+  BRIDGE_FORM_OBSERVATION_KEY,
   BRIDGE_PICK_OUTPUT_KEYS,
   BRIDGE_SUBMIT_OUTPUT_KEYS,
   BRIDGE_WAIT_OUTPUT_KEYS,
@@ -262,11 +263,16 @@ describe('D-335 slice J — a sequence runs step by step, one approval for all o
     // No longer watch for a move: what shows is the check, waited for in the page as it is, with
     // an eye on any error message the form led to (slice K).
     expect(found.requests[0]!.args).toEqual({ page: PAGE, ref: 'e3', value: 'cats' });
+    expect(found.requests[0]!.expects_output_keys).toContain(BRIDGE_FORM_OBSERVATION_KEY);
     expect(found.requests[1]).toMatchObject({ action: 'wait_for_element',
       args: { page: PAGE, selector: '#results', until: 'shown', text: 'cats', timeout_ms: 5_000, problems: true },
       expects_output_keys: [...BRIDGE_WAIT_OUTPUT_KEYS] });
     const missing = await act(steps, { submit: unmoved, wait_for_element: ok({ found: false, page: PAGE, url: '', title: '' }) });
     expect(message(missing.error)).toMatch(/^Stopped at step 1 of 1: within 5 seconds “#results” holding “cats” did not show\./);
+    expect(message(missing.error)).toContain('Do not resubmit');
+    expect(readBrowserFailure(missing.error)?.details.post_action?.submission).toEqual({
+      status: 'unverified', reason: 'confirmation_missing', automatic_retry: false,
+    });
   });
 
   it('checks the address, the page staying, something going, and text anywhere', async () => {

@@ -1,3 +1,4 @@
+import { closedUnansweredWords, type NotificationBlock, type RemoteChannel } from '@recued/notification';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { STOP_GRACE_MS } from '../lifecycle/settle-within.js';
@@ -9,7 +10,8 @@ import {
   type WebSocketLike,
 } from '../messenger-ingress/local-runners.js';
 import type { MessengerIngressStateStore } from '../storage/messenger-ingress-state-store.js';
-import type { MessengerWebhookDispatch } from '../composition/bin/wire-inbound-answer-dispatcher.js';
+import { composeDiscordPressReply } from '../composition/bin/wire-discord-press-reply.js';
+import { composeInboundAnswerDispatcher, type MessengerWebhookDispatch } from '../composition/bin/wire-inbound-answer-dispatcher.js';
 
 const CREDENTIAL_FINGERPRINT = 'credential-fingerprint-a';
 
@@ -392,6 +394,57 @@ describe('local messenger ingress runners', () => {
     expect(stateStore.get('discord', 'discord')?.state).toEqual({
       sequence: 12, session_id: 'session-1', resume_gateway_url: 'wss://gateway-us-east1-b.discord.gg',
     });
+  });
+
+  it('Discord: a press settled before its acknowledgement has arrived is told what became of it all the same', async () => {
+    const socket = new FakeSocket();
+    let socketCreated = false;
+    const stateStore = memoryState();
+    // As Discord does it: a follow-up to a press it has no acknowledgement of yet finds nothing there.
+    let acknowledged = false;
+    let acknowledge: (() => void) | undefined;
+    const followUps: Array<{ early: boolean; body: unknown }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/gateway/bot')) return Response.json({ url: 'wss://gateway.discord.gg' });
+      if (url.endsWith('/interactions/I-1/tok/callback')) {
+        await new Promise<void>((resolve) => { acknowledge = resolve; });
+        acknowledged = true;
+        return new Response(null, { status: 204 });
+      }
+      if (url === 'https://discord.com/api/v10/webhooks/900/tok') {
+        followUps.push({ early: !acknowledged, body: JSON.parse(String(init?.body)) });
+        return acknowledged ? Response.json({ id: 'R-1' }) : Response.json({ code: 10015, message: 'Unknown Webhook' }, { status: 404 });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as typeof fetch;
+    const warned = vi.fn();
+    const { messengerDispatchers } = composeInboundAnswerDispatcher({
+      block: { restoreAskDeliveries: async () => {}, submitAnswer: async () => 'closed', getAsk: async () => ({ status: 'handled', replaced: true }) } as unknown as NotificationBlock,
+      messengerChannels: { discord: { name: 'discord', parseInboundMessage: () => null,
+        parseInboundReply: () => ({ ask_id: 'ask-1', option: 'approve', via: 'discord' }) } as unknown as RemoteChannel },
+      discordPressReply: composeDiscordPressReply({ fetchImpl }),
+      log: (level, message) => { if (level === 'warn') warned(message); },
+    });
+    const runner = createDiscordGatewayRunner({
+      connectionName: 'discord', credentialFingerprint: CREDENTIAL_FINGERPRINT, botToken: 'discord-token', stateStore,
+      dispatch: messengerDispatchers.discord!, fetchImpl,
+      webSocketFactory: () => { socketCreated = true; return socket; }, random: () => 1,
+    });
+    runner.start();
+    await eventually(() => socketCreated);
+    socket.open();
+    socket.message({ op: 10, d: { heartbeat_interval: 60_000 } });
+    socket.message({ op: 0, t: 'READY', s: 10, d: { session_id: 'session-1', resume_gateway_url: 'wss://gateway-us-east1-b.discord.gg' } });
+    socket.message({ op: 0, t: 'INTERACTION_CREATE', s: 11, d: { id: 'I-1', application_id: '900', token: 'tok', type: 3, channel_id: 'C-1',
+      user: { id: 'owner' }, data: { custom_id: 'ask-1|approve', component_type: 2 } } });
+    await eventually(() => followUps.length === 1);
+    expect(followUps[0]!.early).toBe(true);
+    acknowledge!();
+    await vi.waitFor(() => { expect(stateStore.get('discord', 'discord')?.state.sequence).toBe(11); }, { timeout: 4_000 });
+    expect(followUps.slice(1)).toEqual([{ early: false, body: { content: closedUnansweredWords({ replaced: true }), flags: 64 } }]);
+    expect(warned).not.toHaveBeenCalled();
+    await runner.stop();
   });
 
   it('Discord drops guild traffic outside the bound channel and still advances the cursor', async () => {

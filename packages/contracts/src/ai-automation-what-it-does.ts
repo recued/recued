@@ -138,7 +138,7 @@ export interface AiAutomationUnstatedAsks {
   readonly by_kind: Readonly<Partial<Record<AiAutomationPromiseKind, number>>>;
 }
 
-/** Another automation that works new emails to one of its mailboxes. */
+/** Another automation that works, or starts on, new emails to one of its mailboxes. */
 export interface AiAutomationWhatOther {
   readonly automation_id: string;
   readonly name: string;
@@ -181,6 +181,9 @@ export interface AiAutomationWhatFacts {
    *  each holds every automation. */
   readonly paused_all: { readonly ai: boolean; readonly ai_until?: number; readonly server: boolean } | 'unreadable';
   readonly others: readonly AiAutomationWhatOther[] | 'unreadable';
+  /** D-432 — the owner's automations without Recued's AI that start on new emails there: an email this one takes starts
+   *  none of them. Absent: not said. */
+  readonly held_back?: readonly AiAutomationWhatOther[] | 'unreadable';
   /** D-410 ruling 17 — the owner's recipes its records can start, each with whether it acts on its own or asks, and how
    *  many of the records it made have started it (§6.1). */
   readonly starts: AiAutomationRecordStarts | 'unreadable';
@@ -798,6 +801,20 @@ export const aiAutomationWhatItDoes = (facts: AiAutomationWhatFacts): AiAutomati
         key: `automation:${other.automation_id}`,
         text: `“${other.name}” works new emails to ${where} too. A new thread goes to the automation whose trigger is`
           + ' oldest, and stays with it.',
+        where: { kind: 'automation', automation_id: other.automation_id, words: `“${other.name}”` },
+      });
+    }
+  }
+  // D-432 — and the owner's own that start on the same emails, by name: each stays still for one this automation takes.
+  if (facts.held_back === 'unreadable') {
+    // The line above says it already when those could not be read either.
+    if (others !== 'unreadable') lines.others.push({ key: 'held_back', text: 'Recued could not read which other automations start on its mail.', unreadable: true });
+  } else {
+    for (const other of facts.held_back ?? []) {
+      lines.others.push({
+        key: `held_back:${other.automation_id}`,
+        text: `“${other.name}” starts on new emails to ${other.all ? 'every mailbox' : listed(other.mailboxes)} too. One this`
+          + ' automation takes does not start it.',
         where: { kind: 'automation', automation_id: other.automation_id, words: `“${other.name}”` },
       });
     }

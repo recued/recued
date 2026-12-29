@@ -1571,7 +1571,7 @@ describe('D-173 N.5 — PreflightResumer threads checkpoint arg_overrides', () =
     expect(internal.resume_from).not.toHaveProperty('arg_overrides');
   });
 
-  it('emits the approved-with-edits diff breadcrumb (old→new) on an edited resume', async () => {
+  it('names the edited fields in the log, and none of their values', async () => {
     const log = auditLog();
     await append(log, pausedAnchor());
     const deps = executeDeps();
@@ -1592,16 +1592,10 @@ describe('D-173 N.5 — PreflightResumer threads checkpoint arg_overrides', () =
     const msg = String(infoSpy.mock.calls[0]![0]);
     expect(msg).toContain('approved-with-edits');
     expect(msg).toContain("step='gated_step'");
-    // The diff carries the old→new pairs for the edited keys only.
-    const payload = JSON.parse(msg.slice(msg.indexOf('edits=') + 'edits='.length));
-    expect(payload).toEqual(
-      expect.arrayContaining([
-        { key: 'calendar_id', old: 'authored-cal', new: 'edited-cal' },
-        { key: 'start_at', old: 0, new: 999 },
-      ]),
-    );
-    // The un-edited authored `title` is NOT in the diff.
-    expect((payload as Array<{ key: string }>).map((d) => d.key)).not.toContain('title');
+    // Not the `title`, which nobody changed.
+    expect(JSON.parse(msg.slice(msg.indexOf('edited=') + 'edited='.length))).toEqual(['calendar_id', 'start_at']);
+    // ⛔ A corrected password would stand there in full.
+    for (const value of ['authored-cal', 'edited-cal', '999']) expect(msg).not.toContain(value);
   });
 
   it('does NOT emit the breadcrumb on a plain binary-gate resume', async () => {

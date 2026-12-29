@@ -35,7 +35,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DOOR_TYPES, contractPermitsDoorType } from '@recued/contracts';
 
+import { deriveResolvedRecipeCapability } from '../derive-recipe-capability.js';
+import { lowerTwoTierOpSteps } from '../ingredient-authoring/install-composition.js';
+import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { mintDoorContract } from '../mint-door-contract.js';
+import { createOpAdmissionGate } from '../op-admission-gate.js';
+import { createSingleOperationAdmission } from '../single-operation-admission.js';
+import { buildWebhookContractSnapshot } from '../webhook-contract-snapshot.js';
 import {
   createContractStore,
   type ContractStore,
@@ -153,6 +159,40 @@ const mintWebhook = () =>
   );
 
 describe('D-209 #1 — the WEBHOOK door mints through the REAL schema-validated store', () => {
+  it('D-434 grants the installed tracking step only, without giving the recipe access to event contents', () => {
+    const op = 'core.webhook.conversation.track';
+    const recipe = lowerTwoTierOpSteps({
+      recipe_id: 'track-activity', version: 1, ttl: 0, prefetch_steps: [], output: {},
+      metadata: { name: 'Track', description: 'Local review', author: 'owner', supported_platforms: [] },
+      steps: [{ id: 'review', op, args: { event_ref: '{{context.webhook.event_ref}}', project: 'maple/shop' } }],
+    });
+    // Installed recipes may already be lowered when the door is derived again at boot.
+    const derived = deriveResolvedRecipeCapability(recipe, recipe);
+    if (!derived.ok) throw new Error(derived.refusal.reason);
+    expect(derived.capability.operation_ids).toEqual([op]);
+    expect(derived.capability.ingredient_ids).toEqual(['webhook-conversation-track']);
+    const deps = { definitionStore, grantEntryStore, now: () => NOW };
+    const { contract_id } = mintDoorContract({
+      door: 'webhook', recipeId: recipe.recipe_id, capability: derived.capability, mintedBy: 'pack_install',
+    }, deps);
+    const gate = createOpAdmissionGate(deps);
+    const source = { channel: 'webhook', actor: 'anonymous', vendor: 'github', webhook_secret_id: 'hook' } as const;
+    const bound = { ...source, contract_id };
+    const admit = createSingleOperationAdmission({
+      source: bound, opAdmissionGate: gate, contract_snapshot: buildWebhookContractSnapshot(bound, deps, 'recipe'),
+      manifest: slug => KERNEL_MANIFESTS.find(m => m.slug === slug),
+      granted_recipe_steps: false, recipeCoversOp: () => false,
+    });
+    const args = { event_ref: 'whe_1', project: 'maple/shop' };
+    expect(gate.isOpGranted(source, op)).toBe(false);
+    // The op grant permits asking for this write. It is not an approval.
+    expect(admit('webhook-conversation-track', args)).toMatchObject({ verdict: 'ask' });
+    expect(gate.isOpGranted(bound, 'core.webhook.event.get')).toBe(false);
+    expect(grantEntryStore.get(contract_id, 'data.webhook')).toBeUndefined();
+    grantEntryStore.set(contract_id, op, false, NOW);
+    expect(admit('webhook-conversation-track', args)).toMatchObject({ verdict: 'deny', code: 'op_not_granted' });
+  });
+
   it('MINTS — door_types ["webhook"] + the authored ceiling pass the value_shape', () => {
     // The exact failure class the reception door hit: a const widened without the
     // schema. `webhook` joined DOOR_TYPES and `max_risk_without_approval` joined the

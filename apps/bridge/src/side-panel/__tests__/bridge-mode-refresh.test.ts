@@ -93,6 +93,27 @@ describe('side-panel approval-mode refresh ownership', () => {
     expect(h.store.getState().bridge_mode.approval).toBe(false);
   });
 
+  it('knows a switch that is off from one it has not read, or could not', async () => {
+    const h = await openPanel();
+    expect(h.store.getState().bridge_mode.read).toBeUndefined();
+    h.reads[0]!.resolve(modes(false));
+    await flush();
+    expect(h.store.getState().bridge_mode).toEqual({ notification: false, approval: false, read: true });
+
+    h.invalidate();
+    await flush();
+    h.reads[1]!.resolve({ ok: false, error: 'no answer' });
+    await flush();
+    expect(h.store.getState().bridge_mode.read).toBeUndefined();
+  });
+
+  it('a server that does not know this Bridge has not said that its switch is off', async () => {
+    const h = await openPanel();
+    h.reads[0]!.resolve({ ok: true, modes: null });
+    await flush();
+    expect(h.store.getState().bridge_mode).toEqual({ notification: false, approval: false });
+  });
+
   it('retires the old mode immediately while changed pairing storage is still being read', async () => {
     const h = await openPanel();
     h.reads[0]!.resolve(modes(true));

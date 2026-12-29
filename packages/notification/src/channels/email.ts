@@ -58,9 +58,11 @@
  *  `channels/ask-landing.ts`.
  *
  *  `closeAsk` sends nothing: email cannot recall or edit a sent
- *  message. A stale reply-request email is harmless — a late reply
+ *  message. A stale reply-request email does no harm — a late reply
  *  re-correlates to the same `ask_id`, and the block's first-answer-
- *  wins dedup (I-6) makes the second answer a no-op. Save one close
+ *  wins dedup (I-6) makes the second answer a no-op. Where no answer had
+ *  closed it, an email back says so (`tellClosedUnanswered`, 2026-12-27):
+ *  a newer request may still wait. Save one close
  *  (D-410 ruling 23, step 23f): when the owner is to be told why it
  *  closed (`ChannelClose.tell`), a short email follows under its subject.
  *
@@ -85,6 +87,7 @@ import type { Collection } from '@recued/storage';
 import { htmlEscape, safeHttpUrl } from '../html.js';
 import { ASK_ID_SOURCE } from '../correlation.js';
 import { normalizeEmailAnswerToken as normalizeToken } from '../ask-text-answer.js';
+import { closedUnansweredWords } from '../closed-unanswered.js';
 import { mailAttributionAt, mailOwnLines } from '../mail-own-lines.js';
 import type { AskDeliveryDestination, AskDeliveryEnvelope, AskDeliveryOutcome } from '../ask-delivery-store.js';
 import type { Channel } from './channel.js';
@@ -479,6 +482,11 @@ export const createEmailChannel = (deps: EmailChannelDeps): Channel => {
       } catch {
         // Best-effort: the newer request still says what it replaces.
       }
+    },
+
+    async tellClosedUnanswered(ask): Promise<void> {
+      await sendEmail({ subject: `Re: ${forTextChannel(ask.message).title ?? DEFAULT_ASK_SUBJECT} ${composeAskTag(ask.ask_id)}`,
+        body_text: closedUnansweredWords(ask) });
     },
 
     async deliverAskDelivery(envelope) {

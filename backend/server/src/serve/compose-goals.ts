@@ -29,7 +29,7 @@ import { goalMeasureText, goalQuiet } from '../goals/goal-look.js';
 import { listGoalNumbers, proveGoalNumber, readGoalNumber, type GoalNumberDeps } from '../goals/goal-number.js';
 import { readGoalOpportunities, type ReadGoalOpportunities } from '../goals/goal-opportunities.js';
 import { goalPageLink } from '../goals/goal-page-link.js';
-import { createGoalAnswers, createGoalReplies, type GoalRepliesDeps } from '../goals/goal-replies.js';
+import { createGoalAnswers, createGoalReplies, createGoalSilence, type GoalRepliesDeps } from '../goals/goal-replies.js';
 import { createGoalService, type GoalService } from '../goals/goal-service.js';
 import type { GoalStore } from '../goals/goal-store.js';
 import { createGoalSuggestions } from '../goals/goal-suggest.js';
@@ -256,7 +256,7 @@ const goalWorkOnServer = (from: Parameters<typeof goalInputs>[0] & { readonly db
         const row = newestFrom(address);
         return row === null ? [] : [{ slug, record_id: row.record_id, from: address, received_at: row.received_at, subject: typeof row.hot_fields.subject === 'string' ? row.hot_fields.subject : '' }];
       }).sort((a, b) => b.received_at - a.received_at)[0],
-      cameBack: createGoalReplies(replies), answers: createGoalAnswers(replies),
+      cameBack: createGoalReplies(replies), answers: createGoalAnswers(replies), silentSince: createGoalSilence(replies),
       nameOf: (address) => app.contactStoreRef?.getByAnyEmail(address)?.name,
       send: (slug, mail) => {
         const box = mailboxes().find((entry) => entry.slug === slug);
@@ -366,6 +366,7 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
     work: {
       reads, web,
       runTurn: async (turn) => await work.turns()?.run(turn) ?? { kind: 'refused' },
+      silentSince: work.mail.silentSince,
       stopTurn: async (session_id, turn_id) => { await work.turns()?.stop(session_id, turn_id); },
       modelIssue: (model) => {
         const models = work.models();
@@ -472,6 +473,8 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
   const stopMail = input.warehouseBus?.subscribe('data.mail.**', (event) => {
     if (event.event_kind === 'created' && event.in_drain !== true) service.mailCame();
   });
+  // A task it gave its owner, ticked off or taken away from whatever page, Chat or app.
+  const stopTasks = input.warehouseBus?.subscribe('data.work.task.**', (event) => { service.taskChanged(event.record_id); });
   // Each approval as it is raised, and then as it closes: whose step it holds can only be told while it waits, and the
   // owner may answer within the second. And each change of a pack's records, which a goal's number may be read from.
   let asks: Promise<void> = Promise.resolve();
@@ -502,7 +505,7 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
       return step === undefined ? [] : service.servedBy(step.automation, step.playbook);
     },
     dispose: async () => {
-      stopRuns?.(); stopMail?.(); stopSettled?.();
+      stopRuns?.(); stopMail?.(); stopTasks?.(); stopSettled?.();
       input.eventBus.unsubscribe(SUBSCRIBER);
       await service.dispose();
     },

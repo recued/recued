@@ -4488,7 +4488,7 @@ const runCatalogOperationInner = async (
         // construction — op args are payload, not auth (the connection
         // adapter resolves `{{vault.*}}` at dispatch; the strict recipe
         // validator rejects recipe-authored vault refs outright).
-        ...(hashes !== undefined && catalogProjectedArgs !== undefined ? heldArgsPreview(catalogProjectedArgs) : {}),
+        ...(hashes !== undefined && catalogProjectedArgs !== undefined ? heldArgsPreview(catalogProjectedArgs, undefined, resolution.operation_id) : {}),
         ...(openPreview !== undefined
           ? { open_projection_preview: openPreview }
           : {}),

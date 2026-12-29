@@ -235,6 +235,8 @@ const main = async (): Promise<void> => {
           recipe_results: SidePanelStoreState['recipe_results']['items'];
           notifications: SidePanelStoreState['notifications']['items'];
           approvals: SidePanelStoreState['approvals']['items'];
+          /** D-177 N.10 — words for the owner, when the answer changed nothing. */
+          changed_nothing?: string;
         }
       | { ok: false; error: string }
       | null;
@@ -249,6 +251,7 @@ const main = async (): Promise<void> => {
       throw new Error(reply.error);
     }
     if (!currentPair()) return;
+    store.applyAnswerNote(reply.changed_nothing);
     // Success — apply the post-seed snapshot so the answered ask drops out
     // of the approvals list immediately (the SW re-seeded history before
     // replying), ahead of the `notification.ask_closed` bus frame.

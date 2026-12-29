@@ -70,6 +70,7 @@ import {
   getMessengerVendorDeclaration,
   listMessengerVendors,
 } from '@recued/contracts';
+import { closedUnanswered, closedUnansweredWords } from '@recued/notification';
 import type {
   InboundMessageRemoval,
   InboundSecret,
@@ -101,9 +102,9 @@ export interface MessengerInboundEvent {
 
 /** A vendor's declared post-press ack (Telegram `answerCallbackQuery`) — called
  *  best-effort after a live-control press and after an ask `submitAnswer` to
- *  clear the inline-keyboard spinner. Slack needs no ack; its entry posts only
- *  when there is `text` to show the presser. Never allowed to propagate (a 502
- *  would re-fire the callback). */
+ *  clear the inline-keyboard spinner. Slack needs no ack and Discord has had
+ *  its own; their entries post only when there is `text` to show the presser.
+ *  Never allowed to propagate (a 502 would re-fire the callback). */
 export type MessengerCallbackAck = (
   payload: unknown,
   connection_name: string,
@@ -112,6 +113,8 @@ export type MessengerCallbackAck = (
 
 /** D-325 §5.1 — what a press on a reminder that already closed is told. */
 export const REMINDER_ALREADY_CLOSED = 'This reminder is already closed.';
+/** 2026-12-26 — what a tap is told when a second one is needed and could not be asked for there (`unasked`). */
+export const SECOND_TAP_NOT_ASKED = 'This answer needs a second tap, and Recued could not ask for it here. Tap again, or answer in Recued.';
 /** What a press in the household group is told: the group only receives reminders. */
 export const HOUSEHOLD_ONLY_RECEIVES = 'Reminders in this group are for reading. They are marked done in Recued.';
 
@@ -159,6 +162,9 @@ export interface ComposeInboundAnswerDispatcherDeps {
   /** D-325 §5.1 — Slack's entry in the same table: an ephemeral reply through
    *  the press's `response_url`, sent only with text. Same never-propagate rule. */
   slackPressReply?: MessengerCallbackAck;
+  /** D-177 N.10 — Discord's entry: a follow-up to the press that only the
+   *  presser sees, sent only with text. Same never-propagate rule. */
+  discordPressReply?: MessengerCallbackAck;
   /** Optional logger — mirrors `composeVendorWebhookPort`'s contract so
    *  the substrate slice's log lines stay consistent when the
    *  dispatcher takes over. */
@@ -254,18 +260,26 @@ export const composeInboundAnswerDispatcher = (
   // the notification block, so `closeAsk` + `parseInboundReply` hit the same
   // instances). The single dispatch body below looks up `channels[vendor]`.
   // `acks` is the "declared post-press hook": a vendor with an entry acks after
-  // a press / answer, one without does not. Slack's entry acts only when it has
-  // text to show. (`telegramAck` stays a named dep — the acks registry is a
-  // separate seam.)
+  // a press / answer, one without does not. Slack's and Discord's entries act only
+  // when there is text to show. (`telegramAck` stays a named dep — the acks
+  // registry is a separate seam.)
   const channels: Record<string, RemoteChannel> = deps.messengerChannels ?? {};
   const acks: Record<string, MessengerCallbackAck> = {
     ...(telegramAck ? { telegram: telegramAck } : {}),
     ...(deps.slackPressReply ? { slack: deps.slackPressReply } : {}),
+    ...(deps.discordPressReply ? { discord: deps.discordPressReply } : {}),
   };
-  /** D-325 §5.1 — a press on a reminder that already closed says so. Any other
-   *  ask keeps today's silence. */
-  const lateNotice = async (outcome: SubmitAnswerOutcome, ask_id: string): Promise<string | undefined> =>
-    outcome === 'closed' && (await block?.getAsk(ask_id))?.delivery_group_id ? REMINDER_ALREADY_CLOSED : undefined;
+  /** What a press is told beside what its message shows. D-325 §5.1 — that its
+   *  reminder already closed. D-177 N.10 (2026-12-27) — that its request closed
+   *  with no answer, so this one changed nothing. After another answer it is told
+   *  nothing: the message shows which one counted. */
+  const pressNotice = async (outcome: SubmitAnswerOutcome, ask_id: string): Promise<string | undefined> => {
+    if (outcome === 'unasked') return SECOND_TAP_NOT_ASKED;
+    const ask = outcome === 'closed' ? await block?.getAsk(ask_id) : undefined;
+    if (!ask) return undefined;
+    if (ask.delivery_group_id) return REMINDER_ALREADY_CLOSED;
+    return closedUnanswered(ask) ? closedUnansweredWords(ask) : undefined;
+  };
   /** The ack, with the notice when there is one. ⛔ Never an explicit trailing
    *  `undefined`: the call's arity is what a caller's assertion sees. */
   const ackWith = (ack: MessengerCallbackAck, payload: unknown, connection_name: string, notice: string | undefined): Promise<void> =>
@@ -562,7 +576,13 @@ export const composeInboundAnswerDispatcher = (
     // mismatch + handler throws internally. The only reject path is a storage-
     // layer failure; let it propagate so the vendor provider converts it to
     // `{ ok: false }` ⇒ 502 ⇒ vendor retries.
-    const notice = await lateNotice(await block.submitAnswer(reply), reply.ask_id);
+    const outcome = await block.submitAnswer(reply);
+    if (outcome === 'unasked') {
+      log?.('warn', `messenger inbound (${vendor}) — the question whether an answer is meant could not be shown`, {
+        ask_id: reply.ask_id, connection_name,
+      });
+    }
+    const notice = await pressNotice(outcome, reply.ask_id);
     // Best-effort post-answer ack (Telegram `answerCallbackQuery`) — clears the
     // inline-keyboard spinner, and carries the notice for a press on a reminder
     // that already closed. A failure is logged + dropped: an ack failure must
@@ -571,7 +591,7 @@ export const composeInboundAnswerDispatcher = (
       try {
         await ackWith(ack, payload, connection_name, notice);
       } catch (e) {
-        log?.('warn', `messenger inbound (${vendor}) — answerCallbackQuery failed`, {
+        log?.('warn', `messenger inbound (${vendor}) — the reply to a press failed`, {
           ask_id: reply.ask_id,
           connection_name,
           error: e instanceof Error ? e.message : String(e),

@@ -133,6 +133,14 @@ describe('BatchAskStore create/find', () => {
 
     expect(await store.findOpenByKey(key())).toBeNull();
   });
+
+  // Two are open for a moment: the one the owner has just answered, and the one the next hold started meanwhile.
+  it.each([['answered', 'newer'], ['newer', 'answered']])('findOpenByKey returns the newest open row of the key (stored: %s, %s)', async (...stored) => {
+    for (const batch_id of stored) await store.create(row({ batch_id, created_at: batch_id === 'newer' ? 2_000 : 1_000 }), member());
+    expect((await store.findOpenByKey(key()))?.batch_id).toBe('newer');
+    await store.close('newer', 1, 'approve', 3_000);
+    expect((await store.findOpenByKey(key()))?.batch_id).toBe('answered');
+  });
 });
 
 describe('BatchAskStore addMember/setCurrentAsk', () => {

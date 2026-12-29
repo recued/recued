@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import { BRIDGE_PAGE_GONE_MESSAGE, isBrowserPostActionState, readBrowserFailure, type ChatPriorToolCall, type RecipeDefinition, type BrowserPageObservation } from '@recued/contracts';
+import { BRIDGE_PAGE_GONE_MESSAGE, isBrowserPostActionState, readBrowserFailure, type AIOutput, type BrowserPageObservation,
+  type ChatDispatchResult, type ChatPriorToolCall, type InternalToolRegistry, type RecipeDefinition } from '@recued/contracts';
 import { executeRecipe, type ExecutionContext } from '@recued/engine';
 import { IngredientError } from '@recued/ingredients';
 import { createBridgeDomAdapter } from '../bridges/dom-adapter.js';
@@ -8,7 +9,7 @@ import { limitBrowserFailureDetails } from '../bridges/browser-failure-budget.js
 import { createPageReadStore } from '../bridges/page-outline.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { withRunAbortContext } from '../execution/run-abort-context.js';
-import { composeChatMainTurnPromptParts } from '../chat-turn-executor.js';
+import { composeChatMainTurnPromptParts, runChatTurn } from '../chat-turn-executor.js';
 import { generatedBrowserFileDownload, requestedGeneratedFiles, withGeneratedFileObservation } from '../chat-browser-file-output.js';
 import { projectRunResultForAgent } from '../run-result-agent-projection.js';
 import type { DispatchOutcome, DispatchRequest } from '../bridges/dispatcher.js';
@@ -31,6 +32,61 @@ const setup = (answer?: (request: DispatchRequest) => DispatchOutcome) => {
     stepMeta: { run_id: 'post-action', recipe_id: 'act-on-web-page', step_id: 'act' } });
   return { dispatch, adapter, act };
 };
+
+it('reports a missing receipt to Chat on the first result, blocks a changed-timeout resubmit and permits a read', async () => {
+  const { act } = setup(request => request.action === 'click' ? ok({ page, url, clicked: true, submit_attempted: true,
+    form_observation: { submit_events: 1, script_error: true, check_was_unmet: true } })
+    : request.action === 'wait_for_element' ? ok({ page, url, found: false, match_counts: { matched: 1, visible: 0, text_matched: 0 } })
+      : ok({ page, url, html: '<form><button>Save order</button></form>', loading: false, truncated: false }));
+  const entry = { name: 'recued-core/act-on-web-page', tier: 2, description: '', topic_tags: [],
+    classification: 'unknown', concurrency_safe: false,
+    arg_schema: { properties: { steps: { 'x-recued-browser-act-direct': true } } } } as const;
+  const registry: InternalToolRegistry = { list: () => [entry], listByTier: () => [entry], getByName: name => name === entry.name ? entry : null,
+    dispatch: async () => ({ ok: true, result: {} }), subscribeRefresh: () => () => {} };
+  const save = (seconds: number) => ({ page, steps: [{ do: 'click', selector: 'button', success_when: { shows: '#receipt', seconds } }] });
+  const read = { page, steps: [{ do: 'read' }] };
+  const calls = [save(1), save(4), read];
+  const packets: Array<Record<string, any>> = [];
+  const dispatchTool = vi.fn(async ({ arg_values }: { arg_values: any }): Promise<ChatDispatchResult> => {
+    if (arg_values.steps[0].do === 'read') return { ok: true, result: { success: true } };
+    const failure = await act(arg_values.steps).catch(error => error);
+    if (!(failure instanceof IngredientError)) throw new Error('Expected a stopped form submission');
+    const details = readBrowserFailure(failure)?.details;
+    return { ok: true, run_failed: { detail: failure.message }, result: {
+      recipe_id: 'act-on-web-page', success: false, errors: [{ code: failure.code, message: failure.message,
+        source: { ingredient_slug: 'dom-act' }, details }] } };
+  });
+  await runChatTurn({ session_id: 's', turn_id: 'submit', picker_target: 'self', dispatch_peer_name: null,
+    available_tools: [{ recipe_slug: entry.name, args_schema: entry.arg_schema }], correction_context: [], model_layer: 'byok',
+    content: { chat_tail: [], user_message: 'Save the order.' } }, {
+    registry, dispatchTool, executeAiCall: async (_manifest, input) => {
+      const args = calls[packets.length];
+      packets.push(JSON.parse(String(input['llm.prompt'])));
+      return { body: { response: args ? '' : 'Submission unverified.', events: [], tool_calls: args ? [{ tool: entry.name, args }] : [] } as AIOutput };
+    }, emit() {}, now: () => 0,
+  });
+  const first = packets[1]?.prior_tool_calls.at(-1).result;
+  expect(first.browser_submission).toMatchObject({ step: 1, status: 'unverified', reason: 'confirmation_missing', automatic_retry: false,
+    observation: { submit_events: 1, script_error: true } });
+  expect(first.browser_check.match_state).toBe('hidden');
+  expect(first.browser_attention.note).toContain('Do not resubmit');
+  expect(first.browser_guidance).toBeUndefined();
+  expect(packets[2]?.prior_tool_calls.at(-1).reason).toBe('unconfirmed_attempt');
+  expect(dispatchTool.mock.calls.map(([call]) => call.arg_values)).toEqual([save(1), read]);
+});
+
+it('rejects impossible or unbounded submission facts and keeps a stale match unverified', async () => {
+  const { act } = setup(request => request.action === 'click' ? ok({ page, url, clicked: true, submit_attempted: true,
+    form_observation: { submit_events: 1 } }) : request.action === 'wait_for_element' ? ok({ page, url, found: true })
+    : ok({ page, url, html: '<p>Saved</p>', loading: false, truncated: false }));
+  const result = await act([{ do: 'click', selector: 'button', success_when: { text: 'Saved' } }]) as any;
+  const post = result.post_action;
+  expect(post.submission.status).toBe('unverified');
+  expect(isBrowserPostActionState({ ...post, submission: { ...post.submission, automatic_retry: true } })).toBe(false);
+  for (const observation of [{ submit_events: 1, message: 'private' }, { submit_events: 1, required_controls: { total: 1, missing: 2 } }]) {
+    expect(isBrowserPostActionState({ ...post, submission: { ...post.submission, observation } })).toBe(false);
+  }
+});
 
 it.each([0.1, 30])('keeps an acknowledged action, failed %s-second check and fresh view separate through engine and native packet', async seconds => {
   const { dispatch, adapter } = setup();

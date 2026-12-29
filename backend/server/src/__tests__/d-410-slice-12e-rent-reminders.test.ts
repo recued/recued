@@ -421,6 +421,36 @@ describe('D-410 slice 12e, its fourth part — the statement read fresh', () => 
     await w.answer(1, 'yes');
     expect(w.sent).toEqual([]);
   });
+
+  it('paid while its ask waits: taken back as its waiting cases follow their book, without a sweep, which has the rest', async () => {
+    const other: AiAutomationTenancy = { ...TENANCY, contract_id: 'rc_other', tenant_name: 'Bo Chen', tenant_email: 'bo@example.test', balance: '0.0000' };
+    const w = await opened({ tenancies: [TENANCY, other] });
+    await w.tick(R1);
+    expect(w.asks).toHaveLength(1);
+    await w.reminders.followWaiting();
+    expect(w.cancelled).toEqual([]);
+    w.tenancies.get(CONTRACT)!.balance = '0.0000';
+    w.tenancies.get('rc_other')!.live = false;
+    w.tenancies.set('rc_new', { ...other, contract_id: 'rc_new' });
+    w.book.broken = true;
+    await w.reminders.followWaiting();
+    expect(w.cancelled).toEqual([]);
+    w.book.broken = false;
+    await w.reminders.followWaiting();
+    expect(w.cancelled.map((ask) => ask.ask_id)).toEqual(['ask_1']);
+    expect(w.lifeOf()).toMatchObject({ state: 'watching', reminded: false });
+    // Nothing of these waits for the owner: one tenancy that ended, one that is new.
+    expect(w.lifeOf('rc_other')).toMatchObject({ closed: false });
+    expect(w.anyCaseOf('rc_new')).toBeNull();
+  });
+
+  it('nothing waiting: Rental Book is not read at all', async () => {
+    const w = await opened();
+    w.book.broken = true;
+    const logged = w.logs.length;
+    await w.reminders.followWaiting();
+    expect(w.logs).toHaveLength(logged);
+  });
 });
 
 describe('D-410 slice 12e, its fourth part — the next reminders, in the tenancy\'s thread', () => {

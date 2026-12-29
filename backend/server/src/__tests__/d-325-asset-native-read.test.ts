@@ -1,8 +1,10 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { ChatDispatchContext, PiiAliasableData } from '@recued/contracts';
+import { goalTurnSource, type ChatDispatchContext, type PiiAliasableData } from '@recued/contracts';
 import { createWorkEntityStore, ensureWorkEntitySchema, type WorkEntityStore } from '../storage/work-entity-store.js';
 import { autoRegisterRecuedBuiltinSources } from '../work-entity-source-boot.js';
+import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
+import { assetKernelReadGates } from '../asset-kernel-read-gates.js';
 import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { runWorkEntityReadTool, runWorkEntitySearchTool, type WorkEntityReadToolsDeps } from '../work-entity-read-tools.js';
 import { createMetaFieldPrivacyResolverFromLocalManifestStore } from '../meta-field-privacy-resolver.js';
@@ -27,6 +29,57 @@ const deps = (): WorkEntityReadToolsDeps => ({ getResolver: () => createWorkEnti
   isCollectionReadGranted: () => true, isVerbOpGranted: () => true });
 
 describe('D-325 native asset read and chat privacy seam', () => {
+  it.each([
+    [{}, 'slowly'], [{ how_often: 'weekly' }, 'slowly'],
+    // A Daily one from before comes about every fifth day, and an AI is told so.
+    [{ how_often: 'daily' }, 'every fifth day'], [{ how_often: 'daily', every_time: null }, 'every fifth day'],
+    [{ how_often: 'weekly', every_time: null }, 'slowly'], [{ how_often: 'weekly', every_time: true }, 'weekly'],
+    [{ how_often: 'daily', every_time: true }, 'daily'], [{ how_often: 'monthly', every_time: null }, 'monthly'],
+    [{ how_often: 'off', every_time: null }, 'off'],
+  ] as const)('summarises and reads a pursuit with the choice an AI can send back, from %j', async (saved, how_often) => {
+    const asset = work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'fixture' }, name: 'Learn piano',
+      class_id: 'pursuit', settings: { ...saved, evening: true, days: ['mon'] } });
+    const search = await runWorkEntitySearchTool(deps(), { kind: 'asset', query: 'piano' }, ctx);
+    expect(search).toMatchObject({ ok: true, result: { entities: [{ settings: { how_often } }] } });
+    expect(JSON.stringify(search)).not.toContain('evening');
+    const read = await runWorkEntityReadTool(deps(), { kind: 'asset', id: asset.id }, ctx);
+    expect(read).toMatchObject({ ok: true, result: { entity: { settings: { how_often, evening: true, days: ['mon'] },
+      field_sources: { 'settings.evening': { kind: 'owner' } } } } });
+    expect(JSON.stringify([search, read])).not.toContain('every_time');
+    expect(work.readAsset(asset.id)).toEqual(asset);
+  });
+
+  it('shows one choice on raw Chat and MCP reads while the owner still reads the original settings', async () => {
+    const asset = work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'fixture' }, name: 'Practise',
+      class_id: 'pursuit', settings: { how_often: 'weekly', every_time: null, evening: true } });
+    const checker = { isVerbOpGranted: () => true, isCollectionReadGranted: () => true, isTopicReadGranted: () => true };
+    const gates = assetKernelReadGates(createWorkEntityDispatchers({ store: work, resolver: createWorkEntityResolver(work) }),
+      { resolveForSource: () => checker, resolveForContract: () => checker });
+    const input = { kind: 'asset' as const, id: asset.id };
+    for (const origin_execution_source of [
+      { channel: 'chat', actor: 'user_self', user_id: 'owner', chat_session_id: 's1' },
+      { channel: 'messenger', actor: 'user_self', vendor: 'telegram', from: 'self' },
+      { channel: 'mcp', actor: 'contracted_user', agent_id: 'agent', tool_call_id: 'call-1', mcp_token_id: 'tok-1', contract_id: 'door-1' },
+      { channel: 'schedule', actor: 'system', cron: '0 8 * * *', prompt_schedule: { id: 'p1' } as never, chat_session_id: 's2', turn_id: 't1' },
+      goalTurnSource({ goal_id: 'g1', wake_id: 'w1', uses: { kinds: [], packs: [] } }, { chat_session_id: 's3', turn_id: 't2' }),
+      { channel: 'reactive', actor: 'system', event_kind: 'ai_automation.turn', source_recipe: 'r1',
+        ai_automation: { automation_id: 'd1', case_id: 'c1', incident_rank: 'normal', grid: { preset: 'balanced' } } },
+    ] as const) {
+      const read = await gates.workEntityGet!({ ...input, origin_execution_source });
+      const list = await gates.workEntityList!({ kind: 'asset', origin_execution_source });
+      for (const entity of [read.entity, list.entities[0]]) {
+        expect(entity).toMatchObject({ settings: { how_often: 'slowly', evening: true } });
+        expect(JSON.stringify(entity)).not.toContain('every_time');
+      }
+    }
+    // The owner's own read, and a recipe on its schedule or woken by an event, get what is stored.
+    for (const origin_execution_source of [ctx.execution_source, { channel: 'schedule', actor: 'system', cron: '0 8 * * *', source_recipe: 'r1' },
+      { channel: 'reactive', actor: 'system', event_kind: 'asset.updated', source_recipe: 'r1' }] as const) {
+      expect((await gates.workEntityGet!({ ...input, origin_execution_source })).entity).toMatchObject(asset);
+    }
+    expect(work.readAsset(asset.id)).toEqual(asset);
+  });
+
   it('names the holder beside the id as the person the model was asked about, within the caller\'s reach', async () => {
     // `holder_contact` is a contact id: beside "Ana’s passport" it could not tell a model
     // that the holder is the `pii.Person2` it was asked about (the same split as `who`).

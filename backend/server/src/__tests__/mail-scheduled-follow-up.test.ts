@@ -57,6 +57,27 @@ describe('Undo Send for manually reviewed mail', () => {
     expect(f.sendStore.activeIds()).toHaveLength(0);
   });
 
+  it('marks the saved draft once its email has gone out, whether after the hold or at a chosen time, and also when it was edited meanwhile', async () => {
+    const f = await fixture();
+    const { follow_up: _watch, ...message } = content();
+    const held = await prepareUndoSend(f, message), later = await f.prepare({ ...message, subject: 'At nine tomorrow' }, f.now() + 86_400_000);
+    const sent = async (draft_id: string) => (await f.drafts.get({ draft_id }, f.principal)).sent;
+    await f.decide(held.prepared.proposal_id);
+    await f.decide(later.prepared.proposal_id);
+    await f.drafts.update({ draft_id: later.draft.draft_id, expected_revision: 1, content: { ...message, subject: 'At nine tomorrow', body: 'A newer text' } }, f.principal);
+    expect(await sent(held.draft.draft_id), 'it can still be undone').toBeNull();
+    f.time(f.now() + MAIL_UNDO_SEND_MS);
+    await f.tick();
+    expect(f.deliveries).toHaveLength(1);
+    expect(await sent(held.draft.draft_id)).toEqual({ at: new Date(f.deliveries[0]!.result.sent_at).toISOString(), revision: 1 });
+    expect(await sent(later.draft.draft_id), 'its time has not come').toBeNull();
+    f.time(f.now() + 86_400_000);
+    await f.tick();
+    expect(f.deliveries).toHaveLength(2);
+    expect(await f.drafts.get({ draft_id: later.draft.draft_id }, f.principal))
+      .toMatchObject({ revision: 2, sent: { at: new Date(f.deliveries[1]!.result.sent_at).toISOString(), revision: 1 } });
+  });
+
   it('keeps the tick in the saved draft: it is there again after Undo, and the email it sends is the same without it', async () => {
     const f = await fixture();
     expect((await f.handlers['preapproval.capabilities'](undefined, f.client)).draft_undo_send).toBe(true);

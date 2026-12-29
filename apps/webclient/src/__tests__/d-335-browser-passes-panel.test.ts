@@ -143,6 +143,20 @@ describe('D-335 slice F — the passes on the Contracts panel', () => {
     expect(text(second!)).toContain('used 1 time');
   });
 
+  it('D-430 distinguishes the exact folder from all readable files on the same site', async () => {
+    const key = { ...always.key, recipe: 'act-on-web-page' };
+    const h = mount({ passes: [
+      { ...always, key: { ...key, upload: { kind: 'folder', source: 'marketing', directory: 'Videos', revision: '3'.repeat(64) } } },
+      { ...always, pass_id: 'any', key: { ...key, upload: { kind: 'any' } } },
+    ] });
+    await h.panel.whenLoaded();
+    const [folder, any] = all(h.host, BROWSER_PASS_ATTR);
+    expect(text(folder!)).toContain('Upload files imported from “marketing/Videos” to https://mail.google.com');
+    expect(text(any!)).toContain('Upload any file this app can read to https://mail.google.com');
+    expect(text(any!)).toContain('Asked by Claude Desktop');
+    expect(all(folder!, BROWSER_PASS_END_ATTR)).toHaveLength(1);
+  });
+
   // D-402 (2026-11-23) — "Allow on <site> until this job ends": a session pass whose conversation is an AI app's job.
   it('says a pass for an AI app\'s job is for that job, until it ends at the latest', async () => {
     const job: BrowserPassRow = { ...session, pass_id: 'pass-job', key: { ...session.key, principal: { kind: 'ai_app', contract_id: 'ct-claude' } },

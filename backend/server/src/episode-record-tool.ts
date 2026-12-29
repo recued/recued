@@ -547,27 +547,50 @@ const linkByName = async (deps: ChatToolHandlerDeps, ctx: ChatDispatchContext, p
   });
   return { ...parsed, records };
 };
-/** The pursuits a day's records count toward, as an item or as the one an item served, each named as the close names
- *  it, a private one as "Pursuit in Yours". */
-const pursuitsToward = (deps: ChatToolHandlerDeps, parsed: Parsed)
-  : Array<{ readonly id: string; readonly name: string; readonly private: boolean; readonly progress?: { readonly value: number; readonly unit: string } }> => {
+/** The pursuits a day's records are about, as an item or as the one an item served, each named as the close names
+ *  it, a private one as "Pursuit in Yours". 2026-12-26 — `done`: something was done toward it, so the day counts; one only
+ *  skipped or said no to was "Counts toward: Get back in shape" on its card all the same, right under "Skipped: Walk (work
+ *  was crazy)", and the chat said "the day counts even though nothing was done" (thirty evenings played, every one of the
+ *  skipped ones). `numbered`: it has a number, or works toward one. */
+const pursuitsOf = (deps: ChatToolHandlerDeps, parsed: Parsed)
+  : Array<{ readonly id: string; readonly name: string; readonly private: boolean; readonly done: boolean; readonly numbered: boolean;
+    readonly progress?: { readonly value: number; readonly unit: string } }> => {
   let pursuits: ReturnType<NonNullable<ReturnType<NonNullable<ChatToolHandlerDeps['getClosingRecords']>>>['pursuitsOn']> = [];
   try { pursuits = deps.getClosingRecords?.()?.pursuitsOn(parsed.day, parsed.time_zone) ?? []; } catch { pursuits = []; }
-  const ids = citedPursuits(parsed.records);
+  const ids = citedPursuits(parsed.records); const done = citedPursuits(parsed.records.filter((record) => record.outcome === 'done'));
   return pursuits.filter((pursuit) => ids.has(pursuit.ref.id)).map((pursuit) => ({ id: pursuit.ref.id, name: pursuit.private ? 'Pursuit in Yours' : pursuit.name,
-    private: pursuit.private, ...(!pursuit.private && pursuit.progress ? { progress: pursuit.progress } : {}) }));
+    private: pursuit.private, done: done.has(pursuit.ref.id), numbered: pursuit.progress !== undefined || pursuit.target === true,
+    ...(!pursuit.private && pursuit.progress ? { progress: pursuit.progress } : {}) }));
 };
-const countsToward = (deps: ChatToolHandlerDeps, parsed: Parsed): Array<{ readonly id: string; readonly name: string }> =>
-  pursuitsToward(deps, parsed).map(({ id, name }) => ({ id, name }));
 /** 2026-12-19 — beside the pursuits a day counts toward, their progress as it stands and that the record changed none
  *  of it. deepseek-flash, its thinking off, read `counts_toward` alone as the progress counted ("counted toward Learn
  *  Spanish for Seville") and never sent the close's work.update for the owner's "That's 1 of 30". A private one's
- *  number is not shown, as its name is not. */
-const progressNote = (toward: ReturnType<typeof pursuitsToward>): string => {
-  const reads = toward.flatMap((pursuit) => pursuit.private ? []
+ *  number is not shown, as its name is not.
+ *  2026-12-26 — for one with no number that works toward none, only the number for the whole of it, should they give one: told
+ *  "Get back in shape has no number yet", the chat said so after the yes of every evening, and asked for one ("tell me a
+ *  target if you want one tracked"). Replayed (deepseek-flash), a number came up in 11 of 16 answers, and in 0 of 12 with
+ *  these words; with no note at all "that's 3 books now" was never kept (0 of 12).
+ *  2026-12-27 — and the call spelled out: told to "update it with work.update now", Claude Haiku never did, for a first number
+ *  (0 of 6) and for a new one (0 of 4: "reads 2 sessions, not 3 as you said"); with these words 8 of 8 and 4 of 4, and
+ *  deepseek-flash sent it at once in 22 of 24, where it read the pursuit first.
+ *  2026-12-27 — and what the reply leaves out, an earlier reply included: told to "say nothing of a number", one answer in
+ *  thirty still said "You didn't give a number, so I've left the pursuit's progress as it was", and from then on so did
+ *  the one of every evening after (58 of 60).
+ *  ⚠ Model-facing — `chat-prompt-optimization-log.md`. */
+const NO_NUMBER_SAID = 'your reply does not mention it: neither that no number was given nor that the progress stays as it was, even if an earlier reply did';
+const progressNote = (toward: ReturnType<typeof pursuitsOf>): string => {
+  const numbered = toward.filter((pursuit) => pursuit.numbered);
+  const [it, them] = toward.length === 1 ? ['it', 'it'] : ['one of these', 'them'];
+  const given = `number for the whole of ${it} (“that's 3 now”, not one for this day alone)`;
+  const set = 'set it now with work.update on that pursuit, `readings`: {"progress": {"value": …, "unit": …}}, without reading it first';
+  if (numbered.length === 0) {
+    return `If the user gave a ${given}, that is its progress, and nothing has kept it yet: ${set}. If they gave none, nothing is left to do for `
+      + `${them}, and ${NO_NUMBER_SAID}.`;
+  }
+  const reads = numbered.flatMap((pursuit) => pursuit.private ? []
     : [pursuit.progress ? `${pursuit.name} reads ${String(pursuit.progress.value)} ${pursuit.progress.unit}` : `${pursuit.name} has no number yet`]);
-  return `${reads.length > 0 ? `${reads.join('; ')}. ` : ''}A record counts the day and changes no progress: if the user gave a new number for `
-    + `${toward.length === 1 ? 'it' : 'one of these'}, update it with work.update now; if they gave none, leave it.`;
+  return `${reads.length > 0 ? `${reads.join('; ')}. ` : ''}A record counts the day and changes no progress. If the user gave a new ${given}, `
+    + `${set}; if they gave none, leave it, and ${NO_NUMBER_SAID}.`;
 };
 /** 2026-11-30 — what the owner's ask names of a day's record: the pursuits it counts toward, linked by name too, and
  *  those its evening asked about that it leaves out. Undefined for a call its check would refuse.
@@ -576,6 +599,9 @@ const progressNote = (toward: ReturnType<typeof pursuitsToward>): string => {
  *  later turns, which are told these names, and what it opens again (`reopens`). */
 export const episodeRecordAsk = async (deps: ChatToolHandlerDeps, raw: unknown, ctx: ChatDispatchContext)
   : Promise<{ readonly counts_toward: ReadonlyArray<{ id: string; name: string }>; readonly left_out: ReadonlyArray<{ id: string; name: string }>;
+    /** 2026-12-26 — the pursuits its skipped records are about, nothing done toward them that day, and those a no until a day
+     *  holds off from its yes on. */
+    readonly skips_of: ReadonlyArray<{ id: string; name: string }>; readonly pauses: ReadonlyArray<{ id: string; name: string }>;
     readonly closes: ReadonlyArray<{ id: string; name: string }>; readonly reopens: ReadonlyArray<{ id: string; name: string }>;
     /** 2026-12-25 (D-343 §10.66) — what comes off the day, each record by its id, in the words the day keeps it by. */
     readonly takes_off: ReadonlyArray<{ id: string; name: string }> } | undefined> => {
@@ -595,7 +621,11 @@ export const episodeRecordAsk = async (deps: ChatToolHandlerDeps, raw: unknown, 
   }
   // What it leaves out is what no record of that day is about, named in `left_out` or not: that is what the owner is asked to see.
   // One that only takes something off is asked about that alone.
-  return { counts_toward: countsToward(deps, linked), closes, reopens: opens,
+  const about = pursuitsOf(deps, linked);
+  const held = new Set(linked.records.flatMap((record) => record.until !== undefined && record.pursuit !== undefined ? [record.pursuit.ref.id] : []));
+  const named_ = (which: (pursuit: typeof about[number]) => boolean) => about.filter(which).map(({ id, name }) => ({ id, name }));
+  return { counts_toward: named_((pursuit) => pursuit.done), skips_of: named_((pursuit) => !pursuit.done && !held.has(pursuit.id)),
+    pauses: named_((pursuit) => held.has(pursuit.id)), closes, reopens: opens,
     takes_off: linked.takes_off.map((done) => ({ id: done.id, name: keptLine(done) })),
     left_out: linked.records.length === 0 ? [] : leftOutPursuits(deps, linked.day, citedPursuits(ofTheDay(linked.records)), linked.time_zone) };
 };
@@ -677,14 +707,18 @@ export const createEpisodeRecordHandler = (deps: ChatToolHandlerDeps): Tier1Hand
       const task = crud?.store.readTask(record.item.ref.id);
       return task !== null && task !== undefined && task.completed_at == null ? [{ title: task.title, id: task.id }] : [];
     });
-    const toward = pursuitsToward(deps, parsed);
-    // 2026-12-25 (D-343 §10.66) — what else the day keeps, when the chat may take it for gone: the day was sent again, or
-    //   something it keeps was named as left out. Not of a first record: told so then, the chat said of a run skipped at noon,
-    //   which nobody had asked about, that it stays.
+    const about = pursuitsOf(deps, parsed); const toward = about.filter((pursuit) => pursuit.done);
+    // 2026-12-27 — a no to a pursuit, or to a part of it, that holds nothing off (no `until`).
+    const noTo = citedPursuits(parsed.records.filter((record) => record.declined === true && record.until === undefined));
+    const skipped = citedPursuits(parsed.records.filter((record) => record.outcome === 'skipped' && record.declined !== true));
+    // 2026-12-25 (D-343 §10.66) — what else the day keeps, and that it stays, when the chat may take it for gone: the day was
+    //   sent again, or something it keeps was named as left out. Of a first record it said so then too, of a run skipped at
+    //   noon which nobody had asked about. 2026-12-27 (§10.67) — so then it is named to be left out of the answer: with a walk
+    //   told of that morning on the day, and nothing said of it here, "The walking entry is gone" followed (6 of 60; 0 of 72).
     const wasOn = (id: string): boolean => before.some((done) => done.id === id);
     const offOnly = parsed.records.length === 0;
-    const also = offOnly || parsed.takes_off.length > 0 || parsed.names_kept || saved.some((episode) => wasOn(episode.id))
-      ? dayKeeps(deps, ctx, parsed).filter((done) => !saved.some((episode) => episode.id === done.id)) : [];
+    const again = offOnly || parsed.takes_off.length > 0 || parsed.names_kept || saved.some((episode) => wasOn(episode.id));
+    const also = dayKeeps(deps, ctx, parsed).filter((done) => !saved.some((episode) => episode.id === done.id));
     // ⚠ Model-facing — `chat-prompt-optimization-log.md`. The first: "Had the boiler serviced" closes its reminder, which moves
     //   the boiler's date; told only that it was ticked off, the chat asked for a second yes to set that date (11 of 24
     //   replays; 1 of 24 with it).
@@ -699,17 +733,32 @@ export const createEpisodeRecordHandler = (deps: ChatToolHandlerDeps): Tier1Hand
       ...(stillDone.length > 0 ? ['What is in still_done was skipped on this day but is still closed as done. If they never did it, open it again: record its '
         + '`recorded_done_on` day again with it as `skipped`, or send its `open_again_with` with work.update.'] : []),
       ...(stillOpen.length > 0 ? ['These skipped tasks are still open. Ask the user whether to move each to another day; change nothing until they say.'] : []),
+      // 2026-12-27 — "no running for two weeks", recorded as they said it, was then "a skip, not a pause", with a pause of the whole
+      //   pursuit offered or sent (thirty evenings played; 12 replays: 8 spoke of a pause, 5 sent another call; with this and the
+      //   no told as a no, below, over 48: none called it a skip, none sent a call, one spoke of a pause).
+      ...(about.some((pursuit) => noTo.has(pursuit.id)) ? ['Their no is kept as they said it: later suggestions read it, and the pursuit goes on with the '
+        + 'rest. Say so in one short line and offer nothing more.'] : []),
+      // 2026-12-27 — told "still sick", the chat kept the walk as skipped and said that it "counts toward Get back in shape", as its
+      //   answers of the days before did: 14 of 24 replays, 0 of 48 with these words. "Say nothing of what it does for a pursuit" was
+      //   read as "it does nothing for one": "So nothing counts toward Get back in shape for today", to someone who is ill, 5 of 10.
+      ...(about.some((pursuit) => !pursuit.done && skipped.has(pursuit.id)) ? ['Of what was skipped, say only that it is recorded as skipped, and leave its '
+        + 'pursuit out of the answer.'] : []),
       // 2026-12-25 (D-343 §10.66) — the chat sent the day again without a run it kept, and said the run was gone: 8 of 8 replays.
       //   Told what else the day keeps, 6 of 8 said that it stays; with these sentences 16 of 16, and all took it off.
-      ...(also.length > 0 ? ['What is in also_on_record was on this day already and stays: never say it is gone.'
-        + (also.some((done) => done.outcome === 'skipped') ? ' A skipped one they want left out goes in `left_out` of a new call.' : '')] : []),
+      ...(also.length === 0 ? [] : !again ? ['What is in also_on_record was on this day already and stays as it is: leave it out of the answer.']
+        : ['What is in also_on_record was on this day already and stays: never say it is gone.'
+          + (also.some((done) => done.outcome === 'skipped') ? ' A skipped one they want left out goes in `left_out` of a new call.' : '')]),
     ];
     return { ok: true, result: { recorded: saved.length, day: parsed.day,
       // 2026-12-04 — a record kept on another day says which, so the answer can. 2026-12-24 — with its weekday: from the
       //   date alone the model counted it, and said "Wednesday 19 Feb" of a Tuesday.
-      records: saved.map((episode, n) => ({ title: episode.title, outcome: episode.outcome,
+      // 2026-12-27 — a no is told as the no that was sent, with the day it holds off until: it is kept as skipped with `declined`,
+      //   and read "skipped" here, so the chat took its own call for one that had gone wrong.
+      records: saved.map((episode, n) => ({ title: episode.title, outcome: episode.declined === true ? 'said_no' : episode.outcome,
+        ...(episode.declined === true && episode.until !== undefined ? { until: withWeekdays(episode.until) } : {}),
         ...(parsed.records[n]?.day !== undefined ? { day: withWeekdays(parsed.records[n]!.day!) } : {}) })),
       // 2026-11-30 — the pursuits the day's records count toward, so the answer names them, the linked ones too.
+      // 2026-12-26 — only what was done counts toward one.
       ...(toward.length > 0 ? { counts_toward: toward.map((pursuit) => pursuit.name), progress: progressNote(toward) } : {}),
       ...(ticked.length > 0 ? { ticked_off: ticked } : {}), ...(notTicked.length > 0 ? { not_ticked_off: notTicked } : {}),
       ...(opened.length > 0 ? { opened_again: opened } : {}), ...(notOpened.length > 0 ? { not_opened_again: notOpened } : {}),

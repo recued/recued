@@ -1,7 +1,7 @@
 /** D-419 §5.4, §5.5, §5.11 — what a look sees, what it writes for the owner, and which moments would have started a turn. */
 import { describe, expect, it } from 'vitest';
-import type { Goal, GoalReading } from '@recued/contracts';
-import { GOAL_CHECK_EVERY_MS, goalAnswerDueSince, goalAwaitsLast, goalEndText, goalReadingDue, goalRemindText, lookAtGoal, supersededReadings,
+import { defaultQuietHoursPolicy, type Goal, type GoalReading, type GoalTurnReason } from '@recued/contracts';
+import { GOAL_CHECK_EVERY_MS, goalAnswerDueSince, goalAwaitsLast, goalEndText, goalMorningAfter, goalOverBy, goalQuiet, goalReadingDue, goalRemindText, lookAtGoal, supersededReadings,
   type GoalAutomationFacts, type GoalLookInput, type GoalLookResult, type GoalWaitOutcome, type GoalWatch } from '../goal-look.js';
 import { withAtBest } from '../goal-reach.js';
 import { goalStanding } from '../goal-standing.js';
@@ -125,6 +125,76 @@ describe('D-419 — the look at its automations', () => {
   });
 });
 
+// Live, 2026-12-23 to 26: ten turns of thirty started for nothing but a plain yes or no, and eight of those only wrote it on the
+// goal's page.
+describe('D-419 §5.5 — an answer with nothing in it to decide', () => {
+  const WORKS: Pick<Goal, 'work'> = { work: { uses: { kinds: ['mail'], packs: [] }, quota: { turns: 10, past: 'ask' } } };
+  const YES: Partial<GoalLookInput> = { outcomes: { r1: { outcome: 'yes' } } };
+  /** A step of its automation that waited, and that its owner answered at this moment. */
+  const answered = (day: string, time: string, input: Partial<GoalLookInput> = {}, over: Partial<Goal> = WORKS) => {
+    const one = looks({}, over); one.look(at('2027-01-02'), { automations: [mail({ waiting: [ask('r1', 'Send a reminder to Acme', '2027-01-02')] })] });
+    return { ...one, first: one.look(at(day, time), { ...YES, ...input }) };
+  };
+
+  it('⛔ starts no turn of its own: the next morning one takes them all up, once', () => {
+    const { look, watch, first } = answered('2027-01-02', '10:00');
+    expect(first).toMatchObject({ turn: [], lines: [{ kind: 'approval', text: 'You said yes: Send a reminder to Acme.', automation: 'dish:mail' }] });
+    expect(first.lines[0]).not.toHaveProperty('later');
+    expect(watch().answers_by).toBe(at('2027-01-03', '08:00'));
+    // One of the goal's own, in the evening, waits for that same morning.
+    expect(look(at('2027-01-02', '22:00'), { own: { lines: [{ kind: 'approval', text: 'You said no: Email to Bolt.', later: true }], reasons: [], waiting: [] } }).turn).toEqual([]);
+    expect(look(at('2027-01-03', '07:59')).turn).toEqual([]);
+    expect(look(at('2027-01-03', '08:00'))).toMatchObject({ lines: [], turn: ['answered'] });
+    expect(watch()).not.toHaveProperty('answers_by');
+    expect(look(at('2027-01-04', '08:00')).turn).toEqual([]);
+  });
+
+  it('one in the night waits for the morning that ends it, and for the end of its owner\'s quiet hours', () => {
+    const { look, watch, first } = answered('2027-01-03', '02:00', { quiet: true });
+    expect([first.turn, watch().answers_by]).toEqual([[], at('2027-01-03', '08:00')]);
+    expect(look(at('2027-01-03', '08:30'), { quiet: true }).turn).toEqual([]);
+    expect(look(at('2027-01-03', '09:30')).turn).toEqual(['answered']);
+  });
+
+  it.each<[string, Partial<GoalLookInput>, GoalTurnReason[]]>([
+    ['one starts for something else', { automations: [mail({ failing: 'No' })] }, ['failing']],
+    ['one is beginning, and reads it', { for_turn: true }, []],
+  ])('⛔ is taken up by the next turn, whatever that one starts for, and then by no other: %s', (_when, input, turn) => {
+    const { look, watch } = answered('2027-01-02', '10:00');
+    expect(look(at('2027-01-02', '15:00'), input).turn).toEqual(turn); expect(watch()).not.toHaveProperty('answers_by');
+    expect(look(at('2027-01-03', '08:00'), input.automations ? { automations: input.automations } : {}).turn).toEqual([]);
+    // And so with the look that sees the answer itself.
+    const same = answered('2027-01-02', '10:00', input); expect(same.first.turn).toEqual(turn); expect(same.watch()).not.toHaveProperty('answers_by');
+  });
+
+  it('⛔ on its last day starts one at once: no morning of the goal is left', () => {
+    const last = { ...WORKS, target_on: '2027-01-03' };
+    const { first, watch } = answered('2027-01-03', '10:00', {}, last); expect(first.turn).toEqual(['answered']); expect(watch()).not.toHaveProperty('answers_by');
+    // The evening before still has one.
+    const before = answered('2027-01-02', '22:00', {}, last); expect([before.first.turn, before.watch().answers_by]).toEqual([[], at('2027-01-03', '08:00')]);
+  });
+
+  it('⛔ one in the night after its last day starts none: the goal ends that morning', () => {
+    const { first, look } = answered('2027-01-04', '02:00', { quiet: true, awaits_last: true }, { ...WORKS, target_on: '2027-01-03' });
+    expect(first.turn).toEqual([]); expect(look(at('2027-01-04', '08:00'))).toMatchObject({ end: 'date', turn: [] });
+  });
+
+  it('a goal that only watches keeps none, and one set to only watch forgets it: neither has a turn to take it up in', () => {
+    const { look, watch, first } = answered('2027-01-02', '10:00', {}, {});
+    expect(first.turn).toEqual([]); expect(watch()).not.toHaveProperty('answers_by'); expect(look(at('2027-01-03', '08:00')).turn).toEqual([]);
+    const { look: works, watch: kept } = answered('2027-01-02', '10:00'); expect(kept()).toHaveProperty('answers_by');
+    expect(works(at('2027-01-03', '08:00'), { goal }).turn).toEqual([]); expect(kept()).not.toHaveProperty('answers_by');
+  });
+
+  it.each([
+    ['in the day, the next one', '2027-01-03T10:00:00+01:00', '2027-01-04T08:00:00+01:00'],
+    ['at that very moment, the next one', '2027-01-04T08:00:00+01:00', '2027-01-05T08:00:00+01:00'],
+    ['in the night, the one that ends it', '2027-01-04T02:00:00+01:00', '2027-01-04T08:00:00+01:00'],
+    ['⛔ late in the evening before the clocks go forward', '2027-03-27T23:30:00+01:00', '2027-03-28T08:00:00+02:00'],
+    ['late in the evening before they go back', '2027-10-30T23:30:00+02:00', '2027-10-31T08:00:00+01:00'],
+  ])('the first morning after a moment: %s', (_when, moment, morning) => { expect(goalMorningAfter(Date.parse(moment), TZ)).toBe(Date.parse(morning)); });
+});
+
 describe('D-419 §5.11 — the steps that wait for the owner', () => {
   const two = [ask('r1', 'Send a reminder to Acme', '2027-01-03'), ask('r2', 'Send a reminder to Bolt', '2027-01-04')];
 
@@ -137,10 +207,12 @@ describe('D-419 §5.11 — the steps that wait for the owner', () => {
   });
 
   it.each<[GoalWaitOutcome, string, string[]]>([
-    [{ outcome: 'yes' }, 'You said yes: Send a reminder to Acme.', ['answered']],
+    [{ outcome: 'yes' }, 'You said yes: Send a reminder to Acme.', []],
     [{ outcome: 'yes', note: 'The last one, please' }, 'You said yes: Send a reminder to Acme. Your note: The last one, please.', ['answered']],
+    [{ outcome: 'no' }, 'You said no: Send a reminder to Acme.', []],
     [{ outcome: 'no', note: 'I will call them' }, 'You said no: Send a reminder to Acme. Your note: I will call them.', ['answered']],
-    [{ outcome: 'answered', answer: 'Keep it' }, 'You answered “Keep it”: Send a reminder to Acme.', ['answered']],
+    [{ outcome: 'answered', answer: 'Keep it' }, 'You answered “Keep it”: Send a reminder to Acme.', []],
+    [{ outcome: 'answered', answer: 'Keep it', note: 'Until May' }, 'You answered “Keep it”: Send a reminder to Acme. Your note: Until May.', ['answered']],
     [{ outcome: 'expired' }, 'Nobody answered in time, so it was not done: Send a reminder to Acme.', ['answered']],
     [{ outcome: 'replaced' }, 'A newer one took its place: Send a reminder to Acme.', []],
     [{ outcome: 'unknown' }, 'It waits for you no more: Send a reminder to Acme.', []],
@@ -281,6 +353,16 @@ describe('D-419 §5.2 — its number, and where it stands', () => {
     expect(goalAwaitsLast(own, [{ at: at('2027-01-30', '12:00'), state: 'read', value: 0, by: 'owner' }], at('2027-02-01'), TZ)).toBe(true);
   });
 
+  it('is over the morning after its last day, and where its owner still has to answer then, the next one', () => {
+    for (const now of [at('2027-01-01'), at('2027-01-31', '22:12'), at('2027-02-01', '00:30')]) expect(goalOverBy(goal, now, TZ)).toBe(at('2027-02-01', '08:00'));
+    expect(goalOverBy(goal, at('2027-02-01', '10:00'), TZ)).toBe(at('2027-02-02', '08:00'));
+  });
+
+  it('⛔ has no turn look again once its last day is over, while its last number is still to come', () => {
+    const turn = (day: string): readonly GoalTurnReason[] => looks().look(at(day), { awaits_last: true }).turn;
+    expect([turn('2027-01-31'), turn('2027-02-01')]).toEqual([['check'], []]);
+  });
+
   it('says how it ended, with the number it ended on', () => {
     const stands = (reading: GoalReading | undefined, own = goal) => goalStanding(own, reading ? [reading] : [], at('2027-02-01'), TZ);
     expect(goalEndText(goal, stands(read('2027-02-01', 0)), 'reached')).toBe('Reached. Still owed: 0 EUR, and the goal was 0 EUR.');
@@ -316,7 +398,8 @@ describe('D-419 §5.2 — its number, and where it stands', () => {
 
 describe('D-419 §5.2 — when its number is due', () => {
   const failed = (time: string): GoalReading => ({ at: at('2027-01-02', time), state: 'failed', why: 'x', by: 'recipe' });
-  const due = (readings: GoalReading[], now: number, endedAt?: number, quiet = false) => goalReadingDue(goal, readings, now, TZ, { endedAt, quiet });
+  const night = (now: number): boolean => goalQuiet(defaultQuietHoursPolicy(), now, TZ);
+  const due = (readings: GoalReading[], now: number, endedAt?: number, quiet = false) => goalReadingDue(goal, readings, now, TZ, { endedAt, ...(quiet ? { quiet: night } : {}) });
 
   it('is read once on each of the owner\'s days, and again when a run that counts has ended', () => {
     expect(due([], at('2027-01-01', '08:00'))).toBe(true);
@@ -345,8 +428,17 @@ describe('D-419 §5.2 — when its number is due', () => {
     expect(due([failed('00:30')], at('2027-01-02', '02:00'), undefined, true)).toBe(true);
   });
 
+  it('⛔ one read or tried in the night is of the day before: the morning reads the new day\'s, and tries it as often as any day\'s', () => {
+    const yesterday = [read('2027-01-01', 3_000, '08:00')]; const morning = at('2027-01-02', '08:30');
+    expect(due([...yesterday, read('2027-01-02', 3_000, '02:42')], at('2027-01-02', '07:30'), undefined, true)).toBe(false);
+    expect(due([...yesterday, read('2027-01-02', 3_000, '02:42')], morning, undefined, true)).toBe(true);
+    expect(due([...yesterday, read('2027-01-02', 3_000, '02:42'), read('2027-01-02', 3_000, '08:10')], morning, undefined, true)).toBe(false);
+    expect(due([failed('01:00'), failed('02:00'), failed('03:00')], at('2027-01-02', '04:00'), undefined, true)).toBe(false);
+    expect(due([failed('01:00'), failed('02:00'), failed('03:00')], morning, undefined, true)).toBe(true);
+  });
+
   it('⛔ is read again once what it is read from changed, however often it was read or could not be that day', () => {
-    const moved = (readings: GoalReading[], of: Goal = goal) => goalReadingDue(of, readings, at('2027-01-02', '04:00'), TZ, { moved: true, quiet: true });
+    const moved = (readings: GoalReading[], of: Goal = goal) => goalReadingDue(of, readings, at('2027-01-02', '04:00'), TZ, { moved: true, quiet: night });
     expect(moved([read('2027-01-02', 3_000, '03:59')])).toBe(true);
     // What kept it from being read may be what its owner just put right.
     expect(moved([failed('01:00'), failed('02:00'), failed('03:00')])).toBe(true);

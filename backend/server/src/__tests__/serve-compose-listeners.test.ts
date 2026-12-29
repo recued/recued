@@ -184,6 +184,8 @@ import { createRuntimeConfigStore } from '@recued/config';
 import { createRecipeStore } from '../recipe-store.js';
 import { createDishStore } from '../dish-store.js';
 import { createDish, type DishHandlerDeps } from '../dish-handler.js';
+import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
+import { createEventTriggersStore } from '../triggers/store.js';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createMailWorkStore } from '../storage/mail-work-store.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
@@ -1407,9 +1409,31 @@ describe('composeListeners', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it('D-325 §5.1 — tells a Slack presser, through the press, that a reminder already closed', async () => {
-    // ⛔ The dispatcher's own tests hand it a Slack reply function; this is the
-    // composition that must. The function reads `fetch` when it is composed.
+  it('D-177 N.10 — tells whoever answers in the app or the Bridge that the approval was replaced meanwhile', async () => {
+    const base = makeOptions();
+    const block = createNotificationBlock({ askStore: createAskStore(createInMemoryCollection<PendingAsk>()),
+      settingsStore: createNotificationSettingsStore(createInMemoryCollection<NotificationSettings>()),
+      channels: [createUiChannel({ busSink: () => {} })] });
+    const { ask_id } = await block.ask({ title: 'Approve: Add a note', text: 'Approve?' }, [{ id: 'approve', label: 'Approve' }],
+      { kind: 'gateway.preflight', payload: {} });
+    expect(await block.replaceAsk(ask_id, async () => true)).toBe('replaced');
+    const result = await composeListeners(makeOptions({ execution: { ...base.execution, notificationBlock: block } }));
+    try {
+      const config = (listenerMocks.createServerHandlerSet.mock.calls as unknown as
+        Array<[{ historyDeps?: { submitAnswer?: (ask_id: string, option: string) => Promise<string | void> } }]>).at(-1)?.[0];
+      expect(await config?.historyDeps?.submitAnswer?.(ask_id, 'approve')).toContain('A newer approval has replaced this one');
+    } finally { await result.server.close(); }
+  });
+
+  it.each([
+    { vendor: 'slack', payload: { type: 'block_actions', user: { id: 'U-owner' }, response_url: 'https://hooks.slack.com/actions/T1/1/press',
+      actions: [{ type: 'button', value: 'ask-passport|done' }] },
+      url: 'https://hooks.slack.com/actions/T1/1/press', body: { response_type: 'ephemeral', replace_original: false, text: 'This reminder is already closed.' } },
+    { vendor: 'discord', payload: { id: 'I-1', type: 3, application_id: '900', token: 'press', user: { id: 'owner' }, data: { custom_id: 'ask-passport|done' } },
+      url: 'https://discord.com/api/v10/webhooks/900/press', body: { content: 'This reminder is already closed.', flags: 64 } },
+  ])('D-325 §5.1, D-177 N.10 — tells whoever pressed in $vendor, through the press, that a reminder already closed', async ({ vendor, payload, url, body }) => {
+    // ⛔ The dispatcher's own tests hand it the reply functions; this is the
+    // composition that must. They read `fetch` when they are composed.
     const sent: Array<{ url: string; body: unknown }> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
       sent.push({ url: String(url), body: init?.body }); return new Response('ok');
@@ -1422,19 +1446,17 @@ describe('composeListeners', () => {
       // A reminder already closed elsewhere: the press changes nothing, and the block says so.
       vi.spyOn(block, 'submitAnswer').mockResolvedValue('closed');
       vi.spyOn(block, 'getAsk').mockResolvedValue({ delivery_group_id: 'group' } as never);
-      const slack = { name: 'slack', capability: 'inline', parseInboundMessage: () => null,
-        parseInboundReply: () => ({ ask_id: 'ask-passport', option: 'done', via: 'slack' }) } as unknown as RemoteChannel;
-      const result = await composeListeners(makeOptions({ execution: { ...base.execution, notificationBlock: block, messengerChannels: { slack } } }));
+      const channel = { name: vendor, capability: 'inline', parseInboundMessage: () => null,
+        parseInboundReply: () => ({ ask_id: 'ask-passport', option: 'done', via: vendor }) } as unknown as RemoteChannel;
+      const result = await composeListeners(makeOptions({ execution: { ...base.execution, notificationBlock: block, messengerChannels: { [vendor]: channel } } }));
       try {
         const { messengerDispatchers } = vi.mocked(composeInboundAnswerDispatcher).mock.results.at(-1)!
           .value as ReturnType<typeof composeInboundAnswerDispatcher>;
-        await messengerDispatchers.slack!({ connection_name: 'slack', payload: { type: 'block_actions', user: { id: 'U-owner' },
-          response_url: 'https://hooks.slack.com/actions/T1/1/press', actions: [{ type: 'button', value: 'ask-passport|done' }] } });
+        await messengerDispatchers[vendor]!({ connection_name: vendor, payload });
       } finally { await result.server.close(); }
     } finally { vi.unstubAllGlobals(); }
-    expect(sent.filter(post => post.url.startsWith('https://hooks.slack.com/')).map(post => ({ url: post.url, body: JSON.parse(String(post.body)) })))
-      .toEqual([{ url: 'https://hooks.slack.com/actions/T1/1/press',
-        body: { response_type: 'ephemeral', replace_original: false, text: 'This reminder is already closed.' } }]);
+    expect(sent.filter(post => post.url.startsWith(new URL(url).origin)).map(post => ({ url: post.url, body: JSON.parse(String(post.body)) })))
+      .toEqual([{ url, body }]);
   });
 
   it('D-335 slice Z — hands the dispatcher the browser\'s waiting secrets, so a sign-in code typed in a chat app is taken', async () => {
@@ -5241,5 +5263,36 @@ describe('composeListeners — an automation\'s "Turn off" reaches its "Allow th
     } finally {
       logSpy.mockRestore();
     }
+  });
+});
+
+// D-432 — `dishes.conflicts` answers from the rules, schedules and timers this stage composes. The comparison's own
+// tests make the reader themselves; this checks that a server has one, over its own rules.
+describe('composeListeners — D-432 the owner\'s automations are compared over the rules it composes', () => {
+  it('two that keep a value under one name are said on each other\'s page, while a rule starts them', async () => {
+    const recipeStore = createRecipeStore('/path/that/does/not/exist', storageDb);
+    for (const recipe_id of ['d432-one', 'd432-two']) {
+      recipeStore.save({
+        recipe_id, version: 1, ttl: 60, metadata: { name: recipe_id, description: 'Keeps a count.', author: 'recued-core', supported_platforms: [] },
+        variables: {}, prefetch_steps: [], steps: [{ id: 'keep', op: 'core.storage.shared.write', args: { key: 'data.shared.d432.count', value: 1 } }], output: { render: [] },
+      } as unknown as RecipeDefinition, 'recued-core', 'inline');
+    }
+    const dishDeps: DishHandlerDeps = { store: createDishStore(storageDb) };
+    const base = makeOptions() as unknown as { execution: { executeDeps: Record<string, unknown>; executorConfig: Record<string, unknown> } };
+    const kernel = new Map(KERNEL_MANIFESTS.map((manifest) => [manifest.slug, manifest]));
+    await composeListeners(makeOptions({
+      dishDeps,
+      execution: {
+        ...base.execution, executorConfig: { ...base.execution.executorConfig, manifests: { get: (slug: string) => kernel.get(slug) ?? null, slugs: () => [...kernel.keys()] } },
+        executeDeps: { ...base.execution.executeDeps, recipeStore, dishStore: dishDeps.store },
+      },
+    }));
+    const [one, two] = ['d432-one', 'd432-two'].map((recipe_id) => createDish(dishDeps, { recipe_id }).dish);
+    const met = () => dishDeps.conflicts!.of(one!.dish_id)!.conflicts.map(({ kind, step_id, others }) => [kind, step_id, others.map(({ dish_id }) => dish_id)]);
+    expect(met()).toEqual([]);
+    createEventTriggersStore(storageDb).create({
+      trigger_id: 'trg-d432', recipe_id: 'd432-two', publisher_id: 'recued-core', pattern: 'data.work.task.item.created', enabled: true, dish_id: two!.dish_id, created_at: 1,
+    });
+    expect(met()).toEqual([['same_value', 'keep', [two!.dish_id]]]);
   });
 });

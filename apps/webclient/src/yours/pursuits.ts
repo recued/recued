@@ -1,9 +1,13 @@
 import { PURSUIT_CLASS_ID, PURSUIT_DAYS, YOURS_PURSUIT_OUTLINE_RECENT_DAYS, isAssetDate, pursuitDays, pursuitDaysWords, pursuitHowOften, pursuitMilestoneIdeas,
+  PURSUIT_RHYTHM_NEW, pursuitRhythm, pursuitRhythmSettings, type PursuitRhythm, pursuitProgressShown, RpcError, type PursuitProgressShown,
   pursuitAmountIn, pursuitTargetKind, readPursuitAmount, PURSUIT_OFF, type Asset, type AssetAnchor, type AssetPatch,
   type AssetReading, type BodyGoalProgress, type PursuitDay, type PursuitEnding, type PursuitHowOftenChoice, type PursuitTargetKind, type YoursPursuitOutline,
-  type PursuitMilestoneWait, type YoursPursuitSchedule } from '@recued/contracts';
+  type PursuitMilestoneWait, type YoursCommand, type YoursCommandResult, type YoursPursuitSchedule } from '@recued/contracts';
 import { yoursCalendarDate } from './yours-dates.js';
 import { goalProgressWords, goalTimeWords } from './body-goal-words.js';
+import { changedAssetPatch } from './asset-provenance.js';
+import { readingValueWords } from './reading-words.js';
+import { NEWER_SERVER_COPY } from '../shell/rpc-error-copy.js';
 
 /** D-342 — what the owner is working toward, as the Pursuits tab and its form read it. A
  * pursuit is an asset of the built-in Pursuit class; its own facts are its horizon, why and
@@ -15,7 +19,10 @@ export const pursuitActive = (asset: Pick<Asset, 'status'>): boolean => asset.st
  * out. Progress stays with the readings, where its history and updates are. */
 export const PURSUIT_FACTS: ReadonlySet<string> = new Set(['attributes.horizon', 'attributes.why', 'attributes.where_i_am', 'attributes.ended_as', 'dates.target_on',
   /** 2026-11-30 — How often Recued brings it up; 2026-12-05, and on which days of the week. */
-  'settings.how_often', 'settings.days',
+  'settings.how_often', 'settings.every_time', 'settings.days',
+  /** 2026-12-26 (D-342 §109) — Ask me in the evening, said in its section as Asked in the evening. A new pursuit starts with
+   *  it, so every one's Facts list had "Evening: true". */
+  'settings.evening',
   /** 2026-12-08 (D-342 §47) — and whether it gets milestone ideas. */
   'settings.milestone_ideas',
   /** D-339 slice 15 — a goal on a Body, shown as its Goal. */
@@ -65,6 +72,15 @@ export const PURSUIT_HOW_OFTEN_WORDS: Readonly<Record<PursuitHowOftenChoice, {
   off: { choice: 'Off', fact: 'no steps and no evening question',
     expect: 'Recued does not bring it up: no step in your morning suggestions, and Ask me in the evening does not ask. It stays here for you to record.' },
 };
+/** D-342 §109 — the same names on the form and the pursuit's page. */
+export const PURSUIT_RHYTHM_WORDS: Readonly<Record<PursuitRhythm, { choice: string; expect: string }>> = {
+  slowly: { choice: 'Slowly', expect: 'Every other week, and every week as a date gets close.' },
+  steadily: { choice: 'Steadily', expect: 'Every week.' },
+  as_much_as_possible: { choice: 'As much as possible', expect: 'Every day you have room for it.' },
+  monthly: { choice: 'Once a month', expect: 'A month after the last time.' },
+  off: { choice: 'Off', expect: "Recued doesn't bring it up. It stays here for you to record." },
+};
+
 /** 2026-12-16 (D-342 §84 slice 3; the owner: "wait until a few weeks of sessions are in, or unless user set it manually")
  *  — a milestone idea's wait on its page, as the server's `milestoneDue` has it. */
 export const PURSUIT_MILESTONE_WAIT_WORDS: Readonly<Record<PursuitMilestoneWait, string>> = {
@@ -77,21 +93,27 @@ export const PURSUIT_MILESTONE_WAIT_WORDS: Readonly<Record<PursuitMilestoneWait,
  *  what brings its step sooner, as the server's `pursuitStepScale` has it: a date nearing; once its Pace judges a total
  *  (on track, behind or far behind), being behind or a milestone nearing, its own date going by the pace; and with its
  *  target reached, a milestone nearing only. */
-export const pursuitHowOftenLine = (asset: Asset, schedule?: YoursPursuitSchedule): string => {
+export const pursuitHowOftenLine = (asset: Asset, schedule?: YoursPursuitSchedule, rhythms = false): string => {
   const choice = pursuitHowOften(asset.settings); const words = PURSUIT_HOW_OFTEN_WORDS[choice];
   const days = pursuitDays(asset.settings);
   const some = !everyPursuitDay(days) && choice !== PURSUIT_OFF;
+  const rhythm = rhythms ? pursuitRhythm(asset.settings) : undefined;
+  const label = rhythm ? PURSUIT_RHYTHM_WORDS[rhythm].choice : words.choice;
+  const when = `${label}${some ? `, only on ${pursuitDaysWords(days)}` : ''}`;
+  if (rhythm === 'steadily') return `${when}: a step every week`;
+  if (rhythm === 'as_much_as_possible') return `${when}: a step every day you have room for it`;
   const own = schedule?.pursuit_id === asset.id ? schedule : undefined;
   const state = own?.pace?.state;
   const judged = state === 'on_track' || state === 'behind' || state === 'far_behind';
   const sooner = words.sooner !== true ? '' : judged ? ', sooner while behind or as a milestone nears'
     : own?.target_reached === true ? ', sooner as a milestone nears' : ', sooner as a date nears';
-  return `${words.choice}${some ? `, only on ${pursuitDaysWords(days)}` : ''}: ${some && words.on_some_days ? words.on_some_days : words.fact}${sooner}`;
+  return `${when}: ${some && words.on_some_days ? words.on_some_days : words.fact}${sooner}`;
 };
 
 /** 2026-12-05 (the owner: "is it better to use weekday range instead, eg: mon-fri, fri-sat? so there's no concern of weekend
  *  or every x day?") — what the form says of Days of week under its boxes. */
-export const PURSUIT_DAYS_EXPECT = 'It comes up only on the days ticked, and Daily counts only those. A step or the evening\'s question due on another day waits for the next of them.';
+export const pursuitDaysHint = (rhythms = false): string =>
+  `It comes up only on the days ticked${rhythms ? '' : ', and Daily counts only those'}. A step or the evening's question due on another day waits for the next of them.`;
 /** Whether a pursuit comes up every day of the week, as it does with none ticked off. */
 export const everyPursuitDay = (days: readonly PursuitDay[]): boolean => PURSUIT_DAYS.every((day) => days.includes(day));
 
@@ -131,7 +153,7 @@ export const pursuitScheduleRows = (schedule: YoursPursuitSchedule | undefined, 
   const evening = schedule.evening;
   if (evening) rows.push(['Asked in the evening', 'off' in evening ? evening.off === 'how_often_off' ? 'None: How often is Off' : 'None while Close the day is off'
     : 'every_evening' in evening ? everyPursuitDay(days) ? 'Every evening' : `Every evening on ${pursuitDaysWords(days)}`
-      : evening.paused_until !== undefined ? `Paused until ${yoursCalendarDate(evening.paused_until)}`
+      : evening.paused_until !== undefined ? `Paused until ${yoursCalendarDate(evening.paused_until)}${evening.from > evening.paused_until ? `, then from ${yoursCalendarDate(evening.from)}` : ''}`
       : evening.last_on === today ? `Asked today · next from ${yoursCalendarDate(evening.from)}`
         : `${evening.from <= today ? 'This evening' : `From ${yoursCalendarDate(evening.from)}`}${since(evening.last_on, 'asked')}`]);
   const milestone = schedule.milestone;
@@ -253,7 +275,7 @@ export const pursuitFacts = (asset: Asset, place: 'line' | 'page' = 'line',
   /** 2026-11-30 — on its page, when it next comes up (`pursuitScheduleRows`), under How often. */
   schedule?: YoursPursuitSchedule,
   /** 2026-12-07 (D-342 §43) — on its page, how it has gone so far (`pursuitOutlineWords`). */
-  outline?: YoursPursuitOutline): Array<[label: string, value: string, path?: string]> => {
+  outline?: YoursPursuitOutline, rhythms = false): Array<[label: string, value: string, path?: string]> => {
   const progress = place === 'line' && !goal ? progressOf(asset) : null; const target = targetOn(asset);
   const why = place === 'page' ? words(asset.attributes.why) : '';
   // 2026-12-02 — the number it works toward: "12 of 21.1 km" beside progress in its unit, else on its own.
@@ -281,7 +303,9 @@ export const pursuitFacts = (asset: Asset, place: 'line' | 'page' = 'line',
     ...(place === 'page' && outline && outline.pursuit_id === asset.id ? [['So far', pursuitOutlineWords(outline)] as [string, string]] : []),
     // 2026-11-30 — on its page, How often and what to expect of it; 2026-12-05, with its Days of week when not every day.
     //   2026-12-16 (D-342 §84) — and what brings its step sooner (`pursuitHowOftenLine`).
-    ...(place === 'page' ? [['How often', pursuitHowOftenLine(asset, schedule), 'settings.how_often'] as [string, string, string]] : []),
+    // A milestone has a date, never steps of its own. Older servers keep their existing page.
+    ...(place === 'page' && (!rhythms || asset.settings.milestone !== true)
+      ? [['How often', pursuitHowOftenLine(asset, schedule, rhythms), 'settings.how_often'] as [string, string, string]] : []),
     ...(place === 'page' && schedule?.pursuit_id === asset.id ? pursuitScheduleRows(schedule, pursuitDays(asset.settings)) : []),
     // 2026-12-08 (D-342 §47) — on its page, after when it next comes up, its Milestone ideas when the owner turned them off.
     ...(place === 'page' && !pursuitMilestoneIdeas(asset.settings) ? [['Milestone ideas', 'Off: no milestone ideas for it', 'settings.milestone_ideas'] as [string, string, string]] : []),
@@ -314,6 +338,8 @@ export interface PursuitDraft {
   evening: boolean;
   /** 2026-11-30 — How often (`settings.how_often`), weekly when unset; 2026-12-08 (D-342 §47), or Off. */
   how_often: PursuitHowOftenChoice;
+  /** Only when this server offers the new question. */
+  rhythm?: PursuitRhythm;
   /** 2026-12-08 (D-342 §47) — Milestone ideas (`settings.milestone_ideas`), on when unset. */
   milestone_ideas: boolean;
   /** 2026-12-08 (D-342 §48) — Where you do it: its place (`pursuitPlace`), in the owner's words. */
@@ -321,14 +347,16 @@ export interface PursuitDraft {
   /** 2026-12-05 — Days of week (`settings.days`), Monday first; all seven when unset. */
   days: PursuitDay[];
 }
-export const pursuitDraft = (own?: Asset, partOf = ''): PursuitDraft => {
+export const pursuitDraft = (own?: Asset, partOf = '', { rhythms, closeDayOn }: { rhythms?: boolean; closeDayOn?: boolean } = {}): PursuitDraft => {
   const progress = own ? progressOf(own) : null;
   return { name: own?.name ?? '', horizon: words(own?.attributes.horizon), why: words(own?.attributes.why), where_i_am: words(own?.attributes.where_i_am),
     progress: progress ? String(progress.value) : '', unit: progress?.unit ?? '', target_on: own ? targetOn(own) ?? '' : '',
     target: own ? ((target) => { const number = targetIn(target, progress?.unit ?? ''); return number !== undefined ? String(number) : target; })(targetWords(own)) : '',
     target_kind: pursuitTargetKind(own?.attributes),
     part_of: own ? own.belongs_to ?? '' : partOf, private: own?.settings.sensitive === true, household: own?.audience === 'household',
-    evening: own?.settings.evening === true, how_often: pursuitHowOften(own?.settings), days: [...pursuitDays(own?.settings)],
+    evening: own ? own.settings.evening === true : closeDayOn === true,
+    how_often: pursuitHowOften(own?.settings), days: [...pursuitDays(own?.settings)],
+    ...(rhythms && own?.settings.milestone !== true ? { rhythm: own ? pursuitRhythm(own.settings) : PURSUIT_RHYTHM_NEW } : {}),
     milestone_ideas: pursuitMilestoneIdeas(own?.settings), place: own ? pursuitPlace(own) ?? '' : '' };
 };
 export class PursuitFieldError extends Error {
@@ -368,19 +396,22 @@ export const pursuitPatch = (draft: PursuitDraft, own: Asset | undefined, now: n
   // 2026-12-11 (D-342 §56) — a best is said so; a total, the default, is not, and one that was a best says so no more.
   ...(target && draft.target_kind === 'best' ? [['target_kind', 'best']] : own && own.attributes.target_kind != null ? [['target_kind', null]] : []) as Array<[string, string | null]>]);
   // A box the owner did not change is not sent: saving it would mark its value as typed.
-  const shown = pursuitDraft(own);
-  if (!own) return { name, ...(Object.keys(attributes).length ? { attributes } : {}), ...(draft.target_on ? { dates: { target_on: draft.target_on } } : {}),
-    ...(progress ? { readings: { progress } } : {}), ...(draft.part_of ? { belongs_to: draft.part_of } : {}),
-    ...(draft.private || draft.evening || draft.how_often !== 'weekly' || !everyPursuitDay(days) || !draft.milestone_ideas ? { settings: { ...(draft.private ? { sensitive: true } : {}),
-      ...(draft.evening ? { evening: true } : {}), ...(draft.how_often !== 'weekly' ? { how_often: draft.how_often } : {}),
-      ...(!everyPursuitDay(days) ? { days } : {}), ...(!draft.milestone_ideas ? { milestone_ideas: false } : {}) } } : {}),
-    ...(placeWords ? { anchors: [{ kind: 'place', name: placeWords }] } : {}),
-    ...(draft.household ? { audience: 'household' } : {}) };
-  const settings = { ...(draft.private !== shown.private ? { sensitive: draft.private } : {}),
+  // Compare a new pursuit with what the server keeps when no evening box is sent.
+  const shown = pursuitDraft(own, '', { rhythms: draft.rhythm !== undefined });
+  const timing = draft.rhythm === undefined
+    ? draft.how_often !== shown.how_often ? { how_often: draft.how_often } : {}
+    : !own || draft.rhythm !== shown.rhythm ? pursuitRhythmSettings(draft.rhythm, own?.settings) : {};
+  const settings: Asset['settings'] = { ...timing, ...(draft.private !== shown.private ? { sensitive: draft.private } : {}),
     ...(draft.evening !== shown.evening ? { evening: draft.evening } : {}),
-    ...(draft.how_often !== shown.how_often ? { how_often: draft.how_often } : {}),
     ...(days.join() !== shown.days.join() ? { days: everyPursuitDay(days) ? null : days } : {}),
     ...(draft.milestone_ideas !== shown.milestone_ideas ? { milestone_ideas: draft.milestone_ideas } : {}) };
+  // Null clears an earlier choice on edit. A new pursuit has nothing to clear.
+  if (!own && settings.every_time === null) delete settings.every_time;
+  if (!own) return { name, ...(Object.keys(attributes).length ? { attributes } : {}), ...(draft.target_on ? { dates: { target_on: draft.target_on } } : {}),
+    ...(progress ? { readings: { progress } } : {}), ...(draft.part_of ? { belongs_to: draft.part_of } : {}),
+    ...(Object.keys(settings).length ? { settings } : {}),
+    ...(placeWords ? { anchors: [{ kind: 'place', name: placeWords }] } : {}),
+    ...(draft.household ? { audience: 'household' } : {}) };
   // A new place replaces its place and keeps its other anchors; none left removes it.
   const anchors: AssetAnchor[] | undefined = placeWords === shown.place ? undefined
     : [...(own.anchors ?? []).filter((anchor) => anchor.kind !== 'place'), ...(placeWords ? [{ kind: 'place' as const, name: placeWords }] : [])];
@@ -388,4 +419,29 @@ export const pursuitPatch = (draft: PursuitDraft, own: Asset | undefined, now: n
     ...(anchors ? { anchors } : {}),
     ...(Object.keys(settings).length ? { settings } : {}),
     ...(draft.household !== shown.household ? { audience: draft.household ? 'household' : 'owner' } : {}) };
+};
+
+/** The form already compared settings as the owner saw them. A second field-by-field
+ *  comparison can drop half a choice, e.g. Weekly stays Weekly when switching to Steadily. */
+export const changedPursuitPatch = ({ settings, ...facts }: AssetPatch, own: Asset): AssetPatch =>
+  ({ ...changedAssetPatch(facts, own), ...(settings ? { settings } : {}) });
+
+/** 2026-12-27 — what Save in a pursuit's Edit form sends. A changed Progress goes with the one this form showed: another
+ *  saved meanwhile (the evening's answer, an AI app) comes back as `meanwhile`, to say at the field, with nothing written.
+ *  The next save puts the owner's in its place. */
+export const pursuitSaver = (own: Asset) => {
+  let shown = pursuitProgressShown(own.readings.progress);
+  return async (patch: AssetPatch, change: (input: YoursCommand) => Promise<YoursCommandResult>): Promise<YoursCommandResult | { meanwhile: string }> => {
+    if (!patch.readings) return change({ action: 'asset.update', id: own.id, patch });
+    try { return await change({ action: 'asset.update', id: own.id, patch, expected_progress: shown }); }
+    catch (error) {
+      if (!(error instanceof RpcError) || error.code !== 'resource_changed') throw error;
+      // A server from before this refuses every Progress sent from here, and says to reload, which does not help.
+      if (error.details?.progress === undefined) throw new Error(NEWER_SERVER_COPY);
+      shown = error.details.progress as PursuitProgressShown;
+      const next = patch.readings.progress ? 'Save again to put yours in its place.' : 'Save again to clear it.';
+      return { meanwhile: shown ? `Progress is now ${readingValueWords(shown.value, shown.unit)}, saved while this form was open. ${next}`
+        : `Progress was cleared while this form was open. ${next}` };
+    }
+  };
 };

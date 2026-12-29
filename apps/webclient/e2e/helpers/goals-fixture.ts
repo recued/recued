@@ -125,7 +125,7 @@ export const setupGoals = async (page: Page, now: number, work?: {
     cameBack: () => undefined, answers: () => false, switchOff: async (ref) => { const one = goalAutomationKey(ref); state.automations[one] = { ...state.automations[one]!, on: false }; },
     tell: async () => {}, question: { ask: async () => {}, close: async () => {} },
     work: {
-      reads, web, stopTurn: async () => {}, modelIssue: () => undefined, aiPaused: () => false, question: { ask: async () => {}, close: async () => {} },
+      reads, web, stopTurn: async () => {}, modelIssue: () => undefined, silentSince: () => undefined, aiPaused: () => false, question: { ask: async () => {}, close: async () => {} },
       withdraw: async () => 'withdrawn', takeTask: async () => 'withdrawn',
       runTurn: async (turn) => {
         const turn_id = `turn_${String(++turns)}`; turn.begun(turn_id);
@@ -152,7 +152,7 @@ export const setupGoals = async (page: Page, now: number, work?: {
   const tools = createGoalTools({
     store, service, reads, web, automations: { told: none, doing: async () => new Map(), opens: async (name) => (name === GOAL_OPENS_CONNECTIONS ? { kind: 'connections', name } : undefined) }, suggestions: { prepare: none, asked: none, apply: none }, timeZone: () => TIME_ZONE, now: () => state.now,
     addTask: async (task) => { state.tasks.push(task.title); return { id: `task:${String(state.tasks.length)}` }; },
-    mail: { mailboxes: () => [], email: () => undefined, cameBack: () => undefined, answers: () => false, newestFrom: () => undefined, nameOf: () => undefined, send: async () => { throw new Error('No mailbox here.'); }, claim: () => null, unsure: async () => {} },
+    mail: { mailboxes: () => [], email: () => undefined, cameBack: () => undefined, answers: () => false, silentSince: () => undefined, newestFrom: () => undefined, nameOf: () => undefined, send: async () => { throw new Error('No mailbox here.'); }, claim: () => null, unsure: async () => {} },
   });
   // As the server does when it starts: until then no goal of its own work takes a turn.
   await service.tick();

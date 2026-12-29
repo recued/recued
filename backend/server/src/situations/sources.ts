@@ -40,7 +40,7 @@ import { rememberAssetDetailsRead } from './asset-projection-provenance.js';
 import { placeCountry } from './country-place.js';
 import { ruleStatement } from './rule-titles.js';
 import { bookingInviteUid, occasionOwningEvent, occasionOwningInvite } from './occasion-calendar-sync.js';
-import { ASSET_LOAN_KIND, ASSET_SEARCH_TERMS, BODY_CLASS_ID, BODY_RANGES_SETTING, PURSUIT_CLASS_ID, PURSUIT_HOW_OFTEN_DAYS, pursuitCadence, pursuitDays, pursuitMilestoneIdeas, pursuitPauseLiftedAt } from '@recued/contracts';
+import { ASSET_LOAN_KIND, ASSET_SEARCH_TERMS, BODY_CLASS_ID, BODY_RANGES_SETTING, PURSUIT_CLASS_ID, pursuitCadence, pursuitChatHowOften, pursuitMilestoneIdeas, pursuitPauseLiftedAt, pursuitStepRhythm } from '@recued/contracts';
 import { assetSearchTermsFromJson, readAssetTypeSearchTerms } from '../asset-search-terms.js';
 
 const PAGE = 500;
@@ -688,8 +688,7 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
       const counted_parts = pursuitPartsCounted(asset, (id) => deps.work.listAssetChildren(id)).map((part) => part.id);
       // 2026-12-16 (D-342 §84) — and what moves its steps off their floor (`scaleOf`).
       const scale = scaleOf(asset);
-      const candidate: StepCandidate = { id: asset.id, every_days: PURSUIT_HOW_OFTEN_DAYS[cadence],
-        days: pursuitDays(asset.settings),
+      const candidate: StepCandidate = { id: asset.id, ...pursuitStepRhythm(asset.settings),
         ...(last_done !== undefined ? { last_done } : {}), load: loadOf(asset), ...(urgent_on !== undefined ? { urgent_on } : {}),
         ...(own_on !== undefined ? { own_on } : {}),
         ...(counted_parts.length > 0 ? { counted_parts } : {}), ...(scale !== undefined ? { scale } : {}) };
@@ -727,16 +726,17 @@ export const buildSituationSources = (deps: SituationSourcesDeps): SituationSour
      *  "maybe we can simplify to without needing a day count") — no longer how many days ago; after a break
      *  (`stepAfterBreak`: "we probably need a better restart policy"), that it is a return after one. 2026-12-24 (D-342
      *  §102) — or by the sizes on record, as its pace reads them (`returning`): what else was kept for it is no session. */
-    const stepDue = (asset: Asset, returning = false): NonNullable<SituationFact['suggest_step']> => {
+    const stepDue = (asset: Asset, returning = false): SituationFact['suggest_step'] => {
       const zone = deps.timeZone(); const done = lastDoneOf.get(asset.id);
       // A marked pursuit is never Off: the step candidates leave those out.
-      const how = pursuitCadence(asset.settings) ?? 'weekly';
+      const how = pursuitChatHowOften(asset.settings);
+      if (how === 'off') return undefined;
       const last_day = lastDayOf(asset); const lastDay = last_day !== undefined ? { last_day } : {};
       if (done === undefined) return { how_often: how, ...lastDay };
       const day = assetDateAt(done, zone);
       // 2026-12-21 (D-342 §95) — a break against the days from its last session to the step due after it.
       const candidate = stepCandidates.get(asset.id)
-        ?? { every_days: PURSUIT_HOW_OFTEN_DAYS[how], days: pursuitDays(asset.settings) };
+        ?? pursuitStepRhythm(asset.settings);
       const back = returning || stepAfterBreak(candidate, pursuitDayMs(done, zone), pursuitDayMs(now(), zone));
       return { how_often: how, last_done: `${weekdayOf(day)} ${day}`, ...(back ? { after_break: true as const } : {}),
         ...lastDay };

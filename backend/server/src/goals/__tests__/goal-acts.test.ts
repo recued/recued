@@ -1,8 +1,9 @@
 /** D-419 §5.11 — what a goal asked its owner: what each step reaches, whether another may be asked, and what became of it. */
 import { describe, expect, it } from 'vitest';
 
-import { GOAL_NOES_IN_A_ROW, GOAL_REFUSED_FOR_MS, goalAnswersBack, goalAskRefused, goalNoted, goalRefusals, settleGoalActs } from '../goal-acts.js';
+import { GOAL_NOES_IN_A_ROW, GOAL_REFUSED_FOR_MS, goalAnswersBack, goalAskRefused, goalNoted, goalRefusals, goalSilences, settleGoalActs } from '../goal-acts.js';
 import { goalEmailId, type GoalCameBack } from '../goal-email.js';
+import type { GoalWaitOutcome } from '../goal-look.js';
 import type { GoalActKept } from '../goal-store.js';
 import { goalActionPath, goalTargetsMeet, goalTargetsOf } from '../goal-targets.js';
 
@@ -129,7 +130,7 @@ describe('what became of it', () => {
   });
 
   it('⛔ a yes counts once how it ended is known: done, not through, or not known', () => {
-    const act = ask({ text: 'Create one Airtable record: Acme' });
+    const act = ask({ text: 'Create one Airtable record: Acme', tool: MAKE });
     expect(said(act, { outcome: 'yes', at: NOW - 60_000 }).acts).toEqual([]);
     expect(said(act, { outcome: 'yes', ended: 'done' })).toMatchObject({ acts: [{ state: 'done' }], lines: [{ text: 'You said yes, and it is done: Create one Airtable record: Acme.' }], reasons: ['answered'] });
     expect(said({ ...act, ended: 'failed', note: 'The mailbox refused it.' }, { outcome: 'yes' })).toMatchObject({ acts: [{ state: 'failed' }], lines: [{ text: 'You said yes, but it did not go through: Create one Airtable record: Acme. The mailbox refused it.' }] });
@@ -146,6 +147,25 @@ describe('what became of it', () => {
     expect(said(act, { outcome: 'yes', ended: 'failed', ended_at: NOW - 2 * 60_000 })).toMatchObject({ acts: [{ state: 'failed' }], lines: [{ text: 'You said yes, but it did not go through: Create one Airtable record: Acme.' }] });
     // A server that stopped in between told nobody: an hour later it is not known either.
     expect(said(act, { outcome: 'yes', at: NOW - HOUR })).toMatchObject(unsure);
+  });
+
+  // Live, 2026-12-23 to 26: five turns started for a yes to an email, and three of them only wrote on the goal's page that it had gone.
+  it.each<[string, Partial<GoalActKept>, GoalWaitOutcome, boolean]>([
+    ['a yes to an email, whose answer wakes it', {}, { outcome: 'yes', ended: 'done' }, false],
+    ['a yes to an automation it suggested', { tool: 'goal.suggest' }, { outcome: 'yes', ended: 'done' }, false],
+    ['a no to an email', {}, { outcome: 'no' }, false],
+    ['a no to a change in one of their apps', { tool: MAKE }, { outcome: 'no' }, false],
+    ['⛔ a yes to a change in one of their apps, which its next step may stand on', { tool: MAKE }, { outcome: 'yes', ended: 'done' }, true],
+    ['⛔ a yes to a time in their calendar', { tool: 'calendar.create' }, { outcome: 'yes', ended: 'done' }, true],
+    ['⛔ a yes with a note', {}, { outcome: 'yes', ended: 'done', note: 'Next time in German' }, true],
+    ['⛔ a no with a note', {}, { outcome: 'no', note: 'Too pushy' }, true],
+    ['⛔ a yes to an email that did not go', {}, { outcome: 'yes', ended: 'failed' }, true],
+    ['⛔ a yes nobody can tell the end of', {}, { outcome: 'yes', at: NOW - HOUR }, true],
+    ['⛔ no answer in time', {}, { outcome: 'expired' }, true],
+  ])('what starts a turn at once, and what its next one takes up: %s', (_what, over, outcome, at_once) => {
+    const { acts, lines, reasons } = said(ask(over), outcome);
+    expect([acts.length, reasons]).toEqual([1, at_once ? ['answered'] : []]);
+    expect(lines).toEqual([{ kind: 'approval', text: expect.any(String), ...(at_once ? { would_start: 'answered' } : { later: true }) }]);
   });
 
   it('a no, no answer, and one nothing says the end of', () => {
@@ -199,5 +219,60 @@ describe('what came back to the emails it sent', () => {
     expect(none(sent({ tool: MAKE }))).toEqual([]);
     expect(none(sent({ at: NOW - 91 * DAY }))).toEqual([]);
     expect(none(sent({ state: 'unsure' }))).toHaveLength(1);
+  });
+});
+
+describe('the emails nobody has answered', () => {
+  const TO = 'billing@acme.example';
+  const sent = (days: number, over: Partial<GoalActKept> = {}): GoalActKept => ask({ state: 'done', at: NOW - days * DAY - HOUR, settled_at: NOW - days * DAY, ...over });
+  /** For how many days each has waited, of those a turn is told of. */
+  const told = (acts: readonly GoalActKept[], { left = 60, waiting = [] as string[], silent = (email: { readonly at: number }): number | undefined => email.at } = {}): number[] =>
+    [...goalSilences(acts, silent, { now: NOW, days_left: left, waiting }).values()];
+
+  it('are told of after five days, and after three once the goal has two weeks or less', () => {
+    expect(told([sent(4.9)])).toEqual([]); expect(told([sent(5)])).toEqual([5]); expect(told([sent(6.9)])).toEqual([6]);
+    expect(told([sent(3)], { left: 15 })).toEqual([]); expect(told([sent(3)], { left: 14 })).toEqual([3]); expect(told([sent(2.9)], { left: 1 })).toEqual([]);
+  });
+
+  it('⛔ are news to one turn, and to another only after as long again', () => {
+    const heard = (days: number, ago: number): GoalActKept => sent(days, { silence_told_at: NOW - ago * DAY });
+    expect(told([heard(7, 0.1)])).toEqual([]); expect(told([heard(11, 4.9)])).toEqual([]); expect(told([heard(12, 5)])).toEqual([12]);
+    // The owner's side wrote again since: five days of silence begin anew.
+    expect(told([heard(12, 7)], { silent: () => NOW - 4 * DAY })).toEqual([]); expect(told([heard(12, 7)], { silent: () => NOW - 5 * DAY })).toEqual([5]);
+  });
+
+  it('are counted from when the owner\'s side last wrote to them, and are none once somebody answered', () => {
+    expect(told([sent(9)], { silent: () => NOW - 2 * DAY })).toEqual([]); expect(told([sent(9)], { silent: () => NOW - 6 * DAY })).toEqual([6]);
+    expect(told([sent(9)], { silent: () => undefined })).toEqual([]);
+    const asked: unknown[] = []; const act = sent(9);
+    told([act], { silent: (email) => { asked.push(email); return undefined; } });
+    expect(asked).toEqual([{ to: TO, reconciliation_id: goalEmailId('g', act.content!), at: NOW - 9 * DAY }]);
+  });
+
+  it('are the last to each person, each by its own id', () => {
+    const [last, first, other] = [sent(6), sent(12), sent(8, { targets: ['to:ana@globex.example'] })];
+    expect([...goalSilences([last, other, first], (email) => email.at, { now: NOW, days_left: 60, waiting: [] })]).toEqual([[last.act_id, 6], [other.act_id, 8]]);
+  });
+
+  it('⛔ not while one to them waits for its owner, after a fresh no to one, of what never went, or of anything but an email', () => {
+    expect(told([ask(), sent(9)])).toEqual([]);
+    // A step of one of its automations waits for a yes to write to them: that asks them already.
+    expect(told([sent(9)], { waiting: ['id:inv_1', `to:${TO}`] })).toEqual([]); expect(told([sent(9)], { waiting: ['to:ana@globex.example'] })).toEqual([9]);
+    expect(told([no({ settled_at: NOW - 2 * DAY }), sent(9)])).toEqual([]); expect(told([no({ settled_at: NOW - GOAL_REFUSED_FOR_MS }), sent(9)])).toEqual([9]);
+    for (const state of ['failed', 'lapsed', 'gone', 'unsure'] as const) { expect(told([sent(9, { state })])).toEqual([]); expect(told([sent(6, { state }), sent(9)])).toEqual([9]); }
+    expect(told([sent(9, { tool: MAKE })])).toEqual([]); expect(told([sent(91)])).toEqual([]);
+  });
+
+  it('⛔ never one that came back undelivered, or was answered, also when nothing in the mailbox says so any more', () => {
+    const back: GoalCameBack = { slug: 'work', record_id: 'mail:1', from: TO, subject: 'Re', received_at: NOW - 8 * DAY };
+    expect(told([sent(9, { came_back: { ...back, undelivered: true } })])).toEqual([]); expect(told([sent(9, { came_back: back })])).toEqual([]);
+    expect(told([sent(6), sent(9, { came_back: back })])).toEqual([6]);
+  });
+
+  it('⛔ not after three in a row: another email is no way forward then', () => {
+    expect(told([sent(6), sent(12)])).toEqual([6]); expect(told([sent(6), sent(12), sent(18)])).toEqual([]);
+    // They had answered the first one, so only two went unanswered since.
+    const came_back: GoalCameBack = { slug: 'work', record_id: 'mail:1', from: TO, subject: 'Re', received_at: NOW - 17 * DAY };
+    expect(told([sent(6), sent(12), sent(18, { came_back })])).toEqual([6]);
   });
 });

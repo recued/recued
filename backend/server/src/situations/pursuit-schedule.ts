@@ -6,7 +6,7 @@
  *
  *  It says too when none can come: a step and a milestone come only in a stream's suggestions, and a private pursuit
  *  only in a stream that names private items; Ask me in the evening asks only while Close the day is on. */
-import { assetDateAt, calendarDayMs, nextPursuitDay, PURSUIT_CLASS_ID, PURSUIT_HOW_OFTEN_DAYS, pursuitDays, pursuitCadence, pursuitIsMilestone, type Asset,
+import { assetDateAt, calendarDayMs, nextPursuitDay, PURSUIT_CLASS_ID, pursuitCadence, pursuitIsMilestone, pursuitStepRhythm, type Asset,
   type Episode, type SituationRef, type Task, type YoursPursuitSchedule } from '@recued/contracts';
 import type { MilestoneDue, MilestoneFacts } from './pursuit-milestones.js';
 import type { PaceSession } from './pursuit-pace.js';
@@ -106,8 +106,7 @@ export const pursuitMilestoneFacts = (asset: Asset, read: {
 }): MilestoneFacts => {
   const made = pursuitPartsCounted(asset, read.parts).filter((part) => pursuitIsMilestone(part) && part.deleted_at == null).map((part) => part.created_at);
   // 2026-12-21 (D-342 §95) — a break against its steps as they come, by its scale where given.
-  const rhythm = { every_days: PURSUIT_HOW_OFTEN_DAYS[pursuitCadence(asset.settings) ?? 'weekly'],
-    days: pursuitDays(asset.settings), ...(read.scale !== undefined ? { scale: read.scale } : {}) };
+  const rhythm = { ...pursuitStepRhythm(asset.settings), ...(read.scale !== undefined ? { scale: read.scale } : {}) };
   const on_break = read.last_done !== undefined
     && stepAfterBreak(rhythm, pursuitDayMs(read.last_done, read.time_zone), pursuitDayMs(read.now, read.time_zone));
   return { session_weeks: pursuitSessionWeeks(read.episodes, asset, read.time_zone, read.parts, read.tasks, read.progress),
@@ -207,22 +206,25 @@ const dayOf = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 export const pursuitSchedule = (facts: PursuitScheduleFacts): YoursPursuitSchedule => {
   const { asset, time_zone: zone } = facts;
   const today = assetDateAt(facts.now, zone);
-  // 2026-12-08 (D-342 §47) — none at all while its How often is Off (`how` undefined): `every` is then not read.
-  const how = pursuitCadence(asset.settings); const every = PURSUIT_HOW_OFTEN_DAYS[how ?? 'weekly'];
+  // 2026-12-08 (D-342 §47) — none at all while its How often is Off (`how` undefined): its rhythm is then not read.
+  const how = pursuitCadence(asset.settings);
   // 2026-12-05 — and its Days of week: each comes on the first of them from the day its How often is up.
-  const days = pursuitDays(asset.settings);
+  const rhythm = pursuitStepRhythm(asset.settings); const days = rhythm.days;
   const lastDone = facts.last_done !== undefined ? assetDateAt(facts.last_done, zone) : undefined;
   const later = (day: string): string => (day > today ? day : today);
   // The step: the morning's own rule, from the same facts.
-  const candidate = { id: asset.id, every_days: every, days, ...(facts.last_done !== undefined ? { last_done: facts.last_done } : {}),
+  const candidate = { id: asset.id, ...rhythm, ...(facts.last_done !== undefined ? { last_done: facts.last_done } : {}),
     ...(facts.scale !== undefined ? { scale: facts.scale } : {}), ...(facts.whole_on !== undefined ? { whole_on: facts.whole_on } : {}) };
   const comes = stepComesOn(candidate, facts.offered, zone, facts.now);
+  // 2026-12-26 — the first of its days once a pause is over, as the morning has it: paused until a Sunday and brought up
+  // only on Saturdays, it comes that Saturday, not on the Sunday its page named.
+  const back = facts.paused_until !== undefined ? nextPursuitDay(days, facts.paused_until) : undefined;
   // 2026-12-06 (D-342 §39) — a milestone has no step of its own: it is a date on the path.
   const step: YoursPursuitSchedule['step'] = pursuitIsMilestone(asset) ? { off: 'milestone' } : how === undefined ? { off: 'how_often_off' }
     : facts.suggestions === 'off' ? { off: 'no_suggestions' }
     : facts.suggestions === 'private_off' ? { off: 'private' }
       // 2026-12-08 (D-342 §51) — paused, from the day the no names at the earliest.
-      : { from: facts.paused_until !== undefined && facts.paused_until > dayOf(comes) ? facts.paused_until : dayOf(comes),
+      : { from: back !== undefined && back > dayOf(comes) ? back : dayOf(comes),
         ...(facts.paused_until !== undefined ? { paused_until: facts.paused_until } : {}),
         ...(facts.offered !== undefined ? { last_on: assetDateAt(facts.offered, zone) } : {}) };
   // The evening, as the notice goes by (`eveningAsks`). 2026-12-16 (D-342 §84; the owner: "go with your proposal") — on
@@ -233,12 +235,13 @@ export const pursuitSchedule = (facts: PursuitScheduleFacts): YoursPursuitSchedu
   if (asset.settings.evening === true) {
     if (how === undefined) evening = { off: 'how_often_off' };
     else if (!facts.close_day) evening = { off: 'close_day_off' };
-    else if (facts.paused_until !== undefined) evening = { from: nextPursuitDay(days, facts.paused_until), paused_until: facts.paused_until };
     else {
       const asked_on = facts.asked !== undefined ? calendarDayMs(facts.asked) ?? undefined : undefined;
       const tonight = facts.asked !== today && facts.offered !== undefined && assetDateAt(facts.offered, zone) === today;
       const next = stepComesOn({ ...candidate, ...(asked_on !== undefined ? { asked_on } : {}) }, facts.offered, zone, facts.now);
-      evening = { from: tonight ? today : later(dayOf(next)), ...(facts.asked !== undefined ? { last_on: facts.asked } : {}) };
+      evening = back !== undefined && facts.paused_until !== undefined
+        ? { from: back > dayOf(next) ? back : dayOf(next), paused_until: facts.paused_until }
+        : { from: tonight ? today : later(dayOf(next)), ...(facts.asked !== undefined ? { last_on: facts.asked } : {}) };
     }
   }
   const milestone = facts.milestone && facts.suggestions === 'on'

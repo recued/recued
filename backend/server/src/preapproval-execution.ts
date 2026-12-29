@@ -459,6 +459,10 @@ export const createPreapprovalExecutionRuntime = (deps: {
             mailMatches(String(input.instance), input);
             return { plan: run.plan, future_execution_ref: run.binding.future_execution_ref };
           },
+          mailDraft() {
+            const { subject } = run.plan.request;
+            return subject.kind === 'mail_draft' ? { draft_id: subject.draft_id, revision: subject.draft_revision } : undefined;
+          },
           async prepareMailCondition(instance, input) {
             if (run.plan.request.subject.kind !== 'mail_draft' || run.plan.request.subject.send_if_no_reply !== true) return undefined;
             mailMatches(instance, input);

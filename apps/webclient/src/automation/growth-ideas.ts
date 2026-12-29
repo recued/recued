@@ -1,4 +1,4 @@
-import { growthResults, type GrowthDaily, type GrowthEntry, type GrowthLibrary, type GrowthProfile, type GrowthView } from '@recued/contracts';
+import { growthIdeaCovered, growthResults, type GrowthDaily, type GrowthEntry, type GrowthLibrary, type GrowthProfile, type GrowthView } from '@recued/contracts';
 import { e, counted } from '@recued/ui-shared';
 import { button } from './growth-setup.js';
 import { external } from './growth-daily.js';
@@ -89,8 +89,7 @@ export function ideas(v:GrowthView,p:GrowthProfile) {
     const choices=d.work.filter(w=>w.idea===i.id);
     const work=choices[0];
     const canLink=!i.stale&&(!work||(!work.cases.length&&!work.route&&!work.closed));
-    const published=d.results?.some(e=>e.work && (e.kind==='placement'||e.kind==='action') && d.work.some(w=>w.id===e.work && w.idea===i.id && (e.kind==='placement'||w.route?.channel==='article')));
-    const state=i.article||published?'Covered':work?'In progress':'Unused';
+    const state=growthIdeaCovered(d,i)?'Covered':work?'In progress':'Unused';
     return `<section data-idea="${e(i.id)}" tabindex="-1" data-audience="${e(i.audience)}" data-coverage="${state}">
       <small>${state} · ${e(i.audience)}</small><h3>${e(i.question)}</h3>
       <p>${e(i.source)} · ${e(i.revision)} · ${e(i.entries.map(x=>x.name).join(', '))}</p>
@@ -104,11 +103,13 @@ export function ideas(v:GrowthView,p:GrowthProfile) {
       ${i.stale?'<strong>Source changed. Check the current entries before reuse.</strong>':''}
       <details><summary>${i.public?'Review public claim':'Verify a claim'}</summary>
         ${i.entries.map(x=>`<p>Saved · ${e(x.detail)}<br>Current · ${e(lib.entries.find(n=>key(n)===key(x))?.detail??'Removed')}</p>`).join('')}
-        <p>Check availability and prerequisites against a current guide or working example. Only enter wording and a source you can share publicly.</p>
+        <p>Check availability, prerequisites and limits against a current guide or working example. Use your own wording without names, quotes or private details. Put the shareable source link in Public proof.</p>
         <label>Public title<input name="public-title" maxlength="180" value="${e(i.public?.title??'')}"></label>
         <label>Public fact<textarea name="public-fact" maxlength="600">${e(i.public?.fact.fact??'')}</textarea></label>
         <label>Public proof<input name="public-proof" type="url" maxlength="500" value="${e(i.public?.fact.url??'')}"></label>
         ${button('verify/'+i.id,'I verified this claim')}</details>
+      ${i.public&&!i.stale?button('story/'+i.id,'Plan a story or Short'):
+        '<small>Verify a current claim to plan a story or Short.</small>'}
       ${choices.map(w=>{
         const rows=d.results?.filter(r=>r.work===w.id)??[];
         return '<div>'+button('work/'+w.id,'Open contribution'+(w.route?' · '+w.route.name:''))+

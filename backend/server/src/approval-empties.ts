@@ -2,11 +2,11 @@
  *  have fallen out. An empty control, an empty request envelope and a field sent empty are different things. */
 import {
   askDetailLabel, emptiesDetail, humanizeAskField, parseMailDraftContent, stripCorePrefix, type ApiExecutionBinding, type ArgEditField, type Checkpoint,
-  type ExecutionSource, type IngredientManifest, type RecordsExecutionBinding, type ServerPendingAskDetail,
+  type ExecutionSource, type IngredientManifest, type RecordsExecutionBinding, type ServerPendingAskDetail, withoutSecretsOf,
 } from '@recued/contracts';
 import { describeCatalogDispatch } from '@recued/engine';
 import { buildConnectionApiBody } from '@recued/ingredients';
-import { isSecretShapedKey, reviewField } from './ask-card-default-details.js';
+import { isSecretShapedKey } from './ask-card-default-details.js';
 import { kernelReviewDetails, kernelSlugOf } from './ask-card-kernel-details.js';
 import { buildAskLandingDetails } from './ask-landing-held-op-details.js';
 import type { ReadRecordNow, RecordNow } from './changed-since-written.js';
@@ -104,12 +104,13 @@ const recordsFields = (action: string, args: Args): Field[] => {
 /** Replacing an object also clears members left out of the new value. Do not report a field
  *  already empty, or a child whose whole parent is already being named. */
 const lostFields = (record: RecordNow, root: string): Field[] => {
+  const hide = withoutSecretsOf(record.values);
   const compare = (before: RecordNow['values'], after: RecordNow['sends'], parent: string): Field[] =>
     Object.entries(before).flatMap(([field, was]) => {
       if (empty(was) || isSecretShapedKey(field)) return [];
       const key = parent ? `${parent}.${field}` : field;
       const next = Object.hasOwn(after, field) ? after[field] : undefined;
-      if (next === undefined || empty(next)) return [{ key, path: `${root}.${key}`, was }];
+      if (next === undefined || empty(next)) return [{ key, path: `${root}.${key}`, was: hide(key, was) }];
       return object(was) && object(next) ? compare(was, next, key) : [];
     });
   return compare(record.values, record.sends, '');
@@ -214,7 +215,8 @@ const namedChange = (key: string, fields: readonly ArgEditField[], slug: string,
   const field = key.replace(/^patch\./u, '');
   const current = now.values[field];
   if (current === undefined || empty(current)) return [];
-  const values = { [field]: reviewField(field, current, 'json').value };
+  const values = { [field]: current };
+  // Without a secret in it, as the rows of the call are.
   const read = kernelReviewDetails(slug, now.inside ? { [now.inside]: values } : values);
   if (!read) return [name];
   const rows = buildAskLandingDetails({ args: read.args, arg_schema: { fields: read.fields }, proposed_action: '' }, { timeZone: zone }).details;
@@ -224,9 +226,8 @@ const namedChange = (key: string, fields: readonly ArgEditField[], slug: string,
 
 const replacementName = (key: string, was: unknown): string[] => {
   if (key.split('.').some(isSecretShapedKey)) return [];
-  const safe = reviewField(key, was, 'json').value;
-  const value = Array.isArray(safe) && safe.every((part) => typeof part === 'string') ? safe.join(', ')
-    : typeof safe === 'string' ? safe : JSON.stringify(safe);
+  const value = Array.isArray(was) && was.every((part) => typeof part === 'string') ? was.join(', ')
+    : typeof was === 'string' ? was : JSON.stringify(was);
   const line = value.replace(/\s+/gu, ' ').trim();
   return [`${fieldName(key, [])} (now: ${line.length > 90 ? line.slice(0, 89) + '…' : line})`];
 };

@@ -1020,6 +1020,13 @@ export const RECEPTION_DROP_UPLOADER_SRC = `${RECEPTION_PAGE_STATIC_PATH_PREFIX}
 export const RECEPTION_PAGE_STYLE_SRC = `${RECEPTION_PAGE_STATIC_PATH_PREFIX}style.css?v=${createHash('sha256')
   .update(RECEPTION_PAGE_STYLE_CSS).digest('hex').slice(0, 12)}`;
 
+/** A visitor's page for the owner's preview, with its styles inside it. The app shows it in a frame of its own page
+ *  (`srcdoc`), where a link to them asks the app's address: this server's, or app.recued.com, which has none.
+ *  2026-12-27 — there "View as visitor" showed a form without its look, and the field its styles hide from people. */
+export const withPreviewStyles = (html: string): string => html
+  .replace(/<link rel="stylesheet" href="[^"]*">/u, () => `<style>${RECEPTION_PAGE_STYLE_CSS}</style>`)
+  .replace("style-src 'self'", "style-src 'unsafe-inline'");
+
 const RECEPTION_STATIC_ASSETS: Readonly<Record<string, ReceptionStaticAsset>> = {
   'style.css': {
     content_type: 'text/css; charset=utf-8',

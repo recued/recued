@@ -16,8 +16,8 @@
  *  Spec: D-158 § A.4 / N.4 + D-163 § N.1-N.3.
  */
 
-import type { AskExtras } from '../types.js';
-import type { AskOption, ChannelName, NotificationMessage } from '../types.js';
+import type { AskExtras, PendingAsk } from '../types.js';
+import type { ChannelName, NotificationMessage, OfferedOption } from '../types.js';
 import type { AskDeliveryEnvelope, AskDeliveryOutcome, AskDeliveryReceipt } from '../ask-delivery-store.js';
 
 /** D-163 N.1 — three capability classes. The medium declares which one
@@ -113,7 +113,7 @@ export interface Channel {
   deliverAsk(
     ask_id: string,
     message: NotificationMessage,
-    options: readonly AskOption[],
+    options: readonly OfferedOption[],
     /** D-234 § 234.4e/f — the note prompt and the readable body. OPTIONAL and
      *  additive: an adapter that can render neither (slack / telegram / email
      *  today) ignores it and delivers the option set exactly as before, which is
@@ -123,6 +123,11 @@ export interface Channel {
     extras?: AskExtras,
   ): Promise<void>;
 
+  /** 2026-12-26 — where one tap is no answer yet, because a wrong one would last (`OfferedOption.confirm`): ask, where
+   *  this ask stands, whether `chosen` is meant; with none, show its answers again ("Back"). Throws when it could not be
+   *  shown. A chat app's alone: every other surface asks before it sends an answer. */
+  confirmAnswer?(ask_id: string, options: readonly OfferedOption[], chosen?: OfferedOption): Promise<void>;
+
   /** Resolve a delivered ask prompt — because it was answered here, or
    *  closed after being answered on another channel (I-6 multi-channel
    *  close). MUST be idempotent: closing an already-closed or unknown
@@ -130,6 +135,10 @@ export interface Channel {
    *  shows beneath it, or why it closed when no one answered it ("Replaced by a newer version."),
    *  which it shows above it (`ChannelClose.unanswered`); others ignore it. */
   closeAsk(ask_id: string, note?: string, close?: ChannelClose): Promise<void>;
+
+  /** D-177 N.10 (2026-12-27) — tell the one who answered here, after the ask had closed with no answer, that theirs
+   *  changed nothing (`closedUnansweredWords`). Email's alone: a press is told where it was pressed. */
+  tellClosedUnanswered?(ask: PendingAsk): Promise<void>;
 
   /** D-325's receipt-aware path. A definite refusal is not_delivered; a timeout,
    * disconnect or lost acknowledgement is unknown. Never silently fall back to

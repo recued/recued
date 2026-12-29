@@ -18,6 +18,13 @@ export interface KernelArgumentSchema {
 
 /** Only explicit contracts enter validation. Legacy manifest defaults do not. */
 export const typedKernelArguments = (op: string, args: Readonly<Record<string, unknown>> = {}): KernelArgumentSchema | undefined => {
+  if (op === 'core.webhook.conversation.track') return {
+    type: 'object', additionalProperties: false, required: ['event_ref', 'project'],
+    properties: {
+      event_ref: { type: 'string', description: 'Use {{context.webhook.event_ref}} from this delivery.' },
+      project: { type: 'string', description: 'The GitHub repository that sent the event, as owner/name.' },
+    },
+  };
   if (op === 'core.storage.csv.inspect') return CSV_INSPECT_ARGUMENTS;
   if (op !== 'core.storage.csv.transform') return;
   const operation = Object.hasOwn(args, 'operation') ? args.operation : undefined;

@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buttonWords } from './button-words.js';
 import { decodeChoice, encodeChoice } from './callback.js';
 import { attachmentFilename, sendSlackAttachment } from './attachments.js';
 import { fitText } from './fit-text.js';
@@ -297,6 +298,16 @@ const unpackMimeType = (contentType: string | undefined, fallback: string): stri
  *  read it, or answered what it asks. An AI may have written that address, with what it read inside it (D-419 review). */
 const NO_PREVIEW = { unfurl_links: false, unfurl_media: false } as const;
 
+/** Slack's cap on a button's words. */
+const SLACK_BUTTON_LABEL_MAX = 75;
+
+/** Slack's own question before a button's press is sent (Block Kit's confirmation dialog object: a title of up to 100
+ *  characters, a text of up to 300, two buttons of up to 30). All of it is plain text, so an option's words mark nothing. */
+const confirmDialog = (label: string, words: string) => {
+  const plain = (text: string) => ({ type: 'plain_text', text });
+  return { title: plain(`${label}?`), text: plain(words), confirm: plain('Confirm'), deny: plain('Cancel'), style: 'danger' };
+};
+
 export const createSlackTransport = (
   options: SlackTransportOptions = {},
 ): InteractiveTransport => {
@@ -343,9 +354,12 @@ export const createSlackTransport = (
     // Slack's `value` cap is 2,000 bytes — never a constraint here.
     const elements = prompt.options.map((opt, i) => ({
       type: 'button',
-      text: { type: 'plain_text', text: opt.label },
+      text: { type: 'plain_text', text: buttonWords(opt, SLACK_BUTTON_LABEL_MAX) },
       action_id: `recued_choice_${i}`,
-      value: encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id),
+      // Slack asks by itself and sends the press only after "Confirm", so this press is the confirmed one.
+      value: encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id, opt.confirm === undefined ? opt.press : 'confirmed'),
+      ...(opt.press === 'confirmed' ? { style: 'danger' } : {}),
+      ...(opt.confirm === undefined ? {} : { confirm: confirmDialog(opt.label, opt.confirm) }),
     }));
     const outcome = await post(
       vendor_message_id === undefined ? SLACK_POST_MESSAGE_URL : SLACK_UPDATE_URL,
@@ -497,11 +511,7 @@ export const createSlackTransport = (
     if (user === null || typeof user !== 'object') return null;
     const uid = (user as Record<string, unknown>).id;
     if (typeof uid !== 'string' || uid.length === 0) return null;
-    const result: ParsedInboundChoice = {
-      correlation_id: choice.correlation_id,
-      option_id: choice.option_id,
-      from: uid,
-    };
+    const result: ParsedInboundChoice = { ...choice, from: uid };
     // The prompt the press answers — `container.message_ts` is the
     // canonical field; `message.ts` is the fallback.
     const container = env.container;

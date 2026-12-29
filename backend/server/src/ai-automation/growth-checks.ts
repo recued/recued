@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import {
-  growthCanDraft, growthCanWatch, growthSourceSelected, growthSources, type GrowthCase, type GrowthChannel, type GrowthCheck, type GrowthDesk, type GrowthNext,
+  githubDiscussionUrl, growthCanDraft, growthCanWatch, growthNeedsDiscussion, growthSourceSelected, growthSources, type GrowthCase, type GrowthChannel, type GrowthCheck, type GrowthDesk, type GrowthNext,
   type GrowthOpportunity, type GrowthProfile, type GrowthRun, type GrowthSorting, type GrowthView,
 } from '@recued/contracts';
 import { FeedError } from '../http-toolkit/public-feed.js';
 import { reports } from './growth-results.js';
-import { capacity, relevant } from './growth-daily.js';
+import { capacity, excluded, relevant } from './growth-daily.js';
+import { evaluateCriteria } from './growth-criteria.js';
 import { nextCheck } from './resolve-request.js';
-import { discussion, GrowthReadError, opportunities, rankOpportunity, type GrowthFetch } from './growth-sources.js';
+import { discoveryFeeds, discussion, GrowthReadError, issueComments, opportunities, rankOpportunity, type GrowthFetch } from './growth-sources.js';
 import { firstChannel, templateDraft } from './growth-drafts.js';
 import { GROWTH_SORT_BATCH } from './growth-sorting.js';
 
@@ -25,6 +26,8 @@ export interface GrowthBook {
   history: GrowthRun[];
   seen: string[];
   baseline: Record<string, string[]>;
+  /** Rotate the bounded comment reads when earlier threads all failed a rule. */
+  inspectedThrough?: string;
   notice?: string;
   lease?: number;
 }
@@ -46,6 +49,8 @@ export function caseKey(item: GrowthOpportunity) {
   const url = new URL(item.url);
   url.hash = '';
   url.hostname = url.hostname.replace(/\.$/,'');
+  const thread = githubDiscussionUrl(url.href);
+  if (thread) return thread.url;
   if (item.source === 'forum' || item.forum_link) {
     const id = url.pathname.match(/^\/t\/(?:(?!\d+\/)[^/]+\/)?([1-9]\d*)(?:\/\d+)?\/?$/)?.[1];
     if (id) return url.origin + '/t/' + id;
@@ -59,7 +64,12 @@ export function caseKey(item: GrowthOpportunity) {
 
 function known(book: GrowthBook, item: GrowthOpportunity) {
   const key = caseKey(item);
-  return book.seen.includes(key) || [...book.desk?.archive ?? [],...book.desk?.aside ?? []].some(c=>caseKey(c)===key)
+  // Older keys already dropped fragments but kept the repository's original case.
+  // Only fold case for a canonical GitHub discussion, since other paths can be case-sensitive.
+  const seen = githubDiscussionUrl(key)
+    ? book.seen.some(old => old.length === key.length && old.toLowerCase() === key)
+    : book.seen.includes(key);
+  return seen || [...book.desk?.archive ?? [],...book.desk?.aside ?? []].some(c=>caseKey(c)===key)
     || book.cases.some(c => caseKey(c) === key
       || (c.thread && c.thread === item.thread && c.source === item.source && new URL(c.url).host === new URL(item.url).host));
 }
@@ -115,9 +125,17 @@ interface CheckContext {
 async function sortFinds(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx: CheckContext, fresh: GrowthOpportunity[],
   from: Map<string,Set<string>>) {
   const desk = book.desk!;
-  const next = fresh.slice(0,GROWTH_SORT_BATCH);
+  const daily = p.criteria?.maxDaily;
+  const remaining = daily === undefined ? GROWTH_SORT_BATCH : Math.max(0,daily - (book.usage.evaluated ?? 0));
+  const limit = Math.min(GROWTH_SORT_BATCH, remaining);
+  if (!limit) {
+    run.notes.push('Daily limit for AI sorting reached. Ranked finds by words.');
+    return;
+  }
+  const next = fresh.slice(0,limit);
   const open = book.cases.filter(c => c.source !== 'owner' && growthSourceSelected(c,p) && !c.sorted && !c.dismissed && !c.feedback && !c.watching && !c.follow_up
-    && !c.updates.length && !c.events.length && !desk.work.some(w => w.cases.includes(c.id))).slice(0,GROWTH_SORT_BATCH - next.length);
+    && !c.updates.length && !c.events.length && !desk.work.some(w => w.cases.includes(c.id)) && !excluded(c,desk)
+    && (!p.criteria || (relevant(p,{...c},desk) && evaluateCriteria(c,p.criteria,ctx.now).accepted))).slice(0,limit - next.length);
   const verdicts = next.length + open.length ? await ctx.sort([...next,...open]) : undefined;
   if (!verdicts) return;
   const useful = new Map<GrowthOpportunity,GrowthSorting | undefined>();
@@ -150,20 +168,85 @@ async function sortFinds(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx
   return useful;
 }
 
+function issueQuery(p:GrowthProfile, name:string, now:number) {
+  const rule=p.criteria;
+  const hard=(mode?:string)=>mode===undefined || mode==='require';
+  const state=hard(rule?.stateMode)?rule?.state??'open':'any';
+  const {minReplies:min,maxReplies:max}=rule??{};
+  const since=(ms:number)=>new Date(now-ms).toISOString().slice(0,10);
+  // Ask for a matching page before the server's own, more precise checks.
+  // Do not put local keywords, account names or sorting instructions here.
+  return [
+    '"'+name.replaceAll('"',' ')+'"', 'is:issue', state==='any'?'':'is:'+state,
+    ...(p.github!.all?[]:p.github!.projects.map(at=>'repo:'+at)),
+    rule?.createdDays && hard(rule.ageMode)?'created:>='+since(rule.createdDays*day):'',
+    rule?.activeHours && hard(rule.activityMode)?'updated:>='+since(rule.activeHours*3600000):'',
+    !hard(rule?.repliesMode)?'':max!==undefined?'comments:'+(min??0)+'..'+max:min!==undefined?'comments:>='+min:'',
+  ].filter(Boolean).join(' ');
+}
+
+const bestFirst = (a:GrowthOpportunity,b:GrowthOpportunity) =>
+  (b.preference??0)-(a.preference??0) || b.score-a.score || (b.published??0)-(a.published??0) || a.url.localeCompare(b.url);
+
+async function filterFinds(fresh:Map<string,GrowthOpportunity>,book:GrowthBook,p:GrowthProfile,run:GrowthRun,ctx:CheckContext) {
+  const rules=p.criteria!;
+  const inspect=growthNeedsDiscussion(rules);
+  const result:GrowthOpportunity[]=[];
+  const pending:GrowthOpportunity[]=[];
+  let rejected=0;
+  function finish(item:GrowthOpportunity) {
+    const verdict=evaluateCriteria(item,rules,ctx.now);
+    if (!verdict.accepted) { rejected++; return; }
+    if (verdict.bonus) item.preference=verdict.bonus;
+    item.reasons.push(...verdict.reasons);
+    result.push(item);
+  }
+  for (const item of fresh.values()) {
+    if (inspect && item.source==='github' && item.issue) {
+      if (!evaluateCriteria(item,rules,ctx.now,true).accepted) { rejected++; continue; }
+      if (item.issue.comments!==0) { pending.push(item); continue; }
+      item.issue.discussion={text:'',maintainer:false,contacted:false,solved:false};
+    }
+    finish(item);
+  }
+  // Each issue can take several public reads. Keep the rest for the next run.
+  const start=pending.findIndex(c=>c.url===book.inspectedThrough)+1;
+  const check=[...pending.slice(start),...pending.slice(0,start)].slice(0,6);
+  let failed=0;
+  for (const item of check) {
+    ctx.guard();
+    try {
+      const data=await ctx.fetch('githubComments',item.url);
+      const discussion=issueComments(data,rules.login);
+      if (!discussion) throw new Error('No comment details');
+      item.issue!.discussion=discussion;
+    } catch {
+      failed++;
+    }
+    ctx.guard();
+    book.inspectedThrough=item.url;
+    finish(item);
+  }
+  if (failed) run.issues.push('Could not check public comments on '+failed+' GitHub issues. Firm comment rules need evidence.');
+  if (pending.length>check.length) run.notes.push('Checked up to six GitHub conversations. Run again to check more.');
+  if (rejected) run.notes.push('Filtered out by your criteria · '+rejected+'.');
+  return result.sort(bestFirst);
+}
+
 async function discover(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx: CheckContext) {
   if(p.review && book.desk && run.scheduled && capacity(book.desk,p,ctx.now).used>=p.review.capacity) {
     run.notes.push('Discovery skipped. Your week is full. Release a choice or wait for Monday.');
     return;
   }
   const terms = [...new Set([...p.topics,...p.competitors])];
+  const feeds = discoveryFeeds(p);
   const requests = p.sources.flatMap(source => {
-    const queries = source==='feed' ? p.feeds??[] : source === 'dev' ? terms.map(q => q.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'')).filter(Boolean) : terms;
+    const queries = source==='feed' ? feeds.keys() : source === 'dev' ? terms.map(q => q.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'')).filter(Boolean) : terms;
     return [...new Set(queries)].map(name => ({ source, name,
       // Default forum search favors established threads. Ask for recent open
       // conversations before applying the local freshness and relevance filters.
       term: source === 'forum' ? name + ' in:open order:latest_topic'
-        // All of GitHub is mostly noise. Ask for the exact words in the owner's projects only.
-        : source === 'github' ? '"' + name.replaceAll('"',' ') + '" is:issue is:open ' + p.github!.projects.map(at => 'repo:' + at).join(' ')
+        : source === 'github' ? issueQuery(p,name,ctx.now)
           : name }));
   });
   if (!requests.length) run.notes.push('Add a link for review or choose a public source in Setup.');
@@ -181,7 +264,7 @@ async function discover(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx:
         for (const item of items) from.set(caseKey(item),(from.get(caseKey(item)) ?? new Set()).add(label));
         return items;
       } catch(error) {
-        if(source==='feed') run.issues.push(new URL(term).hostname+' · '+(error instanceof FeedError?error.message:'Feed unavailable.'));
+        if(source==='feed') run.issues.push((feeds.get(term) ?? new URL(term).hostname)+' · '+(error instanceof FeedError?error.message:'Feed unavailable.'));
         else failed.add(error instanceof GrowthReadError ? error.message : growthSources[source] + ' could not answer some searches. Results may be incomplete.');
         return [];
       }
@@ -196,12 +279,13 @@ async function discover(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx:
   }
   const fresh = new Map<string,GrowthOpportunity>();
   for (const item of candidates.sort((a,b) => b.score - a.score || (b.published ?? 0) - (a.published ?? 0) || (p.review ? a.url.localeCompare(b.url) : 0))) {
-    if (item.score < 15 || (item.source !== 'podcasts' && item.published && item.published < ctx.now - 30 * day)) continue;
+    if (item.score < 15 || (!p.criteria && item.source !== 'podcasts' && item.published && item.published < ctx.now - 30 * day)) continue;
     if (!fresh.has(caseKey(item)) && !known(book,item)) fresh.set(caseKey(item),item);
   }
-  const useful = p.sort && book.desk ? await sortFinds(book,p,run,ctx,[...fresh.values()],from) : undefined;
+  const eligible=p.criteria ? await filterFinds(fresh,book,p,run,ctx) : [...fresh.values()];
+  const useful = p.sort && book.desk ? await sortFinds(book,p,run,ctx,eligible,from) : undefined;
   const added: GrowthCase[] = [];
-  for (const item of useful?.keys() ?? fresh.values()) {
+  for (const item of useful?.keys() ?? eligible) {
     const entry = addCase(book,item,ctx.now);
     if (entry) added.push(entry);
     const sorted = useful?.get(item);

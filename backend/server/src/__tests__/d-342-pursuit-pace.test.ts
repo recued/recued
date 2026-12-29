@@ -4,7 +4,7 @@
  *  `d-342-pursuit-suggestions.test.ts`. */
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { PURSUIT_CLASS_ID, type Asset, type AssetReading } from '@recued/contracts';
+import { PURSUIT_CLASS_ID, type Asset, type AssetReading, type SituationPursuitPace } from '@recued/contracts';
 import { pursuitTargetNumber } from '../situations/asset-types.js';
 import { createPursuitPaceOffers, paceOfferSignature, pursuitPace, pursuitTargetDone, pursuitTargetStanding, pursuitWholeOn,
   PACE_OFFER_HOLD_MS, PACE_SIZE_GAINS, type PaceSession } from '../situations/pursuit-pace.js';
@@ -242,6 +242,56 @@ describe('2026-12-11 — a target is a total or a best, read in what it measures
     // A time to beat comes down by hundredths, and a lift is not added to by an even share: neither is sized.
     expect(paceOf(sprint, { target: '9.65 s', kind: 'best' }, { unjudged: true, size: true })).not.toHaveProperty('next_best');
     expect(paceOf(lift, { target: '100 kg', kind: 'best' }, { unjudged: true, size: true })).not.toHaveProperty('next_best');
+  });
+  it('tries a new best once a week for one the owner goes about more than once a week, and asks for an easier one between (D-342 §109)', () => {
+    // 2026-12-26 (the owner's "as much as possible") — a step every day had asked for a longer run than ever each morning:
+    //   3 km toward "10 km without stopping", 12 weeks off, then 3.1, 3.2, 3.3 on three mornings running.
+    const day = (date: string): number => Date.parse(`${date}T07:30:00Z`);
+    const km = (value: number, on: string): AssetReading => ({ value, unit: 'km', as_of: day(on), evidence: [] } as AssetReading);
+    const often = (settings: Record<string, unknown>): Patch => ({ target: '10 km without stopping', kind: 'best', by: '2027-04-10', settings });
+    const every = { how_often: 'daily', every_time: true };
+    // The steps left as the morning counts them, at least `apart` days from one to the next.
+    const steps = (from: number, to: number, apart = 0): number => Math.floor((to - from) / DAY / Math.max(1, apart));
+    const on = (date: string, settings: Record<string, unknown> = every, numbers = [km(3, '2027-01-16'), km(2.5, '2027-01-02')]): string => {
+      const pace = paceOf(numbers, often(settings), { now: day(date), unjudged: true, size: true, steps })!;
+      return pace.easier !== undefined ? `easier ${pace.easier}` : `best ${pace.next_best}`;
+    };
+    // Set on a Saturday: six days at two-thirds of it, and the try the Saturday after, one of eleven left: 0.6 more. The week
+    //   after, still not beaten, one of ten: 0.7.
+    expect(['2027-01-17', '2027-01-18', '2027-01-22', '2027-01-23', '2027-01-24', '2027-01-29', '2027-01-30'].map((date) => on(date)))
+      .toEqual(['easier 2', 'easier 2', 'easier 2', 'best 3.6', 'easier 2', 'easier 2', 'best 3.7']);
+    // Beaten on that Saturday, the week starts again; the day it was beaten on asks for no other.
+    const beaten = [km(3.6, '2027-01-23'), km(3, '2027-01-16'), km(2.5, '2027-01-02')];
+    expect(['2027-01-23', '2027-01-24', '2027-01-30'].map((date) => on(date, every, beaten))).toEqual(['easier 2.4', 'easier 2.4', 'best 4.2']);
+    // On ticked days, the first of them once the week is up: set on Saturday the 16th, Monday the 25th, not the 27th.
+    const three = { ...every, days: ['mon', 'wed', 'fri'] };
+    expect(['2027-01-18', '2027-01-22', '2027-01-25', '2027-01-27', '2027-02-01'].map((date) => on(date, three)))
+      .toEqual(['easier 2', 'easier 2', 'best 3.6', 'easier 2', 'best 3.7']);
+    // None in the last three days before its own date, though a week has passed; the day before those, all of it.
+    const near = [km(9, '2027-03-31'), km(8.5, '2027-03-25')];
+    expect(['2027-04-07', '2027-04-08', '2027-04-09'].map((date) => on(date, every, near))).toEqual(['easier 6', 'easier 6', 'easier 6']);
+    expect(on('2027-04-06', every, [km(9, '2027-03-30'), km(8.5, '2027-03-25')])).toBe('best 10');
+    // Nor are those days counted as tries: with its date on a Monday, the Saturday before is none, so this one asks for all that is left.
+    expect(paceOf([km(8, '2027-03-27'), km(7.5, '2027-03-20')], { ...often(every), by: '2027-04-12' },
+      { now: day('2027-04-03'), unjudged: true, size: true, steps })).toMatchObject({ next_best: 10 });
+    // Once a week, or on one day of it, each step is the try, as before; and a Daily one from before keeps its steps.
+    for (const settings of [{ how_often: 'weekly', every_time: true }, { ...every, days: ['sat'] }, { how_often: 'daily' }, { how_often: 'weekly' }, {}]) {
+      expect(on('2027-01-18', settings)).toMatch(/^best /u);
+    }
+    // From next to nothing there is no easier one: 0.1 km a day, a tenth more each time.
+    expect(on('2027-01-18', every, [km(0.1, '2027-01-16')])).toBe('best 0.2');
+    // Past a half marathon the long runs have their own rule (§105): this one only sizes what is shorter.
+    const far = (value: number, date: string): SituationPursuitPace => paceOf([km(value, '2027-01-16'), km(value - 2, '2027-01-02')],
+      { target: '50 km', kind: 'best', by: '2027-08-28', settings: every }, { now: day(date), unjudged: true, size: true, steps })!;
+    expect(far(20, '2027-01-28')).toMatchObject({ easier: 13 });
+    expect(far(24, '2027-01-28')).toHaveProperty('next_best');
+    expect(far(24, '2027-01-28')).not.toHaveProperty('easier');
+    // The page and the evening size none.
+    expect(paceOf([km(3, '2027-01-16')], often(every), { now: day('2027-01-18'), unjudged: true })).not.toHaveProperty('easier');
+    // A whole number stays whole: 12 push-ups in one go, 8 on the days between.
+    const ups = (value: number, date: string): AssetReading => ({ value, unit: 'push-ups', as_of: day(date), evidence: [] } as AssetReading);
+    expect(paceOf([ups(12, '2027-01-16'), ups(10, '2027-01-02')], { target: '50 push-ups', kind: 'best', by: '2027-04-10', settings: every },
+      { now: day('2027-01-18'), unjudged: true, size: true, steps })).toMatchObject({ best: true, easier: 8 });
   });
   it('spreads a best\'s next over the steps that come before its date, as the morning gives them (D-342 §95)', () => {
     // 2026-12-21 (the owner chose "size each run for the steps that really come") — case 1's run, 91 days off: §89's

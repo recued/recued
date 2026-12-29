@@ -387,6 +387,8 @@ export interface AiAutomationMessage {
   /** D-410 slice 10 — the email whose turn last carried it, as `<slug>/<record_id>`: its own reply was withdrawn when the
    *  customer wrote again, so that turn was given it to answer too (§4.1). Null while no turn has. */
   readonly carried_by: string | null;
+  /** 2026-12-27 — when its own turn began (`turnBegan`), which may be long after it was queued. Null until then. */
+  readonly begun_at: number | null;
 }
 
 /** Slice 4a — a case whose view changed: its rank, its life or its log (the cases bus kind, §15.5). */
@@ -586,6 +588,12 @@ export const createAiAutomationStore = (
   if (!columnsOf('ai_automation_actions').has('ask_id')) db.exec('ALTER TABLE ai_automation_actions ADD COLUMN ask_id TEXT');
   // D-410 slice 10 — the email whose turn carried a message its own reply never answered (unreleased, as above).
   if (!columnsOf('ai_automation_messages').has('carried_by')) db.exec('ALTER TABLE ai_automation_messages ADD COLUMN carried_by TEXT');
+  // 2026-12-27 — when a message's own turn began. One queued before the column was there counts as begun: nearly every such
+  // turn is long over, and a reply to an email before it then asks the owner at its time, and is not lost.
+  if (!columnsOf('ai_automation_messages').has('begun_at')) {
+    db.exec(`ALTER TABLE ai_automation_messages ADD COLUMN begun_at INTEGER;
+      UPDATE ai_automation_messages SET begun_at=updated_at WHERE state='queued'`);
+  }
   db.exec('CREATE INDEX IF NOT EXISTS ai_automation_cases_chat ON ai_automation_cases(chat_session_id) WHERE chat_session_id IS NOT NULL');
   db.exec('CREATE INDEX IF NOT EXISTS ai_automation_cases_timer ON ai_automation_cases(timer_at) WHERE timer_at IS NOT NULL');
   // D-410 slice 10 — Notify first's items (§4.1, §15.5): one per call held for its time, kept across a restart.
@@ -1828,6 +1836,12 @@ export const createAiAutomationStore = (
       return (db.prepare(`SELECT * FROM ai_automation_cases WHERE state='open' AND life IS NOT NULL AND json_valid(life)
         AND json_extract(life,'$.playbook')='getting_paid' ORDER BY created_at, case_id`).all() as CaseRow[]).map(toCase);
     },
+    /** 2026-12-26 — a client's getting-paid cases, with any automation: those open, and those that closed since then. */
+    gettingPaidCasesOf(sender_key: string, closed_since: number): AiAutomationCase[] {
+      return (db.prepare(`SELECT * FROM ai_automation_cases WHERE sender_key=? AND (state='open' OR updated_at>=?)
+        AND life IS NOT NULL AND json_valid(life) AND json_extract(life,'$.playbook')='getting_paid'
+        ORDER BY created_at, case_id`).all(sender_key, closed_since) as CaseRow[]).map(toCase);
+    },
     /** D-410 slice 12b — the getting-paid cases still keyed by themselves, open or with a reminder sent: one of these is
      *  the case a reminder's email landing back in the mailbox belongs to, until it moves to that email's thread. An open
      *  one counts before its reminder is counted: its email can land before its send returns. */
@@ -2191,8 +2205,8 @@ export const createAiAutomationStore = (
         // would not start). Dropped before (withdrawn, gone, not worked) it was never rated, and is rated now.
         const stepped = newest.state === 'queued' || newest.turn_id !== null
           || (newest.state === 'dropped' && (newest.reason === 'case_closed' || newest.reason === 'start_failed'));
-        db.prepare(`UPDATE ai_automation_messages SET state='waiting', attempts=0, next_at=?, reason=NULL, again=?, updated_at=?
-          WHERE dish_id=? AND slug=? AND record_id=?`)
+        db.prepare(`UPDATE ai_automation_messages SET state='waiting', attempts=0, next_at=?, reason=NULL, again=?, begun_at=NULL,
+          updated_at=? WHERE dish_id=? AND slug=? AND record_id=?`)
           .run(at, stepped ? 1 : 0, at, newest.dish_id, newest.slug, newest.record_id);
         return db.prepare('SELECT * FROM ai_automation_messages WHERE dish_id=? AND slug=? AND record_id=?')
           .get(newest.dish_id, newest.slug, newest.record_id) as AiAutomationMessage;
@@ -2223,11 +2237,21 @@ export const createAiAutomationStore = (
         'SELECT 1 FROM ai_automation_messages WHERE case_id=? AND (created_at>? OR (created_at=? AND rowid>?)) LIMIT 1',
       ).get(case_id, that.created_at, that.created_at, that.row) !== undefined;
     },
+    /** 2026-12-27 — whether the case holds a message newer than `email` whose own turn is still to come (§4.1): that turn is
+     *  given `email` to answer too when its reply was withdrawn (`earlierUnanswered`). False once each newer one's turn
+     *  began, or none will: a reply to `email` withdrawn then would be answered by nobody. */
+    newerTurnToCome(case_id: string, email: { readonly slug: string; readonly record_id: string }): boolean {
+      const that = db.prepare('SELECT created_at, rowid AS row FROM ai_automation_messages WHERE case_id=? AND slug=? AND record_id=?')
+        .get(case_id, email.slug, email.record_id) as { created_at: number; row: number } | undefined;
+      return that !== undefined && db.prepare(`SELECT 1 FROM ai_automation_messages WHERE case_id=? AND (created_at>? OR (created_at=?
+        AND rowid>?)) AND begun_at IS NULL AND state IN ('waiting','queued') LIMIT 1`)
+        .get(case_id, that.created_at, that.created_at, that.row) !== undefined;
+    },
     /** D-410 slice 10 — the case's earlier emails the turn of `email` is given to answer too (§4.1): each one older than it
      *  with no answer, whose own reply was withdrawn when the customer wrote again, and none waits for the owner. One a
      *  later turn carried is not given again unless that turn's own reply was withdrawn the same way: that turn answered
      *  it (its reply that went answered both, `answerMessage`), judged it needed none, or waits for the owner with it.
-     *  Oldest first. */
+     *  One this very email's turn was given stays its own: it is asked again as that turn begins. Oldest first. */
     earlierUnanswered(case_id: string, email: { readonly slug: string; readonly record_id: string }): Array<{ slug: string; record_id: string }> {
       const that = db.prepare('SELECT created_at, rowid AS row FROM ai_automation_messages WHERE case_id=? AND slug=? AND record_id=?')
         .get(case_id, email.slug, email.record_id) as { created_at: number; row: number } | undefined;
@@ -2241,10 +2265,11 @@ export const createAiAutomationStore = (
           AND ${replaced('m')}
           AND NOT EXISTS (SELECT 1 FROM ai_automation_actions p WHERE p.case_id=m.case_id AND p.tool_name=@tool
             AND p.outcome IS NULL AND p.settles='message:'||m.slug||'/'||m.record_id)
-          AND (m.carried_by IS NULL OR EXISTS (SELECT 1 FROM ai_automation_messages k WHERE k.case_id=m.case_id
+          AND (m.carried_by IS NULL OR m.carried_by=@own OR EXISTS (SELECT 1 FROM ai_automation_messages k WHERE k.case_id=m.case_id
             AND k.slug||'/'||k.record_id=m.carried_by AND ${replaced('k')}))
         ORDER BY m.created_at, m.rowid`)
-        .all({ case_id, at: that.created_at, row: that.row, tool: AI_AUTOMATION_REPLY_TOOL }) as Array<{ slug: string; record_id: string }>;
+        .all({ case_id, at: that.created_at, row: that.row, own: `${email.slug}/${email.record_id}`, tool: AI_AUTOMATION_REPLY_TOOL }) as
+          Array<{ slug: string; record_id: string }>;
     },
     /** D-410 slice 10 — the turn of `by` was given `emails` to answer too: a reply to `by` that goes answers them. */
     carry(case_id: string, emails: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>,
@@ -2253,6 +2278,12 @@ export const createAiAutomationStore = (
       db.transaction(() => {
         for (const email of emails) mark.run(`${by.slug}/${by.record_id}`, now(), case_id, email.slug, email.record_id);
       })();
+    },
+    /** 2026-12-27 — the turn of `email` begins: it is no longer one still to come (`newerTurnToCome`). */
+    turnBegan(case_id: string, email: { readonly slug: string; readonly record_id: string }): void {
+      const at = now();
+      db.prepare('UPDATE ai_automation_messages SET begun_at=?, updated_at=? WHERE case_id=? AND slug=? AND record_id=?')
+        .run(at, at, case_id, email.slug, email.record_id);
     },
     /** A message handed to its case: once per message and automation. False when it was handed already. */
     enqueue(input: { dish_id: string; slug: string; record_id: string; case_id: string }): boolean {

@@ -42,6 +42,7 @@ import {
   type HostnameSniBindingLookup,
   type NamedPrograms,
   type ReceptionPrograms,
+  type StaffPrograms,
   type PathListenerSet,
   type PathListenerStatus,
   type PathRouterLegacyAlias,
@@ -86,6 +87,7 @@ export interface ProductionPathListenerCoordinatorOptions {
   named_programs?: NamedPrograms;
   /** D-426 — enabled paths under Reception, on the public listener only. */
   reception_programs?: ReceptionPrograms;
+  staff_programs?: StaffPrograms;
   /** LAN listener port. Defaults to standard port 80 per spec § A.6.
    *  Tests / dev override to 0 (OS-picked). */
   lan_port?: number;
@@ -129,6 +131,7 @@ export const createProductionPathListenerCoordinator = (
     tls_domain_prepare,
     named_programs,
     reception_programs,
+    staff_programs,
     lan_port,
     public_port,
     on_applied,
@@ -197,6 +200,7 @@ export const createProductionPathListenerCoordinator = (
       ...(tls_domain_prepare ? { tls_domain_prepare } : {}),
       ...(named_programs ? { named_programs } : {}),
       ...(reception_programs ? { reception_programs } : {}),
+      ...(staff_programs ? { staff_programs } : {}),
       ...(lanPort !== undefined ? { lan_port: lanPort } : {}),
       lan_bind_address: bind_addresses.lan,
       ...(publicPort !== undefined ? { public_port: publicPort } : {}),

@@ -35,6 +35,7 @@ import {
   type BatchHoldRegistration,
   type UnresolvedBatchAsk,
 } from '../batch-approval.js';
+import { replacingAsk } from './replacing-ask-fixture.js';
 import type { SessionGrantResolver } from '../session-grant-resolver.js';
 import { preparedInboxApprovalActivity } from '../reception-inbox-prepared-answer.js';
 import {
@@ -243,6 +244,7 @@ const harness = (
     notifier,
     listUnresolvedAsks,
     cancelAsk,
+    replaceAsk: replacingAsk(cancelAsk),
     sessionGrantResolver,
     upsertOverride,
     ...(opts.gatedActionStore !== undefined
@@ -562,6 +564,16 @@ describe('createBatchApprovalCoordinator registerHold', () => {
     const [first, second] = (await h.batchAskStore.get('batch-1'))!.members;
     expect([first!.args_brief, first!.args_preview, second!.args_brief]).toEqual([long.args_brief, undefined, undefined]);
     expect(first!.summary).toMatch(/^to: user-1@example\.test · subject: hello 1 · body: Hi one\./u);
+  });
+
+  it('⛔ shows no secret that a call would make, nor in the line that stands for one of them (2026-12-26)', async () => {
+    const h = harness({});
+    for (const n of [1, 2]) await h.coordinator.registerHold(hold(n, { operation_id: 'pub.x.secret.create', args_preview: { name: `ledger ${n}`, payload: `made-up-${n}` },
+      ask_context: { ...hold(n).ask_context, tool_slug: 'pub.x.secret.create' } }));
+    const { text } = h.notifier.ask.mock.calls[1]![0] as { text: string };
+    expect(text).toMatch(/ledger 1[^]*ledger 2/u);
+    expect(text).not.toContain('made-up');
+    expect((await h.batchAskStore.get('batch-1'))!.members.map(({ summary }) => summary)).toEqual([1, 2].map((n) => `name: ledger ${n} · payload: Hidden: this looks like a secret`));
   });
 
   it('links every member receipt to one stable batch while ask ids re-render', async () => {
@@ -1347,6 +1359,17 @@ describe('createBatchApprovalCoordinator handleAnswer', () => {
       state: 'answered',
       answer_option: 'approve',
     });
+  });
+
+  it('an answer handed over twice at the same moment runs each change once', async () => {
+    const cp1 = checkpoint(1), cp2 = checkpoint(2);
+    const h = harness({ checkpoints: [cp1, cp2] });
+    await h.coordinator.registerHold(hold(1, { checkpoint: cp1 }));
+    await h.coordinator.registerHold(hold(2, { checkpoint: cp2 }));
+    const payload = payloadFromAsk(h.notifier, 1);
+    await expect(Promise.all([1, 2].map(() => h.coordinator.hooks.handleAnswer(payload, answer('approve')))))
+      .resolves.toEqual(['handled', 'handled']);
+    expect(h.resumer.resumeRun.mock.calls.map(([resumed]) => resumed.run_id)).toEqual(['run-1', 'run-2']);
   });
 
   it('falls back when a v1 answer references a missing batch row', async () => {

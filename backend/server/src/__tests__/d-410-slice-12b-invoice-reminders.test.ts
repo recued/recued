@@ -19,10 +19,13 @@ import {
   AI_AUTOMATION_INVOICE_SWEEP_FIRST_MS, createAiAutomationInvoiceReminders, invoiceBookFactsOf, startAiAutomationInvoiceSweeps,
   type InvoiceReminderMail,
 } from '../ai-automation/invoice-reminders.js';
+import { FOLLOW_BOOK_AFTER_MS, followBook, recordChangesOf } from '../ai-automation/book-changes.js';
 import { createInvoiceClaims } from '../ai-automation/invoice-claims.js';
 import { createInvoiceMonitor } from '../ai-automation/invoice-monitor.js';
 import { createPrivateMonitors } from '../ai-automation/private-monitors.js';
 import type { VerifiedBook } from '../ai-automation/verified-invoices.js';
+import { createEventBus } from '../events/bus.js';
+import { INVOICE_BOOK_OWNER } from '../records/store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
 import { ensureChatSchema } from '../storage/chat-store.js';
 import { mailThreadLinkKey } from '../storage/mail-work-store.js';
@@ -476,6 +479,59 @@ describe('D-410 slice 12b — the case follows its book', () => {
     expect(w.cancelled[0]!.ask_id).toBe('ask_1');
     await w.answer(1, 'yes');
     expect(w.sent).toEqual([]);
+  });
+
+  it('settled while its reminder waits: taken back as its waiting cases follow their book, without a sweep, which has the rest', async () => {
+    const later = { ...INVOICE, invoice_key: 'invoice-book:inv_13', ref: 'INV-13', due_on: '2027-01-20' };
+    const w = await opened({ invoices: [INVOICE, later] });
+    await w.tick(DUE);
+    expect(w.asks).toHaveLength(1);
+    for (const facts of w.invoices.values()) facts.status = 'settled';
+    w.invoices.set('invoice-book:inv_14', { ...INVOICE, invoice_key: 'invoice-book:inv_14', ref: 'INV-14' });
+    await w.reminders.followWaiting();
+    expect(w.cancelled.map((ask) => ask.ask_id)).toEqual(['ask_1']);
+    expect(w.lifeOf()).toMatchObject({ state: 'paid', closed: true });
+    // Nothing of this one waits for the owner, and a new invoice is nobody's hurry.
+    expect(w.lifeOf(later.invoice_key)).toMatchObject({ closed: false });
+    expect(w.anyCaseOf('invoice-book:inv_14')).toBeNull();
+    await w.answer(1, 'yes');
+    expect(w.sent).toEqual([]);
+  });
+
+  it('a book that cannot be read, or an invoice that still owes, leaves what waits as it is', async () => {
+    const w = await opened();
+    await w.tick(DUE);
+    w.book.broken = true;
+    await w.reminders.followWaiting();
+    w.book.broken = false;
+    await w.reminders.followWaiting();
+    expect(w.cancelled).toEqual([]);
+    expect(w.lifeOf()).toMatchObject({ reminded: true, closed: false });
+  });
+
+  it('2026-12-26 — which of a client\'s invoices came to be settled since, for a reminder in another case of theirs: as the book says now', async () => {
+    const at = (n: number, facts: Partial<AiAutomationInvoiceFacts> = {}): AiAutomationInvoiceFacts =>
+      ({ ...INVOICE, invoice_key: `invoice-book:inv_${String(n)}`, ref: `INV-${String(n)}`, ...facts });
+    const w = await opened({ invoices: [INVOICE, at(13), at(14), at(15), at(16, { client_email: 'bo@example.test' })] });
+    const replied = w.clock.t;
+    const { sender_key } = w.caseOf();
+    const settled = async (since = replied) => [...await w.reminders.settledSince(sender_key, since)].sort();
+    expect(await settled()).toEqual([]);
+    for (const [n, status] of [[13, 'settled'], [14, 'credited'], [15, 'carried_forward'], [16, 'settled']] as const) {
+      w.invoices.set(`invoice-book:inv_${String(n)}`, at(n, { ...(n === 16 ? { client_email: 'bo@example.test' } : {}), status }));
+    }
+    // Just recorded: their cases are open still. One carried forward is owed on another invoice; the last is another client's.
+    expect(await settled()).toEqual(['INV-13', 'INV-14']);
+    w.clock.t += DAY;
+    await w.reminders.sweep();
+    expect(w.store.openGettingPaidCases()).toHaveLength(1);
+    expect(await settled()).toEqual(['INV-13', 'INV-14']);
+    // Settled before the reply, it is no news. One reopened in its book is owed again, and one that cannot be read is not named.
+    expect(await settled(w.clock.t + 1)).toEqual([]);
+    w.invoices.set('invoice-book:inv_13', at(13));
+    expect(await settled()).toEqual(['INV-14']);
+    w.book.broken = true;
+    expect(await settled()).toEqual([]);
   });
 
   it('its due date moved before its first reminder: that reminder follows; gone from its book, the case closes', async () => {
@@ -946,6 +1002,60 @@ describe('D-410 slice 12b — the sweep, as `recued serve` runs it', () => {
       await vi.advanceTimersByTimeAsync(3 * AI_AUTOMATION_INVOICE_SWEEP_EVERY_MS);
       expect(sweep).toHaveBeenCalledTimes(2);
       expect(most).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('D-410 slices 12b and 12e — a book\'s change, followed at once', () => {
+  it('only of that book; several changes together, once, and one that comes while it follows is followed after; stopped, no more', async () => {
+    vi.useFakeTimers();
+    try {
+      const bus = createEventBus();
+      const changed = (pack_slug = 'invoice-book', publisher = 'recued-core'): void => {
+        bus.emit({ kind: 'records', publisher, pack_slug, entity: 'invoice', op: 'update', id: 'inv_12' });
+      };
+      let running = 0; let most = 0; let release: (() => void) | undefined; const failed = vi.fn();
+      const follow = vi.fn(() => new Promise<void>((resolve, reject) => {
+        running += 1; most = Math.max(most, running);
+        release = () => { running -= 1; if (follow.mock.calls.length === 1) reject(new Error('locked')); else resolve(); };
+      }));
+      const stop = followBook(recordChangesOf(bus, INVOICE_BOOK_OWNER), follow, failed);
+      changed('rental-book'); changed('invoice-book', 'someone-else');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(follow).not.toHaveBeenCalled();
+      // A payment and the invoice it settles, written one after the other: both there by the time it looks.
+      changed();
+      await vi.advanceTimersByTimeAsync(FOLLOW_BOOK_AFTER_MS / 2);
+      changed();
+      await vi.advanceTimersByTimeAsync(FOLLOW_BOOK_AFTER_MS / 2);
+      expect(follow).toHaveBeenCalledTimes(1);
+      // More comes while it follows: it is followed again once this one is through, though this one fails.
+      changed();
+      await vi.advanceTimersByTimeAsync(10 * FOLLOW_BOOK_AFTER_MS);
+      expect(follow).toHaveBeenCalledTimes(1);
+      release!();
+      await vi.advanceTimersByTimeAsync(FOLLOW_BOOK_AFTER_MS);
+      expect(failed).toHaveBeenCalledTimes(1);
+      expect(follow).toHaveBeenCalledTimes(2);
+      release!();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(follow).toHaveBeenCalledTimes(2);
+      // Many at a time, as an import writes them, are one.
+      for (let row = 0; row < 50; row += 1) changed();
+      await vi.advanceTimersByTimeAsync(FOLLOW_BOOK_AFTER_MS);
+      release!();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(follow).toHaveBeenCalledTimes(3);
+      changed();
+      stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      changed();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(follow).toHaveBeenCalledTimes(3);
+      expect(most).toBe(1);
+      expect(bus.subscriberCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

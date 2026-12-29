@@ -14,7 +14,7 @@
  *  touches. */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { NotificationBlock, PendingAsk } from '@recued/notification';
+import type { NotificationBlock, PendingAsk, SubmitAnswerOutcome } from '@recued/notification';
 
 import type { MailUpsertContext } from '../collections/mail/mail-collection.js';
 import { STOP_GRACE_MS } from '../lifecycle/settle-within.js';
@@ -96,6 +96,7 @@ const ctxIn = (slug: string, over: Partial<MailUpsertContext> = {}): MailUpsertC
 
 interface Harness {
   submitAnswer: ReturnType<typeof vi.fn>;
+  recordLateAskReply: ReturnType<typeof vi.fn>;
   getAsk: ReturnType<typeof vi.fn>;
   log: ReturnType<typeof vi.fn>;
   funnel: ReturnType<typeof composeInboundEmailAnswer>;
@@ -107,16 +108,18 @@ const makeHarness = (opts: {
   getAsk?: ReturnType<typeof vi.fn>;
   /** The connection a plain ask went out on — the owner's choice — among those enrolled. */
   owner?: { accounts: EmailAnswerAccounts | null; enrolled: readonly EmailAnswerAccounts[] };
+  outcome?: SubmitAnswerOutcome;
 } = {}): Harness => {
-  const submitAnswer = vi.fn(async () => ({ outcome: 'accepted' as const }));
+  const submitAnswer = vi.fn(async () => opts.outcome ?? 'answered');
+  const recordLateAskReply = vi.fn(async () => {});
   const getAsk = opts.getAsk ?? vi.fn(async () => (opts.ask === undefined ? openAsk() : opts.ask));
-  const block = { getAsk, submitAnswer, restoreAskDeliveries: async () => {} } as unknown as NotificationBlock;
+  const block = { getAsk, submitAnswer, recordLateAskReply, restoreAskDeliveries: async () => {} } as unknown as NotificationBlock;
   const log = vi.fn();
   const accounts = opts.accounts === undefined ? ACCOUNTS : opts.accounts;
   const { owner } = opts;
   const funnel = composeInboundEmailAnswer({ block, resolveAccounts: () => accounts, now: () => NOW, log,
     ...(owner ? { resolveOwnerAccounts: async () => owner.accounts, resolveAccountCandidates: () => owner.enrolled } : {}) });
-  return { submitAnswer, getAsk, log, funnel };
+  return { submitAnswer, recordLateAskReply, getAsk, log, funnel };
 };
 
 /** Let the background answer settle. */
@@ -264,6 +267,19 @@ describe('composeInboundEmailAnswer — the upsert hook', () => {
     vague.funnel.onMessageUpserted(sentCopy({ body_text: 'do not approve' }), ctxIn('owner'));
     await settle(vague.funnel);
     expect(vague.submitAnswer).not.toHaveBeenCalled();
+  });
+
+  it('an answer to one that closed with no answer is told so; words that name no answer, or a stranger’s, are not (D-177 N.10)', async () => {
+    const replaced: PendingAsk = { ...openAsk(), status: 'handled', replaced: true };
+    const told = async (msg: CanonicalMessage, slug: string) => {
+      const h = makeHarness({ ask: replaced, outcome: 'closed' });
+      h.funnel.onMessageUpserted(msg, ctxIn(slug));
+      await settle(h.funnel);
+      return h.recordLateAskReply.mock.calls;
+    };
+    expect(await told(sentCopy(), 'owner')).toEqual([[ASK_ID, 'email', 'approve']]);
+    expect(await told(sentCopy({ body_text: 'thanks, will look' }), 'owner')).toEqual([]);
+    expect(await told(inboxReply({ headers: {} }), 'alerts')).toEqual([]);
   });
 
   it('does nothing when email asks are not set up', async () => {

@@ -12,6 +12,21 @@ import { belongsToFlow, startStep } from './flow-starts.js';
 
 type Step = RecipeStep | RecipeDefinition['prefetch_steps'][number];
 
+/** D-432 — on the step it is about, what another automation does with the same thing. What starts the automation, and
+ *  a step this page does not show, are said on the start. */
+const placeConflicts = (source: FlowSource, steps: FlowStep[], ai: boolean): void => {
+  const shown = new Map<string, FlowStep>();
+  const see = (step: FlowStep): void => { if (step.key) shown.set(step.key.slice(step.key.indexOf('/') + 1), step); step.paths?.forEach(see); };
+  steps.forEach(see);
+  for (const conflict of source.conflicts ?? []) {
+    // Its Related automations name those already.
+    if (ai && conflict.kind === 'goes_first') continue;
+    const step = (conflict.step_id !== undefined ? shown.get(conflict.step_id) : undefined) ?? steps[0]!;
+    (step.meets ??= []).push({ text: conflict.text,
+      links: conflict.others.map(({ dish_id, name }) => ({ label: `View “${name}”`, href: flowHref('dishes', dish_id) })) });
+  }
+};
+
 const condition = (raw: unknown): string => {
   if (typeof raw === 'string') return raw;
   if (!raw || typeof raw !== 'object') return 'its condition matches';
@@ -137,6 +152,7 @@ export const plannedFlow = (source: FlowSource, unverified = false): Flow => {
       steps.push(...raw);
     }
   }
+  placeConflicts(source, steps, !!dish?.ai_automation?.switched_over);
   steps.push(...connections(source));
   return { title: 'How it works', note: '', steps, warnings };
 };

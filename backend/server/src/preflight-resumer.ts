@@ -1411,15 +1411,8 @@ export interface ArgEditDiff {
  *  carrying the authored `old` value (or `undefined` when the override adds
  *  a key) and the override `new` value. Prototype-sensitive override keys
  *  are skipped — they never reach the merge either (defense in depth).
- *  Pure + deterministic; the resume path emits it as the "approved with
- *  edits" audit breadcrumb.
- *
- *  N.6 reveal note: a sealed-PII edited value's reveal-on-record gating is
- *  driven by the `ArgEditField.privacy` facet, which `reception.inbox.
- *  approve` owns (Round 2). This helper records the raw old/new pair for
- *  the ephemeral resume breadcrumb; the DURABLE D-120 release-row diff
- *  field + its PII-reveal gating land with the rpc (the release-row carrier
- *  is a contracts type outside this lane's fence). */
+ *  Pure + deterministic. ⛔ The pairs are raw: they go into the owner's audit
+ *  (`reception.inbox.approve`) and never into the server's log. */
 export const computeArgEditsDiff = (
   authoredArgs: Record<string, unknown> | undefined,
   argOverrides: Record<string, unknown>,
@@ -2801,34 +2794,14 @@ export const createPreflightResumer = (
           return;
         }
       }
-      // D-173 N.5 §4 — when this is an approve-with-edits resume, record
-      // the "approved with edits" + changed-key diff (old→new) audit
-      // breadcrumb. Attributable to the same admin approve action that
-      // authored the edits (N.5 §3 soundness). The "old" side is the gated
-      // step's authored/prefilled `input` (the projection-prefilled value
-      // before the edit); the "new" side is the override. The DURABLE
-      // D-120 release-row diff field lands with `reception.inbox.approve`
-      // (Round 2) — its carrier (`GatewayCallAudit` / `AuditEntry`) is a
-      // contracts type outside this lane's fence — so this lane emits the
-      // ephemeral structured breadcrumb and computes the diff via the
-      // exported `computeArgEditsDiff` the rpc will reuse.
+      // D-173 N.5 §4 — an approve-with-edits resume leaves a line in the log. ⛔ With the names of the changed fields only: until
+      // 2026-12-26 it had their values too, and so a password that the owner had corrected, which the approval hides. What each
+      // field was and became is in the owner's audit (`reception.inbox.approve`, `buildApprovedWithEdits`).
       if (checkpoint.arg_overrides !== undefined) {
-        // Recipe-bound by construction here (raw-op routed above).
-        const recipe = executeDeps.recipeStore.get(checkpoint.recipe_id!);
-        const gatedStep = recipe?.steps?.find(
-          (s) => (s as { id?: string }).id === checkpoint.gated_step_id,
-        ) as { input?: unknown } | undefined;
-        const authoredArgs =
-          gatedStep?.input
-          && typeof gatedStep.input === 'object'
-          && !Array.isArray(gatedStep.input)
-            ? (gatedStep.input as Record<string, unknown>)
-            : undefined;
-        const diff = computeArgEditsDiff(authoredArgs, checkpoint.arg_overrides);
         console.info(
           `[preflight-resumer] approved-with-edits run_id=${checkpoint.run_id} `
-            + `step='${checkpoint.gated_step_id}' edits=`
-            + JSON.stringify(diff),
+            + `step='${checkpoint.gated_step_id}' edited=`
+            + JSON.stringify(computeArgEditsDiff(undefined, checkpoint.arg_overrides).map(({ key }) => key)),
         );
       }
 

@@ -3,6 +3,7 @@
  *  approval serves. The server's own goal service answers (`helpers/goals-fixture.ts`). */
 import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+import { untilRead } from './helpers/second-click.js';
 import { BRIEF, goalDay, heldReminder, OWED_GOAL, REMIND, setupGoals, SIGNED_GOAL } from './helpers/goals-fixture.js';
 import { GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_RECORD_TOOL, GOAL_TASK_TOOL } from '@recued/contracts';
 
@@ -109,6 +110,22 @@ test('Today shows only client work to act on, opens the exact record and prepare
     one.method === 'goals.opportunities' && one.args.view === 'today')).toBe(true);
   await work.getByRole('link', { name: /Review file for Ana Ruiz.*Passport/ }).click();
   await expect(page).toHaveURL(/#data\/records\/recued-core\/client-document-intake\/required_doc\/passport\/incarnation\/a{32}$/u);
+});
+
+test('an example opens Chat with its sentence ready to change, and sends nothing', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, '#automation');
+  const examples = page.getByRole('group', { name: 'Say it in Chat.' });
+  await expect(examples.getByRole('button')).toHaveCount(3);
+  expect(await fits(page)).toBe(true);
+  await examples.getByRole('button', { name: 'Win new customers' }).click();
+  await expect(page).toHaveURL(/#chat\/new$/u);
+  const box = page.locator('[data-recued-chat-route-input]');
+  await expect(box).toHaveValue('Set a goal: 10 new customers by the end of April. I have 2 so far.');
+  await expect(box).toBeFocused();
+  expect(await fits(page)).toBe(true);
+  expect(fx.calls.some(one => one.method !== 'goals.list' && one.method !== 'goals.opportunities')).toBe(false);
 });
 
 test('a goal is set by hand, looked over with the steps that ask, and started', async ({ page }) => {
@@ -219,6 +236,26 @@ test('a goal that is behind says what waits for a yes, each is answered there, a
   await expect(link).toHaveText(`For your goal “${goal.words}”`);
   await link.click();
   await expect(page).toHaveURL(new RegExp(`#automation/goals/${goal.goal_id}$`, 'u'));
+});
+
+test('an approval answered elsewhere lets the next one move up: a click at that moment answers nothing', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  const goal = await fx.start(OWED_GOAL, goalDay('2027-01-01'));
+  await fx.raise([heldReminder('ask-acme', 'Acme', goalDay('2027-01-03'), goal), heldReminder('ask-berg', 'Berg', goalDay('2027-01-04'), goal)]);
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  const waits = page.locator('[data-goal-wait]');
+  await expect(waits).toHaveCount(2);
+  const answered = () => fx.calls.filter((call) => call.method === 'notification.submitAnswer').map((call) => call.args['ask_id']);
+  await page.evaluate(() => (window as unknown as { __goalsRpc(method: string, args: unknown): Promise<unknown> })
+    .__goalsRpc('notification.submitAnswer', { ask_id: 'ask-acme', option_id: 'deny' }));
+  await expect(waits).toHaveCount(1);
+  const approve = page.getByRole('button', { name: 'Approve: Send Berg a reminder?', exact: true });
+  await approve.click();
+  await untilRead(page);
+  expect(answered()).toEqual(['ask-acme']);
+  await approve.click();
+  await expect(waits).toHaveCount(0);
+  expect(answered()).toEqual(['ask-acme', 'ask-berg']);
 });
 
 test('a number only the owner knows is answered on its page', async ({ page }) => {

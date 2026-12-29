@@ -5,12 +5,12 @@
  *  change goes, and a failure to do so keeps the dialog open with nothing sent. The production dialog runs unchanged on
  *  a small document double; the words are the contracts' (`d-410-slice-4c-record-starts-warning.test.ts` there), the
  *  preview the server's, and a real browser shows the dialog itself. */
-import { RpcError, type AiAutomationRecordStartsPreview } from '@recued/contracts';
+import { AUTOMATION_CONFLICT_CHANGES, RpcError, type AiAutomationRecordStartsPreview, type AutomationConflicts } from '@recued/contracts';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
   RECORD_STARTS_ACTION_ATTR, RECORD_STARTS_ASK_FIRST_ATTR, RECORD_STARTS_ERROR_ATTR, RECORD_STARTS_LINE_ATTR,
-  RECORD_STARTS_WARNING_ATTR, mayGainRecordStarts, openRecordStartsWarning, withRecordStartsWarning,
+  RECORD_STARTS_WARNING_ATTR, mayGainRecordStarts, mayMeetAnother, openRecordStartsWarning, withRecordStartsWarning,
 } from '../automation/record-starts-warning.js';
 
 type Listener = (event: { preventDefault(): void }) => void;
@@ -77,15 +77,22 @@ const GAINS: AiAutomationRecordStartsPreview = {
 
 const settle = async (): Promise<void> => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
 
-/** The connection behind the warning: each call recorded; the preview answered as given; a revoke as given. */
+/** The connection behind the warning: each call recorded; the preview answered as given; a revoke as given. What D-432
+ *  asks beside it (`dishes.conflicts`) is recorded by itself, in `asked`, and finds nothing unless given. */
 const harness = (opts: {
   preview?: unknown | (() => Promise<unknown>);
+  conflicts?: readonly AutomationConflicts[] | (() => Promise<unknown>);
   revoke?: (id: string) => Promise<unknown>;
   document?: boolean;
 } = {}) => {
   const doc = new FakeDoc();
   const calls: Array<[string, unknown]> = [];
+  const asked: unknown[] = [];
   const call = vi.fn(async (method: string, args?: unknown): Promise<unknown> => {
+    if (method === 'dishes.conflicts') {
+      asked.push(args);
+      return typeof opts.conflicts === 'function' ? opts.conflicts() : { automations: opts.conflicts ?? [] };
+    }
     calls.push([method, args]);
     if (method === 'ai_automation.record_starts.preview') {
       return typeof opts.preview === 'function' ? (opts.preview as () => Promise<unknown>)() : opts.preview ?? { automations: [] };
@@ -105,7 +112,7 @@ const harness = (opts: {
   };
   const action = (which: 'continue' | 'cancel'): El => open().find(RECORD_STARTS_ACTION_ATTR, which)[0]!;
   const methods = (): string[] => calls.map(([method]) => method);
-  return { doc, call, conn, calls, methods, dialog, open, action };
+  return { doc, call, conn, calls, asked, methods, dialog, open, action };
 };
 
 const refusal = async (promise: Promise<unknown>): Promise<{ code: string; message: string }> => {
@@ -376,5 +383,95 @@ describe('the dialog with a second word to go on', () => {
     h.press(words);
     expect(await h.answer).toBe(goesOn);
     expect(h.chosen).not.toHaveBeenCalled();
+  });
+});
+
+describe('D-432 — a change that would put an automation in the way of another', () => {
+  const MEETS: AutomationConflicts[] = [{ dish_id: 'dsh_b', name: 'Track requests', conflicts: [
+    { kind: 'made_twice', step_id: 'make', text: '“Emails to tasks” also makes a task from the same email.', others: [{ dish_id: 'dsh_a', name: 'Emails to tasks' }] },
+    { kind: 'made_twice', step_id: 'again', text: '“Emails to tasks” also makes a task from the same email.', others: [{ dish_id: 'dsh_a', name: 'Emails to tasks' }] },
+    { kind: 'same_field', step_id: 'set', text: '“Park deals” also sets the stage.', others: [{ dish_id: 'dsh_c', name: 'Park deals' }] },
+  ] }];
+  const words = (h: ReturnType<typeof harness>) => ({
+    title: h.open().find('data-recued-record-starts-warning')[0]?.textContent ?? h.open().all().find((node) => node.tagName === 'H2')!.textContent,
+    heads: h.open().all().filter((node) => node.tagName === 'H3').map((node) => node.textContent),
+    lines: h.open().find(RECORD_STARTS_LINE_ATTR).map((node) => node.textContent),
+  });
+
+  it('asks the server only for a change that switches one on, or changes what starts it or what it does', () => {
+    const asks: ReadonlyArray<readonly [string, unknown]> = [
+      ['dishes.create', { recipe_id: 'r' }], ['dishes.update', { dish_id: 'd', enabled: true }], ['dishes.update', { dish_id: 'd', config_overlay: {} }],
+      ['dishes.update', { dish_id: 'd', group_id: null }], ['dishes.update', { dish_id: 'd', connections: {} }], ['dishes.update', { dish_id: 'd', ai_automation: {} }],
+      ['triggers.create', { recipe_id: 'r' }], ['triggers.update', { trigger_id: 't', enabled: true }], ['triggers.update', { trigger_id: 't', where: {} }],
+      ['schedules.create', { recipe_id: 'r' }], ['schedules.update', { schedule_id: 's', enabled: true }], ['schedules.update', { schedule_id: 's', dish_id: 'd' }],
+      ['auto_run.update', { dish_id: 'd', enabled: true }], ['automation.rehearsal.activate', { target: { kind: 'timer', id: 'd' } }],
+    ];
+    expect(asks.filter(([method, request]) => !mayMeetAnother(method, request))).toEqual([]);
+    // Every method the server takes for it is asked about in some request.
+    expect(new Set(asks.map(([method]) => method))).toEqual(new Set(AUTOMATION_CONFLICT_CHANGES));
+    const goes: ReadonlyArray<readonly [string, unknown]> = [
+      ['dishes.create', { recipe_id: 'r', enabled: false }], ['dishes.update', { dish_id: 'd', enabled: false }], ['dishes.update', { dish_id: 'd', name: 'New' }],
+      ['triggers.create', { enabled: false }], ['triggers.update', { trigger_id: 't', enabled: false }], ['triggers.update', { trigger_id: 't', watch_interval_ms: 5 }],
+      ['schedules.create', { enabled: false }], ['schedules.update', { schedule_id: 's', cron_expression: '0 9 * * *' }], ['auto_run.update', { dish_id: 'd', enabled: false }],
+      ['dishes.delete', { dish_id: 'd' }], ['recipe.save', {}], ['dishes.list', {}],
+    ];
+    expect(goes.filter(([method, request]) => mayMeetAnother(method, request))).toEqual([]);
+  });
+
+  it('says it first, each line once, and Continue makes the change', async () => {
+    const h = harness({ conflicts: MEETS });
+    const request = { dish_id: 'dsh_b', enabled: true };
+    const pending = h.conn.call('dishes.update', request);
+    await settle();
+    expect(words(h)).toEqual({
+      title: expect.stringContaining('It can get in the way of another automation'), heads: ['“Track requests” and your other automations'],
+      lines: ['“Emails to tasks” also makes a task from the same email.', '“Park deals” also sets the stage.'],
+    });
+    expect(h.open().textContent).toContain('You can go on. To keep them apart, change one of them first, or switch one off.');
+    expect(h.asked).toEqual([{ change: { method: 'dishes.update', request } }]);
+    expect(h.methods()).toEqual(['ai_automation.record_starts.preview']);
+    h.action('continue').click();
+    expect(await pending).toEqual({ done: 'dishes.update' });
+    expect(h.calls.at(-1)).toEqual(['dishes.update', request]);
+  });
+
+  it('Cancel leaves everything as it was', async () => {
+    const h = harness({ conflicts: MEETS });
+    const pending = h.conn.call('schedules.create', { recipe_id: 'r' });
+    await settle();
+    h.action('cancel').click();
+    expect(await refusal(pending)).toEqual({ code: 'aborted', message: 'Nothing was changed.' });
+    expect(h.calls).toEqual([]);
+  });
+
+  it('stands in one dialog with what an AI automation\'s records would start', async () => {
+    const h = harness({ preview: GAINS, conflicts: MEETS });
+    const pending = h.conn.call('dishes.update', { dish_id: 'dsh_b', enabled: true });
+    await settle();
+    expect(h.doc.body.find(RECORD_STARTS_WARNING_ATTR)).toHaveLength(1);
+    const { heads, lines } = words(h);
+    expect(heads.at(-1)).toBe('“Track requests” and your other automations');
+    expect(heads.length).toBeGreaterThan(1);
+    expect(lines).toEqual(expect.arrayContaining(['“Park deals” also sets the stage.']));
+    expect(h.open().textContent).not.toContain('It can get in the way of another automation');
+    h.action('continue').click();
+    expect(await pending).toEqual({ done: 'dishes.update' });
+  });
+
+  it('holds nothing back when it finds nothing, or cannot tell', async () => {
+    for (const conflicts of [
+      [], () => Promise.reject(new RpcError('unknown_method', 'Unknown rpc method: dishes.conflicts')), () => Promise.reject(new Error('The database is busy.')),
+      () => Promise.resolve({}), () => Promise.resolve(null),
+    ]) {
+      const h = harness({ conflicts });
+      const pending = h.conn.call('schedules.update', { schedule_id: 's', enabled: true });
+      await settle();
+      expect(h.dialog()).toBeUndefined();
+      expect(await pending).toEqual({ done: 'schedules.update' });
+      expect(h.asked).toHaveLength(1);
+    }
+    const alone = harness({ conflicts: MEETS, document: false });
+    expect(await alone.conn.call('schedules.update', { schedule_id: 's', enabled: true })).toEqual({ done: 'schedules.update' });
+    expect(alone.asked).toEqual([]);
   });
 });

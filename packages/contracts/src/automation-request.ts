@@ -198,6 +198,7 @@ export interface AutomationStart {
   };
 }
 export interface AutomationStatus {
+  github?: import('./github-conversations.js').GithubSummary;
   growth?: import('./automation-growth.js').GrowthSummary;
   version: 3;
   zone: string;

@@ -35,12 +35,12 @@
  *
  *  Spec: D-238 § 1 / § 5. */
 
-import type { AskOption } from './types.js';
+import type { AskOption, OfferedOption } from './types.js';
 
 /** One ask this channel delivered and has not yet closed. */
 export interface OpenAsk {
   readonly ask_id: string;
-  readonly options: readonly AskOption[];
+  readonly options: readonly OfferedOption[];
 }
 
 export type TextAnswerIgnoredReason =
@@ -54,7 +54,8 @@ export type TextAnswerIgnoredReason =
   | 'ambiguous_option';
 
 export type TextAnswerOutcome =
-  | { readonly kind: 'answer'; readonly ask_id: string; readonly option: string }
+  /** `in_words`: typed out, where a number is one slip of a finger away (2026-12-26). */
+  | { readonly kind: 'answer'; readonly ask_id: string; readonly option: string; readonly in_words: boolean }
   | { readonly kind: 'ignored'; readonly reason: TextAnswerIgnoredReason };
 
 /** Fold a typed reply to its comparable form.
@@ -62,12 +63,18 @@ export type TextAnswerOutcome =
  *  Deliberately small: case, surrounding whitespace, internal whitespace runs,
  *  and trailing sentence punctuation. `Approve.` and `approve` are the same act;
  *  `approve it` is not, and stays different. Every rule here widens what counts
- *  as an answer, so each one is a decision rather than tidying. */
+ *  as an answer, so each one is a decision rather than tidying.
+ *
+ *  2026-12-26 — and the marks a keyboard has no key for: a curly apostrophe is a
+ *  straight one, and a dot or a dash between two words is a space. Some answers
+ *  must be typed out, and "Advanced · Always allow …" could only be pasted. */
 export const normalizeAnswerText = (raw: string): string =>
   raw
     .normalize('NFC')
     .trim()
     .replace(/\s+/gu, ' ')
+    .replace(/[\u2018\u2019]/gu, "'")
+    .replace(/ [\u00b7\u2013\u2014-] /gu, ' ')
     // Trailing punctuation only — a leading character is not noise, it is a
     // different message ("!approve" is a command shape we do not claim).
     .replace(/[.!?,;:]+$/u, '')
@@ -90,13 +97,25 @@ export const normalizeEmailAnswerToken = (raw: string): string => raw.trim().toL
  *  as an answer. Numbering here is what earns positional matching.
  *
  *  ⇒ Anything this function does not render, `matchTextAnswer` must not accept.
- *  The sibling test asserts that in both directions. */
-export const renderAnswerHint = (options: readonly AskOption[]): string =>
-  options.length === 0
-    ? ''
-    : `Reply with: ${options.map((o, i) => `${i + 1} = ${o.label}`).join(', ')}`;
+ *  The sibling test asserts that in both directions.
+ *
+ *  2026-12-26 — an answer whose wrong tap would last has no number: a `2` typed
+ *  for a `1` would allow more than was meant. It is typed out, which is its
+ *  second step, and stands on a line of its own to be copied. */
+export const renderAnswerHint = (options: readonly OfferedOption[]): string => {
+  const numbered = numberedOptions(options).map((o, i) => `${i + 1} = ${o.label}`).join(', ');
+  const typed = options.filter((o) => o.confirm !== undefined).map((o) => o.label);
+  return [
+    ...(numbered === '' ? [] : [`Reply with: ${numbered}`]),
+    ...(typed.length === 0 ? [] : [`${numbered === '' ? 'Reply' : 'Or'} with one of these, word for word:`, ...typed]),
+  ].join('\n');
+};
 
-/** 1-based positional selection: `1` picks the first option.
+/** The options a number picks, in the order they are numbered. */
+const numberedOptions = <O extends OfferedOption>(options: readonly O[]): readonly O[] =>
+  options.filter((o) => o.confirm === undefined);
+
+/** 1-based positional selection: `1` picks the first numbered option.
  *
  *  Legitimate ONLY because `renderAnswerHint` numbers the options in the message
  *  itself. Bounded to the option count — an out-of-range number is `no_match`,
@@ -125,9 +144,10 @@ export const matchTextAnswer = (
   const text = normalizeAnswerText(rawText);
   if (text.length === 0) return { kind: 'ignored', reason: 'no_match' };
 
-  const byPosition = positionalIndex(text, ask.options.length);
+  const numbered = numberedOptions(ask.options);
+  const byPosition = positionalIndex(text, numbered.length);
   if (byPosition !== null) {
-    return { kind: 'answer', ask_id: ask.ask_id, option: ask.options[byPosition]!.id };
+    return { kind: 'answer', ask_id: ask.ask_id, option: numbered[byPosition]!.id, in_words: false };
   }
 
   // ⛔ LABELS ONLY — never the internal `id`. An id is not rendered anywhere the
@@ -141,5 +161,5 @@ export const matchTextAnswer = (
   const hits = ask.options.filter((o) => normalizeAnswerText(o.label) === text);
   if (hits.length === 0) return { kind: 'ignored', reason: 'no_match' };
   if (hits.length > 1) return { kind: 'ignored', reason: 'ambiguous_option' };
-  return { kind: 'answer', ask_id: ask.ask_id, option: hits[0]!.id };
+  return { kind: 'answer', ask_id: ask.ask_id, option: hits[0]!.id, in_words: true };
 };

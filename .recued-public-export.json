@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "source": {
-    "commit": "efe6860bc08c55e042f8ed0891b8cd120cffe0ae",
-    "tree": "a70f241ae752bdc77906bd766bbad02829d3f138",
-    "committed_at": "2026-12-26T04:12:12-08:00"
+    "commit": "cc866718be95cbc0d35eece667dbb8a7f789dec7",
+    "tree": "fdffbe79b0f58235ecd2249c14252fd93baab8a6",
+    "committed_at": "2026-12-28T16:28:16-08:00"
   },
-  "export_manifest_sha256": "4b022771ae54a620d81454a6afe60bdd98955cd0e185c12f4a308ad15644332f",
-  "version": "26.12.26",
+  "export_manifest_sha256": "de24d82df0ff8db13c1173b4929afa148c40be4862206f4cfd9391ac9c557194",
+  "version": "26.12.28",
   "license": "AGPL-3.0-only",
   "entrypoints": [
     "backend/server",
@@ -619,7 +619,11 @@
       "backend/server/src/__tests__/zoho-crm-recipe-writes.test.ts",
       "backend/server/src/__tests__/zoho-desk-tickets-pack.test.ts",
       "backend/server/src/ai-automation/__tests__/automation-requests-shipped.test.ts",
+      "backend/server/src/ai-automation/__tests__/github-conversations-shipped.test.ts",
+      "backend/server/src/ai-automation/__tests__/growth-github-shipped.test.ts",
+      "backend/server/src/ai-automation/__tests__/growth-pack-version-shipped.test.ts",
       "backend/server/src/ai-automation/__tests__/reaches-somebody-now-shipped.test.ts",
+      "backend/server/src/automation-conflicts/__tests__/ready-made-automations-shipped.test.ts",
       "backend/server/src/collections/__tests__/password-repair.test.ts",
       "backend/server/src/collections/mail/__tests__/d-127-large-attachments.test.ts",
       "backend/server/src/collections/mail/__tests__/mail-header-injection.test.ts",
@@ -1081,7 +1085,7 @@
       "packages/ui-shared/src/__tests__/timer-events.test.ts",
       "packages/ui-shared/src/__tests__/variable-widgets-shipped.test.ts"
     ],
-    "sha256": "9f7a9d0aa429028169a44804fc045cbb8630f509c551a5913657bb549fa447ba",
+    "sha256": "e2fc2ce19e7bc45de2fee7dd705d51e3ab7f9f8f9e3e3d969b29368528fc331a",
     "roots": [
       "apps/auth-worker",
       "apps/dashboard",
@@ -1097,15 +1101,15 @@
     ]
   },
   "internal_reference_scrub": {
-    "files_changed": 1282,
+    "files_changed": 1287,
     "rules": [
       {
         "id": "internal-spec-reference",
-        "comments_rewritten": 1191
+        "comments_rewritten": 1197
       },
       {
         "id": "internal-design-document",
-        "comments_rewritten": 180
+        "comments_rewritten": 184
       },
       {
         "id": "internal-handover-note",
@@ -1235,7 +1239,7 @@
     "packages/warehouse-events"
   ],
   "payload": {
-    "file_count": 11627,
-    "sha256": "8231ca92a6c2ab4ffc21d1bca629fd278c4acc9088aaa4976363df49ce56acbc"
+    "file_count": 11736,
+    "sha256": "d5d3f5acc6502900d4b39666876dc1466085939fc5df72c074ed76f1ef6bddc3"
   }
 }

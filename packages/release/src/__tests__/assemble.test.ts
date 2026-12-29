@@ -56,6 +56,17 @@ describe('assembleManifest', () => {
     const m = assembleManifest(input);
     expect(m.channels.stable?.artifacts['docker-baked']).toBeUndefined();
   });
+
+  it("links a channel that names no notes page to GitHub's latest release", () => {
+    const linkOf = (notes_url?: string) => {
+      const input = baseInput();
+      input.channels.stable = { ...input.channels.stable!, notes_url };
+      return assembleManifest(input).channels.stable?.notes_url;
+    };
+    expect(linkOf()).toBe('https://github.com/recued/recued/releases/latest');
+    expect(linkOf('https://recued.com/releases/1.4.2')).toBe('https://recued.com/releases/1.4.2');
+    expect(linkOf('')).toBe('');
+  });
 });
 
 describe('serializeManifest', () => {

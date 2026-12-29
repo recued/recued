@@ -723,3 +723,91 @@ describe('D-169 P2 Slice 4 notifications panel live bridge modes', () => {
     expect(panel.getBridgeRows()).toEqual(before);
   });
 });
+
+describe('a Bridge that comes or goes, on an open Notifications page', () => {
+  const shown = (host: FakeElement): string => {
+    const words: string[] = [];
+    const walk = (node: FakeElement): void => {
+      if (node.textContent) words.push(node.textContent);
+      for (const child of node.children) walk(child as FakeElement);
+    };
+    walk(host);
+    return words.join(' | ');
+  };
+  const deviceEvent = (fake: ReturnType<typeof makeFakeSubscribe>): void => {
+    const call = fake.calls.find((c) => c.kind === 'pair.list_changed');
+    if (!call) throw new Error('missing pair.list_changed listener');
+    (call.listener as unknown as (event: unknown) => void)({ kind: 'pair.list_changed', op: 'presence', cursor: 1 });
+  };
+  const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+  const oneBridge = (over: Partial<NotificationBridgeRow> = {}): NotificationBridgeRow[] =>
+    [{ ...cloneBridgeRows(bridgeRows)[0]!, connected: true, ...over }];
+
+  it('one removed from Chrome reads "Offline", and its switches stay up while that is read', async () => {
+    const fake = makeFakeSubscribe();
+    const next = deferred<{ rows: ReadonlyArray<NotificationBridgeRow> }>();
+    const runDescribeBridges = vi.fn(async () => ({ rows: oneBridge() }))
+      .mockResolvedValueOnce({ rows: oneBridge() }).mockReturnValueOnce(next.promise as never);
+    const { host, panel } = mountPanel({ subscribe: fake.subscribe, runDescribeBridges });
+    await panel.whenLoaded();
+    expect(shown(host)).toContain('Online');
+
+    deviceEvent(fake); await settle();
+    expect(shown(host)).not.toContain('Loading devices');
+    expect(bridgeModeAriaChecked(host, 'bridge-1', 'notification')).not.toBeNull();
+
+    next.resolve({ rows: oneBridge({ connected: false, label: 'Work' }) }); await settle();
+    expect(shown(host)).toContain('Offline');
+    expect(shown(host)).not.toContain('Online');
+    expect(shown(host)).toContain('Work');
+    panel.dispose();
+  });
+
+  it('a switch saved while it was read keeps its place', async () => {
+    const fake = makeFakeSubscribe();
+    const next = deferred<{ rows: ReadonlyArray<NotificationBridgeRow> }>();
+    const before = oneBridge({ modes: { notification: true, approval: false } });
+    const runDescribeBridges = vi.fn(async () => ({ rows: before }))
+      .mockResolvedValueOnce({ rows: before }).mockReturnValueOnce(next.promise as never);
+    const { host, panel } = mountPanel({ subscribe: fake.subscribe, runDescribeBridges,
+      runSetBridgeMode: async ({ bridge_id }) => okSettings(bridge_id, { notification: true, approval: true }) });
+    await panel.whenLoaded();
+    deviceEvent(fake);
+    await panel.clickBridgeMode('bridge-1', 'approval');
+    next.resolve({ rows: [{ ...before[0]!, connected: false }] }); await settle();
+    expect(bridgeModeAriaChecked(host, 'bridge-1', 'approval')).toBe('true');
+    expect(shown(host)).toContain('Offline');
+    panel.dispose();
+  });
+
+  it('one that was paired or revoked elsewhere comes and goes with it', async () => {
+    const fake = makeFakeSubscribe();
+    let rows: NotificationBridgeRow[] = [];
+    const { host, panel } = mountPanel({ subscribe: fake.subscribe, runDescribeBridges: async () => ({ rows }) });
+    await panel.whenLoaded();
+    expect(shown(host)).toContain('No Bridges yet');
+    rows = oneBridge(); deviceEvent(fake); await settle();
+    expect(shown(host)).toContain('Online');
+    rows = []; deviceEvent(fake); await settle();
+    expect(shown(host)).toContain('No Bridges yet');
+    panel.dispose();
+  });
+
+  it('a list that cannot be read says so instead of going on saying "Online"', async () => {
+    const fake = makeFakeSubscribe();
+    let fail = false; let rows = oneBridge();
+    const { host, panel } = mountPanel({ subscribe: fake.subscribe,
+      runDescribeBridges: async () => { if (fail) throw new Error('no answer'); return { rows }; } });
+    await panel.whenLoaded();
+    fail = true; deviceEvent(fake); await settle();
+    expect(shown(host)).toContain('Recued could not list your devices');
+    expect(shown(host)).not.toContain('Online');
+    // The next device that comes or goes clears it, with no Bridge left as well as with one.
+    fail = false; rows = []; deviceEvent(fake); await settle();
+    expect(shown(host)).toContain('No Bridges yet');
+    expect(shown(host)).not.toContain('Recued could not list your devices');
+    rows = oneBridge(); deviceEvent(fake); await settle();
+    expect(shown(host)).toContain('Online');
+    panel.dispose();
+  });
+});

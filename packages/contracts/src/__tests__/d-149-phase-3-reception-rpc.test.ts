@@ -198,6 +198,9 @@ describe('D-149 P3 § A.3 — RECEPTION_RPC_METHODS closed list', () => {
       'reception.program.list',
       'reception.program.set',
       'reception.program.remove',
+      'reception.staff.list',
+      'reception.staff.set',
+      'reception.staff.remove',
       'reception.emergency_disable_all',
       // D-149 P4 additions — reception_page singleton config rpcs.
       'reception.page.get',

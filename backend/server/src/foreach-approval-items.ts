@@ -37,6 +37,8 @@ import { leaveOutBlankSettings, resolveStepArgs } from '@recued/engine';
 import { readForeachCover } from '@recued/gateway';
 
 import { actionIdentityBasis } from './action-identity-basis.js';
+import { readHeldBrowserList, type BrowserListReads } from './bridges/held-browser-reads.js';
+import { listedBrowserCall } from './held-browser-approval.js';
 
 /** More than this and the ask states the count without listing. The ask body
  *  shows a handful anyway (`BATCH_ASK_RENDER_MAX_ITEMS`); this bounds what the
@@ -98,7 +100,7 @@ const sameJson = (a: unknown, b: unknown): boolean => {
   }
 };
 
-export const foreachApprovalCover = (input: {
+interface ForeachApprovalInput {
   /** The recipe the engine ran (op-steps already lowered). */
   readonly recipe: Pick<RecipeDefinition, 'steps' | 'variables'>;
   readonly gated_step_id: string;
@@ -118,7 +120,41 @@ export const foreachApprovalCover = (input: {
    *  be read, there is no group approval. Discard any partial inspection in that case. */
   readonly inspect?: (args: Record<string, unknown>, index: number) => void;
   readonly manifest: (slug: string) => IngredientManifest | undefined;
-}): ForeachApprovalCover | undefined => {
+}
+
+export const foreachApprovalCover = (input: ForeachApprovalInput): ForeachApprovalCover | undefined => {
+  let room = COVER_WHOLE_MAX;
+  return resolveCover(input, (preview, action) => {
+    const length = JSON.stringify(preview).length;
+    const args = length <= room ? { args_preview: preview } : heldArgsPreview(preview, undefined, action);
+    if (args.args_preview) room -= length;
+    return { summary: summarizeArgsPreview(args.args_preview, args.args_brief, undefined, action), ...args };
+  });
+};
+
+/** Only read a list the gate's self-check proved. No live item stays set while the Bridge
+ *  answers. Unread items still appear, with their typing hidden. */
+export const browserForeachApprovalCover = async (
+  input: ForeachApprovalInput,
+  reads: BrowserListReads,
+): Promise<ForeachApprovalCover | undefined> => {
+  const cover = resolveCover(input, (args) => args);
+  if (!cover) return undefined;
+  if (!cover.items) return { total: cover.total };
+  const targets = await readHeldBrowserList(cover.items, reads);
+  let room = COVER_WHOLE_MAX;
+  const items = cover.items.map((args, index) => {
+    const item = listedBrowserCall(args, targets[index], room);
+    if (item.args_preview) room -= JSON.stringify(item.args_preview).length;
+    return item;
+  });
+  return { total: cover.total, items };
+};
+
+const resolveCover = <Item>(
+  input: ForeachApprovalInput,
+  listCall: (preview: Record<string, unknown>, action: string) => Item,
+): { total: number; items?: Item[] } | undefined => {
   const { progress, held } = input;
   if (held.egress_bound !== undefined) return undefined;
   if (input.execution_phase !== undefined && input.execution_phase !== 'sequential') return undefined;
@@ -126,7 +162,7 @@ export const foreachApprovalCover = (input: {
   const remaining = progress.source_length - progress.next_index;
   if (!Number.isInteger(remaining) || remaining <= 1) return undefined;
 
-  const countOnly: ForeachApprovalCover = { total: remaining };
+  const countOnly = { total: remaining };
   const unresolved = input.inspect ? undefined : countOnly;
   const list = remaining <= FOREACH_APPROVAL_MAX_LISTED;
   if (!list && !input.inspect) return countOnly;
@@ -144,6 +180,8 @@ export const foreachApprovalCover = (input: {
   const savedItem = stores.item;
   const resolve = (value: unknown): unknown => resolveDeep(value, input.stores, { deferVault: true });
   const { ingredient } = step;
+  // As both gates name it, so that the brief of the held call can be made again.
+  const action = held.operation_id ?? ingredient;
   const written = step.input !== null && typeof step.input === 'object' && !Array.isArray(step.input)
     ? step.input as Record<string, unknown> : {};
   // Set the item first: a link missing on this row can be present on the next one.
@@ -177,7 +215,7 @@ export const foreachApprovalCover = (input: {
       try {
         const args = projectResolvedArgs(candidate(heldInput));
         // A long call's brief marks every long value whole, so the same brief is the same call.
-        return held.args_preview !== undefined ? sameJson(args, held.args_preview) : sameJson(heldArgsPreview(args).args_brief, held.args_brief);
+        return held.args_preview !== undefined ? sameJson(args, held.args_preview) : sameJson(heldArgsPreview(args, undefined, action).args_brief, held.args_brief);
       } catch {
         return false;
       }
@@ -186,9 +224,8 @@ export const foreachApprovalCover = (input: {
     // would not be the calls that run. Never certify a partial inspection.
     if (method === undefined) return unresolved;
 
-    const items: ListedCall[] = [];
+    const items: Item[] = [];
     let total = 0;
-    let kept = 0;
     for (let index = progress.next_index; index < source.length; index += 1) {
       const stepInput = index === progress.next_index ? heldInput : inputFor(source[index]);
       // A different account is a different target: that item will be held and
@@ -203,11 +240,7 @@ export const foreachApprovalCover = (input: {
       const preview = projectResolvedArgs(method(stepInput));
       input.inspect?.(preview, total);
       total += 1;
-      if (!list) continue;
-      const length = JSON.stringify(preview).length;
-      const args = kept + length <= COVER_WHOLE_MAX ? { args_preview: preview } : heldArgsPreview(preview);
-      if (args.args_preview !== undefined) kept += length;
-      items.push({ summary: summarizeArgsPreview(args.args_preview, args.args_brief), ...args });
+      if (list) items.push(listCall(preview, action));
     }
     if (total <= 1) return undefined;
     return list ? { total, items } : countOnly;

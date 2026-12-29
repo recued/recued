@@ -248,6 +248,7 @@
   "yours-structure.spec.ts",
   "yours-closing-history.spec.ts",
   "pursuit-messages.spec.ts",
+  "pursuit-short.spec.ts",
   "navigation-drawer.spec.ts",
   "live-control.spec.ts",
   "kitchen.spec.ts",
@@ -255,6 +256,7 @@
   "seller-read-recovery.spec.ts",
   "account.spec.ts",
   "recovery.spec.ts",
+  "marketplace-continuation.spec.ts",
   "passport-recovery-summary.spec.ts",
   "post-restore-readiness.spec.ts",
   "backup-watchdog.spec.ts",
@@ -288,6 +290,12 @@
   "bookings-roster.spec.ts",
   "reception-records.spec.ts",
   "automation-growth.spec.ts",
+  "automation-growth-setup.spec.ts",
+  "growth-research.spec.ts",
+  "growth-follow.spec.ts",
+  "growth-standout.spec.ts",
+  "growth-story.spec.ts",
+  "automation-github-conversations.spec.ts",
   "automation-private-checks.spec.ts",
   "backup-workspace.spec.ts"
 ]

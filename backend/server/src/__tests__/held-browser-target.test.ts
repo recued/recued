@@ -7,6 +7,7 @@
  *  card resolver reads its rows. The Bridge's own `describe` is pinned in real
  *  Chrome by `bridge-page-inspect-browser.test.ts`. */
 
+import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -15,12 +16,12 @@ import {
   BRIDGE_PAGE_GONE_MESSAGE,
   isCheckpoint, type BridgeResult, type Checkpoint, type Commit, type ExecutionSource, type RecipeDefinition,
 } from '@recued/contracts';
-import { PREFLIGHT_HANDLER_KIND } from '@recued/gateway';
-import { createAuditLogStore, createCommitStore, createInMemoryCollection, type ActivityEntry, type AuditEntry } from '@recued/storage';
+import { buildGatheredPreflightAsk, PREFLIGHT_HANDLER_KIND, type GatheredHoldAsk } from '@recued/gateway';
+import { createAuditLogStore, createBatchAskStore, createCommitStore, createInMemoryCollection, type ActivityEntry, type AuditEntry } from '@recued/storage';
 import type { PendingAsk } from '@recued/notification';
 
 import { createAskCardDetailResolver } from '../ask-card-held-op-details.js';
-import type { BatchApprovalCoordinator } from '../batch-approval.js';
+import { createBatchApprovalCoordinator, type BatchApprovalCoordinator } from '../batch-approval.js';
 import { browserPassOfferFor } from '../browser-passes.js';
 import type { BridgeDispatcher, DispatchOutcome, DispatchRequest } from '../bridges/dispatcher.js';
 import {
@@ -45,6 +46,12 @@ import { createBrowserFiles, type BrowserFiles } from '../bridges/browser-files.
 const owner = {
   channel: 'chat', actor: 'user_self', chat_session_id: 'chat-1', user_id: 'owner-1', turn_id: 'turn-1',
 } as ExecutionSource;
+const appCaller = (slug = 'dom-click') => ({
+  execution_source: { channel: 'mcp', actor: 'contracted_user', agent_id: 'agent-1', tool_call_id: 'tc-1',
+    mcp_token_id: 'tok-1', contract_id: 'k-app' } as ExecutionSource,
+  contract_snapshot: { contract_id: 'k-app', contract_version: 'v1', allowed_tools: [slug],
+    approval_required: ['write', 'admin'], scope_restrictions: [] as string[], resolved_at: Date.now() },
+});
 const TARGET = '*://mail.google.com/*';
 const PAGE = '7:ABCDEF0123';
 
@@ -67,16 +74,21 @@ const run = async (step: Record<string, unknown>, dispatch?: BridgeDispatcher['d
   /** D-335 slice AP/AQ — the owner's files, for a download kept and an upload named. */
   browserFiles?: BrowserFiles,
   /** D-402 (2026-11-23) — another caller than the owner's chat: an AI app, with its contract. */
-  caller?: { readonly execution_source: ExecutionSource; readonly contract_snapshot: unknown }) => {
+  caller?: { readonly execution_source: ExecutionSource; readonly contract_snapshot: unknown },
+  review?: { list?: unknown[]; gather?: GatheredHoldAsk[]; input?: Record<string, unknown> }) => {
   const recipe = {
     recipe_id: 'browser-step', version: 1, ttl: 60,
     metadata: { name: 'Browser step', description: 'One step on a page.', author: 'test', supported_platforms: ['test'] },
-    variables: {}, prefetch_steps: [], steps: [{ id: 'act', ...step }], output: { sidebar: [] },
+    variables: review?.input ? { fields: { label: 'Fields', type: 'json' } } : {}, prefetch_steps: [],
+    steps: [...(review?.list ? [{ id: 'list', transform: 'default', value: review.list }] : []),
+      { id: 'act', ...step, ...(review?.list ? { foreach: '{{step.list}}' } : {}) }], output: { sidebar: [] },
   } as unknown as RecipeDefinition;
   const recipeStore = createRecipeStore('/nonexistent');
   recipeStore.register(recipe);
   const checkpoints: Checkpoint[] = [];
   const asks: string[] = [];
+  const choices: string[] = [];
+  const plain: string[] = [];
   const sent = vi.fn<BridgeDispatcher['dispatch']>(dispatch ?? (async () => described({})));
   // The admission a server composes (`wire-execute-deps.ts`), with no grants:
   // the owner's default, where a write asks.
@@ -101,17 +113,23 @@ const run = async (step: Record<string, unknown>, dispatch?: BridgeDispatcher['d
     auditLog: createAuditLogStore(createInMemoryCollection<AuditEntry>(), createInMemoryCollection<ActivityEntry>()),
     ...(browserPasses !== undefined ? { browserPasses } : {}),
     preflightNotifier: {
-      ask: vi.fn(async (message: { text: string }) => { asks.push(message.text); return { ask_id: 'ask-1' }; }),
+      ask: vi.fn(async (message: { text: string; plain?: { text: string } }, options: ReadonlyArray<{ id: string }>) => {
+        choices.push(...options.map(o => o.id));
+        asks.push(message.text); plain.push(message.plain?.text ?? ''); return { ask_id: 'ask-1' };
+      }),
       registerAskHandler: vi.fn(),
       notify: vi.fn(async () => undefined),
     },
     ...extra,
   };
-  const response = await handleExecute(deps, caller === undefined
-    ? { recipe_id: recipe.recipe_id, trigger_source: 'chat', execution_source: owner }
-    : { recipe_id: recipe.recipe_id, trigger_source: 'mcp', execution_source: caller.execution_source,
-      contract_snapshot: caller.contract_snapshot as never });
-  return { response, checkpoints, asks, asked: sent.mock.calls.map(([request]) => request) };
+  const { gather, input } = review ?? {};
+  const response = await handleExecute(deps, {
+    recipe_id: recipe.recipe_id,
+    ...(input ? { config: { fields: input } } : {}),
+    ...(caller === undefined ? { trigger_source: 'chat' as const, execution_source: owner }
+      : { trigger_source: 'mcp' as const, execution_source: caller.execution_source, contract_snapshot: caller.contract_snapshot as never }),
+  }, gather ? { defer_ask: (hold) => { gather.push(hold); return true; } } : {});
+  return { response, checkpoints, asks, plain, choices, asked: sent.mock.calls.map(([request]) => request) };
 };
 
 /** Run one held browser step for the owner; return the checkpoint, the ask's
@@ -193,6 +211,18 @@ describe('D-335 slice B — a held browser step names its element as the page sh
     expect(rows).toContainEqual(expect.objectContaining({
       value: 'Not shown: the field is for a password, a sign-in code or a card' }));
     expect(JSON.stringify(rows)).not.toContain('hunter2');
+    // 2026-12-26 — also one that reads as JSON with a secret's name in it: the whole of it is hidden, not that part.
+    const json = await hold(TYPE('{"pin":"sesame-1","rest":"sesame-2"}'), async () => described({ role: 'password field', label: 'Password', protected: true }));
+    expect(json.text + JSON.stringify(await cardRows(json.checkpoint))).not.toContain('sesame-');
+    expect(await cardRows(json.checkpoint)).toContainEqual(expect.objectContaining({ value: 'Not shown: the field is for a password, a sign-in code or a card' }));
+  });
+
+  it('an unread field may be for a password, even when only one call is held', async () => {
+    const { checkpoints, asks, plain } = await run(TYPE('sesame-unread'), async () => unreadable('The page is busy.'));
+    for (const surface of [asks[0]!, plain[0]!, JSON.stringify(await cardRows(checkpoints[0]!))]) {
+      expect(surface).not.toContain('sesame-');
+      expect(surface).toContain('the field could not be read to tell whether it is for a password');
+    }
   });
 
   it('a Bridge that cannot reach the page costs the description, never the hold', async () => {
@@ -244,6 +274,290 @@ describe('D-335 slice B — a held browser step names its element as the page sh
     expect(checkpoint.preflight_context?.browser_target).toEqual({ site: 'mail.google.com',
       unread: 'No element on the page matches the selector.' });
     expect(text).toContain('It could not be shown here: No element on the page matches the selector.');
+  });
+});
+
+describe('one approval for several browser calls', () => {
+  const other = '8:ABCDEF0123';
+  const read: BridgeDispatcher['dispatch'] = async ({ args }) => {
+    const first = args.page === PAGE;
+    if (args.ref === 'e9') return unreadable('The page is busy.');
+    return described({ page: args.page, title: first ? 'Orders' : 'Cart', ...(args.ref === 'e5'
+      ? { role: 'button', label: first ? 'Export' : 'Cancel', protected: false }
+      : args.ref === 'e2' ? { role: 'text box', label: 'Password', protected: true }
+        : { role: 'text box', label: 'Recipient', protected: false }) });
+  };
+  type Group = 'loop' | 'Chat' | 'batch';
+  const together = async (group: Group, op: string, inputs: Record<string, unknown>[], dispatch = read, files?: BrowserFiles) => {
+    const checkpoints = new Map<string, Checkpoint>();
+    const gather: GatheredHoldAsk[] = [];
+    const batchAskStore = createBatchAskStore(createInMemoryCollection());
+    const getCheckpoint = async (id: string) => checkpoints.get(id) ?? null;
+    let batch: { text: string; plain?: { text: string } } | undefined;
+    let batchId = '';
+    const batchApprovals = createBatchApprovalCoordinator({
+      batchAskStore, checkpointStore: { get: getCheckpoint } as never, resumer: { resume: vi.fn(), deny: vi.fn() } as never,
+      notifier: {
+        ask: async (message, _options, handler) => {
+          batch = message;
+          batchId = String(handler.payload.batch_id);
+          return { ask_id: 'batch' };
+        },
+        registerAskHandler: vi.fn(), notify: vi.fn(),
+      },
+      listUnresolvedAsks: async () => [], cancelAsk: async () => 'cancelled', replaceAsk: async (_id, take) => (await take() ? 'replaced' : 'kept'),
+    });
+    const variable = group === 'loop' ? 'item' : 'config.fields';
+    const args = { target: TARGET, ...Object.fromEntries(Object.keys(inputs[0]!).map((key) => [key, '{{' + variable + '.' + key + '}}'])) };
+    const extra = { commitStore: createCommitStore(createInMemoryCollection<Commit>()),
+      ...(group === 'batch' ? { batchApprovals } : {}), heldBrowserDescribeTimeoutMs: 100 };
+    const app = group === 'batch' ? appCaller(op === 'core.dom.write' ? 'dom-write' : 'dom-click') : undefined;
+    for (const input of inputs) {
+      const { checkpoints: held, asks, plain, response, asked } = await run({ op, args }, dispatch, undefined, extra, files, app,
+        group === 'loop' ? { list: inputs } : { input, ...(group === 'Chat' ? { gather } : {}) });
+      expect(response.awaiting_approval, JSON.stringify(response.errors)).toBe(true);
+      expect(JSON.stringify(asked)).not.toContain('sesame-');
+      const checkpoint = held[0]!;
+      checkpoints.set(checkpoint.checkpoint_id, checkpoint);
+      if (group === 'loop') {
+        const items = checkpoint.preflight_context?.foreach_cover?.items;
+        expect(items).toHaveLength(inputs.length);
+        return { surfaces: [asks[0]!, plain[0]!, JSON.stringify(await cardRows(checkpoint))], items };
+      }
+    }
+    const joined = group === 'Chat' ? buildGatheredPreflightAsk(gather) : undefined;
+    const message = joined?.message ?? batch!;
+    const burst = group === 'batch' ? await batchAskStore.get(batchId) : undefined;
+    if (group === 'batch') expect(burst?.unit_kind).toBe('burst');
+    const items = joined ? gather.map((m) => m.item) : burst!.members;
+    expect(items).toHaveLength(inputs.length);
+    const rows = await createAskCardDetailResolver({
+      getCheckpoint, getBatch: (id) => batchAskStore.get(id),
+      getAnchor: async () => ({ commit_status: 'awaiting_approval', recipe_id: 'browser-step' } as AuditEntry),
+      resolveArgEditSchema: () => ({ fields: [] }), timeZone: 'UTC',
+    })({ ask_id: 'batch', handler_kind: joined?.handler.kind ?? PREFLIGHT_HANDLER_KIND,
+      handler_payload: joined?.handler.payload ?? { batch_id: batchId } } as unknown as PendingAsk);
+    return { surfaces: [message.text, message.plain!.text, JSON.stringify(rows)], items };
+  };
+
+  for (const group of ['loop', 'Chat', 'batch'] as const) {
+    it(group + ' names the same ref on two pages as two different buttons', async () => {
+      const { surfaces, items } = await together(group, 'core.dom.click', [{ page: PAGE, ref: 'e5' }, { page: other, ref: 'e5' }]);
+      expect(items?.map((item) => item.summary)).toEqual([expect.stringContaining('Export'), expect.stringContaining('Cancel')]);
+      for (const shown of surfaces) {
+        expect(shown).toContain('Orders');
+        expect(shown).toContain('Cart');
+        expect(shown).toMatch(/Export.*Cancel/s);
+      }
+    });
+
+    it(group + ' shows the same words once when only one of the two fields is protected', async () => {
+      const { surfaces } = await together(group, 'core.dom.write', [
+        { page: PAGE, ref: 'e2', value: 'sesame-shared' },
+        { page: other, ref: 'e3', value: 'sesame-shared' },
+      ]);
+      for (const shown of surfaces) {
+        expect(shown).toMatch(/Not shown.*sesame-shared/s);
+        expect(shown.match(/sesame-shared/g)).toHaveLength(1);
+      }
+    });
+
+    it(group + ' hides protected and unread typing before shortening it, and keeps other typing', async () => {
+      const { surfaces, items } = await together(group, 'core.dom.write', [
+        { page: PAGE, ref: 'e2', value: 'sesame-secret' },
+        { page: other, ref: 'e9', value: 'sesame-unread' + 'x'.repeat(5000) },
+        { page: other, ref: 'e3', value: 'Garden centre' },
+      ]);
+      for (const shown of surfaces) {
+        expect(shown).not.toContain('sesame-');
+        expect(shown).toContain('Not shown');
+        expect(shown).toContain('Garden centre');
+      }
+      expect(JSON.stringify(items)).not.toContain('sesame-');
+    });
+  }
+
+  for (const group of ['loop', 'Chat'] as const) {
+    it(group + ' shows the typed words of a sequence only for the steps that could be read and were ordinary fields', async () => {
+      const { surfaces, items } = await together(group, 'core.dom.act', [PAGE, other].map((page, i) => ({ page, steps: [
+        { type: 'type', ref: 'e2', value: 'sesame-sequence-' + i + 'x'.repeat(i * 5000) },
+        { do: 'type', ref: 'e3', value: 'Bouquet ' + i + 'x'.repeat(i * 5000) },
+        { do: 'type', ref: 'e9', value: 'sesame-unknown-' + i },
+      ] })));
+      for (const shown of surfaces) {
+        expect(shown).not.toContain('sesame-');
+        expect(shown).toContain('Not shown');
+        expect(shown).toContain('Bouquet 0');
+        expect(shown).toContain('Bouquet 1');
+      }
+      expect(JSON.stringify(items)).not.toContain('sesame-');
+      if (group === 'Chat') expect(items?.[1]?.args_brief?.some((field) => field.begins?.includes('Bouquet 1'))).toBe(true);
+    });
+  }
+
+  it('a long selector still names two different fields in the brief of two long calls', async () => {
+    const selector = 'textarea[name="' + 'a'.repeat(220) + '"]';
+    const { surfaces } = await together('Chat', 'core.dom.write', [PAGE, other].map((page, i) => ({
+      page, selector, value: 'Leave it ' + i + 'x'.repeat(5000),
+    })), async ({ args }) => described({ page: args.page, role: 'text box', protected: false,
+      label: args.page === PAGE ? 'Delivery' : 'Billing' }));
+    for (const shown of surfaces) expect(shown).toMatch(/Delivery.*Billing/s);
+  });
+
+  it('a sequence too long even for a brief of each step keeps a safe beginning in Chat', async () => {
+    const { surfaces, items } = await together('Chat', 'core.dom.act', [PAGE, other].map((page, i) => ({ page,
+      steps: Array.from({ length: 20 }, (_, n) => n === 1
+        ? { do: 'type', ref: 'e2', value: 'sesame-hidden' }
+        : { do: 'type', ref: 'e3', value: 'Delivery ' + i + 'x'.repeat(500) }),
+    })));
+    for (const shown of surfaces) {
+      expect(shown).toContain('Delivery 0');
+      expect(shown).toContain('Delivery 1');
+      expect(shown).not.toContain('sesame-');
+    }
+    expect(JSON.stringify(items)).not.toContain('sesame-');
+  });
+
+  it('starts the remaining reads together and reuses the first field read at the gate', async () => {
+    const seen: string[] = [];
+    let release!: () => void;
+    const ready = new Promise<void>((done) => { release = done; });
+    const { surfaces } = await together('loop', 'core.dom.write',
+      ['e2', 'e3', 'e4'].map((ref) => ({ page: PAGE, ref, value: 'Message for ' + ref })), async (request) => {
+        seen.push(String(request.args.ref));
+        if (seen.length === 3) release();
+        if (request.args.ref !== 'e2') await ready;
+        return read(request);
+      });
+    expect(seen).toEqual(['e2', 'e3', 'e4']);
+    expect(surfaces[0]).toContain('Message for e3');
+  });
+
+  // Match the 100 ms gate in together(). Keep the 200 ms list independent of machine load.
+  const timedLoop = async (op: string, inputs: Record<string, unknown>[], dispatch: BridgeDispatcher['dispatch']) => {
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const pending = together('loop', op, inputs, dispatch).then(({ items }) => ({ elapsed: Date.now() - start, items }));
+      await vi.advanceTimersByTimeAsync(1_000);
+      return await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it('reads 100 fields in list order, eight at a time, and names every field', async () => {
+    const fields = Array.from({ length: 100 }, (_, i) => ({ page: PAGE, ref: 'e' + (i + 1), value: 'Message ' + i }));
+    const seen: unknown[] = [];
+    let active = 0, peak = 0;
+    const { items } = await timedLoop('core.dom.write', fields, async ({ args }) => {
+      seen.push(args.ref);
+      peak = Math.max(peak, ++active);
+      await new Promise((done) => setTimeout(done, args.ref === 'e2' ? 8 : 2));
+      active--;
+      return described({ role: 'text box', label: 'Field ' + args.ref + ' address', protected: false });
+    });
+    expect(peak).toBe(8);
+    expect(seen).toEqual(fields.map((field) => field.ref));
+    expect(items?.map((item) => item.summary)).toEqual(fields.map((field) => expect.stringContaining('Field ' + field.ref + ' address')));
+  });
+
+  it('counts each step of a long sequence and finishes that item before starting another', async () => {
+    const calls = [1, 20, 20].map((length, i) => ({ page: PAGE, steps: Array.from({ length }, (_, n) => ({
+      do: 'type', ref: 'e' + (i * 20 + n + 1), value: 'Delivery ' + i,
+    })) }));
+    let active = 0, peak = 0, finished = 0;
+    const starts: number[] = [];
+    const seen: unknown[] = [];
+    const { items } = await timedLoop('core.dom.act', calls, async ({ args }) => {
+      seen.push(args.ref);
+      if (args.ref === 'e21' || args.ref === 'e41') starts.push(finished);
+      peak = Math.max(peak, ++active);
+      await new Promise((done) => setTimeout(done, 2));
+      active--;
+      finished++;
+      return described({ role: 'text box', label: 'Field ' + args.ref, protected: false });
+    });
+    expect(peak).toBe(8);
+    expect(starts).toEqual([1, 21]);
+    expect(seen).toEqual(calls.flatMap((call) => call.steps.map((step) => step.ref)));
+    expect(finished).toBe(41);
+    expect(JSON.stringify(items)).toContain('Field e60');
+  });
+
+  const upload = { do: 'upload', ref: 'e5', file: 'file:' + 'a'.repeat(32) };
+
+  it('keeps the approval and the next field when the Bridge or an upload lookup throws', async () => {
+    const files = createBrowserFiles(() => undefined);
+    const lookup = vi.spyOn(files, 'about').mockImplementation(() => { throw new Error('File store unavailable'); });
+    const { items, surfaces } = await together('loop', 'core.dom.act', [
+      { page: PAGE, steps: [{ do: 'type', ref: 'e1', value: 'First address' }] },
+      { page: PAGE, steps: [{ do: 'type', ref: 'e2', value: 'sesame-bridge' }] },
+      { page: PAGE, steps: [upload, { do: 'type', ref: 'e3', value: 'sesame-file' }] },
+      { page: PAGE, steps: [{ do: 'type', ref: 'e4', value: 'Last address' }] },
+    ], async ({ args }) => {
+      if (args.ref === 'e2') throw new Error('Bridge disconnected');
+      return described({ role: 'text box', label: 'Field ' + args.ref, protected: false });
+    }, files);
+    expect(lookup).toHaveBeenCalledWith(upload.file);
+    for (const shown of [...surfaces, JSON.stringify(items)]) {
+      expect(shown).toMatch(/First address.*Not shown.*Not shown.*Last address/s);
+      expect(shown).not.toContain('sesame-');
+    }
+  });
+
+  it('discards a late field and skips the next upload even before the timer callback runs', async () => {
+    const files = createBrowserFiles(() => undefined);
+    const lookup = vi.spyOn(files, 'about');
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const { items } = await together('loop', 'core.dom.act', [
+        { page: PAGE, steps: [{ do: 'type', ref: 'e1', value: 'First address' }] },
+        { page: PAGE, steps: [{ do: 'type', ref: 'e2', value: 'sesame-late' }] },
+        { page: PAGE, steps: [upload] },
+      ], async ({ args }) => {
+        // The event loop was busy. The answer is ready before the overdue timer gets its turn.
+        if (args.ref === 'e2') clock.mockReturnValue(201);
+        return described({ role: 'text box', label: 'Field ' + args.ref, protected: false });
+      }, files);
+      expect(JSON.stringify(items)).toMatch(/First address.*Not shown: the field could not be read/s);
+      expect(JSON.stringify(items)).not.toMatch(/Field e2|sesame-late/);
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('a silent Bridge costs the gate wait and one shared limit, even with 100 fields', async () => {
+    const seen: unknown[] = [], cancelled: unknown[] = [];
+    const fields = Array.from({ length: 100 }, (_, i) => ({ page: PAGE, ref: 'e' + (i + 1), value: 'sesame-unread-' + i }));
+    const { elapsed, items } = await timedLoop('core.dom.write', fields, async ({ args, held_read }) => {
+      seen.push(args.ref);
+      held_read?.signal.addEventListener('abort', () => cancelled.push(args.ref));
+      return new Promise<DispatchOutcome>(() => {});
+    });
+    expect(elapsed).toBe(100 + 200);
+    expect(seen).toEqual(fields.slice(0, 9).map((field) => field.ref));
+    expect(cancelled).toEqual(seen.slice(1));
+    expect(items?.every((item) => String(item.args_preview?.value).startsWith('Not shown: the field could not be read'))).toBe(true);
+    expect(JSON.stringify(items)).not.toContain('sesame-');
+  });
+
+  it('keeps a field read within the shared limit and hides the rest of the sequence and the list', async () => {
+    const seen: unknown[] = [];
+    const calls = [['e1'], ['e2', 'e3'], ['e4']].map((refs) => ({ page: PAGE, steps: refs.map((ref) => ({
+      do: 'type', ref, value: ref === 'e2' ? 'Garden centre' : 'sesame-unknown-' + ref,
+    })) }));
+    const { items } = await timedLoop('core.dom.act', calls, async ({ args }) => {
+      seen.push(args.ref);
+      if (args.ref !== 'e1') await new Promise((done) => setTimeout(done, args.ref === 'e2' ? 150 : 201));
+      return described({ role: 'text box', label: 'Field ' + args.ref, protected: args.ref === 'e1' });
+    });
+    const shown = JSON.stringify(items);
+    expect(shown).toContain('Garden centre');
+    expect(shown).toContain('Field e2');
+    expect(shown).not.toMatch(/sesame-|Field e[34]/);
+    expect(seen).toEqual(['e1', 'e2', 'e3']);
   });
 });
 
@@ -818,10 +1132,6 @@ describe('D-402 — an AI app\'s pass on a site until its job ends', () => {
   const INBOX = { page: PAGE, url: 'https://mail.google.com/mail/u/0/#inbox', title: 'Inbox' };
   const bridge = async (request: DispatchRequest): Promise<DispatchOutcome> => request.action === 'describe'
     ? described({ role: 'button', label: 'Send', protected: false }) : ok({ clicked: 1, ...INBOX });
-  const APP = { channel: 'mcp', actor: 'contracted_user', agent_id: 'agent-1', tool_call_id: 'tc-1',
-    mcp_token_id: 'tok-1', contract_id: 'k-app' } as ExecutionSource;
-  const caller = () => ({ execution_source: APP, contract_snapshot: { contract_id: 'k-app', contract_version: 'v1',
-    allowed_tools: ['dom-click'], approval_required: ['write', 'admin'], scope_restrictions: [], resolved_at: Date.now() } });
   const CLICK_ANY = { op: 'core.dom.click', args: { target: '*://*/*', page: PAGE, ref: 'e12' } };
   const app = { mcp_token_id: 'tok-1', agent_id: 'agent-1' };
 
@@ -829,7 +1139,7 @@ describe('D-402 — an AI app\'s pass on a site until its job ends', () => {
     const passes = createBrowserPassStore(new Database(':memory:'));
     const jobs = createBrowserJobRegistry();
     const deps = () => ({ browserJobs: jobs, commitStore: createCommitStore(createInMemoryCollection<Commit>()) });
-    const click = () => run(CLICK_ANY, bridge, passes, deps(), undefined, caller());
+    const click = () => run(CLICK_ANY, bridge, passes, deps(), undefined, appCaller());
     const job = jobs.start(app);
     const first = await click();
     expect(first.response.awaiting_approval, JSON.stringify(first.response.errors)).toBe(true);
@@ -878,12 +1188,120 @@ describe('D-335 slices AP and AQ — files in a held batch', () => {
         : request.args.ref === 'e7' ? { role: 'file field', label: 'Statement', protected: false }
           : { role: 'button', label: 'Send', protected: false });
     }
+    if (request.action === 'inspect') {
+      return ok({ page: PAGE, url: 'https://mail.google.com/mail/u/0/#inbox', title: 'Inbox', outline: 'File ready' });
+    }
+    if (request.action === 'upload_files') {
+      return ok({ page: PAGE, url: 'https://mail.google.com/mail/u/0/#inbox', title: 'Inbox',
+        attached: ['october.pdf', 'october.pdf'] });
+    }
     if (request.action === 'download_file') {
       return ok({ page: PAGE, url: 'https://mail.google.com/mail/u/0/#inbox', title: 'Inbox', address: 'https://mail.google.com/x.pdf',
         filename: 'october.pdf', mime_type: 'application/pdf', size: PDF.length, data: PDF.toString('base64') });
     }
     return ok({ clicked: 1, page: PAGE, url: 'https://mail.google.com/mail/u/0/#inbox', title: 'Inbox' });
   };
+
+  describe('D-430 — remembering a transfer', () => {
+    const other = 'file:' + 'b'.repeat(32);
+    const step = (file = REF) => ({ do: 'upload', ref: 'e7', file });
+    const folder = { kind: 'folder' as const, source: 'marketing', directory: 'YouTube', revision: '2'.repeat(64) };
+    const app = { mcp_token_id: 'tok-1', agent_id: 'agent-1' };
+    const setup = () => {
+      const passes = createBrowserPassStore(new Database(':memory:'));
+      const jobs = createBrowserJobRegistry();
+      const caller = appCaller('dom-act');
+      caller.contract_snapshot.allowed_tools.push('data-file-read');
+      const folders = new Map([[REF, folder], [other, folder]]);
+      const files = owners().files;
+      files.about = () => ({ filename: 'october.pdf', mime_type: 'application/pdf', size_bytes: PDF.length });
+      files.uploadSelection = ref => ({ hash: createHash('sha256').update(PDF).digest('hex'), filename: 'october.pdf',
+        mime_type: 'application/pdf', size: PDF.length, ...(folders.has(ref) ? { folder: folders.get(ref)! } : {}) });
+      const call = (steps: unknown[] = [step()]) => run(ACT(steps), bridge, passes,
+        { browserJobs: jobs, commitStore: createCommitStore(createInMemoryCollection<Commit>()) }, files, caller);
+      return { passes, jobs, caller, files, folders, call };
+    };
+    it('a pre-existing site pass cannot authorize a transfer and restricting file scope stops reuse', async () => {
+      const { passes, caller, call } = setup();
+      const offer = (await call([{ do: 'click', ref: 'e12' }])).checkpoints[0]!.preflight_context!.browser_pass!;
+      passes.grantForDecision({ approval_ref: 'before', offer, kind: 'always', now: Date.now() });
+      const upload = await call();
+      expect(upload.response.awaiting_approval).toBe(true);
+      expect(upload.asked.some(c => c.action === 'upload_file')).toBe(false);
+      passes.grantForDecision({ approval_ref: 'new', offer: upload.checkpoints[0]!.preflight_context!.browser_pass!,
+        kind: 'upload_any', now: Date.now() });
+      caller.contract_snapshot.scope_restrictions = ['data.mail.*'];
+      const held = await call();
+      expect(held.response.awaiting_approval, JSON.stringify(held.response.errors)).toBe(true);
+      expect(held.choices).not.toContain('allow_upload_any');
+    });
+    it('a new file in the same folder goes to the exact site. A mixed selection, an extra click and a lost read grant ask', async () => {
+      const { passes, caller, folders, call } = setup();
+      const first = await call();
+      expect(first.response.awaiting_approval, JSON.stringify(first.response.errors)).toBe(true);
+      expect(first.choices, JSON.stringify(first.asks)).toContain('allow_upload_folder');
+      expect(first.choices).not.toContain('allow_site_always');
+      expect(first.choices).not.toContain('allow_upload_job');
+      expect(first.asks.at(-1)).toContain('marketing/YouTube');
+      const offer = first.checkpoints[0]!.preflight_context!.browser_pass!;
+      passes.grantForDecision({ approval_ref: 'folder', offer, kind: 'upload_folder', now: Date.now() });
+      const next = await call([step(other), { do: 'read', form: 'outline' }]);
+      expect(next.response.success, JSON.stringify(next.response.errors ?? next.asks)).toBe(true);
+      expect(next.asked.find(c => c.action === 'upload_file')?.target_domain_pattern).toBe('https://mail.google.com/*');
+      expect((await call([{ do: 'click', ref: 'e2' }])).response.awaiting_approval).toBe(true);
+      const mixed = await call([step(), { do: 'click', ref: 'e2' }]);
+      expect(mixed.response.awaiting_approval).toBe(true);
+      expect(mixed.choices).not.toContain('allow_site_always');
+      expect(mixed.choices).not.toContain('allow_upload_any');
+      folders.set(other, { ...folder, directory: 'YouTube/Private' });
+      const multiple = await call([{ do: 'upload', ref: 'e7', files: [REF, other] }]);
+      expect(multiple.response.awaiting_approval).toBe(true);
+      expect(multiple.choices).not.toContain('allow_upload_folder');
+      folders.set(other, folder);
+      const together = await call([{ do: 'upload', ref: 'e7', files: [REF, other] }]);
+      expect(together.response.success, JSON.stringify(together.response.errors)).toBe(true);
+      expect(together.asked.find(c => c.action === 'upload_files')?.target_domain_pattern).toBe('https://mail.google.com/*');
+      caller.contract_snapshot.allowed_tools.pop();
+      const denied = await call();
+      expect(denied.response.awaiting_approval).toBe(true);
+      expect(denied.choices).not.toContain('allow_upload_any');
+      expect(denied.asks.at(-1)).toContain('permission to read the files');
+    });
+    it('a job allows a different file without growing into an ordinary site or permanent upload pass', async () => {
+      const { passes, jobs, folders, call } = setup();
+      jobs.start(app);
+      const first = await call();
+      expect(first.choices).toContain('allow_upload_job');
+      passes.grantForDecision({ approval_ref: 'job', offer: first.checkpoints[0]!.preflight_context!.browser_pass!,
+        kind: 'upload_job', now: Date.now() });
+      folders.delete(other);
+      const second = await call([step(other)]);
+      expect(second.response.success, JSON.stringify(second.response.errors)).toBe(true);
+      jobs.start(app);
+      expect((await call([step(other)])).response.awaiting_approval).toBe(true);
+    });
+    it('an advanced grant covers future files. A changed blob or a revocation during the read stops delivery', async () => {
+      const { passes, folders, files, call } = setup();
+      const first = await call();
+      const offer = first.checkpoints[0]!.preflight_context!.browser_pass!;
+      passes.grantForDecision({ approval_ref: 'any', offer, kind: 'upload_any', now: Date.now() });
+      folders.clear();
+      expect((await call([step(other)])).response.success).toBe(true);
+      const read = files.read;
+      files.read = async ref => ({ ...await read(ref), bytes: Buffer.alloc(PDF.length) });
+      const changed = await call();
+      expect(changed.response.success).toBe(false);
+      expect(changed.asked.some(c => c.action === 'upload_file')).toBe(false);
+      files.read = async ref => {
+        passes.revoke(passes.listPasses(Date.now())[0]!.pass_id, Date.now());
+        return read(ref);
+      };
+      const revoked = await call();
+      expect(revoked.response.success).toBe(false);
+      expect(revoked.asked.some(c => c.action === 'upload_file')).toBe(false);
+      expect(passes.listPasses(Date.now())).toEqual([]);
+    });
+  });
 
   it('a batch that only saves a file the page links to asks nothing, and keeps the file', async () => {
     const { files, kept } = owners();

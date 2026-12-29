@@ -27,6 +27,7 @@ import type { TaskScheduleSource } from './task-schedule-change.js';
 import { freshLocalTask } from './selected-task-status.js';
 
 export interface AutomationRequestDeps extends AutomationDiscovery {
+  github?: import('./github-conversations.js').GithubConversations;
   growth?: import('./growth.js').GrowthService;
   db: Database.Database;
   workspace: string;
@@ -921,6 +922,7 @@ export const createAutomationRequests = (deps: AutomationRequestDeps) => {
     const lists = can_preview && deps.allow('connected') ? connectedTaskLists(deps,now) : [];
     const overview = monitors?.status();
     const growth = deps.growth?.summary();
+    const github = deps.github?.summary();
     const patterns = active.map(reportKey);
     if (book && overview?.entries.some(m=>m.kind === 'invoices' && m.state !== 'ended')) patterns.push(book);
     return { version: AUTOMATION_REVIEW_VERSION, zone: deps.zone(), now, can_preview, guided_tasks:true, ...(deps.allow('preview') && {can_rehearse:true as const}), reviews, jobs, starts,
@@ -928,6 +930,7 @@ export const createAutomationRequests = (deps: AutomationRequestDeps) => {
       ...(lists.length && {connected_task_lists:lists}),
       ...(overview && {monitors:overview}),
       ...(growth && { growth }),
+      ...(github && { github }),
       ...(suggestions && offerAllowed() ? { suggestions: suggestions.status(starts,patterns,
         start => start.scope ? reportKey(start.scope) : start.monitor?.kind === 'invoices' ? book : undefined) } : {}) };
   };
@@ -956,6 +959,7 @@ export const createAutomationRequests = (deps: AutomationRequestDeps) => {
       return monitors.command(input);
     },
     growth: deps.growth,
+    github: deps.github,
     tick: (closed:()=>boolean) => {
       try { tick(closed); } finally { monitors?.tick(closed); }
     },

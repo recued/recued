@@ -53,7 +53,7 @@ import {
   preflightAskHolds,
   type planApproval,
 } from '@recued/gateway';
-import type { NotificationBlock } from '@recued/notification';
+import type { NotificationBlock, SubmitAnswerOutcome } from '@recued/notification';
 import type { AuditEntry, CheckpointStore } from '@recued/storage';
 
 import type { ChatBroadcastEmitter, ChatOrchestratorDeps } from './chat-orchestrator.js';
@@ -479,7 +479,7 @@ export const createHeldPlanAskAnswerer = (
     option: HeldPlanAskOption,
     beforeApprove?: () => Promise<void>,
     opts?: HeldPlanAnswerOptions,
-  ): Promise<'answered' | 'closed' | 'ignored' | 'no_ask' | 'expired'> => {
+  ): Promise<SubmitAnswerOutcome | 'no_ask' | 'expired'> => {
     if (answered.has(run_id)) return 'closed';
     // Its own ask, or (D-177 §N.15.9) its round's one approval, which lists every hold it answers.
     const askOf = async () => (await block.listUnresolvedAsks()).find((candidate) =>
@@ -522,7 +522,7 @@ export const createHeldPlanAskAnswerer = (
     option: HeldPlanAskOption,
     beforeApprove?: () => Promise<void>,
     opts?: HeldPlanAnswerOptions,
-  ): Promise<'answered' | 'closed' | 'ignored' | 'no_ask' | 'expired'> => {
+  ): Promise<SubmitAnswerOutcome | 'no_ask' | 'expired'> => {
     const turn = (answering.get(run_id) ?? Promise.resolve()).then(() => answerOnce(run_id, option, beforeApprove, opts));
     const settled = turn.then(() => {}, () => {});
     answering.set(run_id, settled);

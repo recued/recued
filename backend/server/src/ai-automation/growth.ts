@@ -1,18 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  RpcError, growthCanDraft, growthCanWatch, growthSourceSelected, growthChecks, type GrowthCase, type GrowthChannel, type GrowthCheck,
+  RpcError, githubConversation, conversationLabels, growthCanDraft, growthCanWatch, growthNeedsDiscussion, growthChecks, type GrowthCase, type GrowthChannel, type GrowthCheck,
   type GrowthCommand, type GrowthWork, type GrowthProfile, type GrowthRun, type GrowthCampaign, type GrowthSummary, type GrowthView,
   type IngredientManifest,
 } from '@recued/contracts';
+import { decideFollowUp } from './conversation-follow-up.js';
 import { conflict, growthBooks, original } from './growth-books.js';
 import { reconcile, updateForm, type GrowthReception } from './growth-reception.js';
 import { recordResult, reports } from './growth-results.js';
+import * as research from './growth-research.js';
+import * as standout from './growth-standout.js';
+import * as follow from './growth-follow.js';
 import { changeWork, nextArticle, workHold, workInput } from './growth-work.js';
 import { changeIdeas, ideaMatches } from './growth-ideas.js';
-import { capacity, choose, dailyReview, excluded } from './growth-daily.js';
+import { capacity, choose, dailyReview, excluded, previewCriteria } from './growth-daily.js';
 import { fields } from './resolve-request.js';
 import { localDay } from './check-capability.js';
+import { evaluateCriteria } from './growth-criteria.js';
 import { draftInput, firstChannel, GROWTH_DRAFT_MANIFEST, modelDraft, templateDraft } from './growth-drafts.js';
 import { GROWTH_SORT_MANIFEST, modelSorting, sortInput } from './growth-sorting.js';
 import { addCase, checkGrowth, needsReview, nextGrowth, rehearsal, type GrowthBook } from './growth-checks.js';
@@ -27,6 +32,7 @@ export interface GrowthDeps {
   reads: () => boolean;
   supportsFeeds?:()=>boolean;
   supportsGithub?:()=>boolean;
+  supportsGithubComments?:()=>boolean;
   activate: () => boolean;
   ai: (model: GrowthProfile['model'], scheduled: boolean) => boolean;
   /** Run authorize after privacy preparation, immediately before provider dispatch. */
@@ -40,7 +46,10 @@ function blocked(): never {
   throw new RpcError('forbidden','Check the installed pack, server pause and permissions in Settings.',403);
 }
 const names: Record<GrowthCommand['action'],string[]> = {
-  get: [], reception:['change'], outcome:['entry','corrects'], advice:['decision'], work:['work','change'], library:['change'], choose: ['decision'], rehearse: ['profile'], save: ['profile'], start: [], pause: [], resume: [], manual: [], acknowledge: [],
+  research:['change'],
+  standout:['change'],
+  follow:['change'],
+  get: [], conversation:['id','change'], reception:['change'], outcome:['entry','corrects'], advice:['decision'], work:['work','change'], library:['change'], choose: ['decision'], rehearse: ['profile'], save: ['profile'], start: [], pause: [], resume: [], manual: [], acknowledge: [],
   clear: [], run: ['check'], capture: ['title','url','excerpt'], watch: ['id'], unwatch: ['id'], dismiss: ['id'],
   reviewed: ['id'], follow_up: ['id','days'], result: ['id','note'], draft: ['id','channel'],
   edit: ['id','channel','title','text'], completed: ['id','channel','note'],
@@ -51,19 +60,27 @@ function checkCommand(raw: GrowthCommand) {
   fields(raw,raw.action === 'get' ? ['action','campaign'] : ['action','campaign','revision',...names[raw.action]]);
 }
 
-function summarize(deps:GrowthDeps,b:GrowthBook,binding:number|undefined,clock:()=>number):GrowthSummary {
+function currentReview(b:GrowthBook,now:number,reads:boolean) {
+  if(!b.profile?.review || !b.desk) return;
+  const daily=dailyReview(b,b.profile,now,reads);
+  // Keep the suggestions getter lazy when only the campaign count is needed.
+  return Object.assign(daily,{followView:follow.present(b,b.profile,now,reads)});
+}
+
+function summarize(deps:GrowthDeps,b:GrowthBook,binding:number|undefined,now:number,daily?:ReturnType<typeof currentReview>):GrowthSummary {
   if (binding === undefined) return {state:b.profile ? 'unavailable' : 'setup',ready:0};
   const state = !b.profile ? 'setup' : b.binding === binding ? b.mode : 'changed';
   const times = Object.values(b.next);
   const issue = state === 'changed' ? 'Pack changed. Review and save Setup to reconnect.'
-    : b.lease && b.lease<=clock() ? 'A run was interrupted. Review history before trying again.'
+    : b.lease && b.lease<=now ? 'A run was interrupted. Review history before trying again.'
       : b.notice ? b.history[0]?.issues[0] : undefined;
-  const daily=b.profile?.review && b.desk && dailyReview(b,b.profile,clock(),deps.available() && deps.reads());
-  const pending=daily?.work.filter(w=>!w.closed && ((w.due && w.due<=clock()) ||
+  if(b.profile?.review && b.desk) daily??=currentReview(b,now,deps.available() && deps.reads());
+  const due=new Set(daily?.followView.items.filter(i=>i.due).map(i=>i.work));
+  const pending=daily?.work.filter(w=>!w.closed && (due.has(w.id) || (w.due && w.due<=now) ||
     (w.route && w.route.policy!=='human' && !daily.results?.some(e=>e.work===w.id) &&
       workHold(b,b.profile!,w,deps.available() && deps.reads()))));
   return { state, ready: daily ? daily.attention.length+daily.groups.filter(g=>g.shortlist).length+(pending?.length??0)
-    : b.cases.filter(c => needsReview(c,clock())).length,
+    : b.cases.filter(c => needsReview(c,now)).length,
     ...(b.profile && { business: b.profile.business }), ...(issue && { issue }),
     ...(b.notice && { notice: b.notice }), ...(state === 'active' && times.length && { next: Math.min(...times) }) };
 }
@@ -78,7 +95,7 @@ export function createGrowth(deps:GrowthDeps) {
   const open=(id:string,creating=false)=>createReview(deps,books,id,creating);
   function campaigns(binding:number|undefined) {
     return books.list().map(({id,book})=>{
-      const status=summarize(deps,book,binding,clock);
+      const status=summarize(deps,book,binding,clock());
       const name=campaignName(book.profile!);
       const item:GrowthCampaign={id,name,state:status.state,ready:status.ready,
         attention:!!(status.issue||status.notice),...(status.next&&{next:status.next})};
@@ -139,25 +156,30 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
   function running(b:GrowthBook) {return !!b.lease && b.lease>clock();}
   function view(b: GrowthBook): GrowthView {
     const binding = deps.installed();
+    const now=clock();
     // Losing the pack does not erase the owner's review or require a new
     // install to delete it. Keep the name in the picker for safe deletion.
     if (binding === undefined) return {
-      ...summarize(deps,b,binding,clock), revision:b.revision, cases:[], history:[], next_checks:{},
+      ...summarize(deps,b,binding,now), revision:b.revision, cases:[], history:[], next_checks:{},
       usage:{day:'',calls:0,tokens:0}, can_read:false, can_schedule:false, running:false,
     };
     const reads=deps.available() && deps.reads();
-    const daily=b.profile?.review && b.desk && dailyReview(b,b.profile,clock(),reads);
-    if(daily?.form && (!deps.available()||!deps.reception?.allowed(daily.form.endpoint,clock())))
+    const daily=currentReview(b,now,reads);
+    // Send these records once, in their owner-facing views.
+    if(daily) {delete daily.research; delete daily.standout;}
+    if(daily?.form && (!deps.available()||!deps.reception?.allowed(daily.form.endpoint,now)))
       daily.form={endpoint:daily.form.endpoint,since:daily.form.since,receipts:[],unavailable:true};
-    return { ...summarize(deps,b,binding,clock), revision: b.revision, ...(b.profile && { profile: b.profile }),
-      ...(daily && {daily:{...daily,...reports(daily,b.profile!,clock()),holds:Object.fromEntries(daily.work.flatMap(w=>{
+    return { ...summarize(deps,b,binding,now,daily), revision: b.revision, ...(b.profile && { profile: b.profile }),
+      ...(daily && {daily:{...daily,replyReporting:true,researchView:research.present(b),
+        standoutView:standout.present(b,b.profile!,now,reads),
+        ...reports(daily,b.profile!,now),holds:Object.fromEntries(daily.work.flatMap(w=>{
         const reason=workHold(b,b.profile!,w,reads);
         return reason?[[w.id,reason]]:[];
-      })),...ideaMatches(daily,b.profile!,b.cases.filter(c=>!c.dismissed &&
-        !c.feedback && !excluded(c,daily) && c.source!=='owner' && reads && growthSourceSelected(c,b.profile!)))}}),
+      })),...ideaMatches(daily,b.profile!,b.cases,reads)}}),
       cases: b.cases, history: b.history, usage: b.usage, next_checks: b.binding === binding ? b.next : {},
-      can_feed:deps.supportsFeeds?.()??false,
+      can_feed:deps.supportsFeeds?.()??false, can_discussions:deps.supportsFeeds?.()??false,
       can_github:deps.supportsGithub?.()??false,
+      can_criteria:true, can_github_comments:deps.supportsGithubComments?.()??false,
       can_read: deps.available() && deps.reads(), can_schedule: deps.available() && deps.activate(), running: running(b) };
   }
   function assertCurrent(b: GrowthBook, scheduled: boolean, closed: () => boolean) {
@@ -183,7 +205,7 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     save(b);
     /** One AI call inside the owner's budget. `instead` says what they get without it, before and after the call. */
     async function ask(manifest: IngredientManifest, input: Record<string,unknown>, instead: [string,string],
-      stillAllowed?: (latest: GrowthBook) => boolean) {
+      stillAllowed?: (latest: GrowthBook) => boolean, evaluations = 0) {
       if (b.usage.calls >= p.daily_calls || b.usage.tokens >= p.daily_tokens || b.usage.unknown) {
         run.notes.push('AI budget reached or usage unavailable. ' + instead[0] + '.');
         return;
@@ -201,6 +223,11 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
         const reservation = read();
         if (reservation.revision !== b.revision) conflict();
         if (stillAllowed && !stillAllowed(reservation)) blocked();
+        if (evaluations) {
+          const total = (reservation.usage.evaluated ?? 0) + evaluations;
+          if (p.criteria?.maxDaily !== undefined && total > p.criteria.maxDaily) blocked();
+          reservation.usage.evaluated = total;
+        }
         reservation.usage.calls++;
         reservation.usage.unknown = true;
         save(reservation);
@@ -268,9 +295,13 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
         guard();
         if (!deps.reads()) blocked();
         requiresRead = true;
-        return deps.fetch(read,term,p.forum?.host);
+        if (read==='githubComments' && (!deps.supportsGithubComments?.() || !growthNeedsDiscussion(p.criteria))) blocked();
+        // Search slots and pagination can both yield after the check above.
+        return deps.fetch(read,term,read==='githubComments'?undefined:p.forum?.host,guard);
       }, prepare, sort: async finds => {
-        const answer = await ask(GROWTH_SORT_MANIFEST,sortInput(p,b,finds,now),['Finds are ranked by words','Ranked finds by words']);
+        const answer = await ask(GROWTH_SORT_MANIFEST,sortInput(p,b,finds,now),
+          ['Finds are ranked by words','Ranked finds by words'],
+          latest=>!!latest.desk && !finds.some(c=>excluded(c,latest.desk!)),finds.length);
         const sorted = answer && modelSorting(answer.body,finds.length);
         if (answer && !sorted) run.issues.push('The model did not sort the finds. Ranked finds by words.');
         return sorted;
@@ -336,13 +367,17 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
       if(books.list().some(({id,book})=>id!==campaign && campaignName(book.profile!).normalize('NFKC').toLowerCase()===
         campaignName(p).normalize('NFKC').toLowerCase())) invalid('Choose a different campaign name.');
 
-      if(p.feeds?.length&&!deps.supportsFeeds?.()) invalid('Install Marketing & Audience Growth version 2 to read feeds.');
+      if((p.feeds?.length||p.discussions?.length)&&!deps.supportsFeeds?.()) invalid('Install Marketing & Audience Growth version 2 to read feeds.');
       if(p.github&&!deps.supportsGithub?.()) invalid('Install Marketing & Audience Growth version 3 to search GitHub issues.');
+      if(growthNeedsDiscussion(p.criteria)&&!deps.supportsGithubComments?.())
+        invalid('Install Marketing & Audience Growth version 4 to check GitHub comments.');
       const next = nextGrowth(p,now);
-      if (raw.action === 'rehearse') return { ...view(b), profile: p, next_checks: next, sample: rehearsal(p,now) };
+      if (raw.action === 'rehearse') return { ...view(b), profile: p, next_checks: next, sample: rehearsal(p,now),
+        criteria_preview:previewCriteria(b,p,now) };
       if (b.desk && !p.review) invalid('Keep the new review enabled to preserve your choices.');
       if (p.review) b.desk ??= {since:now,work:[],blocked:[],muted:[]};
       delete b.desk?.searches;
+      delete b.inspectedThrough;
       if ((b.cases.length || b.profile?.review) && b.profile && b.profile.website !== p.website)
         invalid('Create a new campaign for a different website. This review keeps its existing work.');
       for (const item of b.cases) {
@@ -352,6 +387,20 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
       if(b.desk) for(const w of b.desk.work) if(w.route && !w.closed && workHold(b,p,w,true)) w.invalidated=true;
       if(b.desk && JSON.stringify(b.profile?.review?.steps)!==JSON.stringify(p.review?.steps))
         for(const w of b.desk.work) delete w.completedSteps;
+      // A saved observation of "you replied" describes only the account it was checked against.
+      if (b.profile?.criteria?.login?.toLowerCase()!==p.criteria?.login?.toLowerCase()) {
+        for (const c of [...b.cases,...b.desk?.aside??[],...b.desk?.archive??[]]) delete c.issue?.discussion?.contacted;
+      }
+      if (p.criteria || b.profile?.criteria) {
+        for (const c of [...b.cases,...b.desk?.aside??[]]) {
+          if (c.source==='owner') continue;
+          delete c.preference;
+          if (p.criteria) {
+            const match=evaluateCriteria(c,p.criteria,now);
+            if (match.accepted && match.bonus) c.preference=match.bonus;
+          }
+        }
+      }
       b.profile = p;
       b.binding = binding;
       b.mode = 'manual';
@@ -367,7 +416,13 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     }
     const p = b.profile;
     if (!p || b.binding !== binding) return conflict();
-    if(raw.action==='reception') {
+    if (raw.action === 'research' || raw.action === 'standout' || raw.action === 'follow') {
+      if (!p.review || !b.desk) return conflict();
+      const reads=deps.available() && deps.reads();
+      if(raw.action==='research') research.change(b,p,now,reads,raw.change);
+      else if(raw.action==='standout') standout.change(b,p,now,reads,raw.change);
+      else follow.change(b,p,now,reads,raw.change);
+    } else if(raw.action==='reception') {
       if(!p.review || !b.desk) return conflict();
       const forms=updateForm(b.desk,deps.available()?deps.reception:undefined,raw.change,now,p.zone);
       if(forms) return {...view(b),forms};
@@ -422,7 +477,18 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
         c.events.unshift({ at: now, kind, note, ...(channel && { channel }) });
         if (c.events.length > 30) c.events.splice(c.events.findLastIndex(e => e.kind !== 'completed'),1);
       };
-      if (raw.action === 'watch' || raw.action === 'unwatch') {
+      if (raw.action === 'conversation') {
+        if (!p.review || !githubConversation(c.url)) invalid('Choose a GitHub conversation in the daily review.');
+        const follow = decideFollowUp(c.conversation,raw.change,now,false);
+        c.conversation = follow;
+        c.updates = [];
+        delete c.follow_up;
+        if (follow.due) c.follow_up = follow.due;
+        event('reviewed',conversationLabels[follow.state]);
+      } else if (c.conversation && c.conversation.state!=='resolved' &&
+        ['dismiss','reviewed','follow_up'].includes(raw.action)) {
+        invalid('Update or resolve the conversation before clearing its reminder.');
+      } else if (raw.action === 'watch' || raw.action === 'unwatch') {
         if (!growthCanWatch(c,p)) invalid('Select the source in Setup first.');
         if (raw.action === 'watch' && b.cases.filter(v => v.watching).length >= 4) invalid('Watch up to four discussions at a time.');
         c.watching = raw.action === 'watch';
@@ -444,9 +510,13 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
         c.follow_up = now + days * 86400000;
         event('follow_up','Follow up in ' + days + ' days');
       } else if (raw.action === 'result') {
-        event('result',text(raw.note,350,'an outcome'));
-        c.updates = [];
-        delete c.follow_up;
+        // In daily review this is a private case note. Only an explicit,
+        // destination-specific outcome records delivery or answers a reminder.
+        event('result',text(raw.note,350,p.review?'a case note':'an outcome'));
+        if (!p.review) {
+          c.updates = [];
+          delete c.follow_up;
+        }
       } else if ('channel' in raw) {
         if (p.review) invalid('Choose a kept contribution and verify its destination first.');
         if (!p.channels.includes(raw.channel) || !growthCanDraft(c,raw.channel,p)) blocked();

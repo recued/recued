@@ -52,7 +52,8 @@
  *  the optional `subscribe` seam is wired (production threads the
  *  bootstrap's `subscriber.on`), the mount also subscribes to the
  *  `pair.list_changed` broadcast and re-calls `runPairList` on it — so a
- *  pair / revoke on another paired client reflects here live (no
+ *  pair / revoke on another paired client, and a device that comes or goes
+ *  (`op: 'presence'`), reflect here live (no
  *  single-row reducer; the server-resolved roster stays authoritative).
  *  The subscription is torn down in `dispose()`.
  *
@@ -71,6 +72,7 @@ import {
   type DevicesPageRow,
   type DevicesPageState,
 } from '@recued/ui-shared/account';
+import { readOnEvent } from '../realtime/read-on-event.js';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { scrollSettingsTarget } from './settings-scroll.js';
@@ -801,13 +803,12 @@ export const mountDevicesPage = (
   void refresh();
 
   // DD#4 — live roster updates. Subscribe to `pair.list_changed` (pair add /
-  // revoke on any paired client) and re-fetch the authoritative roster on it.
+  // revoke on any paired client, a device that comes or goes) and re-fetch the
+  // authoritative roster on it.
   // `refresh()` already null-guards `disposed`, so a late event delivered
   // after teardown but before the unsubscribe lands is a no-op.
   const unsubscribePairList = options.subscribe
-    ? options.subscribe('pair.list_changed', () => {
-        void refresh();
-      })
+    ? options.subscribe('pair.list_changed', readOnEvent(refresh))
     : undefined;
 
   return {

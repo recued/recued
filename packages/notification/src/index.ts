@@ -26,7 +26,7 @@
  *  Spec: D-158 § N.1-N.9 / A.1-A.9 / P0.
  */
 
-import { CHANNEL_ROLES, RpcError, isResourceReview, withUnseenSaid } from '@recued/contracts';
+import { askConfirmWords, CHANNEL_ROLES, isDeclaredMessengerVendor, isResourceReview, RpcError, withUnseenSaid } from '@recued/contracts';
 import { installProtectedAskHost, isProtectedAskKind, requireProtectedAskCreation } from './protected-asks.js';
 export { createProtectedAskController, type ProtectedAskController, type ProtectedAskAuthority } from './protected-asks.js';
 import { ASK_BODY_MAX, ASK_NOTE_MAX, withHiddenSaid } from './types.js';
@@ -36,6 +36,7 @@ import type { AskStore, NewPendingAsk } from './ask-store.js';
 import { createAskDeliveryController, type AskDeliveryControllerDeps } from './ask-delivery.js';
 import type { AskDestinationResolution, AskDeliveryDestination, AskDeliveryGroup, AskDeliveryInput, AskDeliveryStore, UnmatchedAskReply } from './ask-delivery-store.js';
 import { receivesOnly } from './ask-delivery-store.js';
+import { closedUnanswered } from './closed-unanswered.js';
 import {
   createAskSerializer,
   mintAskId as defaultMintAskId,
@@ -79,6 +80,7 @@ import type {
   InboundReply,
   NotificationMessage,
   NotificationSettings,
+  OfferedOption,
   PendingAsk,
   AnswerAuditRecord,
   AskExtras,
@@ -93,7 +95,7 @@ export {
   type AskStore,
   type NewPendingAsk,
 } from './ask-store.js';
-export { mintAskId } from './correlation.js';
+export { createAskSerializer, mintAskId } from './correlation.js';
 export { createAskDeliveryStore, receivesOnly } from './ask-delivery-store.js';
 export type {
   AskDeliveryStore, AskDeliveryRecord, AskDeliveryGroup, AskDeliveryInput,
@@ -190,6 +192,7 @@ export {
   type AskLandingSubmission,
 } from './channels/ask-landing.js';
 export { ASK_BODY_MAX, ASK_NOTE_MAX } from './types.js';
+export { closedUnanswered, closedUnansweredWords } from './closed-unanswered.js';
 export type {
   Answer,
   AnswerAuditRecord,
@@ -409,7 +412,9 @@ export interface NotificationBlock {
   listUnmatchedAskReplies(): Promise<UnmatchedAskReply[]>;
   /** A reminder reply that came after the reminder closed (`submitAnswer` said
    * `closed`) by a surface that cannot answer back joins the unmatched replies,
-   * under the reminder's title. Not a reminder: nothing is kept. */
+   * under the reminder's title. Not a reminder: nothing is kept, and one whose
+   * ask had closed with no answer is told there, once, that theirs changed
+   * nothing (`Channel.tellClosedUnanswered`, 2026-12-27). */
   recordLateAskReply(ask_id: string, via: ChannelName, text: string): Promise<void>;
   dismissUnmatchedAskReply(id: string): Promise<void>;
   getAskDeliveryDestinations(group_id: string): Promise<AskDeliveryDestination[]>;
@@ -446,19 +451,26 @@ export interface NotificationBlock {
   beginStopping(): void;
 
   /** D-177 P5a — retire a still-`open` ask WITHOUT an answer and close
-   *  its prompt on every delivered channel. The batch-approval JOIN uses
-   *  it to supersede the prior payload version's ask with the
-   *  re-rendered one (each version is one ask; the version guard at the
-   *  answer handler is the correctness backstop — cancellation is the
-   *  UX half). Serialized against `submitAnswer` for the same `ask_id`:
-   *  a reply that wins the race is processed normally and the cancel
-   *  degrades to a no-op (`'not_open'`). Never throws on state. */
+   *  its prompt on every delivered channel. A newer ask that takes its
+   *  place goes through `replaceAsk` instead. Serialized against
+   *  `submitAnswer` for the same `ask_id`: a reply that wins the race is
+   *  processed normally and the cancel degrades to a no-op (`'not_open'`),
+   *  ⛔ AFTER everything that reply started, a whole run included: never
+   *  await it while holding what that run may need. Never throws on state. */
   cancelAsk(ask_id: string, options?: {
     readonly note?: string;
     /** D-410 ruling 23, step 23f — the owner is told why, wherever the ask went, even where its message cannot be
      *  edited: the in-app card says it where the ask was, an email follows in its thread (`ChannelClose.tell`). */
     readonly tell?: true;
   }): Promise<'cancelled' | 'not_open'>;
+
+  /** D-177 N.10 (2026-12-27) — put a newer ask in a still-open one's place. ⛔ EXACTLY ONE OF {ANSWER, REPLACE}
+   *  WINS: `take` raises the newer ask while nobody can answer `ask_id`. `true` withdraws the old ask, whose messages
+   *  then say `note`; `false`, or a throw, leaves it open as it was. An answer that came first is `'not_open'` AT
+   *  ONCE, not after what that answer started: a whole run, which may be waiting for this very caller. */
+  replaceAsk(ask_id: string, take: () => Promise<boolean>, options?: {
+    readonly note?: string;
+  }): Promise<'replaced' | 'kept' | 'not_open'>;
 
   /** Boot recovery sweep (I-2 / I-4). Re-delivers still-`open` asks and
    *  re-dispatches `answered`-but-unhandled asks. Idempotent. Intended
@@ -620,6 +632,8 @@ export const createNotificationBlock = (
     );
   }
   const serializer = createAskSerializer();
+  /** Who waits to take an open ask's place (`replaceAsk`), told the moment its answer is recorded. */
+  const wantingPlace = new Map<string, Set<() => void>>();
   const recordAnswerAudit = async (ask: PendingAsk): Promise<void> => {
     const answer = ask.answer;
     if (!deps.recordAnswerAudit || !answer || !ask.answered_via) return;
@@ -915,6 +929,26 @@ export const createNotificationBlock = (
     return base === null || base === '' ? rest : { ...rest, link_url: `${base.replace(/\/+$/u, '')}/${page}` };
   };
 
+  /** 2026-12-26 — an ask's answers as a chat app is offered them: with what to ask before one is taken, where a wrong
+   *  tap would last. ⛔ From the ask's own words, which say what kind of action it holds, never the ones a channel shows. */
+  const offered = (message: NotificationMessage, options: readonly AskOption[]): readonly OfferedOption[] =>
+    options.map((option) => {
+      const confirm = askConfirmWords({ ...message, options }, option);
+      return confirm === undefined ? option : { ...option, confirm };
+    });
+
+  /** …and the question itself, asked where the tap came from. With nothing chosen: "Back". */
+  const confirmAnswer = async (ask: PendingAsk, via: ChannelName, chosen?: OfferedOption): Promise<SubmitAnswerOutcome> => {
+    try {
+      const channel = allChannels.find((item) => item.name === via);
+      if (channel?.confirmAnswer === undefined) return 'unasked';
+      await channel.confirmAnswer(ask.ask_id, offered(ask.message, ask.options), chosen);
+      return 'unconfirmed';
+    } catch {
+      return 'unasked';
+    }
+  };
+
   /** Best-effort `ask` fan-out — a single channel's delivery failure
    *  never fails `ask` (TR-10: a transient no-reachable-channel state
    *  must not drop a durable decision). The ask is already persisted
@@ -942,7 +976,7 @@ export const createNotificationBlock = (
         await channel.deliverAsk(
           ask_id,
           protectedAsk ? own : withAnswerLink(channel, ask_id, lined),
-          options,
+          isDeclaredMessengerVendor(channel.name) ? offered(message, options) : options,
           channelAskExtras(extras, channel),
         );
       } catch {
@@ -1007,6 +1041,8 @@ export const createNotificationBlock = (
     }
   };
 
+  /** The asks whose late answer was told so (`recordLateAskReply`). */
+  const toldClosed = new Set<string>();
   let reminderReconciler: Parameters<NotificationBlock['registerReminderReconciler']>[0] | undefined;
   const recoverAnswered = async (which: 'managed' | 'legacy'): Promise<void> => {
     for (const ask of await store.listByStatus('answered')) {
@@ -1085,6 +1121,10 @@ export const createNotificationBlock = (
     async listUnmatchedAskReplies() { return await deliveries?.unmatched() ?? []; },
     async recordLateAskReply(ask_id, via, text) {
       const ask = await store.get(ask_id);
+      if (ask !== null && !ask.delivery_group_id && closedUnanswered(ask) && !toldClosed.has(ask_id)) {
+        toldClosed.add(ask_id);
+        await allChannels.find((channel) => channel.name === via)?.tellClosedUnanswered?.(ask);
+      }
       if (!ask?.delivery_group_id || !deliveries) return;
       await deliveries.recordUnmatched(ask.delivery_group_id, via, `${ask.message.title ?? ask.message.text}: ${text.trim()}`, 'already_closed');
     },
@@ -1363,6 +1403,29 @@ export const createNotificationBlock = (
       return outcome;
     },
 
+    async replaceAsk(ask_id, take, options) {
+      let tell!: () => void;
+      const answered = new Promise<'not_open'>((resolve) => { tell = () => resolve('not_open'); });
+      const waiting = wantingPlace.get(ask_id) ?? new Set();
+      // Before the first look at it, so that no answer falls between the two.
+      wantingPlace.set(ask_id, waiting.add(tell));
+      try {
+        if ((await store.get(ask_id))?.status !== 'open') return 'not_open';
+        return await Promise.race([answered, serializer.run(ask_id, async (): Promise<'replaced' | 'kept' | 'not_open'> => {
+          const ask = await store.get(ask_id);
+          if (ask === null || ask.status !== 'open') return 'not_open';
+          if (isProtectedAskKind(ask.handler_kind)) throw new RpcError('preapproval_invalid_proof', 'Replace the pre-approval action through its owner control.', 403);
+          if (!await take()) return 'kept';
+          await store.cancel(ask_id, { replaced: true });
+          await closeOnAllChannels(ask, options?.note, { unanswered: true });
+          return 'replaced';
+        })]);
+      } finally {
+        waiting.delete(tell);
+        if (waiting.size === 0) wantingPlace.delete(ask_id);
+      }
+    },
+
     async submitAnswer(reply, options) {
       const candidate = await store.get(reply.ask_id);
       if (candidate?.delivery_group_id) await reminderReconciler?.beforeAnswer(reply.ask_id);
@@ -1378,6 +1441,7 @@ export const createNotificationBlock = (
         // Only after the origin check: a stranger learns nothing about the ask.
         if (ask.status !== 'open') return selectAskOption(ask, reply.option) === undefined ? 'ignored' : 'closed';
         if (isProtectedAskKind(ask.handler_kind)) throw new RpcError('preapproval_invalid_proof', 'Complete this review through its verified owner decision.', 403);
+        if (reply.press === 'back') return confirmAnswer(ask, reply.via);
         // A reply carrying an option the ask never offered is not a
         // valid answer.
         if (selectAskOption(ask, reply.option) === undefined) return 'ignored';
@@ -1404,6 +1468,19 @@ export const createNotificationBlock = (
         // The surface is expected to enforce this before sending; this is the
         // backstop for one that does not.
         if (ask.note_prompt === 'required' && note === undefined) return 'ignored';
+
+        // 2026-12-26 (the owner: one rule everywhere) — ⛔ ONE TAP IN A CHAT APP IS NO
+        // ANSWER WHERE A WRONG ONE WOULD LAST. Every other surface asks again before it
+        // sends an answer; a chat app sends each tap as it is made. Asked here, where
+        // every answer comes, so it holds for each app and for the messages already in
+        // the chats, and a tap that does not say it was confirmed is asked about. The
+        // page behind a message's link asks by itself. A reminder is no approval (D-325
+        // §15.7), and its message carries other reminders' buttons too.
+        if (isDeclaredMessengerVendor(reply.via) && reply.press !== 'confirmed'
+          && reply.landing_capability !== true && !ask.delivery_group_id) {
+          const chosen = offered(ask.message, ask.options).find((option) => option.id === reply.option);
+          if (chosen?.confirm !== undefined) return confirmAnswer(ask, reply.via, chosen);
+        }
 
         // Preparation is data only. Nothing has changed the held operation
         // if validation or the answer write fails. Freeze the persisted JSON
@@ -1452,6 +1529,7 @@ export const createNotificationBlock = (
           if (recorded?.status !== 'answered' || recorded.answered_via !== reply.via
             || JSON.stringify(recorded.answer) !== JSON.stringify(answer)) throw error;
         }
+        for (const tell of wantingPlace.get(reply.ask_id) ?? []) tell();
 
         const answered: PendingAsk = {
           ...ask,

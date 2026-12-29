@@ -80,3 +80,4 @@ export {
   type ChatPlanCardOptions,
   type SessionGrantTerms,
 } from './card.js';
+export { answerClickCounts, approvalsShown, ASKS_AGAIN_ATTR, ASKS_AGAIN_STYLES, sendAnswer } from './answer-clicks.js';

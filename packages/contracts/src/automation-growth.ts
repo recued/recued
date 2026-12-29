@@ -1,4 +1,7 @@
 import type { ChatModelSourceId } from './chat.js';
+import type { GrowthResearchChange, GrowthResearchData, GrowthResearchView } from './growth-research.js';
+import type { GrowthStandoutChange, GrowthStandoutData, GrowthStandoutView } from './growth-standout.js';
+import type { GrowthFollowChange, GrowthFollowData, GrowthFollowView } from './growth-follow.js';
 
 export const GROWTH_PACK = 'marketing-audience-growth';
 export const growthSources = {
@@ -39,6 +42,48 @@ export interface GrowthPlan {
   goal: keyof typeof growthGoals;
   capacity: number;
 }
+export type GrowthPreference = 'require'|'prefer'|'exclude'|'ignore';
+/** Local checks against the public finds of one campaign. Only instructions go to the sorter. */
+export interface GrowthCriteria {
+  createdDays?: number;
+  ageMode?: GrowthPreference;
+  keywords?: { text:string; mode:GrowthPreference }[];
+  language?: string;
+  languageMode?: GrowthPreference;
+  instructions?: string;
+  /** Number of finds sent to the sorter per local day, separate from call and token budgets. */
+  maxDaily?: number;
+  /** GitHub issue filters. Unknown discussion facts are distinct from false. */
+  state?: 'open'|'closed'|'any';
+  stateMode?: GrowthPreference;
+  activeHours?: number;
+  activityMode?: GrowthPreference;
+  minReplies?: number;
+  maxReplies?: number;
+  repliesMode?: GrowthPreference;
+  human?: GrowthPreference;
+  maintainer?: GrowthPreference;
+  solved?: GrowthPreference;
+  contacted?: GrowthPreference;
+  login?: string;
+}
+export interface GrowthIssue {
+  state: 'open'|'closed';
+  /** Missing when the search did not identify the kind of account. */
+  bot?: boolean;
+  updated?: number;
+  comments?: number;
+  discussion?: { text:string; maintainer?:boolean; contacted?:boolean; solved?:boolean; partial?:boolean };
+}
+export const growthRejections = {
+  answered: 'Already answered', audience: 'Wrong audience', commercial: 'Too commercial',
+  nothing: 'Nothing useful to add', expertise: 'Outside our expertise',
+} as const;
+export type GrowthRejection = keyof typeof growthRejections;
+/** Only these options require inspecting additional public pages. */
+export function growthNeedsDiscussion(rules?:GrowthCriteria) {
+  return !!rules && [rules.maintainer,rules.solved,rules.contacted].some(mode=>mode && mode!=='ignore');
+}
 export interface GrowthProfile {
   /** Absent for existing setups until the owner opts into the new review. */
   review?: GrowthPlan;
@@ -52,9 +97,12 @@ export interface GrowthProfile {
   competitors: string[];
   sources: GrowthSource[];
   feeds?: string[];
+  /** Anonymous, per-repository Discussions feeds. Never issue search or reply permission. */
+  discussions?: string[];
   forum?: { host: string; replies: boolean };
-  /** Public GitHub projects whose issues are searched, as owner/name. */
-  github?: { projects: string[]; replies: boolean };
+  /** "all" widens discovery only. Only listed projects can allow assisted replies. */
+  github?: { projects: string[]; replies: boolean; all?: true };
+  criteria?: GrowthCriteria;
   /** AI sorts new finds into piles. Absent on setups from before it. */
   sort?: true;
   channels: GrowthChannel[];
@@ -74,6 +122,8 @@ export interface GrowthOpportunity {
   title: string;
   excerpt: string;
   published?: number;
+  issue?: GrowthIssue;
+  preference?: number;
   thread?: string;
   feed?: string;
   /** Retain the forum's reply policy on owner links across source changes. */
@@ -96,7 +146,7 @@ export interface GrowthCase extends GrowthOpportunity {
   opened: number;
   separate?: boolean;
   samePublisher?: string;
-  feedback?: { kind:'wrong'|'covered'; article?:string };
+  feedback?: { kind:'wrong'|'covered'; article?:string; reason?:GrowthRejection };
   /** The AI's proposal and its reason. The owner's own choice is `feedback`. An open case on
    * the `none` pile is one the owner brought back. */
   sorted?: GrowthSorting;
@@ -104,6 +154,7 @@ export interface GrowthCase extends GrowthOpportunity {
   watching: boolean;
   updates: { id: string; text: string; url: string }[];
   follow_up?: number;
+  conversation?: import('./github-conversations.js').ConversationFollowUp;
   dismissed?: number;
   events: { at: number; kind: 'completed' | 'result' | 'follow_up' | 'dismissed' | 'reviewed'; channel?: GrowthChannel; note: string }[];
 }
@@ -163,6 +214,13 @@ export interface GrowthMatch {
   cases: string[];
   terms: string[];
 }
+/** A local suggestion with one supporting find per independent source. */
+export interface GrowthProblem {
+  topic:string;
+  terms:string[];
+  cases:string[];
+  idea?:string;
+}
 export type GrowthIdeaChange =
   | { kind:'import'; library:GrowthLibrary }
   | { kind:'idea'; question:string; audience:string; indexes:number[]; article?:string }
@@ -203,9 +261,17 @@ export interface GrowthWork {
 }
 export const growthResults = {
   ...growthMetrics, pending:'Delivery uncertain', decline:'Declined', optout:'Do not contact',
+  skipped:'Skipped reply', unrelated:'Ad or unrelated response',
 } as const;
+export const growthReplyUses = {as_written:'Posted as written', rewritten:'Rewrote and posted'} as const;
+/** A reply addresses the first find. Other group members supply context only. */
+export function growthReplyDraft(work?:GrowthWork) {
+  return work?.route?.channel==='reply' && work.draft?.channel==='reply' && !!work.cases[0];
+}
 export interface GrowthResultInput {
   kind: keyof typeof growthResults;
+  /** An explicit owner report on a posted reply, never inferred from draft edits. */
+  replyUse?: keyof typeof growthReplyUses;
   work?: string;
   date: string;
   note: string;
@@ -220,6 +286,16 @@ export interface GrowthResult extends GrowthResultInput {
 export interface GrowthReport {
   days: number;
   since: string;
+  /** D-436. Group posted contributions by channel and format on their action date. */
+  comparisons?: {
+    channel: GrowthChannel;
+    format: GrowthFormat;
+    complete: number;
+    replied: number;
+    later: number;
+    unknown: number;
+    pending: number;
+  }[];
   rows: { name:string; counts:Partial<Record<keyof typeof growthResults,number>>; events:string[] }[];
 }
 export interface GrowthReceipt {
@@ -239,6 +315,9 @@ export type GrowthReceptionCommand =
   | {kind:'connect'; endpoint:string}
   | {kind:'attribute'; id:string; work?:string};
 export interface GrowthDesk {
+  research?: GrowthResearchData;
+  standout?: GrowthStandoutData;
+  follow?: GrowthFollowData;
   form?: GrowthForm;
   results?: GrowthResult[];
   since?: number;
@@ -255,6 +334,12 @@ export interface GrowthDesk {
   /** Read-only protection from other daily campaigns for the same website. */
   otherBlocks?: {domain:string;campaign:string}[];
   muted: string[];
+}
+export function growthPublished(d:GrowthDesk,w:GrowthWork) {
+  return !!d.results?.some(r=>r.work===w.id && (r.kind==='placement'||(r.kind==='action' && w.route?.channel==='article')));
+}
+export function growthIdeaCovered(d:GrowthDesk,idea:GrowthIdea) {
+  return !!idea.article || d.work.some(w=>w.idea===idea.id && growthPublished(d,w));
 }
 /** The GitHub project a link belongs to, as owner/name in lower case. */
 export function growthProject(url:string) {
@@ -283,6 +368,12 @@ export interface GrowthGroup {
   shortlist: boolean;
 }
 export interface GrowthDaily extends GrowthDesk {
+  researchView?: GrowthResearchView;
+  standoutView?: GrowthStandoutView;
+  followView?: GrowthFollowView;
+  replyReporting?: true;
+  problems?: GrowthProblem[];
+  suggestions?: {message:string;kept:number;excluded:number;keptExcluded:number}[];
   progress?: GrowthTarget & {count:number};
   reports: GrowthReport[];
   adviceText: string;
@@ -297,6 +388,7 @@ export interface GrowthDaily extends GrowthDesk {
 }
 export type GrowthDecision =
   | { kind:'keep'; id:string; idea?:string }
+  | { kind:'reject'; id:string; reason:GrowthRejection }
   | { kind:'wrong'|'split'|'undo'|'block'|'archive'|'bring_back'; id:string }
   | { kind:'publisher'; id:string; original:string }
   | { kind:'covered'; id:string; article?:string }
@@ -313,18 +405,26 @@ export interface GrowthView extends GrowthSummary {
   next_checks: GrowthNext;
   cases: GrowthCase[];
   history: GrowthRun[];
-  usage: { day: string; calls: number; tokens: number; unknown?: boolean };
+  usage: { day: string; calls: number; tokens: number; unknown?: boolean; evaluated?: number };
   can_read: boolean;
   can_feed?: boolean;
+  can_discussions?: boolean;
   can_github?: boolean;
+  can_criteria?: boolean;
+  can_github_comments?: boolean;
   can_schedule: boolean;
   running: boolean;
   sample?: GrowthCase[];
+  /** Rehearsal only. Counts retained public finds, no additional reads. */
+  criteria_preview?: { accepted:number; excluded:number; keptExcluded:number };
 }
 /** Only private operations. A completion is the owner's record of work elsewhere.
  * Omission always addresses the original review. "new" is a blank setup,
  * assigned a fresh server ID only on its first successful save. */
 export type GrowthCommand = {campaign?: string} & (
+  | { action:'research'; revision:number; change:GrowthResearchChange }
+  | { action:'standout'; revision:number; change:GrowthStandoutChange }
+  | { action:'follow'; revision:number; change:GrowthFollowChange }
   | { action: 'get' }
   | { action:'reception'; revision:number; change:GrowthReceptionCommand }
   | { action:'outcome'; revision:number; entry:GrowthResultInput; corrects?:string }
@@ -337,19 +437,28 @@ export type GrowthCommand = {campaign?: string} & (
   | { action: 'run'; revision: number; check: GrowthCheck }
   | { action: 'capture'; revision: number; title: string; url: string; excerpt: string }
   | { action: 'watch' | 'unwatch' | 'dismiss' | 'reviewed'; revision: number; id: string }
+  | { action:'conversation'; revision:number; id:string; change:import('./github-conversations.js').ConversationChange }
   | { action: 'follow_up'; revision: number; id: string; days: number }
   | { action: 'result'; revision: number; id: string; note: string }
   | { action: 'draft'; revision: number; id: string; channel: GrowthChannel }
   | { action: 'edit'; revision: number; id: string; channel: GrowthChannel; title: string; text: string }
   | { action: 'completed'; revision: number; id: string; channel: GrowthChannel; note: string });
 
-const searched = (item: GrowthOpportunity, profile: GrowthProfile) =>
+import { githubDiscussionFeed, githubDiscussionUrl } from './github-conversations.js';
+
+export function growthDiscussion(item:GrowthOpportunity, profile:GrowthProfile) {
+  if (item.source!=='feed' || !item.feed) return false;
+  const thread=githubDiscussionUrl(item.url);
+  return !!thread && !!profile.discussions?.includes(thread.project) && githubDiscussionFeed(thread.project)===item.feed;
+}
+
+const listed = (item: GrowthOpportunity, profile: GrowthProfile) =>
   profile.github?.projects.some(name => name.toLowerCase() === growthProject(item.url)) === true;
 
 export function growthSourceSelected(item: GrowthOpportunity, profile: GrowthProfile) {
   return item.source === 'owner' || (profile.sources.includes(item.source)
-    && (item.source !== 'feed' || (!!item.feed && profile.feeds?.includes(item.feed)===true))
-    && (item.source !== 'github' || searched(item,profile))
+    && (item.source !== 'feed' || (!!item.feed && (profile.feeds?.includes(item.feed)===true || growthDiscussion(item,profile))))
+    && (item.source !== 'github' || profile.github?.all || listed(item,profile))
     && (item.source !== 'forum' || profile.forum?.host === new URL(item.url).hostname));
 }
 
@@ -362,8 +471,8 @@ export function growthCanDraft(item: GrowthOpportunity, channel: GrowthChannel, 
   const host = new URL(item.url).hostname.replace(/\.$/,'');
   if (item.source==='feed' && channel==='reply') return false;
   // An issue is no place for a pitch, and each project has its own rules on comments written with AI.
-  if (channel !== 'article' && (item.source === 'github' || searched(item,profile)))
-    return channel === 'reply' && profile.github?.replies === true;
+  if (channel !== 'article' && (item.source === 'github' || growthProject(item.url)))
+    return channel === 'reply' && listed(item,profile) && profile.github?.replies === true;
   if (item.source === 'hn' || /(^|\.)news\.ycombinator\.com$/.test(host)) return channel === 'article';
   if (channel === 'reply' && (item.source === 'forum' || item.forum_link || profile.forum?.host === host)
     && (!profile.forum?.replies || profile.forum.host !== host)) return false;

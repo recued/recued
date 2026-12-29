@@ -178,6 +178,12 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     + 'Shape each step from what I recorded and why I do it, as a good coach would for me today, so that I am likely to do '
     + 'it and it moves me toward why I do it: what to do, not only when, and as much as I usually do, less after a bad '
     + 'night or on a return after a break, more only by its pace. '
+    // 2026-12-26 — nor as much as usual to somebody who is ill: thirty evenings played, "sick" and "still sick" each brought "a
+    //   30-minute walk before lunch" the next morning, and the first day back after "10 min slow walk" the 30 minutes again.
+    //   Replayed (deepseek-flash, `chat-prompt-optimization-log.md`): 10 to 20 gentle minutes, "only if you feel up to it",
+    //   the day after the 10 minutes 15; the days after "no time" and the ordinary ones as before.
+    + 'After a day I skipped because I am ill or hurt, a small, gentle one, only if I feel up to it; once I am back, start '
+    + 'from what I did last and go up a little at a time. '
     // 2026-12-05 (the owner: "go ahead with 1 and 2", of a teen's "Become a lawyer" set in grade 10: "reaching at the end
     //   will be a huge sucess") — a pursuit's part_of names the bigger pursuits it is part of (`sources.ts`). The morning
     //   was never told what Part of means, so a step on "Debate club" could not say it was toward becoming a lawyer.
@@ -212,6 +218,12 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     + 'With best, the number is my best so far, not a total: with next_best, make the step one try at that next '
     + 'best, the way the target counts it, named in its unit ("<next_best> <its unit>"), and say in a few words what '
     + 'is left and the days left. '
+    // 2026-12-26 (D-342 §109) — a best the owner goes about more than once a week: one try at a new one a week, easier ones
+    //   between. "Run 10 km without stopping", as much as possible, 3 km run on a Saturday, the Tuesday after replayed
+    //   (deepseek-flash): about 2 km and no new best in 23 of 23 answers; without the rule 3.1 km, a new best, in 11 of 12.
+    //   The Saturday after: one try at 4 km in 12 of 12.
+    + 'With easier, I try for a new best once a week and today is not that day: make the step an easier one of about that '
+    + 'size or less, named in its unit, not a new best, and say nothing of what is left. '
     // 2026-12-23 (D-342 §98; the owner chose "Teach a race build-up") — a long race's peak, held once reached, the easing
     //   off, and a long run's hours in daylight. Case 1's year 3 (deepseek-flash, `case1-v4j`): from a best of 35.4 km
     //   the marathon's next bests grew 1.3 km a fortnight to its whole 42.2 km on 30 June, 112 days before it, the last
@@ -262,8 +274,9 @@ export const agendaSuggestionsPrompt = (agenda: Agenda): string => {
     + 'decide. With later_date, and only then, that line is "- <the pursuit>: after your weeks off, <its day> comes too '
     + 'soon; would you rather make it <later_date>?", each day in words ("5 May"). '
     // 2026-12-16 (D-342 §84) — nor on a return after a break: an easy step, with no catching up.
-    + 'Pace never adds a step, and after a bad night or on a return after a break it changes nothing: one gentle '
-    + 'step, with no bigger step and no offer. '
+    // 2026-12-26 — nor to somebody who is ill: behind on 100 km, the morning after "sick" gave "4.5 km, your bigger step" 9 of 10.
+    + 'Pace never adds a step, and after a bad night, on a return after a break or after a day I was ill or hurt it changes '
+    + 'nothing: one gentle step, with no bigger step and no offer. '
     // 2026-12-06 (D-342 §36; the owner: "so if the reason is I dont have the time/mood today, model can suggest again, but
     //   I hated it, model will suggest something else?", then "yes go ahead") — what came of a step decides the next.
     + 'Read what I said no to before you suggest: after a reason about the day (no time, not in the mood), the same can come '

@@ -182,6 +182,8 @@ export const OWNER_DEFAULT_ONLY_GRANT_ENTRIES: ReadonlySet<string> = new Set([
   'core.work-entity.asset.update',
   'core.work-entity.asset.delete',
   'core.webhook.event.get',
+  // D-434. The webhook door must grant the write itself. Tracking never grants event.get.
+  'core.webhook.conversation.track',
   'core.data.form-response.get',
   // D-210 A.8 slice 2 — the lifecycle WRITE. A read of visitor answers is
   // owner-default-only; a write that moves a visitor's state must be at least

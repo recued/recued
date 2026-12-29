@@ -219,6 +219,45 @@ describe('D-210 A.8 3d-2c — editable controls', () => {
   });
 });
 
+// 2026-12-26 — the owner: a second click where a wrong one would last, the same wherever they answer. This page runs no
+// script, so such an answer opens first, and its button is inside.
+describe('an answer that asks for a second click opens first on an editable form', () => {
+  const page = (ask: Partial<PendingAsk>): string => renderAskLandingHtml({
+    ask: createPendingAsk(ask), form_nonce: 'n', action: '/ask/ask-1', details: EDITABLE });
+  const answers = (html: string): string[] => [...html.matchAll(/<button type="submit" name="option" value="([^"]+)"/gu)].map(([, id]) => id!);
+  const folded = (html: string): string[][] => [...html.matchAll(
+    /<details class="option-more">\n<summary>([^<]*)<\/summary>\n<p>([^<]*)<\/p>\n<button type="submit" name="option" value="([^"]+)"[^>]*>([^<]*)</gu,
+  )].map(([, ...found]) => found);
+  const SESSION: readonly AskOption[] = [{ id: 'approve', label: 'Approve' },
+    { id: 'allow_session', label: 'Allow this session' }, { id: 'deny', label: 'Deny' }];
+
+  it('one that allows more than this one time; the plain yes and the no beside it answer at once', () => {
+    const html = page({ options: SESSION });
+    expect(answers(html)).toEqual(['approve', 'allow_session', 'deny']);
+    expect(folded(html)).toEqual([['Allow this session', 'This allows more than this one time. Confirm only if you mean it.',
+      'allow_session', 'Confirm: Allow this session']]);
+    expect(html).not.toContain('formmethod');
+  });
+
+  it('a yes to what cannot be undone, and Enter in a field sends nothing', () => {
+    const html = page({ message: { title: 'Approve: Remove a booking — cannot be undone', text: 'Approve?' }, options: SESSION });
+    expect(folded(html).map(([label, words]) => [label, words])).toEqual([
+      ['Approve', 'This cannot be undone. Confirm only if you mean it.'],
+      ['Allow this session', 'This cannot be undone, and you allow it more than this one time. Confirm only if you mean it.'],
+    ]);
+    // Enter takes a form's first button, shown or not: that one sends the form nowhere, so the opened answer is the only
+    // way to say yes. In the browser: `ask-landing-checkbox.spec.ts`.
+    const buttons = [...html.matchAll(/<button type="submit"([^>]*)>/gu)].map(([, attrs]) => attrs!.trim());
+    expect(buttons[0]).toBe('formmethod="dialog" class="enter-sends-nothing" tabindex="-1" aria-hidden="true"');
+  });
+
+  it('a list to choose from stays one: choosing and sending are two steps already', () => {
+    const html = renderAskLandingHtml({ ask: createPendingAsk({ options: SESSION }), form_nonce: 'n', action: '/ask/ask-1' });
+    expect(folded(html)).toEqual([]);
+    expect(html.match(/type="radio"/gu)).toHaveLength(3);
+  });
+});
+
 describe('D-210 A.8 3d-2c — parseAskLandingSubmission with edits', () => {
   const body = (f: Record<string, string>): string =>
     Object.entries(f)

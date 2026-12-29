@@ -362,10 +362,11 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     settingsStore: createNotificationSettingsStore(createSQLiteCollection<NotificationSettings>(db, 'notification_settings')),
     channels: [createUiChannel({ busSink: () => {} })], now,
   });
+  let zone: string | undefined;
   const composed = productionComposition ? composePreapproval({ ownerId: 'realm', storage, sources,
     circuits: createCircuitBreakerStore(db), execution, profiles, clientTokens: clients,
     definitions: definitionStore, inboundTokens: inbound, notifications: block, reviewLink: id => `https://owner.example/#approvals/preapproval/${id}`, now,
-    serverTimeZone: () => undefined, ...(mail ? { mail } : {}) }) : null;
+    serverTimeZone: () => zone, ...(mail ? { mail } : {}) }) : null;
   const service = composed?.service ?? createPreapprovalService({ storage, sources, activations, authority, now, execution, profiles,
     // Actual runtime/driver/HTTP composition. Server boot, all transport
     // families and attachment providers have separate acceptance obligations.
@@ -397,7 +398,7 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     get mcpReceived() { return processFiles && withMcp === 'stdio' && existsSync(processFiles.mcp_log)
       ? readFileSync(processFiles.mcp_log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) as typeof mcpReceived : mcpReceived; },
     composed, clients, token, block, inbound, contracts, definitions: definitionStore, grants: grantEntryStore, mail,
-    disableRunner() { runnerReady = false; } };
+    disableRunner() { runnerReady = false; }, inZone(name: string) { zone = name; } };
 };
 
 describe('D-261 production preparation and owner-decision service', () => {
@@ -416,6 +417,17 @@ describe('D-261 production preparation and owner-decision service', () => {
     // The fixture's mailbox takes no drafts: the copy is refused, with the reason the owner sees.
     await expect(f.execution.mailDraftSaveToMailbox!({ draft_id: saved.draft_id }, meta))
       .rejects.toMatchObject({ code: 'MAIL_DRAFT_NOT_CAPABLE' });
+  });
+
+  it('D-261 § 1.5 — tells a recipe or an AI when an email went out from the draft, in the owner\'s own time', async () => {
+    const f = await fixture('ask', false, true, true); f.inZone('America/Los_Angeles');
+    const meta = { execution_source: { channel: 'messenger', actor: 'user_self', vendor: 'telegram', from: '42' } } as StepMeta;
+    const { draft_id, sent } = await f.execution.mailDraft!('create', parseMailDraftCreate({ idempotency_key: 'quote', content: {
+      sender_mail_instance: 'work', to: ['anna@example.com'], subject: 'Quote', body: 'Here it is.', body_format: 'text' } }), meta) as MailDraft;
+    expect(sent).toBeNull();
+    f.execution.mailDraftSends!.starting('run-1', { draft_id, revision: 1 });
+    await f.execution.mailDraftSends!.sent({ instance: 'work', to: ['Anna <Anna@example.com>'], run_id: 'run-1' }, Date.parse('2026-12-26T14:05:00Z'));
+    expect(await f.execution.mailDraft!('get', { draft_id }, meta)).toMatchObject({ sent: { at: '2026-12-26T06:05:00-08:00', revision: 1 } });
   });
 
   // D-201 Slice 10AZ (10AW finding 1) — what the production runtime answers a

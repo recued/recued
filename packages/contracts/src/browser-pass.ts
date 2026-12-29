@@ -1,6 +1,9 @@
 /** D-335 slice F — a pass for a Browser Toolkit write: the PURE vocabulary.
  *
- *  Every browser write (opening a page, typing, clicking) is held for the owner. The ask
+ *  D-430. An upload has its own scope, answers and read check. It never
+ *  contributes to the suggestions below.
+ *
+ *  When an ordinary browser write is held for the owner, the ask
  *  offers, besides allow once and deny, "Allow on <site> for this session" and "Always allow
  *  on <site>"; either mints a pass, and a later write the pass covers runs without asking.
  *  Three approvals of the same key on three occasions in 30 days, with no refusal, suggest
@@ -24,7 +27,31 @@ import { sha256Hex } from '@recued/crypto/hash';
 
 import type { WriteRulePrincipal } from './write-approval-rule.js';
 
+/** D-430. A folder is a connected source and one exact directory within it. Its
+ * revision changes when the connection is replaced or its configuration changes. */
+export type BrowserUploadScope = { readonly kind: 'any' }
+  | { readonly kind: 'folder'; readonly source: string; readonly directory: string; readonly revision: string };
+
+export const validUploadFolderPart = (part: unknown): part is string =>
+  typeof part === 'string' && part.length > 0 && part.length <= 255 && part.trim() === part
+  && part !== '.' && part !== '..' && !/[\/\\\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(part);
+
+export const isBrowserUploadScope = (value: unknown): value is BrowserUploadScope => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const scope = value as Record<string, unknown>;
+  if (scope.kind === 'any') return Object.keys(scope).length === 1;
+  return scope.kind === 'folder' && validUploadFolderPart(scope.source)
+    && typeof scope.directory === 'string' && scope.directory.length <= 1024
+    && (!scope.directory || scope.directory.split('/').every(validUploadFolderPart))
+    && typeof scope.revision === 'string' && /^[a-f0-9]{64}$/.test(scope.revision);
+};
+
+export const browserUploadFolder = (scope: Extract<BrowserUploadScope, { kind: 'folder' }>): string =>
+  [scope.source, scope.directory].filter(Boolean).join('/');
+
 export interface BrowserPassKey {
+  /** Present only for a transfer. Missing on ordinary passes, including all pre-D-430 keys. */
+  readonly upload?: BrowserUploadScope;
   readonly principal: WriteRulePrincipal;
   /** The recipe whose write it is (`click-web-element`, or an owner's own recipe). */
   readonly recipe: string;
@@ -57,6 +84,7 @@ export const browserPassKeyHash = (key: BrowserPassKey): string => sha256Hex(can
   // Only when present, so every pass granted without one keeps its hash.
   ...(key.browser !== undefined ? { browser: key.browser } : {}),
   ...(key.code_from !== undefined ? { code_from: key.code_from } : {}),
+  ...(key.upload !== undefined ? { upload: key.upload } : {}),
 }));
 
 /** The origin of an http(s) address, or undefined: a pass names a web site, nothing else. */
@@ -106,17 +134,22 @@ export const BROWSER_PASS_REQUEST_OPTION_ID = 'allow_request';
 /** D-402 (2026-11-23) — beside them on an ask from an AI app that has a job going (`recued_startJob`): the site's
  *  writes of this kind, for this app, until the job ends. */
 export const BROWSER_PASS_JOB_OPTION_ID = 'allow_site_job';
-export type BrowserPassOptionId = typeof BROWSER_PASS_SESSION_OPTION_ID | typeof BROWSER_PASS_ALWAYS_OPTION_ID
+export const UPLOAD_FOLDER_OPTION = 'allow_upload_folder';
+export const UPLOAD_ANY_OPTION = 'allow_upload_any';
+export const UPLOAD_JOB_OPTION = 'allow_upload_job';
+export type BrowserPassOptionId = typeof UPLOAD_FOLDER_OPTION | typeof UPLOAD_ANY_OPTION | typeof UPLOAD_JOB_OPTION | typeof BROWSER_PASS_SESSION_OPTION_ID | typeof BROWSER_PASS_ALWAYS_OPTION_ID
   | typeof BROWSER_PASS_REQUEST_OPTION_ID | typeof BROWSER_PASS_JOB_OPTION_ID;
 export const isBrowserPassOptionId = (id: unknown): id is BrowserPassOptionId =>
-  id === BROWSER_PASS_SESSION_OPTION_ID || id === BROWSER_PASS_ALWAYS_OPTION_ID || id === BROWSER_PASS_REQUEST_OPTION_ID
+  id === UPLOAD_FOLDER_OPTION || id === UPLOAD_ANY_OPTION || id === UPLOAD_JOB_OPTION
+  || id === BROWSER_PASS_SESSION_OPTION_ID || id === BROWSER_PASS_ALWAYS_OPTION_ID || id === BROWSER_PASS_REQUEST_OPTION_ID
   || id === BROWSER_PASS_JOB_OPTION_ID;
 /** What an answer gives: a pass on the site, of its kind, (D-341 slice A) the conversation's request
  *  approved ahead, or (D-402) a pass on the site for the AI app's job: a session pass whose conversation
  *  is the job, ending when it does. */
-export type BrowserPassAnswerKind = BrowserPassKind | 'request' | 'job';
+export type BrowserPassAnswerKind = BrowserPassKind | 'request' | 'job' | 'upload_folder' | 'upload_any' | 'upload_job';
 export const browserPassKindOfOption = (id: BrowserPassOptionId): BrowserPassAnswerKind =>
-  id === BROWSER_PASS_ALWAYS_OPTION_ID ? 'always' : id === BROWSER_PASS_REQUEST_OPTION_ID ? 'request'
+  id === UPLOAD_FOLDER_OPTION ? 'upload_folder' : id === UPLOAD_ANY_OPTION ? 'upload_any' : id === UPLOAD_JOB_OPTION ? 'upload_job'
+    : id === BROWSER_PASS_ALWAYS_OPTION_ID ? 'always' : id === BROWSER_PASS_REQUEST_OPTION_ID ? 'request'
     : id === BROWSER_PASS_JOB_OPTION_ID ? 'job' : 'session';
 
 /** A host short enough for a button: Slack refuses a button text over 75 characters, and it
@@ -187,6 +220,19 @@ export interface BrowserPassOffer {
 
 const nonEmptyString = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
 
+/** The special choices travel with a verified upload offer. Generic site
+ * answers have different ids and cannot become upload grants on resume. */
+export const optionsForBrowserPass = (offer: BrowserPassOffer): ReadonlyArray<{ id: BrowserPassOptionId; label: string }> => {
+  const { upload, code_from } = offer.key;
+  if (!upload) return browserPassOptions(offer.host, { request: browserPassOffersRequest(offer),
+    job: browserPassOffersJob(offer), ...(code_from !== undefined ? { code_from } : {}) });
+  const choices: Array<{ id: BrowserPassOptionId; label: string }> = [];
+  if (browserPassOffersJob(offer)) choices.push({ id: UPLOAD_JOB_OPTION, label: 'Allow uploads for this job' });
+  if (upload.kind === 'folder') choices.push({ id: UPLOAD_FOLDER_OPTION, label: 'Always allow uploads from this folder' });
+  choices.push({ id: UPLOAD_ANY_OPTION, label: 'Advanced · Always allow uploads of any readable file' });
+  return choices;
+};
+
 /** A persisted job read back: its conversation is a job's (`job:<id>`), and its end a time. */
 const jobOf = (value: unknown): BrowserPassJob | undefined => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -218,8 +264,10 @@ export const readBrowserPassOffer = (value: unknown): BrowserPassOffer | undefin
   if (key.browser !== undefined && !nonEmptyString(key.browser)) return undefined;
   // D-423 P3b — the same for the sender of a sign-in code: dropped, "Always allow codes from …" would allow the site.
   if (key.code_from !== undefined && !nonEmptyString(key.code_from)) return undefined;
+  if (key.upload !== undefined && (!isBrowserUploadScope(key.upload) || key.code_from !== undefined
+    || principal.kind !== 'ai_app' || offer.host !== browserPassHostOf(key.site))) return undefined;
   return {
-    key: { principal, recipe: key.recipe, site: key.site, ...(key.browser !== undefined ? { browser: key.browser } : {}),
+    key: { principal, recipe: key.recipe, site: key.site, ...(key.upload !== undefined ? { upload: key.upload } : {}), ...(key.browser !== undefined ? { browser: key.browser } : {}),
       ...(key.code_from !== undefined ? { code_from: key.code_from } : {}) },
     host: offer.host,
     channel_session_id: offer.channel_session_id,
@@ -330,6 +378,7 @@ export const browserPassWhere = (key: BrowserPassKey, browser: BrowserPassBrowse
  *  key that names one says it apart (D-402 slice H4d): "Both are for “Home” alone". */
 export const browserPassActsOf = (key: BrowserPassKey): string => {
   const host = browserPassHostOf(key.site);
+  if (key.upload) return describeBrowserPass(key);
   if (key.code_from !== undefined) return `typing sign-in codes from ${key.code_from} on ${host}`;
   switch (key.recipe) {
     case 'open-web-page': return `opening pages on ${host}`;
@@ -346,6 +395,10 @@ export const browserPassActsOf = (key: BrowserPassKey): string => {
 export const describeBrowserPass = (key: BrowserPassKey, browser?: BrowserPassBrowser): string => {
   const host = browserPassHostOf(key.site);
   const where = browserPassWhere(key, browser);
+  if (key.upload) {
+    const what = key.upload.kind === 'folder' ? 'files imported from “' + browserUploadFolder(key.upload) + '”' : 'any file this app can read';
+    return 'Upload ' + what + ' to ' + key.site + where;
+  }
   if (key.code_from !== undefined) return `Type sign-in codes from ${key.code_from} on ${host}${where}`;
   switch (key.recipe) {
     case 'open-web-page': return `Open pages on ${host}${where}`;

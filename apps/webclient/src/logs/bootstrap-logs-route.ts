@@ -2373,6 +2373,15 @@ const failedOutcome = (detail: RunDetail): RunOutcomeCore => {
         'Read the error and the permission details below before you try again.',
     };
   }
+  // 2026-12-27 — withdrawn while it waited, for a newer version of its record (D-410 §20.4): no switch or contract decided that either.
+  if (errors.some((error) => error.details.replaced_by !== undefined)) {
+    return {
+      tone: 'neutral',
+      title: 'A newer version replaced it',
+      detail: 'Its record changed while this run waited, so the step it waited with was not sent. Earlier steps may already have changed things.',
+      nextStep: 'There is nothing to do. The newer run asks again if it gets that far.',
+    };
+  }
   // D-188 — refused because the owner paused the server (the admission's `server_paused`).
   // No switch or contract decided it, so "Not allowed … change that contract" would send the
   // owner to the wrong page; Resume is the fix. A deliberate state, not a fault: neutral, as
@@ -3734,7 +3743,7 @@ const renderApprovals = (detail: RunDetail): string => {
     ? `<p class="logs-detail-row">Approval result: ${e(APPROVAL_OUTCOME_LABELS[approvals.outcome])}</p>`
     : '';
   if (checkpointRows.length === 0 && outcome.length === 0) {
-    return '<p class="logs-detail-row">Nothing in this run waited for an approval.</p>';
+    return '<p class="logs-detail-row">No approval is recorded for this run.</p>';
   }
   return `
     ${outcome}

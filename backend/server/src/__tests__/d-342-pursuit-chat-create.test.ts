@@ -159,6 +159,20 @@ describe('D-342 slice 4 — work.type says what a pursuit keeps', () => {
 });
 
 describe('D-342 slice 4 — work.create makes a pursuit in the user’s words', () => {
+  it('checks a new pursuit under contract without asking about its default or writing during the check', async () => {
+    const f = harness();
+    const member = { channel: 'internal_function_call', session_id: 'member-chat', execution_source: {
+      channel: 'chat', actor: 'contracted_user', user_id: 'guest', contract_id: 'household', chat_session_id: 'member-chat' } } as never;
+    expect(await checkWorkCreate(f.deps, marathon, member)).toBeNull();
+    expect(await checkWorkCreate(f.deps, { ...marathon, how_often: 'weekly' }, member))
+      .toMatchObject({ ok: false, detail: expect.stringContaining('Leave `how_often` out') });
+    expect(f.store.listByKind('asset', {})).toHaveLength(0);
+    const made = await f.create(marathon, member) as Ok;
+    expect(made.result.how_often).toBe('weekly');
+    expect(made.result.fields).not.toContain('how_often');
+    expect(f.store.readAsset(made.result.id as string)?.settings).toMatchObject({ how_often: 'weekly', every_time: true });
+  });
+
   it('keeps its type’s defaults, personal and not private with no rules, and the user’s words under its names', async () => {
     const f = harness();
     expect(await checkWorkCreate(f.deps, { ...marathon, dates: { target_on: '2027-10-01' } }, inChat)).toBeNull();

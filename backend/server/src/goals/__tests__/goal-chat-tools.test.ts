@@ -88,7 +88,7 @@ const world = (over: { readonly numbers?: readonly GoalNumberOption[]; readonly 
     timeZone: () => TZ, unlocked: () => true, mayRun: () => state.runs, quiet: () => false,
     tell: async () => undefined, question: { ask: async () => undefined, close: async () => undefined }, changed: () => undefined,
     // No turn of its own runs here: `goal-work.test.ts` has those.
-    work: { reads: async () => [], web: async () => (over.web === true ? { packs: ['recued-core.tavily'], reads: [] } : undefined), runTurn: async () => ({ kind: 'refused' }), stopTurn: async () => undefined, modelIssue: () => undefined, aiPaused: () => false,
+    work: { reads: async () => [], web: async () => (over.web === true ? { packs: ['recued-core.tavily'], reads: [] } : undefined), silentSince: () => undefined, runTurn: async () => ({ kind: 'refused' }), stopTurn: async () => undefined, modelIssue: () => undefined, aiPaused: () => false,
       question: { ask: async () => undefined, close: async () => undefined }, withdraw: async () => 'withdrawn', takeTask: async () => 'withdrawn' },
     tasks: () => new Map(), packs: async () => [...PACKS], packNames: async (packs) => packs.map((pack) => PACKS.find((one) => one.pack === pack)!.name), models: () => over.models, forgetChat: async () => undefined,
     switchOff: async () => undefined, cameBack: () => undefined, answers: () => false, now: () => state.now, soonMs: 1,

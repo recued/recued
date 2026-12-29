@@ -78,9 +78,9 @@ export interface BatchAskStore {
   /** One row by id, or `null`. */
   get(batch_id: string): Promise<BatchAskRecord | null>;
 
-  /** The single `open` row matching every facet of `key`, or `null`.
-   *  (At most one can exist — the coordinator serializes find-or-create
-   *  per key.) */
+  /** The newest `open` row matching every facet of `key`, or `null`. Two can
+   *  be open for a moment: one the owner has just answered, until that answer
+   *  closes it, and the one the next hold started meanwhile. */
   findOpenByKey(key: BatchAskKey): Promise<BatchAskRecord | null>;
 
   /** JOIN: append a member to an `open` row, bump `payload_version` +
@@ -173,11 +173,12 @@ export const createBatchAskStore = (
     },
 
     async findOpenByKey(key) {
-      const all = await backing.list();
-      return (
-        all.find((row) => row.state === 'open' && batchAskKeyMatches(row, key))
-        ?? null
-      );
+      return (await backing.list())
+        .filter((row) => row.state === 'open' && batchAskKeyMatches(row, key))
+        .reduce<BatchAskRecord | null>(
+          (newest, row) => (newest === null || row.created_at >= newest.created_at ? row : newest),
+          null,
+        );
     },
 
     async addMember(batch_id, member, now_ms) {

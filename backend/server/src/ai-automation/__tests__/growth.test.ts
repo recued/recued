@@ -51,7 +51,8 @@ const setup = (reception?:GrowthDeps['reception']) => {
   });
   const boot = () => {
     const growth = createGrowth({ ...(reception&&{reception}), db:f.db, workspace:'owner',key:()=>unlocked ? f.key : null, now:()=>now,
-      installed:()=>binding, supportsFeeds:()=>(binding??0)>=2, supportsGithub:()=>(binding??0)>=3, available:()=>unlocked, reads:()=>reads, activate:()=>true, ai:()=>true, generate,fetch });
+      installed:()=>binding, supportsFeeds:()=>(binding??0)>=2, supportsGithub:()=>(binding??0)>=3, supportsGithubComments:()=>(binding??0)>=4,
+      available:()=>unlocked, reads:()=>reads, activate:()=>true, ai:()=>true, generate,fetch });
     const service = createAutomationRequests({ db:f.db, work:f.work, workspace:'owner', key:()=>f.key,
       now:()=>now, zone:()=>zone, owner: client=>{ if (!paired || client.instance_id !== 'owner') throw new Error('Unpaired'); },
       mayRead:()=>true,allow:()=>true,growth });
@@ -215,7 +216,7 @@ describe('Marketing & Audience Growth', () => {
       .rejects.toMatchObject({code:'bad_request'});
     let v=await f.call({action:'save',revision:0,profile:settings});
     v=await f.call({action:'run',revision:v.revision,check:'discover'});
-    expect(f.fetch).toHaveBeenCalledWith('forum','rostering in:open order:latest_topic',forum.host);
+    expect(f.fetch).toHaveBeenCalledWith('forum','rostering in:open order:latest_topic',forum.host,expect.any(Function));
     expect(v.cases).toMatchObject([{url:'https://community.example.org/t/7',excerpt:'A question from a hotel',drafts:[]}]);
     const id=v.cases[0]!.id;
     await expect(f.call({action:'draft',revision:v.revision,id,channel:'reply'})).rejects.toMatchObject({code:'forbidden'});
@@ -224,7 +225,7 @@ describe('Marketing & Audience Growth', () => {
     expect(v.cases[0]!.drafts[0]!.text).toContain(settings.evidence[0]!.url);
     v=await f.call({action:'watch',revision:v.revision,id});
     v=await f.call({action:'run',revision:v.revision,check:'responses'});
-    expect(f.fetch).toHaveBeenLastCalledWith('forumComments','7',forum.host);
+    expect(f.fetch).toHaveBeenLastCalledWith('forumComments','7',forum.host,expect.any(Function));
     f.fetch.mockResolvedValueOnce({id:7,post_stream:{stream:[1,2],posts:[]}});
     v=await f.call({action:'run',revision:v.revision,check:'responses'});
     expect(v.cases[0]!.updates).toMatchObject([{url:'https://community.example.org/p/2'}]);
@@ -578,6 +579,85 @@ it('respects human-only writing and source restrictions even on a manual link, w
   expect(v.usage.calls).toBe(1);
 });
 
+async function replyChoice() {
+  const f=setup();
+  const p:GrowthProfile={...upgraded,review:{goal:'conversations',capacity:3,success:{kind:'reply',target:1}},
+    model:'off',sources:['forum'],forum:{host:'community.example.org',replies:true},competitors:[],channels:['reply'],plan:false};
+  let v=await f.call({action:'save',revision:0,profile:p});
+  v=await f.call({action:'run',revision:v.revision,check:'discover'});
+  const {id,url}=v.cases[0]!;
+  v=await f.call({action:'choose',revision:v.revision,decision:{kind:'keep',id}});
+  const work=v.daily!.work[0]!.id;
+  v=await f.call({action:'work',revision:v.revision,work,change:{kind:'destination',additional:false,
+    route:{...editorial,channel:'reply',name:'Forum discussion',url}}});
+  return {f,id,work,v};
+}
+
+it('links an explicit post and the first meaningful response to one find, without counting notes or ads',async()=>{
+  const {f,id,work,v:initial}=await replyChoice();
+  const entry={work,kind:'action' as const,replyUse:'as_written' as const,date:initial.daily!.today,note:'Private report'};
+  await expect(f.call({action:'outcome',revision:initial.revision,entry})).rejects.toThrow(/suggested reply/);
+  let v=await f.call({action:'work',revision:initial.revision,work,change:{kind:'prepare'}});
+  v=await f.call({action:'work',revision:v.revision,work,change:{kind:'check'}});
+  v=await f.call({action:'follow_up',revision:v.revision,id,days:3});
+  v=await f.call({action:'result',revision:v.revision,id,note:'Private case note about an ad'});
+  expect(v.cases[0]?.follow_up).toBeDefined();
+  expect(v.daily!.reports[0]!.rows).toEqual([]);
+  const response={kind:'reply' as const,work,date:entry.date,note:'They asked for a schedule'};
+  await expect(f.call({action:'outcome',revision:v.revision,entry:response})).rejects.toThrow(/original action/);
+  await expect(f.call({action:'outcome',revision:v.revision,entry:{...entry,work:id}})).rejects.toThrow(/destination/);
+  await expect(f.call({action:'outcome',revision:v.revision,entry},'guest')).rejects.toThrow(/Unpaired/);
+  v=await f.call({action:'outcome',revision:v.revision,entry});
+  const action=v.daily!.results![0]!;
+  expect(action).toMatchObject(entry);
+  expect(v.daily!.work[0]?.cases[0]).toBe(id);
+  await expect(f.call({action:'outcome',revision:v.revision,entry})).rejects.toThrow(/already recorded/);
+  v=await f.call({action:'outcome',revision:v.revision,corrects:action.id,entry:{...entry,replyUse:'rewritten'}});
+  expect(v.daily!.results).toMatchObject([{id:action.id,replyUse:'rewritten'}]);
+  const due=v.daily!.work[0]!.due;
+  expect(due).toBeDefined();
+  v=await f.call({action:'outcome',revision:v.revision,entry:{...response,kind:'unrelated',note:'An inbound ad'}});
+  expect(v.daily!.reports[0]!.rows[0]?.counts).toEqual({action:1,unrelated:1});
+  expect(v.daily!.progress?.count).toBe(0);
+  expect(v.daily!.work[0]!.due).toBe(due);
+  f.at(start+86400000);
+  v=await f.boot().get();
+  const later={...response,date:v.daily!.today};
+  v=await f.call({action:'outcome',revision:v.revision,entry:later});
+  await expect(f.call({action:'outcome',revision:v.revision,entry:later})).rejects.toThrow(/already recorded/);
+  expect(v.daily!.work[0]!.due).toBeUndefined();
+  expect(v.daily!.progress?.count).toBe(1);
+  expect(v.daily!.reports[0]!.rows[0]?.counts).toEqual({action:1,reply:1,unrelated:1});
+  v=await f.call({action:'outcome',revision:v.revision,corrects:v.daily!.results![0]!.id,
+    entry:{...later,kind:'unrelated',note:'It was a promotion'}});
+  expect(v.daily!.progress?.count).toBe(0);
+  expect(v.daily!.reports[0]!.rows[0]?.counts).toEqual({action:1,unrelated:1});
+  expect(JSON.stringify([f.service.status(),f.db.prepare('SELECT * FROM automation_growth').all(),f.fetch.mock.calls]))
+    .not.toMatch(/Private report|Private case note|inbound ad/);
+  expect(f.fetch).toHaveBeenCalledTimes(1);
+  expect(f.generate).not.toHaveBeenCalled();
+});
+
+it('preserves a skip reason on the unsent draft without turning it into an action',async()=>{
+  const {f,work,v:initial}=await replyChoice();
+  let v=await f.call({action:'work',revision:initial.revision,work,change:{kind:'prepare'}});
+  v=await f.call({action:'work',revision:v.revision,work,change:{kind:'edit',title:'New title',text:'New text'}});
+  const entry={work,kind:'skipped' as const,date:v.daily!.today,note:'The answer was already there'};
+  await expect(f.call({action:'outcome',revision:v.revision,entry:{...entry,kind:'action',replyUse:'as_written'}}))
+    .rejects.toThrow(/suggested reply/);
+  await expect(f.call({action:'outcome',revision:v.revision,entry:{...entry,note:' '}})).rejects.toThrow(/note/);
+  await expect(f.call({action:'outcome',revision:v.revision,entry:{...entry,replyUse:'rewritten'}})).rejects.toThrow();
+  v=await f.call({action:'outcome',revision:v.revision,entry});
+  expect(v.daily!.work[0]?.closed).toBe(start);
+  expect(v.daily!.work[0]?.due).toBeUndefined();
+  expect(v.daily!.results).toMatchObject([entry]);
+  expect(v.daily!.reports[0]!.rows[0]?.counts).toEqual({skipped:1});
+  for(const kind of ['action','reply','skipped'] as const) {
+    await expect(f.call({action:'outcome',revision:v.revision,entry:{...entry,kind}})).rejects.toThrow();
+  }
+  expect(await f.boot().get()).toEqual(v);
+});
+
 it('credits a late reply once, corrects outcomes and keeps deliveries and declines separate through a scheduled week',async()=>{
   const f=setup();
   let v=await keptIdea(f);
@@ -847,7 +927,7 @@ it('reads open issues in the projects the owner names, from people, and leaves e
     issue(3,'Rostering is locked',{locked:true}),issue(4,'Rostering report',{user:{type:'Bot'}}),
     issue(5,'Rostering elsewhere',{html_url:'https://github.com/other/rota/issues/5'}),issue(6,'Old rostering',{created_at:'2025-01-01T00:00:00Z'})]});
   v=await f.call({action:'run',revision:v.revision,check:'discover'});
-  expect(f.fetch.mock.calls).toEqual([['github','"rostering" is:issue is:open repo:Acme/Rota repo:cedar/desk',undefined]]);
+  expect(f.fetch.mock.calls).toEqual([['github','"rostering" is:issue is:open repo:Acme/Rota repo:cedar/desk',undefined,expect.any(Function)]]);
   expect(v.cases).toMatchObject([{title:'Who plans the night shift?',excerpt:expect.stringMatching(/^… The night team .*rostering by phone/)}]);
   expect(v.daily?.groups).toMatchObject([{shortlist:true,step:expect.stringMatching(/own reply. AI drafts are off for this project/)}]);
   const c=v.cases[0]!;
@@ -862,6 +942,105 @@ it('reads open issues in the projects the owner names, from people, and leaves e
   v=await f.call({action:'save',revision:v.revision,profile:{...p,topics:['rostering','night shifts']}});
   v=await f.call({action:'run',revision:v.revision,check:'discover'});
   expect(v.history[0]?.issues).toEqual(['GitHub limits searches.']);
+});
+
+describe('D-431 · campaign criteria at the public read and review boundaries',()=>{
+  const wide:GrowthProfile={...upgraded,sources:['github'],topics:['rostering'],competitors:[],responses:false,
+    github:{projects:[],all:true,replies:false},criteria:{state:'any',createdDays:0,activeHours:48,minReplies:1,maxReplies:10,
+      keywords:[{text:'private veto',mode:'exclude'},{text:'weekend',mode:'prefer'}],
+      contacted:'exclude',login:'owner',maintainer:'prefer',solved:'exclude'}};
+  const active={updated_at:new Date(start-3600000).toISOString(),comments:1};
+  const sample=(who:string,body:string,partial=false)=>({author:'opener',partial,comments:[
+    {user:{login:who,type:'User'},author_association:who==='dev'?'MEMBER':'NONE',body}]});
+  it('stops before sending a search when permission changes while waiting for a GitHub slot',async()=>{
+    const f=setup(); f.install(4);
+    const v=await f.call({action:'save',revision:0,profile:wide});
+    let sent=false;
+    f.fetch.mockImplementationOnce(async (_read,_term,_host,guard)=>{
+      await Promise.resolve();
+      f.grant(false);
+      guard?.();
+      sent=true;
+      return {items:[]};
+    });
+    await expect(f.call({action:'run',revision:v.revision,check:'discover'})).rejects.toMatchObject({code:'forbidden'});
+    expect(f.fetch).toHaveBeenCalledOnce();
+    expect(sent).toBe(false);
+  });
+  it('requests scope explicitly, keeps local terms private and checks comments only after cheap eligibility checks',async()=>{
+    const f=setup();
+    f.install(3);
+    await expect(f.call({action:'save',revision:0,profile:wide})).rejects.toThrow(/version 4/);
+    f.install(4);
+    for(const bad of [{...wide,review:undefined},{...wide,github:{...wide.github!,replies:true}},
+      {...wide,sources:['hn'],github:undefined},{...wide,github:{...wide.github!,all:'yes'}}])
+      await expect(f.call({action:'save',revision:0,profile:bad as GrowthProfile})).rejects.toThrow();
+    let v=await f.call({action:'save',revision:0,profile:wide});
+    expect(v.can_github_comments).toBe(true);
+    const old=new Date(start-40*86400000).toISOString();
+    f.fetch.mockImplementation(async (read,term)=>{
+      if(read==='github') return {items:[
+        issue(1,'Rostering for hotels',{...active,state:'closed',created_at:old}),
+        issue(2,'Rostering private veto',active),issue(3,'Rostering',{...active,comments:0}),
+        issue(4,'Rostering',{...active,updated_at:old}),issue(5,'Rostering weekends',active),
+        issue(6,'Rostering on a weekend',active),issue(7,'Rostering round two',active),
+        issue(8,'Rostering with teams',active),issue(9,'Rostering teams',{...active,comments:13})]};
+      if(term.endsWith('/5')) return sample('owner','I answered this.');
+      if(term.endsWith('/6')) return sample('dev','Which step is unclear?');
+      if(term.endsWith('/7')) return sample('opener','This fixed it for me.');
+      if(term.endsWith('/8')) return sample('dev','Which time zone?',true);
+      return sample('person','Can you share a sample?');
+    });
+    v=await f.call({action:'run',revision:v.revision,check:'discover'});
+    expect(f.fetch.mock.calls[0]![1]).toBe('"rostering" is:issue updated:>='+new Date(start-48*3600000).toISOString().slice(0,10)+' comments:1..10');
+    expect(f.fetch.mock.calls.slice(1).map(([read,term])=>[read,term.split('/').at(-1)]).sort())
+      .toEqual(['1','5','6','7','8'].map(n=>['githubComments',n]));
+    expect(v.cases.map(c=>c.url.split('/').at(-1)).sort()).toEqual(['1','6']);
+    expect(v.daily?.groups[0]?.cases[0]).toBe(v.cases.find(c=>c.url.endsWith('/6'))?.id);
+    expect(f.generate).not.toHaveBeenCalled();
+    const kept=v.cases.find(c=>c.url.endsWith('/6'))!;
+    v=await f.call({action:'choose',revision:v.revision,decision:{kind:'keep',id:kept.id}});
+    const trial=await f.call({action:'rehearse',revision:v.revision,
+      profile:{...wide,criteria:{state:'closed',createdDays:0}}});
+    expect(trial.criteria_preview).toEqual({accepted:1,excluded:1,keptExcluded:1});
+    expect((await f.get()).profile?.criteria).toEqual(wide.criteria);
+    expect(f.fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it('keeps preferred ranges out of the public query, admits busy issues and ranks an unanswered one first',async()=>{
+    const f=setup(); f.install(3);
+    const priority:GrowthProfile={...wide,criteria:{state:'open',stateMode:'prefer',
+      maxReplies:0,repliesMode:'prefer',activeHours:6,activityMode:'prefer'}};
+    let v=await f.call({action:'save',revision:0,profile:priority});
+    f.fetch.mockResolvedValueOnce({items:[
+      issue(1,'Rostering help for shops',{...active,comments:4,state:'closed'}),
+      issue(2,'Rostering for hotels?',{...active,comments:15}),
+      issue(3,'Rostering calendars',{...active,comments:0})]});
+    v=await f.call({action:'run',revision:v.revision,check:'discover'});
+    expect(f.fetch.mock.calls).toEqual([['github','"rostering" is:issue',undefined,expect.any(Function)]]);
+    expect(v.cases).toHaveLength(3);
+    expect(v.daily?.groups[0]?.cases[0]).toBe(v.cases.find(c=>c.url.endsWith('/3'))?.id);
+    expect(v.cases.find(c=>c.url.endsWith('/1'))?.issue?.state).toBe('closed');
+    v=await f.call({action:'save',revision:v.revision,profile:{...priority,criteria:{maxReplies:0}}});
+    expect(v.daily?.groups.flatMap(g=>g.cases)).toHaveLength(1);
+    v=await f.call({action:'save',revision:v.revision,profile:{...priority,criteria:{state:'any'}}});
+    expect(v.daily?.groups.flatMap(g=>g.cases)).toHaveLength(3);
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows zero replies without reading comments, and never reuses a prior login’s evidence',async()=>{
+    const f=setup(); f.install(4);
+    const mine={...wide,criteria:{contacted:'exclude' as const,login:'owner'}};
+    let v=await f.call({action:'save',revision:0,profile:mine});
+    f.fetch.mockResolvedValueOnce({items:[issue(1,'Rostering hotels',{comments:0}),issue(2,'Rostering shifts',active)]})
+      .mockRejectedValueOnce(Error('No comments available.'));
+    v=await f.call({action:'run',revision:v.revision,check:'discover'});
+    expect(f.fetch.mock.calls.map(c=>c[0])).toEqual(['github','githubComments']);
+    expect(v.cases).toMatchObject([{issue:{comments:0,discussion:{contacted:false}}}]);
+    expect(v.history[0]?.issues.join(' ')).toMatch(/comments/);
+    v=await f.call({action:'save',revision:v.revision,profile:{...mine,criteria:{...mine.criteria,login:'other'}}});
+    expect(v.cases[0]?.issue?.discussion?.contacted).toBeUndefined();
+  });
 });
 
 describe('Sorting finds with AI',()=>{
@@ -890,6 +1069,29 @@ describe('Sorting finds with AI',()=>{
     v=await f.call({action:'run',revision:v.revision,check:'discover'});
     expect(v.cases).toHaveLength(1);
     expect(f.generate).not.toHaveBeenCalled();
+  });
+
+  it('counts finds at dispatch per campaign day, even across reopens, changing the limit and a provider error',async()=>{
+    const f=setup();
+    const capped={...p,criteria:{maxDaily:2}};
+    f.generate.mockImplementation(sorter);
+    f.fetch.mockResolvedValue(hits('Rostering guests A','Rostering guests B','Rostering guests C'));
+    let v=await f.call({action:'save',revision:0,profile:capped});
+    v=await f.call({action:'run',revision:v.revision,check:'discover'});
+    expect(v.usage).toMatchObject({evaluated:2,calls:1});
+    expect(shown(f.generate.mock.calls[0]![0])[1]!.finds).toHaveLength(2);
+    const reopened=f.boot();
+    v=await reopened.call({action:'save',revision:v.revision,profile:capped});
+    v=await reopened.call({action:'run',revision:v.revision,check:'discover'});
+    expect(f.generate).toHaveBeenCalledTimes(1);
+    expect(v.cases).toHaveLength(3);
+    expect(v.cases.filter(c=>!c.sorted)).toHaveLength(1);
+    f.at(start+86400000);
+    f.generate.mockImplementationOnce(async(_,authorize)=>{authorize(); throw Error('Timeout');});
+    v=await reopened.call({action:'save',revision:v.revision,profile:{...p,criteria:{maxDaily:1}}});
+    v=await reopened.call({action:'run',revision:v.revision,check:'discover'});
+    expect(v.usage).toMatchObject({evaluated:1,calls:1,unknown:true});
+    expect(f.generate).toHaveBeenCalledTimes(2);
   });
 
   it('queues what is worth a look, keeps the rest out with its reason and lets the owner bring one back for good',async()=>{
@@ -1140,4 +1342,37 @@ it('honors a same-site opt-out at dispatch and handoff without copying blocks in
   a=await f.call({action:'acknowledge',revision:a.revision});
   await f.call({action:'choose',campaign,revision:b.revision,decision:{kind:'unblock',value:'editors.example'}});
   expect((await check()).daily?.otherBlocks).toBeUndefined();
+});
+
+it('keeps public Discussions account free and brings a private promise back without asking GitHub for comments',async()=>{
+  const f=setup();
+  const p:GrowthProfile={...profile,review:{goal:'conversations',capacity:3},channels:['reply'],model:'off',
+    sources:['feed'],discussions:['Bakery/Rota'],plan:false,responses:false,performance:false};
+  await expect(f.call({action:'save',profile:p,revision:0})).rejects.toThrow(/version 2/);
+  f.install(2);
+  const feed='https://github.com/bakery/rota/discussions.atom';
+  f.fetch.mockResolvedValue([{url:'https://github.com/Bakery/Rota/discussions/21',
+    title:'Rostering at small hotels',excerpt:'Which shift tools can help with rostering?',published:start}]);
+  let v=await f.call({action:'save',profile:p,revision:0});
+  v=await f.call({action:'run',revision:v.revision,check:'discover'});
+  expect(f.fetch.mock.calls.map(([source,term])=>[source,term])).toEqual([['feed',feed]]);
+  const id=v.cases[0]!.id;
+  expect(v.daily!.groups[0]).toMatchObject({shortlist:true,cases:[id]});
+  expect(v.daily!.groups[0]!.step).toContain('GitHub');
+  await expect(f.call({action:'watch',id,revision:v.revision})).rejects.toThrow();
+  await expect(f.call({action:'conversation',id,revision:v.revision,change:{state:'promised',tag:'v3',note:'Private'}})).rejects.toThrow();
+  const due=start+86400000;
+  v=await f.call({action:'conversation',id,revision:v.revision,change:{state:'promised',due,note:'I offered a test of the next build'}});
+  expect(v.daily!.attention).toEqual([]);
+  await expect(f.call({action:'reviewed',id,revision:v.revision})).rejects.toThrow(/resolve/);
+  await expect(f.call({action:'choose',decision:{kind:'archive',id},revision:v.revision})).rejects.toThrow();
+  f.at(due);
+  v=await f.boot().get();
+  expect(v.daily!.attention).toEqual([id]);
+  expect(v.cases[0]?.conversation?.note).toContain('test of the next build');
+  v=await f.call({action:'conversation',id,revision:v.revision,change:{state:'resolved',note:'They got the test'}});
+  expect(v.daily!.attention).toEqual([]);
+  expect(v.cases[0]!.conversation?.history.map(e=>e.state)).toEqual(['resolved','promised']);
+  expect(f.fetch).toHaveBeenCalledTimes(1);
+  expect(f.generate).not.toHaveBeenCalled();
 });

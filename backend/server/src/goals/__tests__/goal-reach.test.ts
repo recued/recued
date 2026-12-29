@@ -7,7 +7,7 @@ import {
   type Goal, type GoalDraft, type GoalOutOfReach, type GoalStanding,
 } from '@recued/contracts';
 
-import { cameAfterAll, goalAtBest, namesAmount, readOutOfReach, withAtBest, wrongWayRound } from '../goal-reach.js';
+import { cameAfterAll, goalAtBest, namesAmount, readOutOfReach, readsAmount, withAtBest, wrongWayRound } from '../goal-reach.js';
 import { goalStanding } from '../goal-standing.js';
 import { DRAFT, OWN, TZ, WORKS, YES_NO, at, world as goalWorld, type Turned } from './goal-world.js';
 
@@ -20,6 +20,8 @@ const OWED = goalOf(DRAFT); const SIGN = goalOf(OWN); const YES = goalOf(YES_NO)
 const stands = (value: number, over: Partial<GoalStanding> = {}): GoalStanding => ({ kind: 'on_track', days_left: 22, now: { value, unit: 'EUR', at: 0 }, ...over });
 const BOLT: GoalOutOfReach = { amount: 800, why: 'Bolt agreed to pay on 15 February.' };
 const COVE: GoalOutOfReach = { amount: 1_200, why: 'Cove is closed until 8 February.' };
+/** An amount that stands in nothing a turn read. */
+const NOWHERE = (): boolean => false;
 
 describe('D-419 §5.2 — the sum of what cannot come in time', () => {
   it.each<[string, Goal, GoalStanding, readonly GoalOutOfReach[] | undefined, ReturnType<typeof goalAtBest>]>([
@@ -102,9 +104,27 @@ describe('D-419 §5.2 — the sum of what cannot come in time', () => {
   ])('finds an amount however a page writes it: %s', (text, value, named) => { expect(namesAmount(text, value)).toBe(named); });
   it('looks for it only where an AI was seen to take it for the sum, and where it is no day or count', () => {
     const texts = ['The most it can come down to is 2,200 EUR, on the 40th.'];
-    expect([wrongWayRound(OWED, stands(3_000), 800, texts), wrongWayRound(OWED, stands(3_000), 900, texts), wrongWayRound(OWED, stands(3_000), 800, []), wrongWayRound(OWED, stands(3_000), undefined, texts),
-      wrongWayRound(OWED, stands(840), 800, texts), wrongWayRound(OWED, { kind: 'unread', days_left: 22 }, 800, texts), wrongWayRound(SIGN, stands(3_000), 800, texts)]).toEqual([2_200, undefined, undefined, undefined, undefined, undefined, undefined]);
+    expect([wrongWayRound(OWED, stands(3_000), 800, texts, NOWHERE), wrongWayRound(OWED, stands(3_000), 900, texts, NOWHERE), wrongWayRound(OWED, stands(3_000), 800, [], NOWHERE),
+      wrongWayRound(OWED, stands(3_000), undefined, texts, NOWHERE), wrongWayRound(OWED, stands(840), 800, texts, NOWHERE), wrongWayRound(OWED, { kind: 'unread', days_left: 22 }, 800, texts, NOWHERE),
+      wrongWayRound(SIGN, stands(3_000), 800, texts, NOWHERE)]).toEqual([2_200, undefined, undefined, undefined, undefined, undefined, undefined]);
   });
+  // Live, 2026-12-26: with one payment left that could still come, 625 USD was both that client's half and the figure. Four pages
+  // that told their owner to look for it in the bank were stopped, and three of them lost it.
+  it('⛔ leaves an amount alone that the turn read somewhere: it is somebody\'s, and no sum of its AI\'s', () => {
+    const page = ['Check your bank for Acme’s 2,200 EUR and mark it against INV-2036.'];
+    expect(wrongWayRound(OWED, stands(3_000), 800, page, (amount) => amount === 2_200)).toBeUndefined();
+    expect(wrongWayRound(OWED, stands(3_000), 800, page, (amount) => amount === 1_250)).toBe(2_200);
+  });
+  it.each<[string, unknown, boolean]>([
+    ['a number, however deep', { output: { rows: [{ invoice: 'INV-2036', outstanding_2dp: 2_200.5 }] } }, true],
+    ['as a book writes it', { outstanding: '2200.5000' }, true],
+    ['in a client\'s email', { body: 'Hi Robin,\nI have paid 2.200,50 of INV-2036 today.' }, true],
+    ['in a task it gave', { tasks_you_gave: [{ task: 'Look in the bank for Acme’s 2,200.50 EUR' }] }, true],
+    ['as part of what cannot come', { you_said_cannot_come_in_time: [{ amount: '2,200.50 EUR', why: 'In March.' }] }, true],
+    ['⛔ in the goal\'s own note, its list of pages, or its trail', { note_from_your_last_turn: { then: 'At most 2,200.50 EUR' }, results_you_kept: [{ title: 'At most 2,200.50 EUR' }], lately: ['It prepared “At most 2,200.50 EUR”.'] }, false],
+    ['⛔ another amount', { outstanding: '2200.0000', total: 22_005, body: 'I have paid 200.50 of 12,200.50.' }, false],
+    ['⛔ the number of an invoice', { body: 'INV-2200.50' }, false], ['⛔ nothing', null, false],
+  ])('finds an amount in what was read: %s', (_name, read, found) => { expect(readsAmount(read, 2_200.5)).toBe(found); });
   // Live, 2026-12-24: "three payments can still reach you …: 625 USD, 640 USD and 320 USD — 1,585 USD in all" was right, was
   // stopped, and its AI took it out of the page.
   it.each<[string, string, boolean]>([
@@ -117,7 +137,7 @@ describe('D-419 §5.2 — the sum of what cannot come in time', () => {
     ['⛔ nothing beside it is no part', 'It comes down to 2,200 EUR, not 0, by the end.', true],
     ['⛔ nothing before it is no part', 'Not to 0 EUR but to 2,200 EUR.', true],
     ['⛔ right in one sentence, and the wrong way round in the next', 'Acme’s 1,250 and Cove’s 950 make 2,200 EUR. So it comes down to 2,200 EUR.', true],
-  ])('leaves a sentence alone that has the parts beside their sum: %s', (_name, text, wrong) => { expect(wrongWayRound(OWED, stands(3_000), 800, [text])).toBe(wrong ? 2_200 : undefined); });
+  ])('leaves a sentence alone that has the parts beside their sum: %s', (_name, text, wrong) => { expect(wrongWayRound(OWED, stands(3_000), 800, [text], NOWHERE)).toBe(wrong ? 2_200 : undefined); });
 
   it('knows a number that moved by as much as one part: it may have come after all', () => {
     expect([cameAfterAll(OWED, [BOLT, COVE], 3_000, 2_200), cameAfterAll(OWED, [BOLT, COVE], 3_000, 2_201), cameAfterAll(OWED, [BOLT], 2_200, 3_000), cameAfterAll(OWED, undefined, 3_000, 0),
@@ -226,6 +246,24 @@ describe('D-419 §5.2 — a goal that cannot be fully reached', () => {
     await next('Three.', turn('At most 2,200 EUR.', BOLT)); expect(await next('Four.', turn(undefined, BOLT))).toEqual({ ended: true });
     // Nothing is out of reach: the amount says nothing wrong.
     expect(await next('Five.', turn('At most 3,000 EUR.'))).toEqual({ ended: true });
+  });
+
+  it('⛔ a page that names what one client still pays ends its turn, once the turn has read that amount: not when only the goal itself wrote it', async () => {
+    const { started, state, tick, service } = world(); const said: unknown[] = [];
+    const page = 'Look in the bank for Acme’s 2,200 EUR.';
+    const turn = (then: string, ...read: readonly (readonly [string, unknown])[]): Turned => async (_turn, call) => {
+      for (const [tool_name, result] of read) state.seen.push({ tool_name, result });
+      await call(GOAL_RECORD_TOOL); await call(GOAL_KEEP_TOOL, { title: 'Who owes what', text: `${page} ${then}` });
+      const out = await call(GOAL_END_TOOL, { ...ends([BOLT]), then }); said.push(out.refused === undefined ? 'ended' : 'stopped');
+    };
+    const next = async (one: Turned, told = 'And now?'): Promise<void> => { state.turn = one; state.now += 60_000; await service.tell('goal_00001', told); await tick(); };
+    state.turn = turn('One.', ['recued-core/list-open-invoices', { rows: [{ invoice: 'INV-2036', outstanding: '2200.0000' }] }]); await started(WORKS); await tick();
+    await next(turn('Two.', ['mail.read', { body: 'I have paid 2,200 of INV-2036 today.' }]));
+    // Its own page, and in the record the note it left with that amount: that is no reading.
+    await next(turn('At most 2,200 EUR.', ['goal.read_result', { text: page }])); await next(turn('Four.'));
+    // Its owner told it, which its record says.
+    await next(turn('Five.'), 'Acme owes 2,200 EUR.');
+    expect(said).toEqual(['ended', 'ended', 'stopped', 'stopped', 'ended']);
   });
 
   it('⛔ a turn that says more cannot come than is left does not end so, and says it again', async () => {

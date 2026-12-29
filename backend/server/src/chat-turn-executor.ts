@@ -216,6 +216,7 @@ import { generatedBrowserFileDownload, requestedGeneratedFiles, withGeneratedFil
 import { actedOnActionEntry, actedOnActions, carriedResults, carryRefusal, closingFoldLimit, estimatedTokens, EVENING_MS, isCatalogSearch, isPendingCall, nextPacketTokens, refusedBeforeRunning, remadeActedOnActions, sourceReadLeftBehind, spentCatalogSearch, turnActedOn, withoutDayReads, withoutStaleReads, writeOutcome } from './chat-turn-carry.js';
 import { emailNotSent, errorWordsIn, failedActionWhy, failedRunEffectsKnown, type EmailNotSent, refusedCallEffectsKnown, unconfirmedActionNotice } from './chat-failed-run-outcome.js';
 import { createGoalTurnEnd } from './goals/goal-turn-end.js';
+import { withCopiedIds } from './chat-copied-ids.js';
 import { MADE_UP_CODE_REPAIR, madeUpCodes, withoutMadeUpCodes } from './goals/goal-codes.js';
 import { estimateConservativeMessagesTokens, isContextOverflowRejection, LLMError, stoppedAtOutputLimit } from '@recued/llm';
 import type { LLMMessageRole, UnavailableModel } from '@recued/llm';
@@ -252,7 +253,10 @@ import { projectBrowserReadContext, projectBrowserObservationOrder, projectBrows
 import { browserCurrentContext, compactBrowserPassiveViews, compactBrowserReadFields } from './browser-current-context.js';
 import { BROWSER_MEDIA_EVIDENCE_GUIDANCE, browserMediaContext, hasVideoFrameReader, projectBrowserMediaReceipt,
   reconcileBrowserPlaybackVerification } from './browser-media-context.js';
-import { browserActArgumentError, browserActBindingRefusal, browserActMapInputRefusal, browserActPreflightGuidance, browserInspectArgumentError, browserInspectArgumentGuidance, browserTableCaptureAfterRefusal, requestedBrowserReportDate, resolveBrowserActInput } from './browser-tool-arguments.js';
+import { browserActArgumentError, browserActBindingRefusal, browserActMapInputRefusal, browserActPreflightGuidance, browserInspectArgumentError,
+  browserInspectArgumentGuidance, browserSubmissionActions, browserTableCaptureAfterRefusal, requestedBrowserReportDate,
+  resolveBrowserActInput, stoppedBrowserSubmission } from './browser-tool-arguments.js';
+import { submissionStop } from './bridges/browser-submission.js';
 import { requestedBrowserCents } from './browser-observed-currency-report.js';
 import { requestedBrowserCurrencyOrder } from './browser-ordered-currency-report.js';
 
@@ -2498,7 +2502,10 @@ export interface RunChatTurnInputs {
     readonly recorded?: true;
     /** 2026-12-11 (D-343 §10.47; the owner: "go ahead with the proposed approaches") — a close that ends its days (the
      *  evening's): when they end. Its record, made, also takes off the list what was said before then, served or not. */
-    readonly said_until?: number };
+    readonly said_until?: number;
+    /** 2026-12-27 (D-343 §10.68) — the message quoted nothing and may be about something else: until it records the day, it is a
+     *  turn like any other. */
+    readonly typed?: true };
   /** D-337 — host-only: the turn's message is Recued's note that an approval was answered (a
    *  continuation's), not the owner's. A turn that carries calls on an owner's message has none. */
   readonly host_message?: true;
@@ -4474,7 +4481,7 @@ export const runChatTurn = async (
       // its length never contributes working: carrying the reasoning of a call
       // whose OUTPUT we rejected would be re-injecting the worst possible text.
       // Overwrites rather than accumulates — one turn's working only.
-      let output = body as AIOutput;
+      let output = withCopiedIds(body as AIOutput, groundingBody);
       // A completed text-only clarification may omit the words of the
       // question. Use only a question the host already prepared. Retain the
       // raw reply for auditing and leave other empty replies to repair.
@@ -5601,6 +5608,7 @@ export const runChatTurn = async (
       // the missing identifier, so it must be checked against each new input.
       const refusedCallCounts = new Map<string, number>();
       const browserExecutionRefusals = new Map<string, string>();
+      const stoppedSubmissions = new Map<string, string>();
       const rejectedBrowserTables = new Map<string, ToolCall['args']>();
       const attemptedBrowserTableCaptures = new Set<string>();
       const groundingRefusalCounts = new Map<string, number>();
@@ -6029,6 +6037,14 @@ export const runChatTurn = async (
             // A dispatcher-invalid call remains closed. Missing identifier
             // evidence is handled separately below and may recover after lookup.
             const identity = toolCallIdentity(tc.tool, tc.args);
+            const submissionActions = browserSubmissionActions(deps.registry.getByName(tc.tool), tc.args);
+            const stopped = stoppedSubmissions.get(identity) ?? submissionActions.map(({ page, action }) =>
+              stoppedSubmissions.get(toolCallIdentity(tc.tool, { page, action }))).find(Boolean);
+            if (stopped) {
+              return { result: { ok: false as const, reason: 'unconfirmed_attempt' as const,
+                detail: 'The repeated browser submission was not dispatched. ' + stopped },
+                started_at, completed_at: now(), preflight: true };
+            }
             const browserArgumentError = browserPageResolutions.get(tc)?.error
               ?? browserActArgumentError(deps.registry.getByName(tc.tool), tc.args, inputs.available_tools, priorToolCalls, reportDate, reportCurrency, reportOrder, lastSourcePacket)
               ?? browserInspectArgumentError(deps.registry.getByName(tc.tool), tc.args);
@@ -6196,6 +6212,17 @@ export const runChatTurn = async (
             })));
             const result = settleSend ? await settleSend(execute) : await execute();
             const completed_at = now();
+            const post = submissionActions.length ? stoppedBrowserSubmission(result) : undefined;
+            if (post?.submission) {
+              const warning = submissionStop(post.submission);
+              stoppedSubmissions.set(identity, warning);
+              const prior = submissionActions.find(item => item.step === post.after_step);
+              if (prior && post.submission.status === 'unverified') {
+                for (const page of [prior.page, post.before_page]) {
+                  if (typeof page === 'string') stoppedSubmissions.set(toolCallIdentity(tc.tool, { page, action: prior.action }), warning);
+                }
+              }
+            }
             // ⚠ THE GATE IS NOT THE ONLY SOURCE OF AN UNACTIONABLE REFUSAL. A
             // dispatcher `invalid_args` (bad shape, unknown enum, a tool that
             // cannot serve these arguments) is equally unchanged by sending it
@@ -7121,8 +7148,9 @@ export const runChatTurn = async (
       const close = inputs.closing_statements?.said_until !== undefined ? inputs.closing_statements : undefined;
       const eveningBegan = (closingMarked ?? close?.from)?.at ?? 0;
       const inEvening = (at: number): boolean => at >= eveningBegan && at < eveningBegan + EVENING_MS;
+      // 2026-12-27 (D-343 §10.68) — nor for a message that quoted nothing, until it told of the day (its record made or proposed).
       const evening = close !== undefined && (close.recorded !== true || inputs.host_message === true)
-        && (closingStatementsTaken || inEvening(turnBegan));
+        && (closingStatementsTaken || (inEvening(turnBegan) && (close.typed !== true || toolCallsAccum.some(recordsADay))));
       /** What the turn holds that no note has taken: an evening's without what may not be stored, and once its day is
        *  recorded without what it looked up. */
       const leftToClose = (): readonly ChatPriorToolCall[] => {

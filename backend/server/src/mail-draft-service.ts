@@ -5,12 +5,15 @@ import type { MailDraftPrincipal, MailDraftStore } from './storage/mail-drafts.j
 import type { PreapprovalOrigin } from './preapproval-model.js';
 import type { createPreapprovalOriginAuthority } from './preapproval-origin-authority.js';
 import type { OpAdmissionGate } from './op-admission-gate.js';
+import { formatIsoWithOffset } from './collections/calendar/iso-offset.js';
 import { createPreapprovalRequestOrigin } from './preapproval-request-origin.js';
 
 export type MailDraftMethod = 'create' | 'get' | 'list' | 'update' | 'delete';
 export const createMailDraftService = (deps: {
   store: MailDraftStore; authority: ReturnType<typeof createPreapprovalOriginAuthority>;
   gate: OpAdmissionGate; origin: Parameters<typeof createPreapprovalRequestOrigin>[0];
+  /** The zone a recipe or an AI is told the time in. */
+  serverTimeZone: () => string | undefined;
 }) => {
   /** D-264 — `op` is derivable from the method for the CRUD five, and an
    *  explicit override for `export`, which reads a draft under its own
@@ -41,10 +44,12 @@ export const createMailDraftService = (deps: {
     owner<M extends MailDraftMethod>(method: M, raw: unknown, origin: PreapprovalOrigin) {
       return deps.store[method](raw, principal(origin, method)) as ReturnType<MailDraftStore[M]>;
     },
-    kernel(method: Exclude<MailDraftMethod, 'list'>, raw: unknown, meta: StepMeta | undefined) {
+    async kernel(method: Exclude<MailDraftMethod, 'list'>, raw: unknown, meta: StepMeta | undefined) {
       const op = `core.mail.draft.${method === 'get' ? 'read' : method}`;
       const origin = createPreapprovalRequestOrigin(deps.origin, meta, op);
-      return deps.store[method](raw, principal(origin, method));
+      const draft = await deps.store[method](raw, principal(origin, method));
+      return !('sent' in draft) || !draft.sent ? draft
+        : { ...draft, sent: { ...draft.sent, at: formatIsoWithOffset(Date.parse(draft.sent.at), deps.serverTimeZone() ?? 'UTC') } };
     },
   };
 };

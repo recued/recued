@@ -85,7 +85,7 @@ const EXPECTED_DOMAIN_COUNTS: Record<string, number> = {
   // D-210 closeout — + form-response-list. 18 → 16 on 2026-10-10:
   // core.data.webhook.get / .list went with the Phase D webhook collection.
   data: 16,
-  webhook: 1,
+  webhook: 2,
   // D-232 § 23 — +1 for `core.storage.exchange.status`, the asker's own
   // "what happened to my letter" read.
   // 19 → 23 on 2026-08-16: D-244 csv.filter/columns/stats, D-245 file.put-ref.
@@ -447,6 +447,7 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.watch.http|watch|http-watcher|read',
       'core.watch.time-relative|watch|time-relative-watcher|read',
       'core.watch.time|watch|time-watcher|read',
+      'core.webhook.conversation.track|webhook|webhook-conversation-track|write',
       'core.webhook.event.get|webhook|webhook-event-get|read',
       'core.work-entity.approval-workflow.continue|work-entity|approval-workflow-continue|write',
       'core.work-entity.asset.create|work-entity|asset-create|write',

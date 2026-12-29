@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { Asset, YoursPursuitOutline, YoursPursuitSchedule } from '@recued/contracts';
+import { RpcError, type Asset, type YoursCommand, type YoursPursuitOutline, type YoursPursuitSchedule } from '@recued/contracts';
 import { changedAssetPatch } from '../yours/asset-provenance.js';
-import { PURSUIT_FACTS, PursuitFieldError, endedPursuits, pursuitDraft, pursuitEndingWords, pursuitFacts, pursuitPartChoices, pursuitPartsEnding,
-  pursuitOutlineWords, pursuitPaceWords, pursuitPatch, pursuitPlace, pursuitScheduleRows, pursuitTree, schedulePausable, schedulePausedUntil } from '../yours/pursuits.js';
+import { PURSUIT_FACTS, PursuitFieldError, changedPursuitPatch, endedPursuits, pursuitDraft, pursuitEndingWords, pursuitFacts, pursuitPartChoices, pursuitPartsEnding,
+  pursuitOutlineWords, pursuitPaceWords, pursuitPatch, pursuitPlace, pursuitSaver, pursuitScheduleRows, pursuitTree, schedulePausable, schedulePausedUntil } from '../yours/pursuits.js';
 import { yoursCalendarDate } from '../yours/yours-dates.js';
 
 // D-342 slice 1 — the Pursuits tab's tree, endings and form, as pure reads of the assets.
@@ -201,6 +201,117 @@ describe('D-342 what a pursuit says', () => {
     expect(changedAssetPatch(every, kept)).toMatchObject({ settings: { days: null } });
     expect(() => pursuitPatch({ ...draft, name: 'Long run', days: [] }, undefined, at)).toThrow(PursuitFieldError);
     try { pursuitPatch({ ...draft, name: 'Long run', days: [] }, undefined, at); } catch (error) { expect((error as PursuitFieldError).field).toBe('days'); }
+  });
+});
+
+// 2026-12-27 — with the real server behind it: `d-342-pursuit-form-save.test.ts`.
+describe('Save in a pursuit\'s Edit form', () => {
+  const progress = (value: number) => ({ readings: { progress: { value, unit: 'min', as_of: at, evidence: [] } } });
+  const own = pursuit('Practise', progress(65));
+  const refuse = (details?: Record<string, unknown>) => async (): Promise<never> => { throw new RpcError('resource_changed', 'Reload the webclient', 409, 'yours.change', details); };
+
+  it('sends the Progress the form showed with a changed one, and nothing of it with any other change', async () => {
+    const sent: YoursCommand[] = []; const change = async (input: YoursCommand) => { sent.push(input); return { message: 'Asset updated.' }; };
+    await pursuitSaver(own)(progress(80), change); await pursuitSaver(pursuit('New'))(progress(5), change); await pursuitSaver(own)({ name: 'Practise more' }, change);
+    expect(sent).toEqual([
+      { action: 'asset.update', id: 'Practise', patch: progress(80), expected_progress: { value: 65, unit: 'min' } },
+      { action: 'asset.update', id: 'New', patch: progress(5), expected_progress: null },
+      { action: 'asset.update', id: 'Practise', patch: { name: 'Practise more' } }]);
+  });
+  it('says what was saved meanwhile, in the words the page uses for it, and compares with that the next time', async () => {
+    const save = pursuitSaver(own); const sent: YoursCommand[] = [];
+    expect(await save(progress(80), refuse({ progress: { value: 70, unit: 'min' } }))).toEqual({
+      meanwhile: 'Progress is now 1 h 10, saved while this form was open. Save again to put yours in its place.' });
+    expect(await save({ readings: { progress: null } }, refuse({ progress: null }))).toEqual({
+      meanwhile: 'Progress was cleared while this form was open. Save again to clear it.' });
+    await save(progress(80), async input => { sent.push(input); return { message: '' }; });
+    expect(sent[0]).toMatchObject({ expected_progress: null });
+  });
+  it('asks for a server update when the server refuses every Progress sent from here, and passes any other error on', async () => {
+    await expect(pursuitSaver(own)(progress(80), refuse())).rejects.toThrow('This needs a newer Recued server.');
+    await expect(pursuitSaver(own)(progress(80), async () => { throw new RpcError('timeout', 'No reply'); })).rejects.toMatchObject({ code: 'timeout' });
+  });
+});
+
+describe('D-342 §109 — how the owner goes about this pursuit', () => {
+  const page = (own: Asset, schedule?: YoursPursuitSchedule) =>
+    pursuitFacts(own, 'page', undefined, schedule, undefined, true).find(([name]) => name === 'How often')?.[1];
+  const edit = (own: Asset, changes: Partial<ReturnType<typeof pursuitDraft>>) =>
+    changedPursuitPatch(pursuitPatch({ ...pursuitDraft(own, '', { rhythms: true }), ...changes }, own, at), own);
+
+  it('starts a new one at Steadily and keeps both settings alongside the other fields', () => {
+    const draft = pursuitDraft(undefined, 'music', { rhythms: true });
+    expect(draft.rhythm).toBe('steadily');
+    expect(pursuitPatch({ ...draft, name: 'Piano', evening: true, private: true, days: ['sat'], milestone_ideas: false }, undefined, at))
+      .toEqual({ name: 'Piano', belongs_to: 'music', settings: { how_often: 'weekly', every_time: true, days: ['sat'], evening: true, sensitive: true, milestone_ideas: false } });
+    expect(pursuitPatch({ ...draft, name: 'Sing', rhythm: 'slowly' }, undefined, at).settings).toStrictEqual({ how_often: 'weekly' });
+    expect(pursuitPatch({ ...draft, name: 'Walk', rhythm: 'as_much_as_possible' }, undefined, at).settings)
+      .toStrictEqual({ how_often: 'daily', every_time: true });
+    expect(pursuitDraft().rhythm).toBeUndefined();
+    expect(pursuitPatch({ ...pursuitDraft(), name: 'Read', how_often: 'daily' }, undefined, at).settings).toEqual({ how_often: 'daily' });
+  });
+
+  it('follows Close the day only for a new pursuit and saves the box as the owner left it', () => {
+    const on = { rhythms: true, closeDayOn: true };
+    const off = { rhythms: true, closeDayOn: false };
+    const draft = { ...pursuitDraft(undefined, '', on), name: 'Play' };
+    expect(draft.evening).toBe(true);
+    expect(pursuitPatch(draft, undefined, at).settings?.evening).toBe(true);
+    expect(pursuitPatch({ ...draft, evening: false }, undefined, at).settings).not.toHaveProperty('evening');
+    expect(pursuitDraft(undefined, '', off).evening).toBe(false);
+    expect(pursuitDraft().evening).toBe(false);
+    expect(pursuitDraft(pursuit('Play'), '', on).evening).toBe(false);
+    expect(pursuitDraft(pursuit('Read', { settings: { evening: true } }), '', off).evening).toBe(true);
+  });
+
+  it('keeps a former Daily as it was on reselecting Slowly, including its days and the sources of its settings', () => {
+    const daily = pursuit('Walk', { settings: { how_often: 'daily', days: ['sat'], evening: true } });
+    const shown = pursuitDraft(daily, '', { rhythms: true });
+    expect(shown.rhythm).toBe('slowly');
+    expect(edit(daily, {})).toEqual({});
+    expect(edit(daily, { rhythm: 'slowly', private: true })).toEqual({ settings: { sensitive: true } });
+    expect(edit(pursuit('Piano'), { name: 'Play piano' })).toEqual({ name: 'Play piano' });
+    expect(edit(daily, { rhythm: 'as_much_as_possible' })).toEqual({ settings: { how_often: 'daily', every_time: true } });
+    expect(edit(daily, { rhythm: 'steadily', evening: false, days: ['sun'] })).toEqual({ settings: { how_often: 'weekly', every_time: true, evening: false, days: ['sun'] } });
+  });
+
+  it('offers no rhythm for a milestone and leaves any earlier settings alone', () => {
+    const own = pursuit('Exam', { settings: { milestone: true, how_often: 'daily', days: ['sat'] } });
+    expect(pursuitDraft(own, '', { rhythms: true }).rhythm).toBeUndefined();
+    expect(edit(own, { name: 'Final exam' })).toEqual({ name: 'Final exam' });
+    expect(page(own)).toBeUndefined();
+    expect(pursuitFacts(own, 'page').map(([name]) => name)).toContain('How often');
+  });
+
+  it('changes the two settings together even if only one differs, and leaves an earlier choice untouched', () => {
+    const weekly = pursuit('Read', { settings: { how_often: 'weekly', every_time: true } });
+    expect(edit(weekly, { rhythm: 'slowly' })).toEqual({ settings: { how_often: 'weekly', every_time: null } });
+    expect(edit(weekly, { rhythm: 'as_much_as_possible' })).toEqual({ settings: { how_often: 'daily', every_time: true } });
+    for (const rhythm of ['monthly', 'off'] as const) {
+      const own = pursuit('Read', { settings: { how_often: rhythm } });
+      expect(pursuitPatch({ ...pursuitDraft(undefined, '', { rhythms: true }), name: 'Read', rhythm }, undefined, at).settings)
+        .toStrictEqual({ how_often: rhythm });
+      expect(pursuitDraft(own, '', { rhythms: true }).rhythm).toBe(rhythm);
+      expect(edit(own, {})).toEqual({});
+      expect(edit(pursuit('Read'), { rhythm })).toEqual({ settings: { how_often: rhythm, every_time: null } });
+      expect(edit(weekly, { rhythm })).toEqual({ settings: { how_often: rhythm, every_time: null } });
+    }
+  });
+
+  it('shows the same choice on the page, with earlier steps only for Slowly', () => {
+    const pace: YoursPursuitSchedule = { pursuit_id: 'Read', today: '2026-11-06', step: { from: '2026-11-14' }, target_reached: true };
+    const weekly = pursuit('Read', { settings: { how_often: 'weekly', every_time: true, days: ['sat'] } });
+    expect(page(weekly, pace)).toBe('Steadily, only on Sat: a step every week');
+    expect(page(pursuit('Read', { settings: { how_often: 'daily', every_time: true } }), pace))
+      .toBe('As much as possible: a step every day you have room for it');
+    expect(page(pursuit('Read', { settings: { how_often: 'daily', every_time: true, days: ['sat'] } })))
+      .toBe('As much as possible, only on Sat: a step every day you have room for it');
+    expect(page(pursuit('Read'))).toBe('Slowly: a step after two weeks without it, sooner as a date nears');
+    expect(page(pursuit('Read', { settings: { how_often: 'daily' } }), pace)).toBe('Slowly: a step after five days without it, sooner as a milestone nears');
+    expect(page(pursuit('Read', { settings: { how_often: 'monthly' } }))).toBe('Once a month: a step after a month without it');
+    expect(page(pursuit('Read', { settings: { how_often: 'off', days: ['sat'] } }))).toBe('Off: no steps and no evening question');
+    expect(pursuitFacts(weekly, 'page').at(-1)?.[1]).toBe('Weekly, only on Sat: a step after two weeks without it, sooner as a date nears');
+    expect(PURSUIT_FACTS.has('settings.every_time')).toBe(true);
   });
 });
 
@@ -486,6 +597,10 @@ describe('2026-12-08 — a pursuit paused until a day, on its page (D-342 §51)'
     expect(rows).toEqual({ 'Next step': `Paused until ${yoursCalendarDate('2027-01-01')}`, 'Asked in the evening': `Paused until ${yoursCalendarDate('2027-01-01')}` });
     expect(Object.fromEntries(pursuitScheduleRows({ pursuit_id: 'p', today: '2026-12-08', step: { from: '2027-01-04', paused_until: '2027-01-01' } }))['Next step'])
       .toBe(`Paused until ${yoursCalendarDate('2027-01-01')}, then from ${yoursCalendarDate('2027-01-04')}`);
+    // 2026-12-26 — and so its evening.
+    expect(Object.fromEntries(pursuitScheduleRows({ pursuit_id: 'p', today: '2026-12-08', step: { from: '2027-01-02', paused_until: '2027-01-01' },
+      evening: { from: '2027-01-02', paused_until: '2027-01-01' } }))['Asked in the evening'])
+      .toBe(`Paused until ${yoursCalendarDate('2027-01-01')}, then from ${yoursCalendarDate('2027-01-02')}`);
   });
   // 2026-12-11 (D-342 §52; the owner: "yes do the pause lift") — the day it is paused until, which offers End the pause on its
   //   page: its step's, else its evening's; none when it is not paused.

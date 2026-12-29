@@ -1,8 +1,9 @@
 import type {
-  AiAutomationWhatItDoes, AutoRunStatusEntry, Conn, DishListRow, EventTrigger, PromptSchedule, RecipeDefinition, ServerRpcRegistry, ServerSchedule,
+  AiAutomationWhatItDoes, AutomationConflict, AutoRunStatusEntry, Conn, DishListRow, EventTrigger, PromptSchedule, RecipeDefinition, ServerRpcRegistry, ServerSchedule,
 } from '@recued/contracts';
 import { formatClientDateTime } from '@recued/ui-shared';
 import { serializeShellRoute } from '../shell/route.js';
+import { serverLacksMethod } from '../shell/rpc-error-copy.js';
 import { promptScheduleHref, readPromptSchedules } from './prompt-search.js';
 
 export type FlowCall = Conn<ServerRpcRegistry>;
@@ -46,6 +47,8 @@ export interface FlowStep {
   at?: number;
   /** Alternative paths from this step, never an ordered list of work. */
   paths?: FlowStep[];
+  /** D-432 — what another automation does with the same thing, each with the way to it. */
+  meets?: Array<{ text: string; links: FlowLink[] }>;
 }
 export interface Flow {
   result?: { title: string; text: string; tone?: FlowStep['tone']; at: number; href: string };
@@ -68,6 +71,7 @@ export interface FlowSource {
   triggers: EventTrigger[];
   timers: AutoRunStatusEntry[];
   what?: AiAutomationWhatItDoes;
+  conflicts?: readonly AutomationConflict[];
   limits?: import('@recued/contracts').AutomationDeskLimits;
   warnings: string[];
 }
@@ -106,9 +110,21 @@ export const readFlowSource = async (target: FlowTarget, call: FlowCall, timeZon
   const recipeId = (rule ?? dish)!.recipe_id;
   if (rule?.dish_id && !dish) throw new Error('The dish for this rule could not be verified. Refresh to check again.');
   if (dish && rule && dish.recipe_id !== recipeId) return null;
-  const [definition, info] = await Promise.all([
+  /** A server that cannot compare automations has nothing to say of them. */
+  const conflicts = async (dish_id: string): Promise<readonly AutomationConflict[] | undefined> => {
+    try {
+      const { automations } = await call('dishes.conflicts', { dish_id });
+      return automations.find(row => row.dish_id === dish_id)?.conflicts;
+    } catch (cause) {
+      if (!serverLacksMethod(cause) && (cause as { code?: unknown } | null)?.code !== 'not_configured')
+        warnings.push('Could not check whether another automation works on the same things. Refresh to try again.');
+      return undefined;
+    }
+  };
+  const [definition, info, met] = await Promise.all([
     attempt(call('recipe.get', { recipe_id: recipeId }), 'the recipe'),
     dish?.ai_automation && attempt(call('ai_automation.what_it_does', { automation_id: dish.dish_id }), 'the current permissions'),
+    dish && conflicts(dish.dish_id),
   ]);
   const recipe = definition?.recipe?.recipe;
   const what = info?.automation_id === dish?.dish_id ? info : undefined;
@@ -121,5 +137,5 @@ export const readFlowSource = async (target: FlowTarget, call: FlowCall, timeZon
     enabled: dish?.enabled !== false && !(dish?.ai_automation?.switched_over && dish.ai_automation.paused)
       && rule?.enabled !== false && !(rule && 'auto_disabled' in rule && rule.auto_disabled)
       && !(rule && 'timed_pause' in rule && rule.timed_pause?.pending),
-    ...(dish && { dish }), ...(actual && { recipe: actual }), ...(what && { what }) };
+    ...(dish && { dish }), ...(actual && { recipe: actual }), ...(what && { what }), ...(met?.length && { conflicts: met }) };
 };

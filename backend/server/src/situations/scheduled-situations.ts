@@ -25,8 +25,8 @@ import {
 } from '@recued/contracts';
 // D-410 slice 10, the digest's third step, its third part — its sentences' links to what each counted.
 import { aiAutomationDigestMentions } from '@recued/contracts';
-import { occasionWaitingForNext, PURSUIT_HOW_OFTEN_DAYS, pursuitCadence, pursuitDayOf, pursuitDays, pursuitMilestoneIdeas, pursuitPauseLiftedAt, pursuitTargetKind, SITUATION_SUGGESTIONS_NOTES_MAX, type Asset, type YoursPursuitSchedule } from '@recued/contracts';
-import { createPursuitDateAsks, createPursuitDateChecks, createPursuitEveningAsks, dateAskDue } from './pursuit-evening-asks.js';
+import { occasionWaitingForNext, pursuitCadence, pursuitDayOf, pursuitDays, pursuitDaysWords, pursuitMilestoneIdeas, pursuitPauseLiftedAt, pursuitStepRhythm, pursuitTargetKind, SITUATION_SUGGESTIONS_NOTES_MAX, type Asset, type YoursPursuitSchedule } from '@recued/contracts';
+import { createPursuitDateAsks, createPursuitDateChecks, createPursuitEveningAsks, createPursuitRhythmChecks, dateAskDue } from './pursuit-evening-asks.js';
 import { createPursuitMessages } from './pursuit-messages.js';
 import { pursuitPausedUntil } from './pursuit-pause.js';
 import { createPursuitMilestoneReviews, MILESTONE_REVIEW_HOLD_MS, milestoneCandidate, milestoneDue, pursuitFirstProgress } from './pursuit-milestones.js';
@@ -1352,6 +1352,19 @@ export const createScheduledSituations = (deps: {
       (ids) => deps.work.listPursuitTasks(ids));
     return at !== undefined ? assetDateAt(at, deps.timeZone()) : undefined;
   };
+  /** D-342 §109 — a dated no ends the run, even if no evening notice went out during
+   *  the pause. As in pursuitPausedUntil, work or lifting the pause can bring it back early.
+   *  Count the evening it comes back, excluding any earlier evenings covered by a late entry. */
+  const rhythmResetDay = (asset: Asset): string | undefined => {
+    const done = lastDoneDay(asset);
+    const pause = occasions.listedEpisodes({ subject: { collection: 'asset', id: asset.id } }, 500)
+      .find(episode => episode.declined === true && typeof episode.until === 'string');
+    if (!pause?.until || (done !== undefined && done > assetDateAt(pause.when.from, deps.timeZone()))) return done;
+    const liftedAt = pursuitPauseLiftedAt(asset.settings);
+    const lifted = liftedAt !== undefined && pause.updated_at <= liftedAt ? assetDateAt(liftedAt, deps.timeZone()) : undefined;
+    const through = shiftDays(lifted && lifted < pause.until ? lifted : pause.until, -1);
+    return done !== undefined && done > through ? done : through;
+  };
   /** 2026-11-30 — whether the evening of `day` asks about a pursuit marked Ask me in the evening; all of a day it was
    *  asked, so a reply to that evening's notice asks what it asked while no later evening has asked about it again
    *  (`eveningAsked` keeps the last). 2026-12-05 — only on one of its Days of week (`settings.days`, every day when
@@ -1387,6 +1400,7 @@ export const createScheduledSituations = (deps: {
   // 2026-12-16 (D-342 §84 slice 4) — and the evening that asked whether a date still stands, two noes running having ended
   //   its last weeks.
   const dateChecks = createPursuitDateChecks(deps.db);
+  const rhythmChecks = createPursuitRhythmChecks(deps.db);
   /** The day (a `pursuitDayMs`) an evening last asked whether the date of this pursuit or milestone stands. */
   const checkedOn = (id: string): number | undefined => { const check = dateChecks.asked(id); return check ? calendarDayMs(check.day) ?? undefined : undefined; };
   /** The target date the evening of `day` asks how a pursuit went by, if that evening asks: once the date has come, any
@@ -1433,10 +1447,21 @@ export const createScheduledSituations = (deps: {
   };
   /** D-342 §3, D-343 §3.2 — the owner's active pursuits the evening of `day` asks about ("Ask me in the evening",
    *  `settings.evening`, as often as its How often), by name. A private one is named only as "a pursuit in Yours". */
-  const eveningPursuits = (day = assetDateAt(now(), deps.timeZone())): Array<{ id: string; name: string; private: boolean }> =>
-    activePursuits().filter(asset => eveningAsks(asset, day))
-      .map(asset => ({ id: asset.id, name: asset.name, private: asset.settings.sensitive === true }))
-      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  const eveningAssets = (day: string) => activePursuits().filter(asset => eveningAsks(asset, day))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  const eveningName = (asset: Asset) => ({ id: asset.id, name: asset.name, private: asset.settings.sensitive === true });
+  /** 2026-12-27 (D-343 §10.67) — the things of the owner's that the records of `day` are about, each done, or skipped when no
+   *  record of that day says done. */
+  const recordedFor = (day: string): ReadonlyMap<string, 'done' | 'skipped'> => {
+    const zone = deps.timeZone(); const told = new Map<string, 'done' | 'skipped'>();
+    const from = zonedWallClockToEpochMs(day, zone); const until = zonedWallClockToEpochMs(shiftDays(day, 1), zone);
+    for (const { outcome, subjects } of from === null || until === null ? [] : occasions.ownerRecordsIn(from, until)) {
+      if (outcome !== 'done' && outcome !== 'skipped') continue;
+      for (const { collection, id } of subjects) if (collection === 'asset' && told.get(id) !== 'done') told.set(id, outcome);
+    }
+    return told;
+  };
+  const eveningPursuits = (day = assetDateAt(now(), deps.timeZone())) => eveningAssets(day).map(eveningName);
   /** 2026-11-30 — every pursuit still worked toward, for a close of `day`: whether that evening asks about it (as often as
    *  its How often), and its progress and Where I am as they stand ("progress 13 km; where I am: Longest run so far: 13 km").
    *  2026-12-02 — and the target date it asks how the pursuit went by (`past_date`): asked about that evening. */
@@ -1446,8 +1471,9 @@ export const createScheduledSituations = (deps: {
    *  pursuit or milestone, for the close to act on what the owner says of it. */
   const closingPursuits = (day = assetDateAt(now(), deps.timeZone())): Array<{ id: string; name: string; private: boolean; evening: boolean;
     progress?: string; past_date?: string; has_target?: true; early_target?: true; milestone_of?: { name: string; private: boolean };
-    date_asked?: string; morning_step?: string }> => {
+    date_asked?: string; rhythm_asked?: 'weekly' | 'slowly'; morning_step?: string }> => {
     const pursuits = activePursuits();
+    const question = rhythmChecks.asked(day, pursuits);
     // 2026-12-22 (D-343 §10.54; the owner chose "Both") — the step this morning gave each, so a record of what
     //   the owner did "as this morning said" goes on the pursuit it was for. A daily Agenda for the day it goes only:
     //   one for tomorrow, or a week's, keeps its lines on the day it went, not the day of the step.
@@ -1492,15 +1518,18 @@ export const createScheduledSituations = (deps: {
         const past_date = pastDateOf(asset, day);
         const of = pursuitIsMilestone(asset) && asset.belongs_to !== undefined ? byId.get(asset.belongs_to) : undefined;
         const check = dateChecks.asked(asset.id);
+        // A reply may come after a later evening replaced eveningAsked's last day.
+        const offered = question?.asset.id === asset.id;
         const given = mornings ? stepOffers.lastGiven(asset.id) : undefined;
         const morning = given !== undefined && assetDateAt(given.at, deps.timeZone()) === day ? stepClauseOf(given.line)
           : undefined;
-        return { id: asset.id, name: asset.name, private: asset.settings.sensitive === true, evening: eveningAsks(asset, day) || past_date !== undefined,
+        return { id: asset.id, name: asset.name, private: asset.settings.sensitive === true, evening: offered || eveningAsks(asset, day) || past_date !== undefined,
           ...(parts.length > 0 ? { progress: parts.join('; ') } : {}), ...(past_date !== undefined ? { past_date } : {}),
           ...(target && ahead === undefined && !reached ? { has_target: true as const } : {}),
           ...(early ? { early_target: true as const } : {}),
           ...(of !== undefined ? { milestone_of: { name: of.name, private: of.settings.sensitive === true } } : {}),
           ...(check !== undefined && check.day === day ? { date_asked: check.target_on } : {}),
+          ...(offered ? { rhythm_asked: question.slower } : {}),
           ...(morning !== undefined ? { morning_step: morning } : {}) };
       })
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
@@ -1566,8 +1595,7 @@ export const createScheduledSituations = (deps: {
       date_since: stepOffers.dateSince(asset.id, target_on, pursuitDayMs(asset.created_at, zone), pursuitDayMs(at, zone)),
       noes: pursuitNoDays((scope, limit) => occasions.listedEpisodes(scope, limit), asset, zone), ...(last_done !== undefined ? { last_done } : {}),
       checked: checkedOn, now: at, time_zone: zone });
-    const candidate: StepCandidate = { id: asset.id, every_days: PURSUIT_HOW_OFTEN_DAYS[pursuitCadence(asset.settings) ?? 'weekly'],
-      days: pursuitDays(asset.settings), ...(last_done !== undefined ? { last_done } : {}), ...(scale !== undefined ? { scale } : {}) };
+    const candidate: StepCandidate = { id: asset.id, ...pursuitStepRhythm(asset.settings), ...(last_done !== undefined ? { last_done } : {}), ...(scale !== undefined ? { scale } : {}) };
     // 2026-12-24 (D-342 §103) — and the day of its own date, for a best near enough to do the whole of it then.
     const whole_on = pursuitWholeOn(asset, { history, now: at, timeZone: zone, isBreak: (last, next) => stepAfterBreak(candidate, last, next),
       sessions: pursuitSessions((scope, limit) => occasions.listedEpisodes(scope, limit), asset, zone,
@@ -1621,10 +1649,15 @@ export const createScheduledSituations = (deps: {
     // D-340 slice 5 — it goes where the daily stream goes, and names what that stream names.
     const names = streamsActive() && streamSettings('daily').include_private;
     const { lines, mentions } = await agendaLines(day, shiftDays(day, 1), context, { throughTheDay: true, namesPrivate: names });
-    const pursuits = eveningPursuits(day);
+    const evening = eveningAssets(day);
+    const pursuits = evening.map(eveningName);
     // What this evening asks about: a weekly or monthly pursuit is then not asked again until its How often has passed.
     eveningAsked.note(pursuits.map(pursuit => pursuit.id), day);
-    const named = pursuits.map(pursuit => pursuit.private && !names ? 'a pursuit in Yours' : pursuit.name);
+    // 2026-12-27 (D-343 §10.67) — and how the day went for it, when its records say so already: "done! 25 min", told to the
+    //   morning's message, is not asked for again in the evening.
+    const told = recordedFor(day);
+    const named = pursuits.map(pursuit => `${pursuit.private && !names ? 'a pursuit in Yours' : pursuit.name}`
+      + (told.has(pursuit.id) ? ` (${told.get(pursuit.id)!})` : ''));
     // 2026-12-02 (the year time-lapse) — each pursuit whose target date has come, asked once how it went.
     const dated = activePursuits().flatMap(asset => {
       const target_on = pastDateOf(asset, day);
@@ -1637,10 +1670,24 @@ export const createScheduledSituations = (deps: {
     const checked = dateChecksDue(day);
     dateChecks.note(checked.map(check => ({ id: check.id, target_on: check.target_on })), day);
     const checkLines = checked.map(check => `${check.private && !names ? 'A pursuit in Yours' : check.name}: is ${dayTitle(check.target_on)} still the date?`);
+    // D-342 §109 — once for this choice, on the fourth evening that asks, after its date questions.
+    const dates = new Set([...dated, ...checked].map(p => p.id));
+    const question = rhythmChecks.note(day, evening, dates, rhythmResetDay);
+    const questions = [...dateLines, ...checkLines];
+    if (question) {
+      const { asset, slower } = question;
+      const title = asset.settings.sensitive === true && !names ? 'A pursuit in Yours' : asset.name;
+      const days = pursuitDaysWords(pursuitDays(asset.settings));
+      questions.push(slower === 'slowly' ? `${title} comes up every week. Would every other week be better?`
+        : `${title} comes up ${days === 'Every day' ? 'every day' : `on ${days}`}. Would once a week be better?`);
+    }
     const text = [...lines.length ? lines : [CLOSE_DAY_NOTHING_ON],
       ...pursuits.length ? ['', `${pursuits.length === 1 ? 'Pursuit' : 'Pursuits'}: ${namesLine(named)}`] : [],
-      ...dateLines.length + checkLines.length > 0 ? ['', ...dateLines, ...checkLines] : [], '', CLOSE_DAY_ASK].join('\n');
-    const linked = [...pursuits.slice(0, AGENDA_DATE_NAMES), ...[...dated, ...checked].filter((pursuit, n, all) => !pursuits.some(asked => asked.id === pursuit.id)
+      ...questions.length ? ['', ...questions] : [], '', CLOSE_DAY_ASK].join('\n');
+    const listed = pursuits.slice(0, AGENDA_DATE_NAMES);
+    // The question may name one beyond the short list.
+    if (question && !listed.some(p => p.id === question.asset.id)) listed.push(eveningName(question.asset));
+    const linked = [...listed, ...[...dated, ...checked].filter((pursuit, n, all) => !pursuits.some(asked => asked.id === pursuit.id)
       && all.findIndex(other => other.id === pursuit.id) === n)]
       .flatMap(pursuit => pursuit.private && !names ? [] : [{ text: pursuit.name, ref: { collection: 'asset', id: pursuit.id } }]);
     return { title: `Close the day · ${dayTitle(day)}`, text, mentions: [...mentions, ...linked] };
@@ -2322,6 +2369,7 @@ export const createScheduledSituations = (deps: {
     // D-343 slice 4 — Close the day: its settings, status and Send now, the notice for today that
     // Today's "Close the day" opens (owner's own read), and the pursuits asked about in the evening.
     closeDaySettings, setCloseDay, closeDayStatus, sendCloseDayNow: () => run('close_day'),
+    closeDayAt: (): string | undefined => { const { enabled, time } = closeDaySettings(); return enabled ? time : undefined; },
     closeDayNoticeToday: async (): Promise<{ title: string; text: string }> => {
       if (!access || !deps.isVaultUnlocked()) throw new Error('Unlock Recued to close the day');
       const { title, text } = await closeDayNotice(assetDateAt(now(), deps.timeZone()), access.context(ownerSource, null));

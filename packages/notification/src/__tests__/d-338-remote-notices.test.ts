@@ -31,11 +31,11 @@ const transportSending = (result: TransportSendResult = { ok: true, vendor_messa
   return { transport, send };
 };
 
-const channelWith = (notices: RemoteNoticeHook | undefined, result?: TransportSendResult) => {
+const channelWith = (notices: RemoteNoticeHook | undefined, result?: TransportSendResult, expected_sender?: string) => {
   const { transport, send } = transportSending(result);
   const channel = createRemoteChannel({
     transport,
-    resolveCredential: async () => ({ token: 'bot-token', recipient: 'chat-1' }),
+    resolveCredential: async () => ({ token: 'bot-token', recipient: 'chat-1', ...(expected_sender !== undefined ? { expected_sender } : {}) }),
     ...(notices ? { notices } : {}),
   });
   return { channel, send };
@@ -52,6 +52,9 @@ describe('D-338 a notify that is a notice', () => {
     await channel.deliverNotify(message);
 
     expect(prepare).toHaveBeenCalledWith({ vendor: 'telegram', recipient: 'chat-1', token: 'bot-token', message });
+    // 2026-12-27 (D-338 §18) — and whose chat it is, when the connection names its owner.
+    await channelWith({ prepare }, undefined, 'U1').channel.deliverNotify(message);
+    expect(prepare).toHaveBeenLastCalledWith({ vendor: 'telegram', recipient: 'chat-1', expected_sender: 'U1', token: 'bot-token', message });
     expect(send).toHaveBeenCalledWith({
       recipient: 'chat-1', token: 'bot-token', title: 'Notice · Agenda · Tue 3 Nov',
       text: '09:00  Dentist\n\nRule line.', link_url: 'https://recued.test/today',

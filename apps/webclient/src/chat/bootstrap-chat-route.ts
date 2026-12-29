@@ -1,7 +1,7 @@
 import { downloadStoredFile } from '../files/file-preview.js';
 import { mountPromptSchedulesPanel, type PromptScheduleClient } from '../automation/prompt-schedules-panel.js';
 import type { PromptRecoveryStore } from '../automation/prompt-draft-recovery.js';
-import { AI_AUTOMATION_DISCORD_DRAFT_MODEL, AI_AUTOMATION_COMMENT_DRAFT_MODEL, AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL, approvalValueLabel, calendarWriteLine, emptiesDetail, episodeRecordChecklist, gatheredEmpties, isMentionOnlyEmail, isTier1RecordLabel, isUnseenRowLabel, memorySaveConflictRows, renderResourceReview, rowsWithUnseenSaid, SAME_TIME_ROW, tier1CallDetails, tier1DetailLabel, tier1CallTitle, tier1CallsDetails, withUnseenSaid, type ApprovalValueLabels, type CalendarWriteLine, type MemoryClaim } from '@recued/contracts';
+import { AI_AUTOMATION_DISCORD_DRAFT_MODEL, AI_AUTOMATION_COMMENT_DRAFT_MODEL, AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL, LASTING_ANSWER_CONFIRM_WORDS, approvalValueLabel, askConfirmLabel, calendarWriteLine, emptiesDetail, episodeRecordChecklist, gatheredEmpties, isMentionOnlyEmail, isTier1RecordLabel, isUnseenRowLabel, memorySaveConflictRows, renderResourceReview, rowsWithUnseenSaid, SAME_TIME_ROW, tier1CallDetails, tier1DetailLabel, tier1CallTitle, tier1CallsDetails, withUnseenSaid, type ApprovalValueLabels, type CalendarWriteLine, type MemoryClaim } from '@recued/contracts';
 import { chatNextStepKey, chatNextStepRefsOf, chatNextStepsOfMessage, chatSetupFeaturesOf, type ChatNextStepRef } from '@recued/contracts';
 import { emailSetupHref, emailSetupSuggestion } from '../automation/email-automation-entry.js';
 import { appendContinue, offersContinue } from './continue-answer.js';
@@ -83,7 +83,7 @@ import {
 } from './ai-automation-case-bar.js';
 import { createRequestRecipe, type RequestRecipeCallers } from './request-recipe.js';
 import { buildChatQuote, buildChatReplyDraft, replyDraftForMessage, CHAT_QUOTED_REPLY_STYLES, type ChatReplyDraft } from './quoted-replies.js';
-import { NOTICE_RULE_TEXT, noticeHeading, withoutAiLabel } from './message-labels.js';
+import { noticeHeading, noticeRuleText, withoutAiLabel } from './message-labels.js';
 import { buildChatInstallOffers, chatInstallOfferLinks, CHAT_INSTALL_OFFERS_STYLES } from './install-offers.js';
 import { buildChatFixes, chatFixRows, CHAT_FIXES_STYLES } from './chat-fixes.js';
 import { loadChatHints } from './chat-hints.js';
@@ -103,6 +103,7 @@ import {
   renderActionIcon, renderActionLabel,
   type IconName, type Upload,
 } from '@recued/ui-shared';
+import { answerClickCounts, ASKS_AGAIN_ATTR, ASKS_AGAIN_STYLES, sendAnswer } from '@recued/ui-shared/approval-card';
 import { createComposerAttachments } from './composer-attachments.js';
 import {
   BROWSER_ACTIONS_SWITCH_STYLES,
@@ -415,6 +416,9 @@ export const CHAT_ROUTE_PLAN_CANCEL_ATTR =
  *  standing pre-approval its ask offers (`chat.plan.approve`'s `always_allow`). */
 export const CHAT_ROUTE_PLAN_ALWAYS_ATTR =
   'data-recued-chat-route-plan-always';
+/** 2026-12-26 — on that answer while it waits for its second click. */
+export const CHAT_ROUTE_PLAN_ALWAYS_CONFIRM_ATTR =
+  'data-recued-chat-route-plan-always-confirm';
 /** D-177 §N.15.9 — the one card of a round's held writes of one kind, asked once: on the card,
  *  its count of writes; on each of its writes' rows, that write's plan id. */
 export const CHAT_ROUTE_PLAN_GROUP_ATTR =
@@ -2885,6 +2889,12 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
   color: var(--on-accent);
   font-weight: 650;
 }
+[${CHAT_ROUTE_PLAN_ALWAYS_CONFIRM_ATTR}] {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-danger, #fff);
+  font-weight: 650;
+}
 [${CHAT_ROUTE_PLAN_APPROVE_ATTR}][disabled],
 [${CHAT_ROUTE_PLAN_ALWAYS_ATTR}][disabled],
 [${CHAT_ROUTE_PLAN_CANCEL_ATTR}][disabled],
@@ -3177,6 +3187,7 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
 `;
 
 export const CHAT_ROUTE_STYLES = [
+  ASKS_AGAIN_STYLES,
   PRIMITIVE_STYLES,
   REFERENCE_PROVENANCE_STYLES,
   FORM_RENDERER_STYLES,
@@ -3446,6 +3457,9 @@ type ChatHistoryGroupId = 'today' | 'week' | 'older' | 'archived';
 
 /** A plan card's answer: yes once, yes with its trigger's standing pre-approval (D-341), or no. */
 type PlanAction = 'approve' | 'always' | 'cancel';
+
+/** What stands under a held write's "Always allow …": what it lets happen, and what its second click is asked for. */
+const alwaysNote = (armed: boolean, note = ''): string => (armed ? `${LASTING_ANSWER_CONFIRM_WORDS} ${note}`.trim() : note);
 
 interface ChatHistoryGroup {
   readonly id: ChatHistoryGroupId;
@@ -6213,7 +6227,7 @@ export const bootstrapChatRoute = (
       const rule = doc.createElement('p');
       rule.className = 'chat-notice-rule';
       rule.setAttribute('data-chat-notice-rule', '');
-      rule.textContent = NOTICE_RULE_TEXT;
+      rule.textContent = noticeRuleText(message.notice?.title);
       row.appendChild(rule);
     }
     const sources = buildAnswerSources(doc, message, quoteSession, { open: expandedSourceDetails.has(message.id),
@@ -6305,6 +6319,10 @@ export const bootstrapChatRoute = (
   // shared loading label. View-local like `collapsedActivity`; dies with the
   // tab.
   const pendingPlanActions = new Map<string, PlanAction>();
+  // 2026-12-26 — the plans whose "Always allow …" was clicked once. It allows more than this one time, so it asks for a
+  // second click, as it does wherever else the owner answers (`askConfirmWords`). Another answer to it, or another chat,
+  // ends it; a click on another card does not, since the line gone from this one would move that card under the pointer.
+  const armedAlwaysPlans = new Set<string>();
   // D-336 slice E — a held save's relationship as its card shows it, by plan. View-local:
   // what the owner changed and has not yet said yes to dies with the tab.
   const planClaimDrafts = new Map<string, PlanClaimDraft>();
@@ -6410,6 +6428,7 @@ export const bootstrapChatRoute = (
     action: PlanAction,
   ): Promise<void> => {
     if (pendingPlanActions.has(plan_id)) return;
+    if (action !== 'always') armedAlwaysPlans.delete(plan_id);
     // D-336 slice E — a held save's relationship and summary, as its card shows them, are
     // part of approving it. Left as proposed, nothing is sent and the save runs as the agent
     // wrote it.
@@ -6445,14 +6464,14 @@ export const bootstrapChatRoute = (
     render();
     focusPlanResolutionTarget(plan_id, action);
     try {
-      const { plan } = await opts.conn(
+      const { plan } = await sendAnswer(plan_id, () => opts.conn(
         action === 'cancel' ? 'chat.plan.cancel' : 'chat.plan.approve',
         {
           plan_id,
           ...(edited !== undefined ? { edited_args: edited } : {}),
           ...(action === 'always' ? { always_allow: true as const } : {}),
         },
-      );
+      ));
       if (disposed) return;
       state = {
         ...state,
@@ -6483,6 +6502,13 @@ export const bootstrapChatRoute = (
         focusPlanResolutionTarget(plan_id, action);
       }
     }
+  };
+
+  const answerAlways = (plan_id: string): void => {
+    if (armedAlwaysPlans.has(plan_id)) { void resolvePlan(plan_id, 'always'); return; }
+    armedAlwaysPlans.add(plan_id);
+    render();
+    focusPlanResolutionTarget(plan_id, 'always');
   };
 
   /** Save an owner-confirmed safe-check closure and apply the authoritative
@@ -7576,23 +7602,28 @@ export const bootstrapChatRoute = (
         control.disabled = disabled;
         if (busy || disabled) control.setAttribute('aria-disabled', 'true');
         if (pendingAction === action) control.setAttribute('aria-busy', 'true');
-        control.addEventListener('click', () => {
-          if (pendingPlanActions.has(lead.plan_id) || disabled) return;
-          void resolvePlan(lead.plan_id, action);
+        control.addEventListener('click', (event) => {
+          if (pendingPlanActions.has(lead.plan_id) || disabled || !answerClickCounts(lead.plan_id, event)) return;
+          if (action === 'always') answerAlways(lead.plan_id);
+          else void resolvePlan(lead.plan_id, action);
         });
         return control;
       };
+      const armed = armedAlwaysPlans.has(lead.plan_id) && !unavailable;
       actions.appendChild(button(CHAT_ROUTE_PLAN_APPROVE_ATTR,
         pendingAction === 'approve' ? 'Approving…' : `Say yes to all ${String(count)}`, 'approve', unavailable));
       if (lead.held === true && lead.always_allow !== undefined) {
-        actions.appendChild(button(CHAT_ROUTE_PLAN_ALWAYS_ATTR,
-          pendingAction === 'always' ? 'Allowing…' : lead.always_allow, 'always', unavailable));
+        const always = button(CHAT_ROUTE_PLAN_ALWAYS_ATTR,
+          pendingAction === 'always' ? 'Allowing…' : armed ? askConfirmLabel(lead.always_allow) : lead.always_allow, 'always', unavailable);
+        always.setAttribute(ASKS_AGAIN_ATTR, askConfirmLabel(lead.always_allow));
+        if (armed) always.setAttribute(CHAT_ROUTE_PLAN_ALWAYS_CONFIRM_ATTR, '');
+        actions.appendChild(always);
       }
       actions.appendChild(button(CHAT_ROUTE_PLAN_CANCEL_ATTR,
         pendingAction === 'cancel' ? 'Cancelling…' : 'Don’t approve', 'cancel', false));
       const note = doc.createElement('span');
       note.className = 'chat-plan-card-action-note';
-      if (pendingAction !== undefined) {
+      if (pendingAction !== undefined || armed) {
         note.setAttribute('role', 'status');
         note.setAttribute('aria-live', 'polite');
       }
@@ -7602,7 +7633,7 @@ export const bootstrapChatRoute = (
           ? 'Saving your yes…'
           : pendingAction === 'cancel'
             ? 'Cancelling…'
-            : lead.always_allow !== undefined ? lead.always_allow_note ?? '' : '';
+            : lead.always_allow !== undefined ? alwaysNote(armed, lead.always_allow_note) : '';
       if (note.textContent !== '') actions.appendChild(note);
       el.appendChild(actions);
     }
@@ -8081,6 +8112,7 @@ export const bootstrapChatRoute = (
       actions.className = 'chat-plan-card-actions';
       const pendingAction = pendingPlanActions.get(card.plan_id);
       const busy = pendingAction !== undefined;
+      const armed = armedAlwaysPlans.has(card.plan_id) && card.payload_available !== false;
       const approve = doc.createElement('button');
       approve.type = 'button';
       approve.setAttribute(CHAT_ROUTE_PLAN_APPROVE_ATTR, '');
@@ -8095,10 +8127,11 @@ export const bootstrapChatRoute = (
       if (pendingAction === 'approve') {
         approve.setAttribute('aria-busy', 'true');
       }
-      approve.addEventListener('click', () => {
+      approve.addEventListener('click', (event) => {
         if (
           pendingPlanActions.has(card.plan_id)
           || card.payload_available === false
+          || !answerClickCounts(card.plan_id, event)
         ) return;
         void resolvePlan(card.plan_id, 'approve');
       });
@@ -8109,7 +8142,9 @@ export const bootstrapChatRoute = (
         const always = doc.createElement('button');
         always.type = 'button';
         always.setAttribute(CHAT_ROUTE_PLAN_ALWAYS_ATTR, '');
-        always.textContent = pendingAction === 'always' ? 'Allowing…' : card.always_allow;
+        always.setAttribute(ASKS_AGAIN_ATTR, askConfirmLabel(card.always_allow));
+        if (armed) always.setAttribute(CHAT_ROUTE_PLAN_ALWAYS_CONFIRM_ATTR, '');
+        always.textContent = pendingAction === 'always' ? 'Allowing…' : armed ? askConfirmLabel(card.always_allow) : card.always_allow;
         always.disabled = card.payload_available === false;
         if (busy || card.payload_available === false) {
           always.setAttribute('aria-disabled', 'true');
@@ -8117,12 +8152,13 @@ export const bootstrapChatRoute = (
         if (pendingAction === 'always') {
           always.setAttribute('aria-busy', 'true');
         }
-        always.addEventListener('click', () => {
+        always.addEventListener('click', (event) => {
           if (
             pendingPlanActions.has(card.plan_id)
             || card.payload_available === false
+            || !answerClickCounts(card.plan_id, event)
           ) return;
-          void resolvePlan(card.plan_id, 'always');
+          answerAlways(card.plan_id);
         });
         actions.appendChild(always);
       }
@@ -8136,14 +8172,14 @@ export const bootstrapChatRoute = (
       if (pendingAction === 'cancel') {
         cancel.setAttribute('aria-busy', 'true');
       }
-      cancel.addEventListener('click', () => {
-        if (pendingPlanActions.has(card.plan_id)) return;
+      cancel.addEventListener('click', (event) => {
+        if (pendingPlanActions.has(card.plan_id) || !answerClickCounts(card.plan_id, event)) return;
         void resolvePlan(card.plan_id, 'cancel');
       });
       actions.appendChild(cancel);
       const note = doc.createElement('span');
       note.className = 'chat-plan-card-action-note';
-      if (pendingAction !== undefined) {
+      if (pendingAction !== undefined || armed) {
         note.setAttribute('role', 'status');
         note.setAttribute('aria-live', 'polite');
       }
@@ -8157,7 +8193,7 @@ export const bootstrapChatRoute = (
             : pendingAction === 'cancel'
               ? waiting !== undefined ? 'Stopping…' : 'Cancelling…'
               : card.held === true
-                ? card.always_allow !== undefined ? card.always_allow_note ?? '' : ''
+                ? card.always_allow !== undefined ? alwaysNote(armed, card.always_allow_note) : ''
                 : 'Once you say yes, you choose when to carry on in Chat.';
       if (note.textContent !== '') actions.appendChild(note);
       el.appendChild(actions);
@@ -10986,6 +11022,7 @@ export const bootstrapChatRoute = (
     await sendMessage(request);
   };
   const render = (): void => {
+    for (const id of [...armedAlwaysPlans]) if (!state.thread.plan_cards.some((card) => card.plan_id === id)) armedAlwaysPlans.delete(id);
     modelInputs.sync(state.thread.session?.id);
     if (disposed) return;
     savedDrafts.open(state.thread.session?.id ?? null);

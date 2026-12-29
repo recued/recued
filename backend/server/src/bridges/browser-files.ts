@@ -12,6 +12,16 @@
  *  (D-172) to this same place, its ref the same. */
 
 import { createHash } from 'node:crypto';
+import type { BrowserUploadScope } from '@recued/contracts';
+
+export type UploadFolder = Extract<BrowserUploadScope, { kind: 'folder' }>;
+export interface UploadSelection {
+  readonly hash: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly size: number;
+  readonly folder?: UploadFolder;
+}
 
 /** What a browser step answers for a file it kept: its ref and what it is, never its bytes. */
 export interface BrowserFileKept {
@@ -23,6 +33,8 @@ export interface BrowserFileKept {
 }
 
 export interface BrowserFiles {
+  /** Server-owned snapshot metadata for a remembered transfer. */
+  uploadSelection?(file_ref: string): UploadSelection | undefined;
   /** Keep `bytes` among the owner's files. `run_id` and `step_id` name the step it came from, so the
    *  same file kept by two steps is two files, and one step keeping it again is the same one. */
   keep(input: { bytes: Buffer; filename: string; mime_type: string; run_id?: string; step_id?: string;
@@ -40,6 +52,7 @@ export type KeptFileOrigin = 'browser_download' | 'http_download';
 
 /** The part of the owner's files a browser step uses: `data.file.received`'s own `ingest` and `readBytes`. */
 export interface BrowserFilesCollection {
+  attachmentLifecycle?: { selection(id: string): { selection_revision: string } };
   ingest(input: { bytes: Buffer; filename: string; mime_type: string; content_hash: string; origin: KeptFileOrigin;
     source_id: string }): Promise<{ record_id: string; hot_fields?: Record<string, unknown> }>;
   readBytes(record_id: string): Promise<{ bytes: Buffer; mime_type: string; filename: string }>;
@@ -48,7 +61,10 @@ export interface BrowserFilesCollection {
 
 /** The handoff over `collection`, looked up when a step uses it: the owner's files open after the
  *  executor is built. */
-export const createBrowserFiles = (collection: () => BrowserFilesCollection | undefined): BrowserFiles => {
+export const createBrowserFiles = (
+  collection: () => BrowserFilesCollection | undefined,
+  folderOf?: (file: string, selected: string) => UploadFolder | undefined,
+): BrowserFiles => {
   const files = (): BrowserFilesCollection => {
     const found = collection();
     if (found === undefined) throw new Error('The owner\'s files are not open on this server, so a file cannot be kept or read.');
@@ -65,6 +81,16 @@ export const createBrowserFiles = (collection: () => BrowserFilesCollection | un
         size_bytes: bytes.length, sha256 };
     },
     read: (file_ref) => files().readBytes(file_ref),
+    uploadSelection(file_ref) {
+      const source = files();
+      const h = source.get(file_ref)?.hot_fields;
+      if (!h || typeof h.content_hash !== 'string' || !/^[0-9a-f]{64}$/.test(h.content_hash)
+        || typeof h.size !== 'number' || typeof h.filename !== 'string' || typeof h.mime_type !== 'string') return undefined;
+      const selected = source.attachmentLifecycle?.selection(file_ref);
+      if (!selected) return undefined;
+      const folder = h.origin === 'watched_folder' ? folderOf?.(file_ref, selected.selection_revision) : undefined;
+      return { hash: h.content_hash, filename: h.filename, mime_type: h.mime_type, size: h.size, ...(folder ? { folder } : {}) };
+    },
     about(file_ref) {
       const found = collection()?.get(file_ref);
       const { filename, mime_type, size } = found?.hot_fields ?? {};

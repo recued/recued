@@ -7,6 +7,214 @@ checkpoint was cut. One entry per published export; the machine-readable
 provenance for each — source commit, tree, payload digest, and what was omitted
 — lives in `.recued-public-export.json`.
 
+## 26.12.28 — 2026-12-28
+
+171 commits since 26.12.26.
+
+Approvals now follow one rule: a plain yes counts at the first click, and an answer that allows more
+asks you to confirm. When "Close the day" asks in the evening what you did, you can simply type your
+answer. You choose a pace for each of your pursuits, the things you are working toward. An
+automation's page tells you where another automation gets in its way. In the pack "Marketing &
+Audience Growth", each campaign chooses what it looks for and keeps track of your replies. The new
+pack "GitHub Conversations" brings issues, Discussions and releases of your GitHub project into a
+private review. Many fixes concern approvals, goals and the evening question.
+
+### Before you update
+
+- **Some answers to approvals now need a second step.** A plain yes or no for this one time counts
+  at the first click. Recued asks you to confirm an answer that allows more than this one time, such
+  as "Always allow". It also asks before something that cannot be undone, and before a change to
+  account settings or access. Until you confirm, your answer does not count. This is so in the app,
+  Slack, Telegram and Discord. In Teams, a number answers only a plain yes or no. Type any other
+  answer word for word, such as "Always allow on youtube.com". On the Approvals page, a plain
+  Approve used to ask again. Now the first click counts, so read before you click. The Bridge's own
+  window gets the same rule with Browser Bridge 0.0.19, which follows in the Chrome Web Store.
+- **Look for passwords and keys in old approval messages and in your server's log.** Until now, an
+  approval could show a password or a key in full. This happened in three cases: one approval for
+  several actions, an action that sets a secret at a service such as Vercel, Netlify or GitHub, and
+  an address with a password in it. If approvals come to you in a chat app or by email, such
+  messages are still there. Delete them, and replace the key if other people can read them. If you
+  ever corrected a password or a key in an approval before you said yes, it also stands in your
+  server's log. Delete the old logs, or change the password.
+- **Look again at a contract that Logs told you to change.** When you said no to something an app
+  asked for, such as an email, Logs blamed the app's contract and told you to change it. Your no was
+  the only reason. If you changed a contract because of this, open it on the Contracts page and take
+  back what you do not want to allow.
+- **Check that your sent mail comes in, if an email automation reminds customers.** Before a
+  reminder, the automation now reads its last reply to the customer, so it asks only for what is
+  still open. If it cannot read that reply, it sends no reminder. Look under Connections → Mail. If
+  a mailbox it answers from says "Your sent mail doesn’t come in", press "Bring in sent mail".
+  Reminders for invoices and rent work as before.
+- **Look for customers who got no answer.** This concerns you if an AI automation sends replies by
+  itself after a wait ("Notify first", part of "Hands-off"). When a customer wrote twice within
+  minutes, the first email may never have been answered. Look in the automation's log for
+  "Withdrawn: the customer wrote again", and answer by hand where something is missing. Now one
+  reply answers both emails.
+- **Update Recued before the pack "Marketing & Audience Growth".** Version 4 of the pack, which
+  Recued offers you, needs Recued 26.12.28. So does the new pack "GitHub Conversations". Your saved
+  work stays, but version 4 pauses the scheduled checks. Review and save Setup for each campaign,
+  then restart the schedules you want to keep. If you used AI sorting, also review the titles of
+  links that you added and then kept or refused. Earlier versions could send those titles to the AI
+  model that sorts. Check that none was private.
+- **Check your files if you use two virus scans.** With both the ClamAV and the Windows Defender
+  scan on, the last one to finish decided. A file that one of them had flagged may have been shown
+  as clean, and could be downloaded, sent and used. Look through the runs of both scans since
+  version 26.12.26 for a flagged file. Now a flag stays until the scan that set it says otherwise.
+
+### Added
+
+- **See where one automation gets in another's way.** Two automations can set the same field of the
+  same record, and the last one to finish decides. The automation's page now says so at the step,
+  names the other automation and links to it. You see the same line before a change that would cause
+  this, such as a new schedule. An AI automation takes each new email first, and your other
+  automations on that mailbox do not start for it. That is not new, but now both pages say it. All
+  this only informs you. Recued changes nothing by itself.
+- **Just type your answer to "Close the day".** This is the evening question about what you did that
+  day. Until now, only a reply that quotes the message counted. Now you can simply type "walked 30
+  min" or "no, work was crazy" until five in the morning. This works in the app, in a private
+  Telegram chat and in a Slack direct message. In a group, in a channel and on Discord, reply to the
+  message as before.
+- **Choose a pace for each pursuit.** Each pursuit now asks "How would you like to go about it?".
+  "Slowly" brings it up every other week, "Steadily" every week, and "As much as possible" every day
+  there is room for it. You can change this in the form, in Chat or from an AI app. New pursuits
+  start at "Steadily", and the ones you have go on as before. When three evenings in a row asked
+  about a pursuit and nothing was done, the next one asks once whether it should come up less often.
+- **Choose which files an app may upload to a site.** When an app wants to put a file of yours into
+  a website, you can allow it for this job, for one folder, or for all files the app can read. A
+  permission you gave for a site before covers only actions in the browser. Recued asks about
+  uploads separately.
+- **Examples for your first goal.** A goal is a result that Recued works toward with your
+  automations. Until you have one, "Goals" at the top of Automation shows three examples, such as
+  getting paid by a date. Choose one, and a new chat opens with the sentence ready. You can change
+  it, and nothing is sent until you send it.
+- **Release notes where an update is offered.** The Updates page, the notice of a new release and
+  `recued update` now link to the release notes, so you can read "Before you update" first. The link
+  starts with this version.
+- **GitHub Conversations, a new pack.** It brings issues, Discussions and releases of your GitHub
+  project into a private review in Recued. You see who wrote, open the thread and note what you
+  promised, and Recued reminds you. Edits and bots do not ask for your attention. Nor do your own
+  updates, once you have saved your GitHub usernames in the review. GitHub sends the activity
+  through a webhook that you add there yourself, so your server needs a public address. The pack's
+  recipe is "Track GitHub conversations".
+- **Each campaign chooses what it looks for.** A campaign of "Marketing & Audience Growth" looks for
+  public conversations, and you review its finds each day. For GitHub issues you can now set the
+  age, activity, state, number of replies, author, phrases and language. A campaign can also look in
+  public GitHub Discussions. Before you save, Setup shows where the campaign looks, what your
+  filters do, and what GitHub and your AI model get to see. These choices give no permission to
+  reply. A campaign you do not change keeps looking for the same things.
+- **Finds are sorted before any AI reads them.** Your filters and wishes sort what a campaign finds
+  first. A review by an AI is optional, and a find without one says so. The new recipe "Check a
+  GitHub issue and its comments" reads the recent public replies to an issue. A private draft of
+  your answer can use them too. Recued checks your permission before every public request.
+- **Say why you pass over a find.** In a campaign's daily review you can choose one of five reasons:
+  the question is already answered, it is not your audience, it is commercial, you have nothing
+  useful to add, or you do not know the subject. You can undo your choice. When your decisions
+  repeat, Recued offers a change to the search and shows you a preview first.
+- **Keep track of your replies in a campaign.** Record how you used a reply and which posts got a
+  relevant answer. You do not need to connect a GitHub account for this. You can plan one private
+  follow-up for a conversation, and the daily review shows how many are due. "History" shows which
+  formats got relevant replies in a channel over the last 7 and 30 days. You can also enter the
+  numbers of a public post and compare it with earlier posts from the same publisher.
+- **Questions that keep coming up become ideas.** A campaign's daily review can show up to three
+  problems that people raise in separate public places, with ideas for a tutorial. You can save the
+  exact words they used. From a verified idea you get a plan for a short post and for a 30-second
+  video.
+- **Try a sample campaign on recued.com.** The page of "Marketing & Audience Growth" has a "Try it"
+  with a sample campaign. If you choose a pack or a recipe on recued.com, app.recued.com keeps your
+  choice while you set up Recued and pair your browser.
+- **Staff apps for a shop, on your server's own address.** This is for people who use the shop apps
+  of the separate repository recued/recued-workshop. Your server can open a paired staff app under
+  the HTTPS name it already has. It is off until you turn it on. The shop apps that use it follow
+  after this release.
+
+### Changed
+
+- **Approvals stay in place while you read.** The list behind the bell keeps its place while it is
+  open. It used to jump to the top. Two quick clicks now count as one, so a double click cannot
+  answer the next approval as well. An approval with nothing to list no longer shows an empty box.
+  Two more changes come to the Bridge's own window with Browser Bridge 0.0.19, which follows in the
+  Chrome Web Store. A reason you have started to type stays when another approval comes or goes, and
+  an approval without buttons says how to get them.
+- **Recued checks whether a form was sent.** After Recued sends a form in your browser, it looks for
+  a sign that the site took it, such as a confirmation message. If it finds none, it does not send
+  the form again by itself. It says that it is not sure and asks you to look at the site. The full
+  check needs this version and Browser Bridge 0.0.19, which follows in the Chrome Web Store. Chrome
+  updates the Bridge by itself. Until then Recued can be unsure more often, so look at the site
+  before you send a form again.
+- **A saved draft says when its email went out.** A sent draft stayed under "Saved drafts" as if
+  nothing had happened, so the same email was easily sent twice. Now its row says "Sent" with the
+  time. When you open it, it tells you that sending it again sends another email. The draft stays in
+  the list until you delete it. Drafts you sent before this version are not marked.
+- **A goal takes up a plain yes or no later.** Each one used to start an AI request, mostly just to
+  write your answer on the goal's page. Now your answers wait until the goal works next, at the
+  latest the next morning, and its page says when. If you add a note, or say yes to a change in your
+  calendar or in one of your apps, the goal goes on at once as before.
+
+### Fixed
+
+- **A run that needs a second approval gets it.** Until now, when a recipe asked twice in one run,
+  for example for two emails, the second approval never came. The run stood still and did not tell
+  you. Other runs that needed an approval could wait behind it until you restarted the server. Now
+  the second approval arrives. After the update, a request that was missing appears by itself.
+  Nothing is sent twice.
+- **An answer to a replaced approval says that it changed nothing.** Several runs of one recipe can
+  share an approval. This happens only if the recipe is set to "Ask me at each step" and the runs
+  reach the same step within about a minute. The newer approval then replaces the older one and asks
+  for both, and an answer to the older one changes nothing. Now Recued tells you so and points to
+  the newer one. It does this in the app, in Slack, Telegram and Discord, on the page behind an
+  email's link, and when you answer by email. The Bridge's own window does this with Browser Bridge
+  0.0.19, which follows in the Chrome Web Store.
+- **Approvals hide passwords and keys in more places.** The value is now covered when one approval
+  is for several actions, when an action sets a secret at a service, and inside an address, as in
+  `postgres://shop:•••@db.example.org`. What is checked and sent is still the real value. A value
+  that you correct in an approval no longer stands in the server's log. A password inside a
+  sentence, a command or a settings file is still shown, and so is the token in a webhook's address.
+  132 settings that only sound like a secret, such as the switch for GitHub's secret scanning, are
+  readable again. An approval that is open during the update keeps its old text.
+- **Logs and the activity log show the answer you gave.** In Logs, a step you refused now reads
+  "Permission was denied", and an approved run says that it was approved. The activity log called
+  many a yes "Approval denied", for example "Send it" on an invoice message. New lines are right.
+  Lines written before stay as they are.
+- **"Close the day" keeps your answers as you meant them.** Before, many were asked about again or
+  lost. If the evening asks only one thing, a plain "yes" or "no" is now enough. Something else you
+  did, such as "swam 20 min" in place of the walk, is recorded, and so is how it felt. What you said
+  first still counts when Recued asks about the rest. "No running for two weeks" no longer stops
+  your walks as well. Recued also stops telling you that a number is missing.
+- **The evening asks only about its own day.** It could ask every evening about a task that had been
+  due days before, and "did everything" ticked that task off. If you answer the morning's message,
+  Recued now records what you name and asks nothing else. The rest of the day stays open until the
+  evening.
+- **A goal notices when nobody answers its email.** Until now it only knew that the email had gone
+  out. After five days without an answer, or three if two weeks or less are left, the goal is told
+  so and can suggest asking again. Every email still needs your yes. An email that came back
+  undelivered no longer counts as one without an answer. The goal also calls an email unanswered
+  only while Recued reads that mailbox.
+- **A goal promises nothing for after its last day.** On its last evening it could write that it
+  would look again on a later day, although it had ended by then. If you give a goal a later day and
+  start it again, it now keeps what you told it and what you said no to.
+- **A goal sees finished tasks within seconds and rests at night.** A task that a goal gave used to
+  count as done only at the next hourly look. A number read at night could make the goal "fall
+  behind" and start AI work before morning. Now the morning judges the new day. A payment that is
+  still to come also stays on the goal's page.
+- **A reminder goes away when the invoice is paid.** If a reminder waits for your yes and you record
+  the payment in Invoice Book, Recued takes the reminder back within seconds. This could take up to
+  five minutes. It works the same for rent in Rental Book.
+- **You can change "Progress" in a pursuit's Edit form again.** In 26.12.26 the server refused the
+  change. Also, when you say in a chat that you reached a milestone, it is now closed. Sometimes it
+  stayed open, although the chat said that everything was done.
+- **Links in Chat and on a goal's page open the right thing.** An AI sometimes lost a letter when it
+  copied the id of an email, a file or a source, and the link opened nothing. Recued now corrects
+  this before you see it.
+- **An email search says when no email has all your words.** Asked "Has my tax refund been paid?",
+  Chat could say yes because one email was about tax and another about a refund from a shop. The
+  search now says that no single email holds all the words.
+- **"View as visitor" shows your page as visitors see it.** At app.recued.com, the preview of a
+  Reception page had lost its look and showed a "Leave blank" field that visitors never see. The
+  page your visitors open has not changed.
+- **"Online now" is right while the page is open.** In Settings → Devices, a Browser Bridge that you
+  had removed from Chrome still read "Online now", and one you had just paired read "Offline". The
+  list now follows within a second, and so does Settings → Notifications.
+
 ## 26.12.26 — 2026-12-26
 
 1,837 commits since 26.12.14.

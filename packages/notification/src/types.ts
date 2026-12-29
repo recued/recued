@@ -15,6 +15,7 @@ import {
   type NotificationChannelName,
   type NotificationCredentialChannel,
 } from '@recued/contracts';
+import type { PromptPress } from '@recued/transport';
 
 /** A message delivered to the user. Channel-agnostic — the block hands
  *  this to a channel adapter, which renders it for its surface. The
@@ -158,6 +159,12 @@ export interface AskOption {
   id: string;
   /** Human-readable label rendered on the surface. */
   label: string;
+}
+
+/** 2026-12-26 — an answer as a chat app is offered it. `confirm`: what to ask before it is taken, for one whose wrong tap
+ *  would last (`askConfirmWords`). Read from the ask at each delivery, never kept with it. */
+export interface OfferedOption extends AskOption {
+  confirm?: string;
 }
 
 /** The channel-stripped answer surfaced to a caller's `on_answer`
@@ -429,8 +436,10 @@ export interface PendingAsk {
   listed_only?: true;
   /** Host-authored evidence retained for paired owner review and recovery. */
   resource_review?: import('@recued/contracts').ResourceReview;
-  /** Recorded once `status` leaves `open`. */
+  /** Recorded once `status` leaves `open`. Absent on a `handled` ask: it closed with no answer. */
   answer?: Answer;
+  /** D-177 N.10 — closed with no answer because a newer ask took its place (`replaceAsk`). */
+  replaced?: true;
   /** Provenance — which channel the winning answer arrived on (A.2
    *  step 6). Recorded for audit; never surfaced to the caller (I-10). */
   answered_via?: ChannelName;
@@ -449,8 +458,12 @@ export interface InboundReply {
   /** Which channel the reply arrived on. */
   via: ChannelName;
   /** Stamped only by the server after consuming the public landing form's
-   * nonce for this random ask capability. Never decoded from form fields. */
+   * nonce for this random ask capability. Never decoded from form fields. The
+   * page asks by itself whether an answer is meant. */
   landing_capability?: true;
+  /** 2026-12-26 — a button of the question whether an answer is meant (`Channel.confirmAnswer`). `confirmed` too: an
+   *  answer typed there in its own words. A chat app sends each tap as it is made, so without it a tap is the first one. */
+  press?: PromptPress;
   /** Authenticated by the host's inbound adapter. Required for a managed
    * reminder answered off the paired UI; never accepted from an answer body. */
   origin?: {
@@ -470,8 +483,12 @@ export interface InboundReply {
 /** What `submitAnswer` did with a reply. `closed`: the reply would have been a
  *  valid answer (an offered option, from where a reminder went), but the ask had
  *  already closed, so it changed nothing and the surface can say so. `ignored`:
- *  anything else that changed nothing, which a surface does not reveal. */
-export type SubmitAnswerOutcome = 'answered' | 'closed' | 'ignored';
+ *  anything else that changed nothing, which a surface does not reveal.
+ *
+ *  2026-12-26, for a tap in a chat app alone: `unconfirmed`, nothing is recorded
+ *  and the chat now asks whether the answer is meant (or, after "Back", shows the
+ *  answers again); `unasked`, that could not be shown there. */
+export type SubmitAnswerOutcome = 'answered' | 'closed' | 'ignored' | 'unconfirmed' | 'unasked';
 
 /** What the block hands its audit seam when an ask is answered.
  *

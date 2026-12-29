@@ -1141,6 +1141,13 @@ describe('D-174 P5 - Runs route', () => {
     expect(no.title).toBe('Permission was denied');
     expect(no.detail).toContain('step you said no to was not sent');
 
+    // 2026-12-27 — withdrawn while it waited: it read as refused by the contract too, with a switch to look for.
+    const replaced = projectRunOutcomeSummary(runDetail('failed', 'denied', { errors: [recipeError({
+      code: 'RECIPE_POLICY_DENIED', details: { replaced_by: 'run-2', checkpoint_id: 'checkpoint-1' },
+    })] }));
+    expect(replaced).toMatchObject({ tone: 'neutral', title: 'A newer version replaced it' });
+    expect(`${replaced.detail} ${replaced.nextStep}`).not.toMatch(/contract|switch|turn on/u);
+
     // The server's aggregate `blocked` result also covers dispatched commits
     // that failed / cancelled / became uncertain. It is not proof that policy
     // stopped a step before dispatch.

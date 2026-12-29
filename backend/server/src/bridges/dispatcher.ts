@@ -128,6 +128,8 @@ export interface DispatchRequest {
   browser_discovery?: boolean;
   browser_address?: string;
   bridge_id?: string;
+  /** Only while naming the fields in a loop approval. Monotonic host time, never on the wire. */
+  held_read?: { signal: AbortSignal; deadline: number };
   /** Internal hint, acted on only with the explicit ready-click opt-in. */
   ready_check?: BridgeReadinessCheck;
   /** An explicit step check to verify inside an inline action document. */
@@ -541,6 +543,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
     command_template: Omit<BridgeCommand, 'command_id'>,
     timeout_ms: number,
     assertHandoff: () => void,
+    heldRead?: DispatchRequest['held_read'],
     beforeSend?: () => Promise<void>,
   ): Promise<SingleBridgeOutcome> => {
     const command_id = generateCommandId();
@@ -548,6 +551,11 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
 
     let attempt = 0;
     let backoff = initial_backoff_ms;
+    const retryDelay = () => {
+      // The list has its own timer. A refused read has nothing to cancel during backoff.
+      if (heldRead) inflight.delete(command_id);
+      return sleep(backoff);
+    };
     while (attempt < max_attempts) {
       attempt++;
       const begun = monotonic();
@@ -560,6 +568,15 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
       }
       catch (error) { options.listener.cancelAwait?.(command_id); inflight.delete(command_id); throw error; }
 
+      let toSend = command;
+      if (heldRead) {
+        // A retry waking after the list closed must not even register another waiter.
+        const { signal, deadline } = heldRead;
+        const remaining = Math.ceil(deadline - monotonic());
+        if (signal.aborted || remaining <= 0) return { kind: 'timeout', command_id, attempts: attempt - 1 };
+        if (remaining < timeout_ms) toSend = { ...command, timeout_ms: remaining };
+      }
+
       // Register a fresh waiter BEFORE every send. A remote queue_full
       // result consumes the prior slot, and the retry can itself return
       // synchronously on a same-host transport.
@@ -569,12 +586,23 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
       // is already registered, so refuse with its slot and ownership retired.
       try { assertHandoff(); }
       catch (error) { options.listener.cancelAwait?.(command_id); inflight.delete(command_id); throw error; }
+      if (heldRead) {
+        const { signal } = heldRead;
+        const cancel = () => {
+          options.listener.cancelAwait?.(command_id);
+          inflight.delete(command_id);
+          void options.transport.cancel(bridge_client_token_id, { command_id, reason: 'Approval read timed out' }).catch(() => {});
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+        const detach = () => signal.removeEventListener('abort', cancel);
+        void result_p.then(detach, detach);
+      }
       let send_result: BridgeSendResult;
       const sentAt = monotonic();
       try {
         send_result = await options.transport.send(bridge_client_token_id, {
           kind: 'command',
-          command,
+          command: toSend,
         });
       } catch {
         observed({ command_id, action: command.action, attempt, status: 'transport_error', admission_ms: sentAt - begun,
@@ -591,7 +619,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
           admission_ms: sentAt - begun, send_ms: sentAfter - sentAt, round_trip_ms: sentAfter - sentAt });
         options.listener.cancelAwait?.(command_id);
         if (send_result.reason === 'queue_full' && attempt < max_attempts) {
-          await sleep(backoff);
+          await retryDelay();
           backoff = Math.min(backoff * 2, max_backoff_ms);
           continue;
         }
@@ -617,7 +645,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
       }
       if (isQueueFullResult(result)) {
         if (attempt < max_attempts) {
-          await sleep(backoff);
+          await retryDelay();
           backoff = Math.min(backoff * 2, max_backoff_ms);
           continue;
         }
@@ -741,7 +769,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
             throw new RpcError('preapproval_stale', 'The reviewed browser document changed or disconnected.', 409);
           }
         };
-        const out = await dispatchToBridge(binding.client_token_id, command_template, timeout_ms, assertHandoff, beforeSend);
+        const out = await dispatchToBridge(binding.client_token_id, command_template, timeout_ms, assertHandoff, request.held_read, beforeSend);
         if (out.kind === 'send_failed') return { kind: 'capacity_gap', capacity_gap: { kind: 'bridge_online' },
           reason: 'bridge_online', attempts: out.attempts };
         if (out.kind === 'timeout') return { kind: 'timeout', command_id: out.command_id, attempts: out.attempts };
@@ -772,6 +800,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
           commandFor(labeled),
           timeout_ms,
           assertHandoff,
+          request.held_read,
         );
         if (out.kind === 'send_failed') {
           return {
@@ -832,6 +861,7 @@ export const createBridgeDispatcher = (options: DispatcherOptions): BridgeDispat
           commandFor(bridge),
           timeout_ms,
           assertHandoff,
+          request.held_read,
         );
         total_attempts += out.attempts;
         if (out.kind === 'send_failed') {

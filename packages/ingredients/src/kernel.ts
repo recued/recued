@@ -51,6 +51,7 @@ import {
   parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete,
   type MailDraft, type MailDraftUpdateRequest,
   normalizeMailSend,
+  githubDiscussionProject,
   type PreparePreapproval,
   type PreapprovalResult,
   canonicalizeEmail,
@@ -1023,11 +1024,12 @@ export interface KernelDispatchers {
    *  ClamAV pack recipe calls it after the local scan. MCP-reserved (the backing
    *  ingredient is `author: 'recued'` and is NOT in
    *  `MCP_EXPOSED_KERNEL_INGREDIENTS`), so an external agent can never forge a
-   *  `clean` verdict on a malicious upload. */
+   *  `clean` verdict on a malicious upload. `step.recipe_id` is whose word it
+   *  is: a file one scan flagged stays flagged whatever another says of it. */
   fileSetScanStatus?: (input: {
     record_id: string;
     status: 'pending' | 'clean' | 'flagged' | 'unscanned';
-  }) => Promise<{
+  }, step: { recipe_id?: string }) => Promise<{
     record_id: string;
     scan_status: 'pending' | 'clean' | 'flagged' | 'unscanned';
   }>;
@@ -1089,6 +1091,12 @@ export interface KernelDispatchers {
     input: { event_ref: string },
     authority: { recipe_id: string; run_id: string },
   ) => Promise<unknown>;
+
+  /** D-434. Only the server reads the bound event. The recipe gets a receipt. */
+  webhookConversationTrack?: (
+    input: { event_ref: string; project: string },
+    authority: { recipe_id: string; run_id: string },
+  ) => Promise<{ accepted: boolean }>;
 
   // Phase D (D-106) — warehouse reader slots. Dispatched by platform
   // extracted from the kernel slug (`file-list` → platform='file').
@@ -2170,6 +2178,16 @@ const parseMailFactListInput = (raw: unknown, slug: string): MailFactListInput =
   return out;
 };
 
+/** The event reference locates a delivery. Only the engine identifies its run. */
+const webhookRun = ({ slug, stepMeta }: ResolvedCall): { recipe_id: string; run_id: string } => {
+  const recipe_id = stepMeta?.recipe_id;
+  const run_id = stepMeta?.run_id;
+  if (typeof recipe_id !== 'string' || !recipe_id.trim() || typeof run_id !== 'string' || !run_id.trim()) {
+    throw new IngredientError('WEBHOOK_EVENT_NOT_AUTHORIZED', 'webhook event is unavailable to this recipe run', { slug });
+  }
+  return { recipe_id, run_id };
+};
+
 /** Produce an Adapter that dispatches the shared-* kernel slugs
  *  to the provided callbacks. Useful from both the server runtime (in-
  *  process) and the ext runtime (rpc). */
@@ -2703,20 +2721,28 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
-        const recipeId = call.stepMeta?.recipe_id;
-        const runId = call.stepMeta?.run_id;
-        if (typeof recipeId !== 'string' || recipeId.length === 0
-          || typeof runId !== 'string' || runId.length === 0) {
-          throw new IngredientError(
-            'WEBHOOK_EVENT_NOT_AUTHORIZED',
-            'webhook event is unavailable to this recipe run',
-            { slug },
-          );
+        return dispatchers.webhookEventGet({ event_ref: input.event_ref }, webhookRun(call));
+      }
+
+      case 'webhook-conversation-track': {
+        if (!dispatchers.webhookConversationTrack) {
+          throw new IngredientError('SERVER_NOT_REACHABLE', 'GitHub conversation tracking is unavailable.', { slug });
         }
-        return dispatchers.webhookEventGet(
-          { event_ref: input.event_ref },
-          { recipe_id: recipeId, run_id: runId },
-        );
+        const authority = webhookRun(call);
+        const source = call.stepMeta?.execution_source;
+        if (source?.channel !== 'webhook' || source.actor !== 'anonymous'
+          || typeof source.contract_id !== 'string' || !source.contract_id.trim()) {
+          throw new IngredientError('WEBHOOK_EVENT_NOT_AUTHORIZED', 'Only a bound webhook can track a conversation.', { slug });
+        }
+        assertOnlyKernelInputFields(call.input, ['event_ref', 'project'], slug);
+        const event_ref = requireKernelString(call.input.event_ref, 'event_ref', slug);
+        const project = requireKernelString(call.input.project, 'project', slug);
+        if (githubDiscussionProject(project) !== project.toLowerCase()) {
+          throw new IngredientError('BAD_INPUT', 'Enter the GitHub repository as owner/name.', { slug });
+        }
+        const result = await dispatchers.webhookConversationTrack({ event_ref, project }, authority);
+        // A step can choose its own output mapping. Never give it the event or the review.
+        return { accepted: result.accepted === true };
       }
 
       // Phase D — warehouse readers. Platform is derived from the
@@ -3289,7 +3315,10 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
-        return dispatchers.fileSetScanStatus({ record_id: input.record_id, status: input.status });
+        return dispatchers.fileSetScanStatus(
+          { record_id: input.record_id, status: input.status },
+          call.stepMeta?.recipe_id !== undefined ? { recipe_id: call.stepMeta.recipe_id } : {},
+        );
       }
       case RECEPTION_MATERIALIZE_SLUG: {
         // D-173 P1-dispatch — the LOCAL materialize of a reviewed reception

@@ -20,12 +20,13 @@ import type { GoalAutomations } from './goal-automations.js';
 import type { GoalsForChat } from './goal-chat-tools.js';
 import { idsLeft, madeUpCodes } from './goal-codes.js';
 import { goalEmailDigest, prepareGoalEmail, sendGoalEmail, type GoalCameBack, type GoalEmailArgs, type GoalMail, type GoalReceivedEmail } from './goal-email.js';
-import { GOAL_MORNING_HOUR, goalDayText } from './goal-look.js';
+import { GOAL_MORNING_HOUR, goalDayText, goalOverBy } from './goal-look.js';
+import { readsAmount } from './goal-reach.js';
 import type { GoalService } from './goal-service.js';
 import type { GoalActKept, GoalStore } from './goal-store.js';
 import { goalSuggestionRefused, type GoalSuggestions } from './goal-suggest.js';
 import { goalAddressTarget, goalTargetAddress, goalTargetsOf, type GoalActionPath } from './goal-targets.js';
-import { GOAL_LOOKED_UP_ENOUGH, GOAL_OWNER_NOT_ASKED, goalCodesRefused, goalEndedText, goalEmailUnread, goalIdsRefused, goalNotedText, goalNothingRead, readsText } from './goal-turn-text.js';
+import { GOAL_LOOKED_UP_ENOUGH, GOAL_OWNER_NOT_ASKED, goalCodesRefused, goalEndedText, goalEmailUnread, goalIdsRefused, goalNotedText, goalNothingRead, goalPlansPastEnd, readsText } from './goal-turn-text.js';
 import { goalWorks, type GoalWeb } from './goal-work.js';
 
 const DAY = 86_400_000;
@@ -71,6 +72,10 @@ export interface GoalRead { readonly tool_name: string; readonly result?: unknow
 /** Whether it is something of its owner's. What the goal has of its own and the search for a tool say nothing of theirs, and
  *  what waits for a yes has no result. */
 const readTheirs = ({ tool_name, result }: GoalRead): boolean => result !== undefined && (tool_name === GOAL_RESULT_TOOL || (!isGoalOnlyTool(tool_name) && tool_name !== 'tools.search'));
+/** Whether an amount stands in what a turn read: its record, and what is not the goal's own. ⛔ Not on its pages: a wrong sum
+ *  there would speak for itself. */
+const amountRead = (seen: readonly GoalRead[]) => (amount: number): boolean =>
+  seen.some(({ tool_name, result }) => (tool_name === GOAL_RECORD_TOOL || !isGoalOnlyTool(tool_name)) && readsAmount(result, amount));
 /** How old the last email from somebody may be and still be news to who writes to them. */
 const NEWS_DAYS = 90;
 /** The emails among what a turn has read. */
@@ -221,19 +226,24 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
     if (then === '') return badArgs('Say in then what your next turn does.');
     const long = Object.entries({ then, waiting_for, left_out }).find(([, one]) => one.length > GOAL_POINTER_TEXT_MAX);
     if (long !== undefined) return badArgs(`Keep ${long[0]} to ${String(GOAL_POINTER_TEXT_MAX)} characters.`);
-    const at = now(); const zone = deps.timeZone(); const until = word(raw.until); const latest = at + GOAL_WAIT_DAYS_MAX * DAY;
+    const at = now(); const zone = deps.timeZone(); const until = word(raw.until); const last = store.get(goal.goal_id);
+    const over = last === undefined ? Infinity : goalOverBy(last, at, zone); const latest = Math.min(at + GOAL_WAIT_DAYS_MAX * DAY, over);
     let when: number | undefined;
     if (next === 'wait') {
       const day = calendarDayMs(until) === null ? undefined : zonedWallClockToEpochMs(until, zone);
       // A day is its morning; a time with its zone is that time.
-      const asked = until === '' ? latest : day !== undefined && day !== null ? day + GOAL_MORNING_HOUR * HOUR
+      const given = until === '' ? latest : day !== undefined && day !== null ? day + GOAL_MORNING_HOUR * HOUR
         : /(?:Z|[+-]\d{2}:?\d{2})$/u.test(until) ? Date.parse(until) : zonedWallClockToEpochMs(until, zone);
+      // On the goal's last day, that day alone means until it is over.
+      const asked = given !== null && given <= at && until === last?.target_on ? over : given;
       if (asked === null || !Number.isFinite(asked)) return badArgs('Give until as YYYY-MM-DD or YYYY-MM-DDTHH:MM.');
       if (asked <= at) {
         const clock = new Intl.DateTimeFormat('sv-SE', { timeZone: zone, dateStyle: 'short', timeStyle: 'short' }).format(at).replace(' ', 'T');
         return badArgs(`That time has passed: it is ${clock} for the user. Give a later one, or leave until out.`);
       }
-      when = Math.min(asked, latest);
+      if (asked > over && last !== undefined && work.plansPast(goal)) return badArgs(goalPlansPastEnd(last.target_on));
+      // It looks once an hour, so a time in the last hour of its last day comes only when that day is over.
+      when = Math.min(asked > over - (GOAL_MORNING_HOUR + 1) * HOUR ? over : asked, latest);
     }
     const reads = readsText(work.live(goal));
     if (reads !== '' && store.workOf(goal.goal_id).pointer === undefined && work.unread(goal)) return { ok: false, reason: 'classification_blocked', detail: goalNothingRead(reads) };
@@ -278,7 +288,7 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
       if (uses === undefined) return { ok: false, reason: 'classification_blocked', detail: GOAL_TURN_OVER };
       const seen = call.seen ?? [];
       if (seen.some(readTheirs)) work.looked(goal);
-      if (call.tool === GOAL_END_TOOL) work.ending(goal, emailsRead(seen));
+      if (call.tool === GOAL_END_TOOL) work.ending(goal, emailsRead(seen), amountRead(seen));
       const codes = madeUpCodes(call.args);
       if (codes.length > 0) return { ok: false, reason: 'invalid_args', detail: goalCodesRefused(codes) };
       const ids = isGoalOnlyTool(call.tool) && call.tool !== GOAL_EMAIL_TOOL ? idsLeft(record(call.args)) : [];

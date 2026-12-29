@@ -62,6 +62,9 @@ export const createSituationAccess = (deps: {
   /** D-343 slice 4 — the owner's active pursuits marked "Ask me in the evening", which the evening
    *  notice lists (`ScheduledSituations.eveningPursuits`). */
   eveningPursuits?: () => ReadonlyArray<{ id: string; name: string; private: boolean }>;
+  /** 2026-12-27 (D-343 §10.67) — when an evening asks, `HH:MM`, while Close the day is on (`ScheduledSituations.closeDayAt`):
+   *  until then the day of the morning's notice goes on. */
+  closeDayAt?: () => string | undefined;
   /** D-340 slice 5 — whether the notice a reply quotes names private items
    *  (`ScheduledSituations.namesPrivateIn`). */
   namesPrivateIn?: (title: string) => boolean;
@@ -71,7 +74,7 @@ export const createSituationAccess = (deps: {
   /** 2026-11-30 — every pursuit still worked toward, for a close (`ScheduledSituations.closingPursuits`). */
   closingPursuits?: (day?: string) => ReadonlyArray<{ id: string; name: string; private: boolean; evening: boolean; progress?: string; past_date?: string;
     has_target?: true; early_target?: true; milestone_of?: { name: string; private: boolean }; date_asked?: string;
-    morning_step?: string }>;
+    rhythm_asked?: 'weekly' | 'slowly'; morning_step?: string }>;
   /** 2026-12-13 (D-342 §77) — how those of these pursuits that ended were ended (`ScheduledSituations.endedPursuits`). */
   endedPursuits?: (ids: readonly string[]) => ReadonlyArray<{ id: string; ended_as: 'reached' | 'let_go' }>;
   /** 2026-12-07 (D-343 §10.43) — the owner's open tasks a close's record may cite (`ScheduledSituations.closingTasks`). */
@@ -222,6 +225,7 @@ export const createSituationAccess = (deps: {
     runPauseWait: (source: ExecutionSource | undefined): ((turn_id: string, until: number) => void) | undefined => deps.runPauseWait?.(source),
     /** 2026-12-12 (D-342 §68) — and where it says when each model call starts; `undefined` for every other turn. */
     runModelCall: (source: ExecutionSource | undefined): ((turn_id: string, started: number) => void) | undefined => deps.runModelCall?.(source),
+    closeDayAt: (): string | undefined => deps.closeDayAt?.(),
     /** D-343 slice 4 — the pursuits the evening notice asks about, each with the ref a record cites,
      *  for the owner's own reads only: the evening notice is theirs alone, and an AI app reads none,
      *  whatever it may read of assets. */
@@ -234,7 +238,7 @@ export const createSituationAccess = (deps: {
      *  `eveningPursuits`. */
     closingPursuits(source: ExecutionSource | undefined, day?: string): Array<{ title: string; ref: SituationRef; private: boolean; evening: boolean;
       progress?: string; past_date?: string; has_target?: true; early_target?: true; milestone_of?: { name: string; private: boolean };
-      date_asked?: string; morning_step?: string }> {
+      date_asked?: string; rhythm_asked?: 'weekly' | 'slowly'; morning_step?: string }> {
       if (!context(source).owner) return [];
       // 2026-11-30 — `day`: the close's own, whose evening asked about a weekly pursuit or did not (How often).
       // 2026-12-02 — and the target date that evening asked how one went by.
@@ -247,6 +251,7 @@ export const createSituationAccess = (deps: {
         ...(pursuit.milestone_of !== undefined ? { milestone_of: pursuit.milestone_of } : {}),
         // 2026-12-16 (D-342 §84 slice 4) — and the date the notice asked whether it still stands.
         ...(pursuit.date_asked !== undefined ? { date_asked: pursuit.date_asked } : {}),
+        ...(pursuit.rhythm_asked !== undefined ? { rhythm_asked: pursuit.rhythm_asked } : {}),
         // 2026-12-22 (D-343 §10.54) — and the step this morning gave it.
         ...(pursuit.morning_step !== undefined ? { morning_step: pursuit.morning_step } : {}) }));
     },

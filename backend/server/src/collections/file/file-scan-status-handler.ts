@@ -52,9 +52,11 @@ export interface FileSetScanStatusDeps {
   registry: CollectionRegistry;
 }
 
+/** `scan`: the recipe that scanned, as the engine names it, never as the step does. */
 export const handleFileSetScanStatus = (
   deps: FileSetScanStatusDeps,
   args: { record_id?: unknown; status?: unknown },
+  scan?: string,
 ): FileSetScanStatusResponse => {
   if (typeof args.record_id !== 'string' || args.record_id.length === 0) {
     throw new RpcError('bad_request', 'file.set_scan_status: record_id is required', 400);
@@ -78,7 +80,7 @@ export const handleFileSetScanStatus = (
     );
   }
 
-  const record = collection.setScanStatus(args.record_id, args.status);
+  const record = collection.setScanStatus(args.record_id, args.status, scan);
   if (!record) {
     // The record vanished between the scan and this write-back (retention
     // pruned it). Honest 404 — the recipe step fails rather than silently

@@ -21,7 +21,7 @@ import {
   DEFAULT_BRIDGE_MODE,
   type SidePanelStoreState,
 } from '../store/local-store.js';
-import { ASK_CARD_ATTR } from '@recued/ui-shared/approval-card';
+import { ASK_CARD_ATTR, ASK_CARD_OPTION_ATTR } from '@recued/ui-shared/approval-card';
 
 interface FakeEl {
   tagName: string;
@@ -33,14 +33,15 @@ interface FakeEl {
   attrs: Map<string, string>;
   children: FakeEl[];
   parent: FakeEl | null;
-  listeners: Map<string, Array<() => void>>;
+  listeners: Map<string, Array<(event?: unknown) => void>>;
   setAttribute(k: string, v: string): void;
+  removeAttribute(k: string): void;
   getAttribute(k: string): string | null;
   hasAttribute(k: string): boolean;
   appendChild(c: FakeEl): FakeEl;
   removeChild(c: FakeEl): FakeEl;
-  addEventListener(type: string, fn: () => void): void;
-  click(): void;
+  addEventListener(type: string, fn: (event?: unknown) => void): void;
+  click(event?: unknown): void;
   readonly firstChild: FakeEl | null;
 }
 
@@ -61,6 +62,9 @@ const makeFakeDocument = (): { doc: { createElement(t: string): FakeEl; getEleme
       setAttribute(k, v) {
         el.attrs.set(k, v);
         if (k === 'id') byId.set(v, el);
+      },
+      removeAttribute(k) {
+        el.attrs.delete(k);
       },
       getAttribute(k) {
         return el.attrs.get(k) ?? null;
@@ -85,9 +89,9 @@ const makeFakeDocument = (): { doc: { createElement(t: string): FakeEl; getEleme
         list.push(fn);
         el.listeners.set(type, list);
       },
-      click() {
+      click(event) {
         if (el.disabled) return;
-        for (const fn of el.listeners.get('click') ?? []) fn();
+        for (const fn of el.listeners.get('click') ?? []) fn(event);
       },
       get firstChild() {
         return el.children[0] ?? null;
@@ -163,6 +167,26 @@ describe('D-169 Slice 4 — approvals gate on this bridge approval mode', () => 
     expect(cards[0].getAttribute(ASK_CARD_ATTR)).toBe('ask-9');
   });
 
+  it('2026-12-26 — one that goes away without an answer given here holds the next click: the others moved up', () => {
+    const { doc, root } = makeFakeDocument();
+    const onAnswer = vi.fn();
+    const store = storeWith({ notification: false, approval: true });
+    const waiting = (...approvals: (typeof ask)[]): void =>
+      store.applyBusFrames({ recipe_results: [], notifications: [], approvals }, { fetched_at: NOW, error: null });
+    waiting(ask, { ...ask, ask_id: 'ask-8' });
+    mountSidePanel({ document: doc as unknown as Document, store, now: () => NOW, onAnswer });
+    // The last click is kept for the whole worker, which runs other files too: a spot and a time of this file's own.
+    vi.spyOn(performance, 'now').mockReturnValue(2_050_000);
+    waiting(ask);
+    const click = (timeStamp: number): void =>
+      collectByAttr(root, ASK_CARD_OPTION_ATTR)[0]!.click({ detail: 1, clientX: 20, clientY: 20, timeStamp });
+    click(2_050_300);
+    expect(onAnswer).not.toHaveBeenCalled();
+    click(2_051_300);
+    expect(onAnswer).toHaveBeenCalledWith('ask-9', 'send');
+    vi.restoreAllMocks();
+  });
+
   it('is fail-closed by default: a fresh store (both modes off) renders read-only', () => {
     const { doc, root } = makeFakeDocument();
     const store = createSidePanelStore({
@@ -192,6 +216,72 @@ describe('D-169 Slice 4 — approvals gate on this bridge approval mode', () => 
     // ...and back off again.
     store.applyBridgeMode({ notification: false, approval: false });
     expect(collectByAttr(root, ASK_CARD_ATTR)).toHaveLength(0);
+  });
+});
+
+describe('an approval without buttons says how to get them', () => {
+  const HINT = 'To answer here, turn on Approvals for this Bridge in Settings → Approval & notifications.';
+  const panelWith = (over: Partial<SidePanelStoreState> = {}) => {
+    const { doc, root } = makeFakeDocument();
+    const store = createSidePanelStore({
+      pair: { paired: true, server_url: 'wss://home.example:7777/ws', server_display_name: 'Home' },
+      approvals: { items: [ask], fetched_at: NOW, error: null },
+      ...over,
+    });
+    mountSidePanel({ document: doc as unknown as Document, store, now: () => NOW, onAnswer: vi.fn() });
+    const says = (): string => allText(root).join('').replace(/\s+/g, ' ');
+    const links = (): string[] => collectByAttr(root, 'href').map((a) => a.getAttribute('href') ?? '')
+      .filter((href) => href.includes('#settings'));
+    return { store, root, says, links };
+  };
+
+  it('once the server has said that the switch is off, above what waits, with a link to the switch', () => {
+    const panel = panelWith();
+    // Not read yet, so it may well be on.
+    expect(panel.says()).toContain('Send the follow-up?');
+    expect(panel.says()).not.toContain('turn on Approvals');
+
+    panel.store.applyBridgeMode({ notification: true, approval: false, read: true });
+    expect(panel.says()).toContain(HINT);
+    expect(panel.says().indexOf(HINT)).toBeLessThan(panel.says().indexOf('Send the follow-up?'));
+    expect(panel.links()).toEqual(['https://home.example:7777/#settings/notifications/find/notification-channels']);
+
+    // Turned on: the buttons are there, and nothing is left to turn on.
+    panel.store.applyBridgeMode({ notification: true, approval: true, read: true });
+    expect(collectByAttr(panel.root, ASK_CARD_ATTR)).toHaveLength(1);
+    expect(panel.says()).not.toContain('turn on Approvals');
+
+    // A switch that could not be read again is not one that is off.
+    panel.store.applyBridgeMode(DEFAULT_BRIDGE_MODE);
+    expect(collectByAttr(panel.root, ASK_CARD_ATTR)).toHaveLength(0);
+    expect(panel.says()).not.toContain('turn on Approvals');
+  });
+
+  it('while nothing waits as well, and once for any number that do', () => {
+    const empty = panelWith({ approvals: { items: [], fetched_at: NOW, error: null } });
+    expect(empty.says()).toContain('No pending approvals.');
+    expect(empty.says()).not.toContain('turn on Approvals');
+    empty.store.applyBridgeMode({ notification: true, approval: false, read: true });
+    expect(empty.says()).toContain(HINT);
+
+    const many = panelWith({ approvals: { items: [1, 2, 3].map((n) => ({ ...ask, ask_id: `ask-${n}` })), fetched_at: NOW, error: null } });
+    many.store.applyBridgeMode({ notification: true, approval: false, read: true });
+    expect(many.says().split(HINT)).toHaveLength(2);
+  });
+
+  it('not over a review, which is read and decided in Recued either way', () => {
+    const review = { ...ask, owner_review: { proposal_id: 'p-1' } } as unknown as typeof ask;
+    const panel = panelWith({ approvals: { items: [review], fetched_at: NOW, error: null } });
+    panel.store.applyBridgeMode({ notification: true, approval: false, read: true });
+    expect(panel.says()).toContain('Read and decide');
+    expect(panel.says()).not.toContain('turn on Approvals');
+  });
+
+  it('in words alone while the server has no address to link to', () => {
+    const panel = panelWith({ pair: { paired: true, server_url: null, server_display_name: 'Home' } });
+    panel.store.applyBridgeMode({ notification: true, approval: false, read: true });
+    expect(panel.says()).toContain(HINT);
+    expect(panel.links()).toEqual([]);
   });
 });
 

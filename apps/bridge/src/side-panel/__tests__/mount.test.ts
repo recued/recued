@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { ASK_CARD_NOTE_ATTR } from '@recued/ui-shared/approval-card';
 import { mountSidePanel, sameSitesLists } from '../mount.js';
 import { createSidePanelStore, type SidePanelSitesState } from '../store/local-store.js';
 import { createSidePanelFolds, SIDE_PANEL_FOLD_ATTR, SIDE_PANEL_FOLDS_STORAGE_KEY } from '../folds.js';
@@ -248,6 +249,55 @@ describe('D-169 P1 side-panel mount', () => {
     expect(sameSitesLists(sites, { ...sites, keep: [] })).toBe(false);
     expect(sameSitesLists(sites, { ...sites, keep: [{ entry: { site: 'console.example.com', every_minutes: 5, mode: 'session' } }] }))
       .toBe(false);
+  });
+
+  it('2026-12-26 — a reason half typed on an approval stays when another approval comes or goes', () => {
+    const { doc, root } = makeFocusDocument();
+    const store = createSidePanelStore({
+      pair: { paired: true, server_url: 'https://local.recued.test', server_display_name: 'Local Recued' },
+      bridge_mode: { notification: false, approval: true },
+    });
+    mountSidePanel({ document: doc as unknown as Document, store, now: () => 1_800_000_000_000, onAnswer: async () => {} });
+    const waiting = (...ids: string[]): void => store.applyBusFrames({ recipe_results: [], notifications: [],
+      approvals: ids.map((ask_id) => ({ ask_id, title: `Ask ${ask_id}`, text: 'May they?', options: [{ id: 'yes', label: 'Yes' }],
+        created_at: 1_799_999_000_000, note_prompt: 'optional' as const })) }, { fetched_at: 1_800_000_000_000, error: null });
+    const reason = (id: string) => findByAttr(root, ASK_CARD_NOTE_ATTR, id) as FakeElement & { value?: string; focus(): void };
+    waiting('a', 'b');
+    const typed = reason('b');
+    typed.value = 'Because she asked';
+    typed.focus();
+    waiting('b', 'c');
+    expect(reason('b')).not.toBe(typed);
+    expect(reason('b').value).toBe('Because she asked');
+    expect(doc.activeElement).toBe(reason('b'));
+    expect(reason('c').value).not.toBe('Because she asked');
+  });
+
+  it('D-177 N.10 — an answer that changed nothing is said above the approval that asks again, and goes with it', () => {
+    const { doc, root } = makeFocusDocument();
+    const store = createSidePanelStore({
+      pair: { paired: true, server_url: 'https://local.recued.test', server_display_name: 'Local Recued' },
+      bridge_mode: { notification: false, approval: true },
+    });
+    mountSidePanel({ document: doc as unknown as Document, store, now: () => 1_800_000_000_000, onAnswer: async () => {} });
+    const waiting = (...ids: string[]): void => store.applyBusFrames({ recipe_results: [], notifications: [],
+      approvals: ids.map((ask_id) => ({ ask_id, title: `Ask ${ask_id}`, text: 'May they?', options: [{ id: 'yes', label: 'Yes' }],
+        created_at: 1_799_999_000_000 })) }, { fetched_at: 1_800_000_000_000, error: null });
+    const shown = (): string => textOf(findByAttr(root, SIDE_PANEL_SECTION_ATTR, 'approvals')!);
+    waiting('newer');
+    expect(shown()).not.toContain('did not count');
+    store.applyAnswerNote('A newer approval asks for this too.');
+    expect(shown()).toContain('Your answer did not count. A newer approval asks for this too.');
+    expect(shown().indexOf('did not count')).toBeLessThan(shown().indexOf('Ask newer'));
+    // The next answer takes it away.
+    store.applyAnswerNote(undefined);
+    expect(shown()).not.toContain('did not count');
+    // So does the newer approval, once it was answered elsewhere: the next one that comes has nothing to do with it.
+    store.applyAnswerNote('A newer approval asks for this too.');
+    waiting();
+    waiting('another');
+    expect(shown()).toContain('Ask another');
+    expect(shown()).not.toContain('did not count');
   });
 
   it("throws when <main id='root'> is absent", () => {

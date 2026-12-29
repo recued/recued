@@ -1,7 +1,7 @@
 /** D-419 §5.2 — on track or behind is the server's arithmetic, and a read that failed or was incomplete never counts. */
 import { describe, expect, it } from 'vitest';
 import type { Goal, GoalReading } from '@recued/contracts';
-import { goalStanding } from '../goal-standing.js';
+import { goalDayOf, goalStanding } from '../goal-standing.js';
 
 const TZ = 'Europe/Madrid';
 const at = (day: string, time = '09:00'): number => Date.parse(`${day}T${time}:00+01:00`);
@@ -47,6 +47,29 @@ describe('D-419 — where a goal stands', () => {
   it('judges an old reading on the day it was read, not against where the pace is today', () => {
     const readings = [read('2027-01-01', 3_000), read('2027-01-11', 2_000)];
     expect(goalStanding(owed, readings, at('2027-01-21', '18:00'), TZ)).toMatchObject({ kind: 'on_track', expected: 2_100, now: { value: 2_000 } });
+  });
+
+  it('⛔ a number read in the night is of the day before: its goal does not fall behind while it keeps still', () => {
+    const still = (now: number): boolean => new Date(now + 3_600_000).getUTCHours() < 8;
+    const stands = (value: number, time: string, quiet?: (now: number) => boolean) =>
+      goalStanding(owed, [read('2027-01-01', 3_000), { ...read('2027-01-12', value), at: at('2027-01-12', time) }], at('2027-01-12', '18:00'), TZ, quiet);
+    // An even pace is at 2,100 on the 11th and at 2,000 on the 12th.
+    expect(stands(2_050, '02:42', still)).toMatchObject({ kind: 'on_track', expected: 2_100 });
+    expect(stands(2_050, '08:00', still)).toMatchObject({ kind: 'behind', expected: 2_000 });
+    expect(stands(2_050, '02:42')).toMatchObject({ kind: 'behind', expected: 2_000 });
+    // One that is worse than the day before allowed is behind at night too.
+    expect(stands(2_150, '02:42', still)).toMatchObject({ kind: 'behind', expected: 2_100 });
+  });
+
+  it.each<[string, string, string, (hour: number) => boolean]>([
+    ['a night goes with the day before it', '02:42', '2027-01-11', (hour) => hour < 8],
+    ['the morning begins the day', '08:00', '2027-01-12', (hour) => hour < 8],
+    ['⛔ quiet hours that begin in the evening leave that evening to its own day', '22:30', '2027-01-12', (hour) => hour >= 22 || hour < 7],
+    ['and the night after them goes with it', '06:59', '2027-01-11', (hour) => hour >= 22 || hour < 7],
+    ['⛔ somebody who sleeps by day has no night to go with it', '10:00', '2027-01-12', (hour) => hour >= 9 && hour < 17],
+    ['with no quiet at all, a day is the calendar\'s', '00:01', '2027-01-12', () => false],
+  ])('counts a moment to the goal\'s day: %s', (_name, time, day, quiet) => {
+    expect(goalDayOf(at('2027-01-12', time), TZ, (now) => quiet(new Date(now + 3_600_000).getUTCHours()))).toBe(day);
   });
 
   it('⛔ the pace it shows is the one it is judged by: never "on track" beside a better one, nor "behind" beside a worse', () => {

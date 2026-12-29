@@ -156,6 +156,9 @@ export const recordStartsGained = (input: {
   });
 };
 
+/** A rule's `on` as compiled: what it starts on, and the values and fields that narrow it. */
+type CompiledShorthand = Pick<EventTrigger, 'pattern' | 'filter' | 'fields'>;
+
 /** What the copy is made with: where the server reads each piece. */
 export interface RecordStartsSimulationDeps {
   readonly installed: (recipe_id: string) => boolean;
@@ -167,14 +170,14 @@ export interface RecordStartsSimulationDeps {
   readonly recipeAiAutomation: (recipe_id: string) => boolean;
   /** A rule's `on`, compiled as `triggers.create` compiles it: null when the request gives none, `refused` when the
    *  rpc would refuse it. */
-  readonly shorthand: (args: Readonly<Record<string, unknown>>) => { readonly pattern: string } | null | 'refused';
+  readonly shorthand: (args: Readonly<Record<string, unknown>>) => CompiledShorthand | null | 'refused';
   readonly now: () => number;
 }
 
 /** A rule's `on`, compiled as `triggers.create` and `triggers.update` compile it (`compileShorthand`), with the mail
  *  fact types they read: `refused` where they refuse it. */
 export const previewShorthand = (options: Parameters<typeof compileShorthand>[1]) =>
-  (args: Readonly<Record<string, unknown>>): { readonly pattern: string } | null | 'refused' => {
+  (args: Readonly<Record<string, unknown>>): CompiledShorthand | null | 'refused' => {
     try {
       return compileShorthand(args, options);
     } catch {
@@ -211,6 +214,10 @@ const copyOf = (rows: readonly EventTrigger[]): EventTriggersStore & { rename(fr
       const next: EventTrigger = { ...row };
       if (patch.enabled !== undefined) next.enabled = patch.enabled;
       if (patch.pattern !== undefined) next.pattern = patch.pattern;
+      if (patch.filter === null) delete next.filter;
+      else if (patch.filter !== undefined) next.filter = patch.filter;
+      if (patch.fields === null) delete next.fields;
+      else if (patch.fields !== undefined) next.fields = patch.fields;
       if (patch.dish_id === null) delete next.dish_id;
       else if (patch.dish_id !== undefined) next.dish_id = patch.dish_id;
       byId.set(trigger_id, next);
@@ -387,6 +394,9 @@ export const simulateRecordStartChange = (
       const pattern = compiled?.pattern ?? text(request.pattern);
       const publisher_id = text(request.publisher_id);
       if (recipe_id === undefined || publisher_id === undefined || pattern === undefined) return null;
+      // Its own `filter` narrows a `pattern`; an `on` is narrowed by its `where`.
+      const filter = compiled?.filter ?? settingsOf(request.filter);
+      if (request.filter !== undefined && (compiled !== null || filter === undefined)) return null;
       const overlay = request.config_overlay === undefined || request.config_overlay === null
         ? {} : settingsOf(request.config_overlay);
       if (overlay === undefined) return null;
@@ -409,6 +419,7 @@ export const simulateRecordStartChange = (
       store.create({
         trigger_id: NEW_TRIGGER_ID, recipe_id, publisher_id, pattern,
         enabled: request.enabled === undefined ? true : request.enabled === true, dish_id, created_at: deps.now(),
+        ...(filter !== undefined ? { filter } : {}), ...(compiled?.fields !== undefined ? { fields: compiled.fields } : {}),
       });
       break;
     }
@@ -431,7 +442,8 @@ export const simulateRecordStartChange = (
       if (request.pattern !== undefined && pattern === undefined) return null;
       store.update(row.trigger_id, {
         ...(request.enabled !== undefined ? { enabled: request.enabled === true } : {}),
-        ...(pattern !== undefined ? { pattern } : {}),
+        // On the owner's own rule, what narrowed the old pattern never carries over.
+        ...(pattern !== undefined ? { pattern, ...(row.origin !== 'recipe' ? { filter: compiled?.filter ?? null, fields: compiled?.fields ?? null } : {}) } : {}),
         ...(typeof request.dish_id === 'string' ? { dish_id: request.dish_id } : {}),
       });
       break;

@@ -45,6 +45,12 @@ describe('packWriteStaysInRecued — a pack\'s own records', () => {
 });
 
 describe('kernelWriteStaysInRecued', () => {
+  it('D-434 identifies only the private review as a local write, under either name', () => {
+    expect(kernelWriteStaysInRecued('core.webhook.conversation.track', [])).toBe(true);
+    expect(kernelWriteStaysInRecued('webhook-conversation-track', [{ project: 'maple/shop' }])).toBe(true);
+    expect(kernelWriteStaysInRecued('webhook-event-get', [])).toBe(false);
+  });
+
   it('a booking or a commitment is local whatever its args — no pack may back one outside', () => {
     for (const id of [
       'booking-create', 'core.work-entity.booking.update', 'commitment-create',

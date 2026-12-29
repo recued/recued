@@ -105,6 +105,11 @@ ${DISH_START_STYLES}
   width:30px;height:30px;flex:none;display:grid;place-items:center;font-size:14px;font-weight:700}
 .automation-flow .af-copy {flex:1}
 .automation-flow .af-description {color:var(--af-muted);display:block;font-size:13px;margin-top:2px}
+.automation-flow .af-meets,.automation-flow #af-inspect p.af-meets {color:light-dark(#945100,#ffbb63)}
+.automation-flow .af-node .af-meets {display:block;margin-top:5px;font-size:13px}
+.automation-flow .af-meeting {border-left:3px solid light-dark(#945100,#ffbb63);padding-left:12px;margin-top:14px}
+.automation-flow .af-meeting .af-links {margin-top:5px}
+.automation-flow .af-meeting .af-links+.af-meets {margin-top:12px}
 .automation-flow .af-time {display:block;margin-top:3px;font-size:12px;color:var(--af-muted);font-variant-numeric:tabular-nums}
 .automation-flow .af-chevron {color:var(--af-muted);font-size:19px}
 .automation-flow small {font-size:11px;font-weight:650}

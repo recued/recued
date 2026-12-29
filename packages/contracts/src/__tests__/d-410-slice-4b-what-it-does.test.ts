@@ -313,6 +313,26 @@ describe('D-410 slice 4b — an AI automation\'s What it does (§17.3)', () => {
     expect(server).toMatchObject({ text: 'Recued is paused, so no automation works until it resumes.', shared: true });
   });
 
+  // D-432 — the owner's automations its mail does not start, by name.
+  it('names the owner\'s own automations that start on the same emails, each with the way to it', () => {
+    const held = (held_back: AiAutomationWhatFacts['held_back']) => linesOf(aiAutomationWhatItDoes(facts({ held_back })), 'others')
+      .filter(({ key }) => key.startsWith('held_back')).map(({ key, text, where, unreadable }) => [key, text, where, unreadable]);
+    expect(held([
+      { automation_id: 'dsh_tasks', name: 'Emails to tasks', mailboxes: ['shop@example.com', 'help@example.com'], all: false },
+      { automation_id: 'dsh_log', name: 'Mail log', mailboxes: [], all: true },
+    ])).toEqual([
+      ['held_back:dsh_tasks', '“Emails to tasks” starts on new emails to shop@example.com and help@example.com too. One this automation takes does not start it.',
+        { kind: 'automation', automation_id: 'dsh_tasks', words: '“Emails to tasks”' }, undefined],
+      ['held_back:dsh_log', '“Mail log” starts on new emails to every mailbox too. One this automation takes does not start it.',
+        { kind: 'automation', automation_id: 'dsh_log', words: '“Mail log”' }, undefined],
+    ]);
+    expect(held('unreadable')).toEqual([['held_back', 'Recued could not read which other automations start on its mail.', undefined, true]]);
+    expect(held(undefined)).toEqual([]);
+    // Neither readable, and one line says so.
+    expect(linesOf(aiAutomationWhatItDoes(facts({ others: 'unreadable', held_back: 'unreadable' })), 'others').filter((each) => each.unreadable).map(({ key }) => key))
+      .toEqual(['automations']);
+  });
+
   it('names the other automations on its mail, each linked to its own page', () => {
     const page = aiAutomationWhatItDoes(facts({
       others: [

@@ -31,6 +31,7 @@ import {
   ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR,
   ATTENTION_GATEWAY_ASK_EMAIL_CODE_ATTR,
   ATTENTION_GATEWAY_ASK_RECORD_LINK_ATTR,
+  ATTENTION_GATEWAY_ASK_CONFIRM_ATTR,
   ATTENTION_GATEWAY_ASK_ROW_ATTR,
   ATTENTION_GATEWAY_ASK_TAKE_OVER_ATTR,
   ATTENTION_GATEWAY_ASK_WHY_ATTR,
@@ -76,7 +77,8 @@ interface FakeEl extends HTMLElement {
   childList: FakeEl[];
   parentRef: FakeEl | null;
   listeners: Map<string, Set<(event: Event) => void>>;
-  fireAction(attrs: Record<string, string>): void;
+  /** `at` where the time and the place of the click matter. */
+  fireAction(attrs: Record<string, string>, at?: Partial<MouseEvent>): void;
 }
 
 interface FakeDoc {
@@ -153,7 +155,7 @@ const makeFakeEl = (tag: string): FakeEl => {
     removeEventListener(type: string, fn: EventListenerOrEventListenerObject) {
       listeners.get(type)?.delete(fn as (event: Event) => void);
     },
-    fireAction(actionAttrs) {
+    fireAction(actionAttrs, at) {
       const actionTarget = {
         getAttribute(name: string): string | null {
           return actionAttrs[name] ?? null;
@@ -165,6 +167,7 @@ const makeFakeEl = (tag: string): FakeEl => {
       const event = {
         target: actionTarget,
         preventDefault: vi.fn(),
+        ...at,
       } as unknown as Event;
       for (const fn of listeners.get('click') ?? []) fn(event);
     },
@@ -3207,8 +3210,8 @@ describe('D-174 - approval attention top-bar adapter', () => {
     await handle.whenLoaded();
     topbar.fireAction({ 'data-action': 'open-attention' });
     const answer = { 'data-action': 'gateway-ask-answer', 'data-ask-id': 'gw-always', 'data-option-id': 'allow_trigger' };
-    topbar.fireAction(answer);
-    await tick();
+    const confirmed = async (): Promise<void> => { topbar.fireAction(answer); topbar.fireAction(answer); await tick(); };
+    await confirmed();
     expect(runPendingAskSubmitAnswer).toHaveBeenCalledWith({ ask_id: 'gw-always', option_id: 'allow_trigger' });
     // The row stays, answerable, and nothing says it failed: a cancel is the caller's own abort, which the tray never
     // shows (`resolveSurfaceErrorDisplay`).
@@ -3217,10 +3220,202 @@ describe('D-174 - approval attention top-bar adapter', () => {
     expect(topbar.innerHTML).not.toContain('aria-busy="true"');
     expect(topbar.innerHTML).not.toContain('Couldn&#39;t answer gateway ask');
     expect(topbar.innerHTML).not.toContain('Cancelled.');
-    // Answered again and failing for another reason: said so.
-    topbar.fireAction(answer);
-    await tick();
+    // The owner took the whole answer back, so it asks for its second click again.
+    expect(topbar.innerHTML).not.toContain(ATTENTION_GATEWAY_ASK_CONFIRM_ATTR);
+    // Answered again and failing for another reason: said so, and one click tries it once more.
+    await confirmed();
     expect(topbar.innerHTML).toContain('Couldn&#39;t answer gateway ask');
+    expect(topbar.innerHTML).toContain('Confirm: Always allow for this trigger');
+    topbar.fireAction(answer);
+    expect(runPendingAskSubmitAnswer).toHaveBeenCalledTimes(3);
+    handle.dispose();
+  });
+
+  // 2026-12-26 — the owner: "in webclient -> always allow youtube.com -> click -> done, bridge -> … confirm?": one rule
+  // everywhere. This list took one click for everything, what cannot be undone included.
+  const ASKS_TWICE = {
+    removal: ask('gw-remove', { title: 'Approve: Remove an event — cannot be undone',
+      options: [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }] }),
+    site: ask('gw-site', { title: 'Approve: Click a button on a page', options: [{ id: 'approve', label: 'Approve' },
+      { id: 'allow_site_always', label: 'Always allow youtube.com' }, { id: 'deny', label: 'Deny' }] }),
+  };
+  const answerOf = (ask_id: string, option_id: string) =>
+    ({ 'data-action': 'gateway-ask-answer', 'data-ask-id': ask_id, 'data-option-id': option_id });
+  const openedWith = async (...asks: ReturnType<typeof ask>[]) => {
+    const runPendingAskSubmitAnswer = vi.fn<AsksSubmitAnswerCaller>(() => new Promise(() => {}));
+    const { topbar, handle } = mountFor({ rows: () => [], runPendingAsksList: vi.fn(async () => ({ asks })), runPendingAskSubmitAnswer });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    return { topbar, handle, sent: runPendingAskSubmitAnswer };
+  };
+
+  it.each([
+    ['what cannot be undone', ASKS_TWICE.removal, 'approve', 'Confirm: Approve', 'This cannot be undone. Confirm only if you mean it.'],
+    ['an answer that allows more than this one time', ASKS_TWICE.site, 'allow_site_always', 'Confirm: Always allow youtube.com',
+      'This allows more than this one time. Confirm only if you mean it.'],
+  ])('asks a second click for %s, on its own button, saying why', async (_name, held, option_id, label, why) => {
+    const { topbar, handle, sent } = await openedWith(held);
+    expect(topbar.innerHTML).not.toContain(ATTENTION_GATEWAY_ASK_CONFIRM_ATTR);
+    // Room for the longer label from the start: the button stays where it was clicked.
+    expect([...topbar.innerHTML.matchAll(/data-recued-asks-again="([^"]+)"/gu)].map(([, room]) => room)).toEqual([label]);
+    topbar.fireAction(answerOf(held.ask_id, option_id));
+    await tick();
+    expect(sent).not.toHaveBeenCalled();
+    expect(topbar.innerHTML).toContain(`${ATTENTION_GATEWAY_ASK_CONFIRM_ATTR}="${held.ask_id}">${why}`);
+    const button = topbar.innerHTML.split('<button').find((each) => each.includes(`data-option-id="${option_id}"`))!;
+    expect(button).toContain('attention-row-action--confirm');
+    expect(button).toContain(`aria-label="${label}: `);
+    topbar.fireAction(answerOf(held.ask_id, option_id));
+    expect(sent.mock.calls).toEqual([[{ ask_id: held.ask_id, option_id }]]);
+    handle.dispose();
+  });
+
+  it('answers a plain yes with one click, and a no to what cannot be undone', async () => {
+    const { topbar, handle, sent } = await openedWith(ASKS_TWICE.site, ASKS_TWICE.removal);
+    topbar.fireAction(answerOf('gw-site', 'approve'));
+    topbar.fireAction(answerOf('gw-remove', 'deny'));
+    expect(sent.mock.calls).toEqual([[{ ask_id: 'gw-site', option_id: 'approve' }], [{ ask_id: 'gw-remove', option_id: 'deny' }]]);
+    handle.dispose();
+  });
+
+  // One click gives a plain yes, so a new approval must not come up under the pointer of someone about to give it.
+  it('keeps its rows where they are while it is open, a new one at the end, and opens with the newest first', async () => {
+    let asks = [ask('gw-1', { created_at: 1_700_000_000_100 }), ask('gw-3', { created_at: 1_700_000_000_300 })];
+    const { topbar, handle, sub } = mountFor({ rows: () => [approval('ap-2', { created_at: 1_700_000_000_200 })], asks: () => asks });
+    await handle.whenLoaded();
+    const rows = (): string[] => [...topbar.innerHTML.matchAll(/data-(?:ask|approval)-id="([^"]+)"/g)].map(([, id]) => id!)
+      .filter((id, at, all) => all.indexOf(id) === at);
+    const bell = { 'data-action': 'open-attention' };
+    topbar.fireAction(bell);
+    expect(rows()).toEqual(['gw-3', 'ap-2', 'gw-1']);
+    asks = [...asks, ask('gw-4', { created_at: 1_700_000_000_400 })];
+    sub.fire('notification.ask', { kind: 'notification.ask', ask_id: 'gw-4' });
+    await handle.whenLoaded();
+    expect(rows()).toEqual(['gw-3', 'ap-2', 'gw-1', 'gw-4']);
+    // Answered elsewhere, one leaves; the others stay in their order.
+    asks = asks.filter(({ ask_id }) => ask_id !== 'gw-3');
+    sub.fire('notification.ask_closed', { kind: 'notification.ask_closed', ask_id: 'gw-3' });
+    await handle.whenLoaded();
+    expect(rows()).toEqual(['ap-2', 'gw-1', 'gw-4']);
+    topbar.fireAction(bell);
+    topbar.fireAction(bell);
+    expect(rows()).toEqual(['gw-4', 'ap-2', 'gw-1']);
+    handle.dispose();
+  });
+
+  it('opened before its lists are there, it leads with the newest once both are', async () => {
+    let load!: (value: { asks: ServerPendingAsk[] }) => void;
+    const { topbar, handle } = mountFor({ rows: () => [approval('ap-2', { created_at: 1_700_000_000_200 })],
+      runPendingAsksList: () => new Promise((resolve) => { load = resolve; }) });
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    await tick();
+    load({ asks: [ask('gw-3', { created_at: 1_700_000_000_300 })] });
+    await handle.whenLoaded();
+    expect(topbar.innerHTML.indexOf('data-ask-id="gw-3"')).toBeGreaterThan(-1);
+    expect(topbar.innerHTML.indexOf('data-ask-id="gw-3"')).toBeLessThan(topbar.innerHTML.indexOf('data-approval-id="ap-2"'));
+    handle.dispose();
+  });
+
+  // The row that moves up has its button where the answered one had it, and the button that asks stands in its own place.
+  it('two quick clicks on one spot give no lasting answer, and none for the next approval', async () => {
+    const { topbar, handle, sent } = await openedWith(ASKS_TWICE.site, ASKS_TWICE.removal);
+    const spot = (timeStamp: number) => ({ detail: 1, clientX: 700, clientY: 300, timeStamp });
+    vi.spyOn(performance, 'now').mockReturnValue(9_001_700);
+    sent.mockResolvedValue({ ok: true } as never);
+    topbar.fireAction(answerOf('gw-site', 'allow_site_always'), spot(9_000_000));
+    topbar.fireAction(answerOf('gw-site', 'allow_site_always'), spot(9_000_150));
+    expect(sent).not.toHaveBeenCalled();
+    expect(topbar.innerHTML).toContain('Confirm: Always allow youtube.com');
+    topbar.fireAction(answerOf('gw-site', 'allow_site_always'), spot(9_001_600));
+    expect(sent).toHaveBeenCalledTimes(1);
+    await tick();
+    topbar.fireAction(answerOf('gw-remove', 'deny'), spot(9_002_300));
+    expect(sent).toHaveBeenCalledTimes(1);
+    topbar.fireAction(answerOf('gw-remove', 'deny'), spot(9_002_900));
+    expect(sent.mock.calls.at(-1)).toEqual([{ ask_id: 'gw-remove', option_id: 'deny' }]);
+    vi.restoreAllMocks();
+    handle.dispose();
+  });
+
+  it('a first click on one answer is none for another that asks twice too', async () => {
+    const both = ask('gw-both', { title: 'Approve: Click a button on a page', options: [{ id: 'approve', label: 'Approve' },
+      { id: 'allow_site_session', label: 'Allow on youtube.com for this session' }, { id: 'allow_site_always', label: 'Always allow youtube.com' }] });
+    const { topbar, handle, sent } = await openedWith(both);
+    topbar.fireAction(answerOf('gw-both', 'allow_site_session'));
+    topbar.fireAction(answerOf('gw-both', 'allow_site_always'));
+    expect(sent).not.toHaveBeenCalled();
+    expect([...topbar.innerHTML.matchAll(/>\s*(Confirm: [^<]+?)\s*</gu)].map(([, label]) => label)).toEqual(['Confirm: Always allow youtube.com']);
+    topbar.fireAction(answerOf('gw-both', 'allow_site_always'));
+    expect(sent).toHaveBeenCalledWith({ ask_id: 'gw-both', option_id: 'allow_site_always' });
+    handle.dispose();
+  });
+
+  it('one that goes away without an answer given here holds the next click: the others moved up', async () => {
+    let asks = [ask('gw-1', { created_at: 1_700_000_000_100 }), ask('gw-3', { created_at: 1_700_000_000_300 })];
+    const runPendingAskSubmitAnswer = vi.fn(async () => ({ ok: true as const }));
+    const { topbar, handle, sub } = mountFor({ rows: () => [], runPendingAsksList: vi.fn(async () => ({ asks })), runPendingAskSubmitAnswer });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    vi.spyOn(performance, 'now').mockReturnValue(20_000_000);
+    asks = asks.filter(({ ask_id }) => ask_id !== 'gw-3');
+    sub.fire('notification.ask_closed', { kind: 'notification.ask_closed', ask_id: 'gw-3' });
+    await handle.whenLoaded();
+    const click = (timeStamp: number): void => { topbar.fireAction(answerOf('gw-1', 'reject'), { detail: 1, clientX: 700, clientY: 300, timeStamp }); };
+    click(20_000_300);
+    expect(runPendingAskSubmitAnswer).not.toHaveBeenCalled();
+    click(20_001_300);
+    expect(runPendingAskSubmitAnswer).toHaveBeenCalledWith({ ask_id: 'gw-1', option_id: 'reject' });
+    vi.restoreAllMocks();
+    handle.dispose();
+  });
+
+  it('one answered here holds no click on another further away, and neither does one that went while the list was closed', async () => {
+    let asks = [1, 2, 3].map((n) => ask(`gw-${n}`, { created_at: 1_700_000_000_000 + n }));
+    const runPendingAskSubmitAnswer = vi.fn(async ({ ask_id }: { ask_id: string }) => {
+      asks = asks.filter((each) => each.ask_id !== ask_id);
+      return { ok: true as const };
+    });
+    const { topbar, handle, sub } = mountFor({ rows: () => [], runPendingAsksList: vi.fn(async () => ({ asks })), runPendingAskSubmitAnswer });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    vi.spyOn(performance, 'now').mockReturnValue(30_000_100);
+    topbar.fireAction(answerOf('gw-3', 'approve'), { detail: 1, clientX: 700, clientY: 300, timeStamp: 30_000_000 });
+    await handle.whenLoaded();
+    await tick();
+    topbar.fireAction(answerOf('gw-1', 'approve'), { detail: 1, clientX: 700, clientY: 600, timeStamp: 30_000_400 });
+    await tick();
+    expect(runPendingAskSubmitAnswer.mock.calls.map(([sent]) => sent.ask_id)).toEqual(['gw-3', 'gw-1']);
+    // Closed, one goes away on its own; opened at once, nothing moved under the pointer.
+    asks = [ask('gw-4'), ask('gw-5')];
+    sub.fire('notification.ask', { kind: 'notification.ask', ask_id: 'gw-5' });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    vi.spyOn(performance, 'now').mockReturnValue(30_010_000);
+    asks = [ask('gw-4')];
+    sub.fire('notification.ask_closed', { kind: 'notification.ask_closed', ask_id: 'gw-5' });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    topbar.fireAction(answerOf('gw-4', 'approve'), { detail: 1, clientX: 700, clientY: 300, timeStamp: 30_010_300 });
+    await tick();
+    expect(runPendingAskSubmitAnswer.mock.calls.at(-1)![0].ask_id).toBe('gw-4');
+    vi.restoreAllMocks();
+    handle.dispose();
+  });
+
+  it('each approval keeps its own question, and closing the list ends them all', async () => {
+    const { topbar, handle, sent } = await openedWith(ASKS_TWICE.site, ASKS_TWICE.removal);
+    topbar.fireAction(answerOf('gw-site', 'allow_site_always'));
+    // Another approval asks too, and the first one's line stays: gone, it would move the rows below it under the pointer.
+    topbar.fireAction(answerOf('gw-remove', 'approve'));
+    const asked = [...topbar.innerHTML.matchAll(/aria-describedby="(recued-attention-gateway-ask-confirm[^"]*)"/gu)].map(([, id]) => id!);
+    expect(new Set(asked).size).toBe(2);
+    for (const id of asked) expect(topbar.innerHTML.split(`id="${id}"`)).toHaveLength(2);
+    expect(sent).not.toHaveBeenCalled();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    expect(topbar.innerHTML).not.toContain(ATTENTION_GATEWAY_ASK_CONFIRM_ATTR);
+    topbar.fireAction(answerOf('gw-site', 'allow_site_always'));
+    expect(sent).not.toHaveBeenCalled();
     handle.dispose();
   });
 

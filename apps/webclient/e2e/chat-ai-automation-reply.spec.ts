@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+import { untilRead } from './helpers/second-click.js';
 
 /** D-410 slice 4a, part 2 — an AI automation's held reply, changed on its card in the case's Chat (§1.1, §15.5). The
  *  ask's "Change it in Chat" lands on the card; the owner rewrites the reply in its field, stays in it through a
@@ -79,6 +80,7 @@ test('a held reply is rewritten on its card, kept through a redraw, and sent as 
 
   // Rewritten again, the yes carries it as shown, trimmed, and the card settles.
   await page.locator(FIELD).fill('  Hello Dana,\n\nIt reaches you Friday.\n');
+  await untilRead(page);
   await page.locator(APPROVE).click();
   await expect(card).toHaveAttribute('data-status', 'approved');
   await expect(page.locator(FIELD)).toHaveCount(0);

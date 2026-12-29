@@ -19,6 +19,7 @@ import {
   parseRunSearchScope,
   runMatchesSearchScope,
   isCliFailureDetail,
+  isHeldRunAnchorStatus,
   isLocalMutationReceiptSummary,
   provenanceAttributionFromSource,
   renderActorLabel,
@@ -54,6 +55,7 @@ import {
   type RunOrigin,
   type RunProvenanceLink,
   type RunAnchorStatus,
+  type RunDecision,
   type ServerRpcRegistry,
 } from '@recued/contracts';
 import { feedYield } from './feed-yield.js';
@@ -403,16 +405,15 @@ const projectGatewayTrace = (
     return row;
   });
 
-const deriveApprovalOutcome = (
-  output: string | undefined,
-): RunApprovalOutcome | undefined => {
-  const out = output?.toLowerCase() ?? '';
-  if (out.includes('approval:dismiss_unseen')) return 'dismiss_unseen';
-  if (out.includes('approval:dismiss')) return 'dismiss';
-  if (out.includes('approval:allow')) return 'allow';
-  if (out.includes('approval:deny')) return 'deny';
-  if (out.includes('approval:edit')) return 'edit';
-  return undefined;
+/** What the owner answered to the steps a run held for them, once it waits no more: from their answers, kept by run
+ *  (`run_decisions`), and for a No also from the run's own record (`details.denied_by`, `preflight-resumer.ts`), which is
+ *  kept longer. 2026-12-27 — it was read from `output_string`, where nothing ever wrote an answer: Logs said an app's
+ *  contract did not allow the step the owner had refused, and that an approved run had waited for no approval. */
+const approvalOutcomeOf = (entry: AuditEntry, decisions: readonly RunDecision[]): RunApprovalOutcome | undefined => {
+  if (isHeldRunAnchorStatus(entry.commit_status)) return undefined;
+  const answers = decisions.flatMap((decision) => decision.by === 'owner' ? [decision.verdict] : []);
+  if (answers.includes('refused') || entry.errors?.some((error) => error.details?.denied_by === 'owner')) return 'deny';
+  return answers.includes('let_through') ? 'allow' : undefined;
 };
 
 const projectOrigin = (entry: AuditEntry): RunOrigin => {
@@ -752,7 +753,7 @@ export const handleExecutionGet = async (
     deps.commitStore.listByRun(runId),
     deps.approvalRecovery?.inspect(entry),
   ]);
-  const approvalOutcome = deriveApprovalOutcome(entry.output_string);
+  const approvalOutcome = approvalOutcomeOf(entry, deps.runDecisions?.forChain(runId) ?? []);
   // Resolve a recorded link only. A record may have other independent runs of the same recipe.
   const workflow_id = client?.client_kind === 'webclient' && client.instance_id
     ? deps.workflowViews?.workflowIdOf?.(runId) : undefined;

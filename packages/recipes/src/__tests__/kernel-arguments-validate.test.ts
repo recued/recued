@@ -6,6 +6,20 @@ const recipe = (step: Record<string, unknown>) => ({ recipe_id: 'typed-kernel', 
   steps: [{ id: 'result', ...step }] as Record<string, unknown>[], prefetch_steps: [], output: { render: [{ type: 'json', source: 'step.result' }] } });
 const findings = (body: unknown) => validateRecipe(body).issues.filter(issue => issue.code.startsWith('kernel_argument_'));
 describe('explicit kernel argument admission', () => {
+  it('D-434 asks for two strings and keeps event data and run identity out of the authored operation', () => {
+    const op = 'core.webhook.conversation.track';
+    const args = { event_ref: '{{context.webhook.event_ref}}', project: '{{config.project}}' };
+    expect(findings(recipe({ op, args }))).toEqual([]);
+    const issues = validateRecipe(recipe({ op, args: { event_ref: 42, payload: {}, recipe_id: 'r', run_id: 'id' } })).issues;
+    expect(issues.filter(i => i.code.startsWith('kernel_')).map(i => [i.code, i.path])).toEqual([
+      ['kernel_argument_required', 'steps[0].args.project'],
+      ['kernel_argument_type', 'steps[0].args.event_ref'],
+      ['kernel_argument_unknown', 'steps[0].args.payload'],
+      ['kernel_argument_unknown', 'steps[0].args.recipe_id'],
+      ['kernel_argument_unknown', 'steps[0].args.run_id'],
+    ]);
+  });
+
   it('checks literal work fields in op and ingredient steps without closing nested data or dynamic keys', () => {
     const body = recipe({ op: 'core.work-entity.booking.update', args: {
       id: 'booking', status: 'confirmed', source_extension_blob: { status: 'local' }, '{{config.key}}': 'later',

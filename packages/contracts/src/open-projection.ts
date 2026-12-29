@@ -89,6 +89,7 @@ import {
   type StoredRowProvenance,
 } from './origin-provenance.js';
 import { hasNestedRef, parseRef } from './resolve.js';
+import { HIDDEN_SECRET_VALUE, withoutSecretsOf } from './secret-fields.js';
 import { TARGET_SCOPE } from './values.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -271,6 +272,8 @@ export interface ComputeOpenProjectionArgs {
    *  the walk discriminates defensively (an unrecognizable step shape
    *  refuses). */
   readonly steps: readonly unknown[];
+  /** 2026-12-26 — the id of the gated action, for what the approval hides of its values (`withoutSecretsOf`). */
+  readonly action?: string;
   /** The gated step's id (`StepMeta.step_id`) — anchors `item.*`
    *  resolution to the gated step's own `foreach`. Absent ⇒ an `item.*`
    *  root at the top level refuses. */
@@ -834,7 +837,7 @@ export const computeOpenProjection = (
     return {
       projection,
       pinned_projection_hash: sha256Hex(serialized),
-      preview: buildPreview(projection),
+      preview: buildPreview(projection, args),
     };
   } catch (e) {
     if (e instanceof OpenWalkRefusal) return { refused: e.reason };
@@ -860,6 +863,13 @@ const renderPreviewValue = (value: unknown): string => {
     : s;
 };
 
+/** Whether what a source gives is hidden where it goes: `body ← config.key`, and the body has `{ api_key: "{{config.key}}" }`. */
+const goesIntoASecret = (arg: OpenProjectionArg, root: OpenProjectionRoot, shown: unknown): boolean => {
+  if (!('derived_pinned' in arg) || shown === arg.derived_pinned) return false;
+  const given = JSON.stringify(root.pinned) ?? '', text = typeof root.pinned === 'string' ? given.slice(1, -1) : given;
+  return JSON.stringify(arg.derived_pinned).includes(text) && !JSON.stringify(shown).includes(text);
+};
+
 /** Render the pinned/varies summary off a computed projection. A pure
  *  literal arg (no ref roots) renders one pinned line off its skeleton —
  *  the destination IS the literal.
@@ -871,25 +881,24 @@ const renderPreviewValue = (value: unknown): string => {
  *  mailbox, fixed all the same, were never shown (live, 2026-10-19). The owner
  *  read it as "from/to is never in the picture". The renderer folds the empty
  *  values first, then caps, and says how many it left out. */
-const buildPreview = (projection: OpenProjection): OpenProjectionPreview => {
+const buildPreview = (projection: OpenProjection, { mergedArgs, action }: Pick<ComputeOpenProjectionArgs, 'mergedArgs' | 'action'>): OpenProjectionPreview => {
+  // Beside a value may stand the name of what it is: as the recipe has it, or as it is now where that is fixed.
+  const hide = withoutSecretsOf({ ...mergedArgs, ...Object.fromEntries(projection.args.flatMap((arg) => 'derived_pinned' in arg ? [[arg.path, arg.derived_pinned]] : [])) }, action);
   const pinned: Array<{ label: string; value: string }> = [];
   const varying: Array<{ label: string; origin: string }> = [];
   for (const arg of projection.args) {
     if (arg.roots.length === 0) {
       // 2026-12-25 — or it follows from what the recipe itself says, such as the people of a list written into it: "To:
       // {{item.to}}" told the owner nothing.
-      pinned.push({ label: arg.path, value: JSON.stringify(arg.skeleton).includes('{{') ? 'as the recipe has it' : renderPreviewValue(arg.skeleton) });
+      pinned.push({ label: arg.path, value: JSON.stringify(arg.skeleton).includes('{{') ? 'as the recipe has it'
+        : renderPreviewValue(hide(arg.path, arg.skeleton)) });
       continue;
     }
     // A tainted-fed arg's derived pin IS the human-relevant line — the
     // actual resolved destination that must stay put. Root pins render
     // beneath it with their provenance arrows.
-    if ('derived_pinned' in arg) {
-      pinned.push({
-        label: arg.path,
-        value: renderPreviewValue(arg.derived_pinned),
-      });
-    }
+    const shown = 'derived_pinned' in arg ? hide(arg.path, arg.derived_pinned) : undefined;
+    if ('derived_pinned' in arg) pinned.push({ label: arg.path, value: renderPreviewValue(shown) });
     for (const root of arg.roots) {
       if (OPEN_PINNED_ORIGINS.has(root.origin)) {
         // `to ← config.to = […]` under `to = […]` says the same value twice:
@@ -900,7 +909,8 @@ const buildPreview = (projection: OpenProjection): OpenProjectionPreview => {
         if (arg.roots.length === 1 && derived.some((value) => renderPreviewValue(value) === renderPreviewValue(root.pinned))) continue;
         pinned.push({
           label: `${arg.path} ← ${root.ref}`,
-          value: renderPreviewValue(root.pinned),
+          // 2026-12-26 — by the name it comes from too: `Key ← config.api_key`.
+          value: renderPreviewValue(goesIntoASecret(arg, root, shown) || hide(root.ref, root.pinned) === HIDDEN_SECRET_VALUE ? HIDDEN_SECRET_VALUE : hide(arg.path, root.pinned)),
         });
       } else {
         varying.push({ label: `${arg.path} ← ${root.ref}`, origin: root.origin });

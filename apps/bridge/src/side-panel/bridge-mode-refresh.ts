@@ -35,7 +35,7 @@ export const createBridgeModeRefresh = (deps: {
       // failure cannot fail-close the newer sequence's successful mode.
       if (!current()) return true;
       if (reply?.ok === true) {
-        deps.store.applyBridgeMode(reply.modes ?? DEFAULT_BRIDGE_MODE);
+        deps.store.applyBridgeMode(reply.modes ? { ...reply.modes, read: true } : DEFAULT_BRIDGE_MODE);
         return true;
       }
       return false;

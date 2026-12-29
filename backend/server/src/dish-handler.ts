@@ -23,6 +23,7 @@ import { feedYield } from './feed-yield.js';
 import type { RunDecisionStore } from './storage/run-decision-store.js';
 import {
   AI_AUTOMATION_AUTO_SET_BY_SWITCH,
+  AUTOMATION_CONFLICT_CHANGES,
   EMAIL_AUTOMATION_RECIPE_ID, emailAutomationForInbox,
   type AiAutomationInbox,
   AI_AUTOMATION_PRICE_SOURCE_SET_BY_TRY,
@@ -35,7 +36,9 @@ import {
   newDishAiAutomation,
   parseDishAiAutomation,
   RpcError,
+  type AutomationConflictChange,
   type Dish,
+  type DishConflictsResponse,
   type DishAiAutomation,
   type DishGroup,
   type DishLastRun,
@@ -55,6 +58,7 @@ import { estimateSize, type StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
 import { checkReviewedTimers } from './ai-automation/playbook-evidence.js';
 import { checkedStart, checkedVersion } from './ai-automation/playbook-versions.js';
+import type { AutomationConflictsReader } from './automation-conflicts/conflicts.js';
 import type { DishStore } from './dish-store.js';
 import type { DishGroupStore } from './dish-group-store.js';
 import type { DishContextStore } from './dish-context-store.js';
@@ -92,6 +96,9 @@ export interface DishHandlerDeps {
   recipeHashOf?: (recipe_id: string) => string | null;
   readStartCounts?: () => ReadonlyMap<string, { enabled: number; total: number }>;
   readStarts?: (request: DishReviewRequest) => ReturnType<typeof readDishStarts>;
+  /** D-432 — where the owner's automations get in each other's way (`automation-conflicts/conflicts.ts`). Late-bound by the
+   *  stage that composes triggers and schedules. Absent ⇒ `dishes.conflicts` is refused (`not_configured`). */
+  conflicts?: AutomationConflictsReader;
   /** D-319 — what a new dish of a recipe starts from beyond its variable
    *  defaults (D-315's mail templates). Late-bound. */
   defaultsFor?: (recipe_id: string) => Record<string, unknown>;
@@ -1009,11 +1016,32 @@ export const dishDefaults = (
 };
 
 // ────────────────────────────────────────────────────────────────
+// D-432 — what gets in an automation's way
+// ────────────────────────────────────────────────────────────────
+
+const CONFLICT_CHANGES: ReadonlySet<string> = new Set(AUTOMATION_CONFLICT_CHANGES);
+
+const dishConflicts = async (deps: DishHandlerDeps, args: unknown): Promise<DishConflictsResponse> => {
+  if (deps.conflicts === undefined) throw new RpcError('not_configured', 'This server cannot compare automations.', 501);
+  const { dish_id, change } = (args ?? {}) as { dish_id?: unknown; change?: { method?: unknown; request?: unknown } | null };
+  if (typeof dish_id === 'string' && dish_id !== '' && change === undefined) {
+    const found = deps.conflicts.of(dish_id);
+    if (found === null) throw new RpcError('not_found', `Dish '${dish_id}' not found`, 404);
+    return { automations: found.conflicts.length === 0 ? [] : [found] };
+  }
+  if (dish_id === undefined && typeof change?.method === 'string' && CONFLICT_CHANGES.has(change.method)) {
+    return { automations: await deps.conflicts.ofChange(change.method as AutomationConflictChange, change.request) };
+  }
+  throw new RpcError('bad_request', 'Name one dish, or a change that switches an automation on.', 400);
+};
+
+// ────────────────────────────────────────────────────────────────
 // Handler slice — composeHandlers factory
 // ────────────────────────────────────────────────────────────────
 
 export type DishMethods =
   | 'dishes.list'
+  | 'dishes.conflicts'
   | 'dishes.create'
   | 'dishes.update'
   | 'dishes.use_browser'
@@ -1039,7 +1067,7 @@ export const makeDishHandlers = (
   return {
     methods: [
       'dishes.list', 'dishes.create', 'dishes.update', 'dishes.use_browser', 'dishes.delete',
-      'dishes.history', 'dishes.defaults',
+      'dishes.conflicts', 'dishes.history', 'dishes.defaults',
       'dish_groups.list', 'dish_groups.create', 'dish_groups.update', 'dish_groups.editor.get',
       'dish_groups.editor.change', 'dish_groups.delete',
     ],
@@ -1062,6 +1090,7 @@ export const makeDishHandlers = (
         }
         return deleteDish(deps, args.dish_id, args.expected_starts_revision);
       },
+      'dishes.conflicts': async (args) => dishConflicts(deps, args),
       'dishes.history': async (args) =>
         dishHistory(deps, args as { dish_id?: unknown; limit?: unknown }),
       'dishes.defaults': async (args) => dishDefaults(deps, args),

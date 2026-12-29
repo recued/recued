@@ -5,6 +5,7 @@ import type {
 } from '@recued/contracts';
 import { HARNESS_URL, SHELL_CONTENT, installFullAppHooks } from './helpers/full-app.js';
 import { openDiscoveredRecipe } from './helpers/recipes.js';
+import { untilRead } from './helpers/second-click.js';
 
 /**
  * D-410 ruling 17, part 4c's second step — the warning before a change, through the real bootstrap and the real
@@ -205,7 +206,15 @@ test('an ask answered "Always allow for this trigger": the warning names what wo
   await page.waitForFunction(() => window.__app?.ready === true);
   const card = page.locator('[data-recued-approvals-focus="ask-triage"]');
   const always = card.getByRole('button', { name: `Always allow for this trigger: ${NAME}`, exact: true });
-  await always.click();
+  // It allows more than this one time, so it takes a second click before anything is asked of the server.
+  const confirmed = async () => {
+    await untilRead(page);
+    await always.click();
+    expect((await callsOf(page)).filter(({ method }) => method === 'notification.submitAnswer')).toEqual([]);
+    await untilRead(page);
+    await card.getByRole('button', { name: `Confirm: Always allow for this trigger: ${NAME}`, exact: true }).click();
+  };
+  await confirmed();
 
   const dialog = page.getByRole('dialog', { name: 'This lets a recipe act on an AI automation\'s records' });
   await expect(dialog).toBeVisible();
@@ -231,7 +240,7 @@ test('an ask answered "Always allow for this trigger": the warning names what wo
   await expect(content).not.toContainText('Recued could not send that', { useInnerText: true });
   await expect(content).not.toContainText('Cancelled.', { useInnerText: true });
 
-  await always.click();
+  await confirmed();
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(dialog).toHaveCount(0);

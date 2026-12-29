@@ -115,6 +115,7 @@ import type { FormSubmissionStore } from '../../storage/reception-form-store.js'
 import type { ScopedWebhookEventReader } from '../../webhook-recipe-consumer.js';
 import { makeConnectionRuntimeBaseIssueSink } from '../../connection-runtime-base-issue.js';
 import { makeConnectionCredentialPersistFailureSink } from '../../connection-credential-persist-failure.js';
+import { importedUploadFolder } from '../../folder-file-attachments.js';
 import { createBrowserFiles, type BrowserFilesCollection } from '../../bridges/browser-files.js';
 
 /** Inline type alias matching the pre-extraction
@@ -253,6 +254,8 @@ export interface ComposeExecutorConfigDeps {
    *  seam the container-pick and saga wirings use for the same reason. Absent ⇒
    *  the door refuses rather than raising nothing silently. */
   getExecuteDeps?: () => { preflightNotifier?: unknown; auditLog?: unknown; mailFollowUpSend?: import('../../mail-follow-up-send-service.js').MailFollowUpSendService;
+    automationRequests?: import('../../ai-automation/automation-requests.js').AutomationRequests;
+    mailDraftSends?: import('../../mail-draft-sends.js').MailDraftSends;
     getQuoteSignoffReminderService?: () => import('../../quote-signoff-reminder-service.js').QuoteSignoffReminderService;
     getPurchaseRequests?: () => import('../../purchase-requests.js').PurchaseRequests;
     getDocumentReminders?: () => import('../../document-reminders.js').DocumentReminders;
@@ -745,7 +748,10 @@ export const composeExecutorConfig = async (
       : {}),
     // D-335 slice AP — the owner's files, for a browser step's download (and, slice AQ, upload): the
     // `data.file.received` collection, looked up when a step uses it, as the CSV Toolkit's ingest is.
-    browserFiles: createBrowserFiles(() => deps.collectionRegistry.get('file', 'received') as BrowserFilesCollection | undefined),
+    browserFiles: createBrowserFiles(
+      () => deps.collectionRegistry.get('file', 'received') as BrowserFilesCollection | undefined,
+      (id, selected) => deps.db && deps.fileStack ? importedUploadFolder(deps.db, deps.fileStack.instances, id, selected) : undefined,
+    ),
     // Shared with housekeeping (`llmQuota` declared near llmConfig setup)
     // so per-source cooldowns + free-pool round-robin survive across
     // both recipe runs and AI-driven housekeeping cycles.
@@ -1273,6 +1279,11 @@ export const composeExecutorConfig = async (
       },
       ...(deps.webhookEventReader
         ? {
+            webhookConversationTrack: async ({event_ref,project}, {recipe_id,run_id}) => {
+              const tracker=deps.getExecuteDeps?.()?.automationRequests?.github;
+              if (!tracker) throw new RpcError('not_configured','GitHub Conversations is unavailable.',503);
+              return tracker.track(deps.webhookEventReader!,{event_ref,recipe_id,run_id},project);
+            },
             webhookEventGet: async (
               { event_ref },
               { recipe_id, run_id },
@@ -1844,9 +1855,9 @@ export const composeExecutorConfig = async (
       // collection off the registry; fails closed `collection_not_found` when
       // unregistered. MCP-reserved (author 'recued', not in
       // MCP_EXPOSED_KERNEL_INGREDIENTS) — never an agent tool.
-      fileSetScanStatus: async (input) => {
+      fileSetScanStatus: async (input, step) => {
         const { handleFileSetScanStatus } = await import('../../collections/file/file-scan-status-handler.js');
-        return handleFileSetScanStatus({ registry: deps.collectionRegistry }, input);
+        return handleFileSetScanStatus({ registry: deps.collectionRegistry }, input, step.recipe_id);
       },
       // D-173 P1-dispatch — the LOCAL materialize of a reviewed reception
       // submission. The reception core-pack op (reception-intake /
@@ -2062,7 +2073,7 @@ export const composeExecutorConfig = async (
                 registry: deps.collectionRegistry,
                 blobs: deps.cacheBlobs!,
                 ...(deps.auditLog ? { auditLog: deps.auditLog } : {}),
-              }));
+              }), deps.fileStack?.instances);
               return composeFileMail({
                 ...deps.storedFiles!(),
                 claims: createMailSendClaimStore(db),
@@ -2121,10 +2132,11 @@ export const composeExecutorConfig = async (
           }
           before_dispatch = await getReminders().guardSend(input);
         }
-        const followUp = deps.getExecuteDeps?.()?.mailFollowUpSend;
+        const { mailFollowUpSend, mailDraftSends } = deps.getExecuteDeps?.() ?? {};
         try {
-          return await dispatchMailWithReplyWatch(input, followUp, guard =>
-            handleCollectionMailSend({ registry: deps.collectionRegistry }, input, guard ? { before_dispatch: guard } : undefined), before_dispatch);
+          return await dispatchMailWithReplyWatch(input, mailFollowUpSend, guard =>
+            handleCollectionMailSend({ registry: deps.collectionRegistry }, input, guard ? { before_dispatch: guard } : undefined),
+          before_dispatch, mailDraftSends);
         } catch (err) {
           // A fenced send that ended without an outcome — this attempt, or an
           // earlier one a retry just ran into — is the OWNER's to settle: ask them

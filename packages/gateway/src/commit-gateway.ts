@@ -282,7 +282,7 @@ export interface BrowserPassHooks {
     readonly slug: string;
     /** The resolved arguments (`address`, or `page` and `ref`). */
     readonly input: Record<string, unknown>;
-  }) => Promise<boolean | 'ask'>;
+  }) => Promise<boolean | 'ask' | NonNullable<StepMeta['browser_upload']>>;
 }
 
 /** D-341 slice B1 — a trigger's standing pre-approval for a held write: the run a schedule, an
@@ -743,6 +743,7 @@ const stripPreflightMarker = (
   if (stepMeta.preflight_admitted !== true
     && stepMeta.surface_dispatch_authority_input === undefined
     && stepMeta.surface_refused === undefined
+    && stepMeta.browser_upload === undefined
     && stepMeta.contract_dispatch_reservation === undefined) return stepMeta;
   const {
     preflight_admitted: _,
@@ -752,6 +753,7 @@ const stripPreflightMarker = (
     surface_dispatch_authority_input: _____,
     contract_dispatch_reservation: ______,
     surface_refused: _______,
+    browser_upload: _upload,
     ...rest
   } = stepMeta;
   return rest;
@@ -1028,7 +1030,7 @@ export const wrapWithCommitGateway = (
           // Byte-accurate cap (codex LOW fold) — the budget is durable-row
           // bytes, not UTF-16 code units; non-ASCII previews must not
           // overshoot it.
-          argsPreview = heldArgsPreview(projected);
+          argsPreview = heldArgsPreview(projected, undefined, slug);
           resolvedConnectionName =
             typeof resolved.connection === 'string' && resolved.connection.length > 0
               ? resolved.connection
@@ -1149,6 +1151,8 @@ export const wrapWithCommitGateway = (
       };
     };
 
+    // D-430. For this dispatch only, when the host verified a remembered file transfer.
+    let uploadPermit: StepMeta['browser_upload'];
     // D-177 P2 — set when the ask-branch matched a live session grant: the
     // dispatch is grant-admitted, and the Gateway must CONSUME one use at
     // the actual-proceed point below (N.4 step 4). The decision is kept so
@@ -1419,9 +1423,11 @@ export const wrapWithCommitGateway = (
             // modes remain matchable). The host's `match` closure pairs them
             // with the per-session sender candidate index (5.d).
             const fireDestinations = scopedDestinationsOnce();
+            const transfers = stripCorePrefix(slug) === 'dom-act' && browserActCallUploads(resolvedArgsForScoped ?? input);
             if (
-              // Nor does any grant stand in for one.
+              // A transfer needs its own permission, even on an old exact session grant.
               !reviewedEachTime(decision.authorization_provenance.lift_reason)
+              && !transfers
               && deps.sessionGrants !== undefined
               && identity !== undefined
               && argHashes !== undefined
@@ -1483,7 +1489,8 @@ export const wrapWithCommitGateway = (
                   slug,
                   input: resolvedArgsForScoped ?? input,
                 });
-                browserPassAdmitted = admitted === true;
+                if (transfers && stepMeta && typeof admitted === 'object' && admitted) uploadPermit = admitted;
+                browserPassAdmitted = transfers ? uploadPermit !== undefined : admitted === true;
                 browserMustAsk = admitted === 'ask';
               } catch {
                 browserPassAdmitted = false; // fail closed — the ask stands
@@ -1503,9 +1510,8 @@ export const wrapWithCommitGateway = (
               // Only the hold the run's own ceiling makes: a review an op always gets (a send, a
               // proposal, a quote, a payment, a quality check) is never waived ahead.
               && decision.authorization_provenance.lift_reason === undefined
-              // D-335 slice AQ — nor a batch putting one of the owner's files into a page, which is
-              // always asked about: a standing approval stands in for it no more than a pass does.
-              && !(stripCorePrefix(slug) === 'dom-act' && browserActCallUploads(resolvedArgsForScoped ?? input))
+              // D-430 — only the upload permission above can stand in for a transfer.
+              && !transfers
               && (
                 decision.authorization_provenance.pre_lift_approval === 'never'
                 || decision.authorization_provenance.pre_lift_approval === 'ask'
@@ -1663,7 +1669,8 @@ export const wrapWithCommitGateway = (
     // resume-grant signal. Defense-in-depth — the inner has no
     // legitimate need for it, and an adapter that branched on it
     // would be entangling itself with the gate substrate.
-    const forwardedStepMeta = stripPreflightMarker(stepMeta);
+    const stripped = stripPreflightMarker(stepMeta);
+    const forwardedStepMeta = uploadPermit && stripped ? { ...stripped, browser_upload: uploadPermit } : stripped;
 
     // No-op pass-through — without run identity the Gateway has no
     // request_id / source / depth to stamp, so it writes no commit and

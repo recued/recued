@@ -175,6 +175,17 @@ describe('D-169 P2 Slice 3 — interactive approvals section', () => {
     expect(collectByAttr(section, ASK_CARD_AGE_ATTR)[0]?.textContent).toBe('Waiting 11m');
   });
 
+  // 2026-12-26 — one click gives a plain yes here too, so a new approval must not come up under the pointer of someone
+  // about to answer an old one. The live list keeps the newest first.
+  it('lists the longest waiting first and a new one at the end, with buttons and without', () => {
+    const waiting = [1, 2, 3].map((n) => ({ ...ask, ask_id: `ask-${n}`, title: `Waiting since ${n}`, created_at: NOW - n * 1_000 }));
+    const drawn = (opts?: { onAnswer: () => void }): string[] => allText(renderApprovalsSection(
+      makeFakeDocument() as unknown as Document, frame(waiting), NOW, opts) as unknown as FakeEl)
+      .filter((text) => text.startsWith('Waiting since'));
+    expect(drawn({ onAnswer: vi.fn() })).toEqual(['Waiting since 3', 'Waiting since 2', 'Waiting since 1']);
+    expect(drawn()).toEqual(['Waiting since 3', 'Waiting since 2', 'Waiting since 1']);
+  });
+
   it('clicking an option calls onAnswer(ask_id, option_id)', () => {
     const onAnswer = vi.fn();
     const doc = makeFakeDocument();

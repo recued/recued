@@ -22,6 +22,7 @@ import {
   renderApprovalCard,
   renderAskCard,
   renderChatPlanCard,
+  approvalsShown,
   type ApprovalCardDecision,
   type ChatPlanCardDecision,
 } from '@recued/ui-shared/approval-card';
@@ -377,14 +378,15 @@ export const bootstrapApprovalsRoute = (
   const askResolveErrors = new Map<string, string>();
   const resolvingSecrets = new Map<string, boolean>();
   const secretErrors = new Map<string, { context: string; message: string }>();
-  // R20 — host-owned armed flag for a destructive gate's confirm step. Lives
+  // R20 — host-owned armed flag for the confirm step of a gate that asks for one
+  // (`riskConfirmWords`). Lives
   // here (not in the card closure) so a confirm-in-progress survives the route's
   // benign re-renders (a background bus event shouldn't yank it away). Safety is
   // the explicit two-step: resolving needs a deliberate Confirm click — there is
   // NO auto-confirm — and a pending gate is immutable, so the armed decision
   // stays bound to exactly the reviewed operation. Cleared on resolve success +
   // (defensively) when the gate leaves the pending set.
-  const armedDestructive = new Set<string>();
+  const armedGates = new Set<string>();
   // R20 — chat-plan resolve in-flight + last-error, per plan_id (same shape as
   // the gate's resolving / resolveErrors).
   const resolvingPlans = new Set<string>();
@@ -818,15 +820,14 @@ export const bootstrapApprovalsRoute = (
             {
               attr: APPROVAL_CARD_ACTION_ATTR,
               value:
-                approval.risk_tier === 'destructive'
-                  && armedDestructive.has(approval.approval_id)
+                armedGates.has(approval.approval_id)
                   && decision === 'approve'
                   ? 'confirm'
                   : decision,
             },
             () => resolveApprovalFromCard(approval.approval_id, decision),
           ),
-        // R20 — destructive gates arm a confirm step instead of resolving on
+        // R20 — a gate that asks twice arms a confirm step instead of resolving on
         // the first Approve click. Arm/disarm flip the host-owned flag + re-
         // render so the danger Confirm appears / disappears.
         onArm: () => {
@@ -834,7 +835,7 @@ export const bootstrapApprovalsRoute = (
             rowId: approval.approval_id,
             action: 'confirm',
           };
-          armedDestructive.add(approval.approval_id);
+          armedGates.add(approval.approval_id);
           renderDecisions();
         },
         onDisarm: () => {
@@ -842,7 +843,7 @@ export const bootstrapApprovalsRoute = (
             rowId: approval.approval_id,
             action: 'arm',
           };
-          armedDestructive.delete(approval.approval_id);
+          armedGates.delete(approval.approval_id);
           renderDecisions();
         },
       },
@@ -853,7 +854,7 @@ export const bootstrapApprovalsRoute = (
           runHref: runHref(approval.recipe_id),
           runLabel: 'Recipe run history',
         },
-        armed: armedDestructive.has(approval.approval_id),
+        armed: armedGates.has(approval.approval_id),
         disabled: stale,
         busy: resolving.has(approval.approval_id),
         busyAction:
@@ -1454,6 +1455,7 @@ export const bootstrapApprovalsRoute = (
       if (!current || canonicalJSONStringify(current) !== error.context) secretErrors.delete(id);
     }
     const decisionRows = mergedRows();
+    approvalsShown('approvals', decisionRows.map((row) => row.id));
     renderedCards = [];
     const nextNodes: HTMLElement[] = [];
     renderPlanResolution();
@@ -1461,9 +1463,9 @@ export const bootstrapApprovalsRoute = (
     // Defensive — drop armed flags for gates no longer pending (e.g. resolved
     // on another paired device). A still-pending armed gate is KEPT: a benign
     // re-render must not disarm a confirm-in-progress.
-    for (const id of [...armedDestructive]) {
+    for (const id of [...armedGates]) {
       if (!approvalState.approvals.some((a) => a.approval_id === id)) {
-        armedDestructive.delete(id);
+        armedGates.delete(id);
       }
     }
 
@@ -1827,7 +1829,7 @@ export const bootstrapApprovalsRoute = (
       await opts.runApprovalResolve({ approval_id, decision });
       // Resolved — drop the row + its (now-stale) armed flag. On failure we
       // keep it armed so the Confirm + inline error stay up for a retry.
-      armedDestructive.delete(approval_id);
+      armedGates.delete(approval_id);
       approvalState = {
         ...approvalState,
         phase: 'ready',
@@ -2120,6 +2122,7 @@ export const bootstrapApprovalsRoute = (
       planRevision.dispose();
       resolvingSecrets.clear(); secretErrors.clear();
       askNoteDrafts.dispose();
+      approvalsShown('approvals', undefined);
       arrivalSuggestionAsks?.dispose();
       renderedCards = [];
       searchInput.removeEventListener('input', onSearchInput); searchInput.removeEventListener('keydown', onSearchKeydown); clearFilters.removeEventListener('click', onClearFilters);

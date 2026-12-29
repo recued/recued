@@ -23,6 +23,7 @@ import {
   ASK_CARD_CASE_ATTR,
   ASK_CARD_CASE_HELD_ATTR,
   ASK_CARD_CHAT_LINK_ATTR,
+  ASK_CARD_CONFIRM_ATTR,
   ASK_CARD_DETAILS_ATTR,
   ASK_CARD_ERROR_ATTR,
   ASK_CARD_OPTION_ATTR,
@@ -146,6 +147,24 @@ const render = (
   makeDoc() as unknown as Document, model, { onAnswer: vi.fn(), ...handlers }, options,
 ) as unknown as FakeEl;
 
+it('D-430 asks for deliberate confirmation of access to future files even on an untiered card', () => {
+  const onAnswer = vi.fn();
+  const card = render({ ask_id: 'file', text: 'Upload these files?', options: [
+    { id: 'approve', label: 'Approve once' },
+    { id: 'allow_upload_any', label: 'Advanced · Always allow uploads of any readable file' },
+    { id: 'deny', label: 'Deny' },
+  ] }, { onAnswer });
+  const all = option(card, 'allow_upload_any');
+  all.click();
+  expect(onAnswer).not.toHaveBeenCalled();
+  expect(all.getAttribute('aria-pressed')).toBe('true');
+  const warning = byClass(card, 'rx-ask-card-confirm')[0]!;
+  expect(warning.hidden).toBe(false);
+  expect(warning.textContent).toContain('now or in the future');
+  all.click();
+  expect(onAnswer.mock.calls[0]?.[0]).toBe('allow_upload_any');
+});
+
 describe('D-410 slice 4a, part 2 — an AI automation\'s ask on the card', () => {
   it('says what the reply does with the reply whole, why it asks, and keeps its ids in the technical bits', () => {
     const onAnswer = vi.fn();
@@ -153,7 +172,7 @@ describe('D-410 slice 4a, part 2 — an AI automation\'s ask on the card', () =>
 
     expect(card.children.map((el) => el.className)).toEqual([
       'rx-ask-card-title', 'rx-ask-card-text', 'rx-ask-card-consequence', 'rx-ask-card-summary', 'rx-ask-card-why',
-      'rx-ask-card-details', 'rx-ask-card-link', 'rx-ask-card-take-over', 'rx-ask-card-confirm', 'rx-ask-card-actions',
+      'rx-ask-card-details', 'rx-ask-card-link', 'rx-ask-card-take-over', 'rx-ask-card-actions', 'rx-ask-card-confirm',
       'rx-ask-card-error',
     ]);
     expect(card.children[1]!.textContent).toBe('Your AI automation wants to reply to an email.');
@@ -358,7 +377,7 @@ describe('D-410 slice 4b — its case and its email, from the card (§15.5, §17
     expect(card.children.map((el) => el.className)).toEqual([
       'rx-ask-card-title', 'rx-ask-card-text', 'rx-ask-card-consequence', 'rx-ask-card-case', 'rx-ask-card-summary',
       'rx-ask-card-why', 'rx-ask-card-details', 'rx-ask-card-link', 'rx-ask-card-link', 'rx-ask-card-take-over',
-      'rx-ask-card-confirm', 'rx-ask-card-actions', 'rx-ask-card-error',
+      'rx-ask-card-actions', 'rx-ask-card-confirm', 'rx-ask-card-error',
     ]);
     const line = byAttr(card, ASK_CARD_CASE_ATTR)[0]!;
     expect([line.tagName, line.getAttribute('href'), line.textContent, line.getAttribute(ASK_CARD_CASE_ATTR)])
@@ -504,17 +523,21 @@ describe('D-410 ruling 17, part 4c — an answer the owner cancelled in the warn
       .mockRejectedValueOnce(new Error('offline'));
     const card = render({ ...plain, options: [{ id: 'approve', label: 'Approve' },
       { id: 'allow_trigger', label: 'Always allow for this trigger' }, { id: 'deny', label: 'Deny' }] }, { onAnswer });
-    option(card, 'allow_trigger').click();
+    const always = (): void => { option(card, 'allow_trigger').click(); option(card, 'allow_trigger').click(); };
+    always();
     expect(option(card, 'approve').getAttribute('aria-disabled')).toBe('true');
     await tick();
     expect(onAnswer).toHaveBeenCalledWith('allow_trigger');
     expect(errorLine(card).hidden).toBe(true);
     expect([option(card, 'allow_trigger').textContent, option(card, 'allow_trigger').getAttribute('aria-disabled'),
       option(card, 'approve').getAttribute('aria-disabled')]).toEqual(['Always allow for this trigger', null, null]);
-    // Answered again, and failing for another reason: said so.
-    option(card, 'allow_trigger').click();
+    // It is asked about again too: the owner took the whole answer back.
+    expect(byAttr(card, ASK_CARD_CONFIRM_ATTR)[0]!.hidden).toBe(true);
+    // Answered again, and failing for another reason: said so, and one click tries it once more.
+    always();
     await tick();
     expect([errorLine(card).hidden, errorLine(card).textContent]).toEqual([false, 'Recued could not send that. Try again.']);
+    expect(option(card, 'allow_trigger').textContent).toBe('Confirm: Always allow for this trigger');
   });
 });
 
@@ -666,15 +689,20 @@ describe('D-410 slice 10, part 3 — a batch an AI automation held past its limi
     expect(option(card, 'hold').getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('where the card reads a tier it asks a second click for Release, as it does for Approve', () => {
+  it('what cannot be undone asks a second click for Release, as it does for Approve, and none for Hold', () => {
+    const removals = { ...heldBatch(), title: 'Release or hold: Remove an event, 2 actions — cannot be undone' };
     const onAnswer = answering();
-    const card = render({ ...heldBatch(), title: 'Release or hold: reply-email (write)' }, { onAnswer });
+    const card = render(removals, { onAnswer });
     const release = option(card, 'release');
     release.click();
     expect(onAnswer).not.toHaveBeenCalled();
-    expect(release.textContent).toBe('Confirm Release');
+    expect(release.textContent).toBe('Confirm: Release');
     release.click();
     expect(onAnswer).toHaveBeenCalledWith('release');
+
+    const held = answering();
+    option(render(removals, { onAnswer: held }), 'hold').click();
+    expect(held).toHaveBeenCalledWith('hold');
   });
 
   it('Hold lets none go and refuses none: neither approving nor refusing, it answers at once and says it is holding',

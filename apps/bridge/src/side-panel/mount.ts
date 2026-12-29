@@ -52,7 +52,9 @@ import {
   type ElementWatchLaunchHandler,
   type SitesHandlers,
 } from './views.js';
+import { approvalsShown, ASK_CARD_NOTE_ATTR } from '@recued/ui-shared/approval-card';
 import type { DisconnectHandlers } from './disconnect.js';
+import { approvalsSwitchedOff } from './mode-gates.js';
 import {
   createSidePanelFolds,
   foldOpenByDefault,
@@ -244,14 +246,21 @@ export const mountSidePanel = (
       desktopBlocked: state.desktop_notifications === 'denied',
     }), state, now);
 
+  const renderApprovals = (state: SidePanelStoreState, now: number): HTMLElement => {
+    approvalsShown('bridge', state.approvals.items.map((item) => item.ask_id));
+    return renderApprovalsSection(doc, state.approvals, now, {
+      serverUrl: state.pair.server_url,
+      onAnswer: state.bridge_mode.approval ? opts.onAnswer : undefined,
+      switchedOff: approvalsSwitchedOff(state.bridge_mode),
+      ...(state.answer_note !== undefined ? { answerNote: state.answer_note } : {}),
+    });
+  };
+
   const makePairedNodes = (
     state: SidePanelStoreState,
     now: number,
   ): PairedSurfaceNodes => ({
-    approvals: renderApprovalsSection(doc, state.approvals, now, {
-      serverUrl: state.pair.server_url,
-      onAnswer: state.bridge_mode.approval ? opts.onAnswer : undefined,
-    }),
+    approvals: renderApprovals(state, now),
     active: renderActive(state, now),
     notifications: renderNotifications(state, now),
     recipes: renderRecipes(state, now),
@@ -378,10 +387,14 @@ export const mountSidePanel = (
   /** D-347 follow-up 20 — what the owner is typing in a section's fields (Keep signed in's form, the list of
    *  sites never used), carried into the section drawn again by a store update ({@link sameSitesLists}): a
    *  status Keep signed in writes as it refreshes a site must not wipe a site half typed. Values, ticks and
-   *  choices by field, then the focus and the caret where they were. */
-  const TYPED_FIELDS = `[${SIDE_PANEL_KEEP_FIELD_ATTR}], [${SIDE_PANEL_SITES_INPUT_ATTR}]`;
+   *  choices by field, then the focus and the caret where they were. An approval's reason too (2026-12-26): another
+   *  approval that comes or goes draws them all again, and wiped it. */
+  const TYPED_FIELDS = `[${SIDE_PANEL_KEEP_FIELD_ATTR}], [${SIDE_PANEL_SITES_INPUT_ATTR}], [${ASK_CARD_NOTE_ATTR}]`;
   type Typed = { key: string; value: string; checked: boolean; focused: boolean; start: number | null; end: number | null };
-  const fieldKey = (field: Element): string => field.getAttribute(SIDE_PANEL_KEEP_FIELD_ATTR) ?? 'sites-input';
+  const fieldKey = (field: Element): string => {
+    const ask = field.getAttribute(ASK_CARD_NOTE_ATTR);
+    return ask !== null ? `note:${ask}` : field.getAttribute(SIDE_PANEL_KEEP_FIELD_ATTR) ?? 'sites-input';
+  };
   const fieldsIn = (surface: HTMLElement): HTMLInputElement[] => Array.from((surface as HTMLElement & {
     querySelectorAll?: (selector: string) => NodeListOf<Element>;
   }).querySelectorAll?.(TYPED_FIELDS) ?? []) as HTMLInputElement[];
@@ -535,16 +548,12 @@ export const mountSidePanel = (
     }
     if (
       approvalModeChanged
+      || approvalsSwitchedOff(previous.bridge_mode) !== approvalsSwitchedOff(state.bridge_mode)
       || previous.pair.server_url !== state.pair.server_url
       || !approvalsRenderEqual(previous.approvals, state.approvals)
+      || previous.answer_note !== state.answer_note
     ) {
-      pairedNodes.approvals = replaceSurface(
-        pairedNodes.approvals,
-        renderApprovalsSection(doc, state.approvals, now, {
-          serverUrl: state.pair.server_url,
-          onAnswer: state.bridge_mode.approval ? opts.onAnswer : undefined,
-        }),
-      );
+      pairedNodes.approvals = replaceSurface(pairedNodes.approvals, renderApprovals(state, now));
     }
     if (previous.diagnostic !== state.diagnostic || previous.diagnostic_copy !== state.diagnostic_copy) {
       pairedNodes.diagnostic = replaceSurface(

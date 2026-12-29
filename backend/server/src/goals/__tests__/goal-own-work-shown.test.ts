@@ -46,6 +46,20 @@ describe('D-419 — a goal\'s own work, on its page and in Chat', () => {
     expect(page.work).toMatchObject({ state: 'next', next_at: state.now + 3_600_000 });
   });
 
+  // Measured 2026-12-26: with its note beside that, deepseek-flash told the owner in 12 of 12 answers that the goal waits for the yes
+  // they had given, and Agnes in 2 of 4. Without the note neither did, in 36.
+  it('⛔ an answer no turn of its has read: by when it takes that up, and not its note, which may still ask for it', async () => {
+    const one = world(); const { started, state, tick, answer, settled, service, goal } = one;
+    state.turn = async (_turn, call) => { await call(GOAL_EMAIL_TOOL, EMAIL); await call(GOAL_END_TOOL, { ...WAITS, waiting_for: 'your yes to the email to Acme' }); };
+    await started(WORKS); await tick(); await answer('run_goal_1', true); await settled();
+    const { page, facts } = await shown(one);
+    expect(page.work!.takes_up_by).toBe(at('2027-01-02', '08:00'));
+    expect(facts).toEqual({ now: 'Waiting.', comes_next: 'The user has answered something since its last turn. Recued takes that up when it works on this goal again, on 2 January at the latest.',
+      reads_by_itself: ['Your mail', 'Invoice Book'], ai_turns_today: '1 of 10' });
+    // Paused, nothing takes it up on that day.
+    await service.pause('goal_00001', goal().revision, true); expect((await shown(one)).facts).not.toHaveProperty('comes_next');
+  });
+
   it('what holds it back, instead of saying it waits', async () => {
     const one = world(); const { started, state, tick, service, goal } = one;
     state.turn = async (_turn, call) => { await call(GOAL_END_TOOL, WAITS); };

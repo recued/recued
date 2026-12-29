@@ -103,7 +103,7 @@ for (const fixture of [
       await expect(page.locator('[name^="edit."],[name="edit_form"]')).toHaveCount(0);
       expect(await answer(page, fixture.choice)).toBe(200);
       expect(Buffer.byteLength(posted, 'utf8')).toBeLessThanOrEqual(DEFAULT_BUDGET);
-      expect(f.replies).toEqual([{ ask_id: ASK_ID, option: fixture.choice.toLowerCase(), via: 'telegram' }]);
+      expect(f.replies).toEqual([{ ask_id: ASK_ID, option: fixture.choice.toLowerCase(), via: 'telegram', landing_capability: true }]);
       expect(f.overrides).toHaveLength(0);
       expect(f.item.args).toEqual({ body: fixture.body, notify_visitor: true });
     } finally { await f.close(); }
@@ -123,7 +123,7 @@ test('an oversized edit remains rejected and recovers through GET with the origi
     await expect(page.locator('[name="edit.body"]')).toHaveValue('Original notes');
     await expect(page.locator('[name="via"]')).toHaveValue('telegram');
     expect(await answer(page, 'Deny')).toBe(200);
-    expect(f.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram' }]);
+    expect(f.replies).toEqual([{ ask_id: ASK_ID, option: 'deny', via: 'telegram', landing_capability: true }]);
     expect(f.overrides).toHaveLength(0);
   } finally { await f.close(); }
 });

@@ -99,9 +99,11 @@ const compute = (args: {
   readonly eventContextTrusted?: boolean;
   readonly store?: FixtureStore;
   readonly ingredientKinds?: ReadonlyMap<string, string>;
+  readonly action?: string;
 }) => {
   const store = fixtureStore(args.store);
   const input: ComputeOpenProjectionArgs = {
+    ...(args.action !== undefined ? { action: args.action } : {}),
     mergedArgs: args.mergedArgs,
     authorityPaths: [
       ...WIRE_AUTHORITY_ARG_PATHS,
@@ -166,6 +168,48 @@ describe('computeOpenProjection origin classification', () => {
     const lines = (to: unknown) => expectProjection(compute({ mergedArgs: { to } })).preview.pinned;
     expect(lines(['{{config.x}}'])).toEqual([{ label: 'to', value: '["config@example.test"]' }]);
     expect(lines(['{{config.x}}', 'b@example.test']).map(({ label }) => label)).toEqual(['to', 'to ← config.x']);
+  });
+
+  it('⛔ a secret has its line and no value, by the name of its field or of what fills it; what the yes is held to is the real one', () => {
+    // 2026-12-26 — "Allow this session" says what stays fixed, in the message too, and nothing hid a key there.
+    const { preview, projection } = expectProjection(compute({
+      mergedArgs: { 'headers.Authorization': 'Bearer made-up', client_secret: '{{config.x}}', to: 'Dear {{config.api_key}}', set: { pin: 1234, city: 'Rome' }, password: '' },
+      authorityPaths: ['headers.Authorization', 'client_secret', 'to', 'set', 'password'], store: { config: { x: 'made-up-x', api_key: 'made-up-key' } },
+    }));
+    const hidden = '"Hidden: this looks like a secret"';
+    expect(preview.pinned).toEqual([
+      { label: 'client_secret', value: hidden }, { label: 'headers.Authorization', value: hidden }, { label: 'password', value: '""' },
+      { label: 'set', value: `{"pin":${hidden},"city":"Rome"}` }, { label: 'to', value: '"Dear made-up-key"' }, { label: 'to ← config.api_key', value: hidden }]);
+    expect(JSON.stringify(projection)).toContain('Bearer made-up');
+    expect(JSON.stringify(projection)).toContain('made-up-x');
+  });
+
+  it('⛔ and by the name that stands beside it, as the recipe has it or as it is now, and by what the action makes', () => {
+    const pinned = (mergedArgs: Record<string, unknown>, action?: string) => Object.fromEntries(expectProjection(compute({
+      mergedArgs, authorityPaths: ['key', 'value', 'variables'], store: { config: { name: 'STRIPE_SECRET_KEY', city: 'Rome', x: 'made-up-x', box: { side: 'made-up-y' } } }, ...(action ? { action } : {}),
+    })).preview.pinned.map(({ label, value }) => [label, value]));
+    const hidden = '"Hidden: this looks like a secret"';
+    expect(pinned({ key: 'DB_PASSWORD', value: 'made-up' })).toEqual({ key: '"DB_PASSWORD"', value: hidden });
+    expect(pinned({ key: 'DB_PASSWORD', value: '{{config.x}}' })).toEqual({ key: '"DB_PASSWORD"', value: hidden });
+    expect(pinned({ key: '{{config.name}}', value: '{{config.x}}' })).toEqual({ key: '"STRIPE_SECRET_KEY"', value: hidden });
+    expect(pinned({ key: 'X_{{config.name}}', value: 'made-up {{config.x}}' })).toMatchObject({ value: hidden, 'value ← config.x': hidden });
+    expect(pinned({ key: 'DB_PASSWORD', value: 'As a text: {{config.box}}' })).toMatchObject({ value: hidden, 'value ← config.box': hidden });
+    expect(pinned({ variables: [{ key: 'DB_PASSWORD', value: 'made-up' }, { key: 'CITY', value: 'Rome' }] })).toEqual({ variables: `[{"key":"DB_PASSWORD","value":${hidden}},{"key":"CITY","value":"Rome"}]` });
+    expect(pinned({ key: 'NODE_ENV', value: '{{config.city}}' })).toEqual({ key: '"NODE_ENV"', value: '"Rome"' });
+    expect(pinned({ value: '{{config.x}}' }, 'recued-core.x.secret.create')).toEqual({ value: hidden });
+    expect(pinned({ value: '{{config.city}}' }, 'recued-core.x.page.create')).toEqual({ value: '"Rome"' });
+  });
+
+  it('⛔ nor says a second time, by its source, what is hidden inside a whole body', () => {
+    const pinned = (body: unknown) => Object.fromEntries(expectProjection(compute({
+      mergedArgs: { body }, authorityPaths: ['body'], store: { config: { x: 'made-up-x', city: 'Rome' } },
+    })).preview.pinned.map(({ label, value }) => [label, value]));
+    for (const body of [{ key: 'DB_PASSWORD', value: '{{config.x}}', city: '{{config.city}}' }, { api_key: '{{config.x}}', city: '{{config.city}}' }]) {
+      const said = pinned(body);
+      expect(JSON.stringify(said)).not.toContain('made-up');
+      expect(said).toMatchObject({ 'body ← config.x': '"Hidden: this looks like a secret"', 'body ← config.city': '"Rome"' });
+    }
+    expect(pinned({ note: '{{config.x}}', city: '{{config.city}}' })).toMatchObject({ 'body ← config.x': '"made-up-x"' });
   });
 
   it('a value built from its source keeps the source line: it says something new', () => {

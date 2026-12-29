@@ -31,6 +31,8 @@ const ACCOUNTED: Record<string, string> = {
   'backend/server/src/storage/file-attachment-lifecycle.ts collection_file_attachment_versions content_hash':
     `${NOT_A_POINTER}: the version's identity; its bytes, where kept, are its blob_hash`,
   'backend/server/src/storage/file-attachment-lifecycle.ts collection_file_attachment_leases blob_hash': `${READ_BY_COLLECTIONS} (a lease while a file is read or imported)`,
+  'backend/server/src/collections/file/inbound-file-collection.ts ${SCAN_FLAGS_TABLE} content_hash':
+    `${NOT_A_POINTER}: which scans flagged a file with these bytes; the file's own record keeps them`,
   'backend/server/src/storage/reception-store.ts reception_drop_blob_metadata content_hash':
     'kept: `listCollectionReferencedBlobHashes` reads a drop while its record is the only way to its file',
   'backend/server/src/storage/reception-store.ts reception_drop_blob_metadata storage_path':

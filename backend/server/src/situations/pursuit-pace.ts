@@ -20,8 +20,9 @@
  *    each target and date, its first morning far behind with them, held through the run that took it (2026-12-11, D-342
  *    §55: was again each week). The morning's run keeps no memory of what it said (D-340 §8), so the count is the host's. */
 import type Database from 'better-sqlite3';
-import { assetDateAt, calendarDayMs, isAssetDate, PURSUIT_HOW_OFTEN_DAYS, pursuitAmountIn, pursuitAmountSaid, pursuitCadence,
-  pursuitDays, pursuitIsMilestone, pursuitTargetKind, readBodyGoal, type Asset, type AssetReading, type PursuitTargetKind, type SituationPursuitPace } from '@recued/contracts';
+import { assetDateAt, calendarDayMs, isAssetDate, nextPursuitDay, PURSUIT_HOW_OFTEN_DAYS, pursuitAmountIn, pursuitAmountSaid, pursuitCadence,
+  pursuitDays, pursuitIsMilestone, pursuitStepRhythm, pursuitTargetKind, readBodyGoal, type Asset, type AssetReading, type PursuitDay,
+  type PursuitTargetKind, type SituationPursuitPace } from '@recued/contracts';
 import { pursuitTargetNumber } from './asset-types.js';
 
 const DAY = 86_400_000;
@@ -186,6 +187,17 @@ export const EASIER_RUN = { from: 4 / 5, share: 2 / 3 } as const;
 /** 2026-12-25 (D-342 §105) — and for one whose steps come within `days` days of each other, one such run a week: up to that
  *  many days after one of `from` of its size, or before the day itself, the `share` of it, a short one. */
 export const SHORT_RUN = { days: 5, from: 3 / 5, share: 1 / 3 } as const;
+/** 2026-12-26 (D-342 §109) — a best the owner goes about more than once a week, a step on each of its days: one try at its
+ *  next best a week, on the first of its days once a week has passed since the best was set, and each week from there; none
+ *  in the last `before` days ahead of its own date. On its other days an easier one, the `share` of its best. A step every
+ *  day had asked for a longer run than ever each morning. One from before the choice (no `every_time`) keeps its steps. */
+export const BEST_TRY = { every: 7, share: 2 / 3, before: 3 } as const;
+/** Whether today is the week's day for a try at the next best, for a best set on `since`: {@link BEST_TRY}. */
+const tryToday = (since: number, today: number, byDay: number, days: readonly PursuitDay[]): boolean => {
+  const week = since + Math.floor((today - since) / (BEST_TRY.every * DAY)) * BEST_TRY.every * DAY;
+  return week > since && byDay - today > BEST_TRY.before * DAY
+    && calendarDayMs(nextPursuitDay(days, new Date(week).toISOString().slice(0, 10))) === today;
+};
 /** A size on record, in a pursuit's unit, and its day. */
 interface SizeOnRecord { readonly day: number; readonly value: number }
 /** Whether `size` is a run longer than a half marathon ({@link RACE_LONG_KM}). */
@@ -618,15 +630,22 @@ export const pursuitPace = (asset: Pick<Asset, 'class_id' | 'attributes' | 'date
     const aim = race === undefined ? { left: fine ?? left, days: days_left, last: byDay - DAY }
       : race.peak !== undefined && race.long_run === undefined && race.ease_to === undefined
         ? { left: race.peak - best, days: Math.round((peakByDay - today) / DAY) + 1, last: peakByDay } : undefined;
+    // 2026-12-26 (D-342 §109) — with several steps a week by the owner's choice, one try a week ({@link BEST_TRY}); not where
+    //   the easier one would be no less than the best (0.1 km), nor past a half marathon, which has its own rule (§105).
+    const rhythm = pursuitStepRhythm(asset.settings); const light = toGrain(best * BEST_TRY.share, grain);
+    const often = rhythm.every_time === true && rhythm.every_days < BEST_TRY.every && rhythm.days.length > 1
+      && light < best - 1e-9 && !longRun(best, unit);
     const next = sized && aim !== undefined
       ? paceNextBest(asset.settings, unit, best, aim.left, aim.days, grain, paceUsualGain(input.history, progress, unit),
         // 2026-12-21 (D-342 §95) — over the steps that come before its date, today's counted, where the morning gives
-        //   them. 2026-12-25 (§105) — a long race's long runs alone, once its best is one.
-        input.steps === undefined ? undefined : 1 + input.steps(today, aim.last, longRun(best, unit) ? LONG_RUNS_APART_DAYS : 0)) : undefined;
+        //   them. 2026-12-25 (§105) — a long race's long runs alone, once its best is one. 2026-12-26 (§109) — or the tries.
+        input.steps === undefined ? undefined : 1 + input.steps(today, often ? aim.last - BEST_TRY.before * DAY : aim.last,
+          longRun(best, unit) ? LONG_RUNS_APART_DAYS : often ? BEST_TRY.every : 0)) : undefined;
     const due = next ?? race?.long_run; const easy_run = due !== undefined ? easier(due) : undefined;
     if (easy_run !== undefined && race?.peak !== undefined && race.peak_by !== undefined) {
       return { ...shown, peak: race.peak, peak_by: race.peak_by, easy_run };
     }
+    if (due !== undefined && often && !tryToday(dayOf(progress.as_of), today, byDay, rhythm.days)) return { ...shown, easier: light };
     return { ...shown, ...(next !== undefined ? { next_best: next } : {}), ...(race ?? {}) };
   }
   // The number on file has not kept up: over two weeks old, and the owner has done it since.

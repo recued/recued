@@ -17,7 +17,10 @@
  *  its release panel, Discover's recipe install (and the packs its dependencies dialog installs first), and Packs'
  *  install and dependency update say nothing, since nothing failed; each stays as it was.
  *
- *  Spec: D-410 §6.1, §12 (part 4c). */
+ *  D-432 — the same dialog says what a change would put in the way of another automation (`dishes.conflicts`): one that
+ *  switches an automation on, or changes what starts it or what it does. A server that cannot say has nothing to add.
+ *
+ *  Spec: D-410 §6.1, §12 (part 4c); D-432 §6. */
 import {
   AI_AUTOMATION_RECORD_START_CHANGES,
   RpcError,
@@ -25,6 +28,8 @@ import {
   aiAutomationRecordStartsWarning,
   type AiAutomationRecordStartsPreview,
   type AiAutomationRecordStartsWarning,
+  type AutomationConflicts,
+  type DishConflictsResponse,
 } from '@recued/contracts';
 
 import { serverLacksMethod } from '../shell/rpc-error-copy.js';
@@ -54,6 +59,34 @@ export const mayGainRecordStarts = (method: string, request: unknown): boolean =
     default: return RECORD_START_RPCS.has(method);
   }
 };
+
+/** D-432 — whether a request can put one automation in the way of another: it switches one on, or changes what starts
+ *  one, its settings, its accounts or its AI. The server decides the rest. */
+export const mayMeetAnother = (method: string, request: unknown): boolean => {
+  const body = fields(request);
+  const names = (...keys: readonly string[]): boolean => keys.some((key) => body[key] !== undefined);
+  switch (method) {
+    case 'dishes.create': case 'triggers.create': case 'schedules.create': return body.enabled !== false;
+    case 'dishes.update': return body.enabled === true || names('config_overlay', 'group_id', 'connections', 'ai_automation');
+    case 'triggers.update': return body.enabled === true || names('pattern', 'on', 'where', 'dish_id');
+    case 'schedules.update': return body.enabled === true || names('dish_id');
+    case 'auto_run.update': return body.enabled === true;
+    case 'automation.rehearsal.activate': return true;
+    default: return false;
+  }
+};
+
+/** What the change would put in the way of others, as the dialog says it. */
+export const conflictsWarning = (automations: readonly AutomationConflicts[]): AiAutomationRecordStartsWarning => ({
+  title: 'It can get in the way of another automation',
+  intro: 'You can go on. To keep them apart, change one of them first, or switch one off.',
+  blocks: automations.map((automation, at) => ({
+    key: `conflicts_${automation.dish_id ?? `new_${String(at)}`}`,
+    head: `“${automation.name}” and your other automations`,
+    // Two of its steps can say the same of one automation.
+    lines: [...new Set(automation.conflicts.map(({ text }) => text))].map((text, line) => ({ key: `conflict_${String(line)}`, text })),
+  })),
+});
 
 const messageOf = (error: unknown): string =>
   error instanceof Error && error.message !== '' ? error.message : 'Something failed on the server.';
@@ -239,33 +272,51 @@ const previewOf = (answer: unknown): AiAutomationRecordStartsPreview | 'unreadab
   answer !== null && typeof answer === 'object' && Array.isArray((answer as { automations?: unknown }).automations)
     ? answer as AiAutomationRecordStartsPreview : 'unreadable';
 
-/** The connection, with the warning in front of every change that can let an automation's records start a recipe.
- *  `docOf` is read when a change is sent: with no document there is no one to show it to, and the change goes. */
+/** The connection, with the warning in front of every change that can let an automation's records start a recipe, or put
+ *  one automation in the way of another. `docOf` is read when a change is sent: with no document there is no one to show
+ *  it to, and the change goes. */
 export const withRecordStartsWarning = <C extends { readonly call: unknown }>(
   conn: C,
   docOf: () => Document | undefined,
   open: typeof openRecordStartsWarning = openRecordStartsWarning,
 ): C => {
   const call = conn.call as (method: string, ...rest: unknown[]) => Promise<unknown>;
-  const warned = async (method: string, ...rest: unknown[]): Promise<unknown> => {
-    const doc = docOf();
-    if (doc === undefined) return call(method, ...rest);
+  /** Undefined: nothing to warn of. */
+  const startsOf = async (change: { readonly method: string; readonly request: unknown }): Promise<AiAutomationRecordStartsWarning | undefined> => {
     let preview: AiAutomationRecordStartsPreview | 'unreadable';
     try {
-      preview = previewOf(await call('ai_automation.record_starts.preview', { method, request: rest[0] ?? {} }));
+      preview = previewOf(await call('ai_automation.record_starts.preview', change));
     } catch (cause) {
       // A server without the preview (older, or without AI automations wired) keeps none to warn of.
-      if (serverLacksMethod(cause)) return call(method, ...rest);
+      if (serverLacksMethod(cause)) return undefined;
       preview = 'unreadable';
     }
-    if (preview !== 'unreadable' && preview.automations.length === 0) return call(method, ...rest);
-    const answer = await open(doc, aiAutomationRecordStartsWarning(preview),
+    return preview !== 'unreadable' && preview.automations.length === 0 ? undefined : aiAutomationRecordStartsWarning(preview);
+  };
+  const meetsOf = async (change: { readonly method: string; readonly request: unknown }): Promise<AiAutomationRecordStartsWarning | undefined> => {
+    try {
+      const { automations } = await call('dishes.conflicts', { change }) as DishConflictsResponse;
+      return automations.length === 0 ? undefined : conflictsWarning(automations);
+    } catch {
+      // It helps and holds nothing back: an answer that cannot be had stops no change.
+      return undefined;
+    }
+  };
+  const warned = async (starts: boolean, meets: boolean, method: string, ...rest: unknown[]): Promise<unknown> => {
+    const doc = docOf();
+    if (doc === undefined) return call(method, ...rest);
+    const change = { method, request: rest[0] ?? {} };
+    const [first, second] = await Promise.all([starts ? startsOf(change) : undefined, meets ? meetsOf(change) : undefined]);
+    if (first === undefined && second === undefined) return call(method, ...rest);
+    const answer = await open(doc, first === undefined ? second! : { ...first, blocks: [...first.blocks, ...second?.blocks ?? []] },
       (id) => call('collection.contract.revokeTriggerPreapproval', { id }));
     if (!answer) throw new RpcError('aborted', 'Nothing was changed.', undefined, method);
     return call(method, ...rest);
   };
-  const routed = (method: string, ...rest: unknown[]): Promise<unknown> =>
-    RECORD_START_RPCS.has(method) && mayGainRecordStarts(method, rest[0])
-      ? warned(method, ...rest) : call(method, ...rest);
+  const routed = (method: string, ...rest: unknown[]): Promise<unknown> => {
+    const starts = RECORD_START_RPCS.has(method) && mayGainRecordStarts(method, rest[0]);
+    const meets = mayMeetAnother(method, rest[0]);
+    return starts || meets ? warned(starts, meets, method, ...rest) : call(method, ...rest);
+  };
   return { ...conn, call: routed as C['call'] };
 };

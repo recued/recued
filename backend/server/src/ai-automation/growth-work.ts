@@ -132,6 +132,7 @@ export function workInput(b:GrowthBook,p:GrowthProfile,w:GrowthWork) {
   const c=b.cases.find(c=>c.id===w.cases[0]);
   const title=ideaFor(b,w)?.public?.title??c!.title;
   const item:GrowthCase={id:w.id,title,url:c?.url??route.proof.url,excerpt:c?.excerpt??'',source:c?.source??'owner',
+    ...(c?.issue && {issue:c.issue}),
     opened:w.kept,drafts:w.draft?[w.draft]:[],score:0,reasons:[],watching:false,updates:[],events:[]};
   const profile:GrowthProfile={...p,audience:route.audience,evidence:[route.proof],topics:[title]};
   return {item,profile,route};

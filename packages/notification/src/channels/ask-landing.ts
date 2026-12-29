@@ -64,6 +64,9 @@
  *  Spec: D-158 § P2 / A.4 / A.6 / N.4 / I-9.
  */
 
+import { askConfirmLabel, askConfirmWords } from '@recued/contracts';
+
+import { closedUnanswered, closedUnansweredWords } from '../closed-unanswered.js';
 import { htmlEscape, safeHttpUrl } from '../html.js';
 import { isChannelName } from '../types.js';
 import type {
@@ -171,6 +174,7 @@ const FORBIDDEN_EDIT_KEYS: ReadonlySet<string> = new Set([
 
 const DEFAULT_OPEN_HEADING = 'Your input is needed';
 const ANSWERED_HEADING = 'Already answered';
+const CLOSED_HEADING = 'No longer open';
 
 /** The HTTP response headers the server route serving this page MUST
  *  set on every GET / POST response.
@@ -349,8 +353,13 @@ legend{padding:0;margin:0 0 10px;font-size:12px;font-weight:600;letter-spacing:.
 .option{display:flex;align-items:center;gap:12px;margin:0 0 8px;padding:14px;border:1px solid #e4e4e7;border-radius:9px;cursor:pointer}
 .option input{margin:0;flex:none}
 button{width:100%;padding:13px;background:#18181b;color:#fff;border:0;border-radius:9px;font-size:16px;font-weight:600;cursor:pointer}
-.option-submit+.option-submit{margin-top:8px}
+.option-submit+.option-submit,.option-submit+.option-more,.option-more+*{margin-top:8px}
 .option-deny{background:#fff;color:#18181b;border:1px solid #d4d4d8}
+.option-more summary{padding:13px;background:#18181b;color:#fff;border-radius:9px;font-weight:600;text-align:center;list-style:none;cursor:pointer}
+.option-more summary::-webkit-details-marker{display:none}
+.option-more p{margin:12px 0}
+.option-confirm{background:#b91c1c}
+.enter-sends-nothing{position:absolute;width:1px;height:1px;padding:0;opacity:0;pointer-events:none}
 .footer{margin:24px 0 0;font-size:12px;color:#a1a1aa;text-align:center}`;
 
 /** The page head — a strict `<meta>` CSP (no scripts, no remote
@@ -438,14 +447,32 @@ const renderOptionInputs = (options: readonly AskOption[]): string =>
 
 /** Editable forms choose the answer with the submit button itself. Deny
  *  bypasses native edit-field validation because it never commits those
- *  controls. Each submission carries exactly one option, without scripts. */
-const renderOptionButtons = (options: readonly AskOption[]): string =>
-  options.map(option => {
+ *  controls. Each submission carries exactly one option, without scripts.
+ *
+ *  2026-12-26 — an answer that asks for a second click everywhere else (`askConfirmWords`) opens here first, and its
+ *  button is inside. A list of choices (`renderOptionInputs`) needs none: choosing and sending are two steps. */
+const renderOptionButtons = ({ message, options }: PendingAsk): string => {
+  const submit = (option: AskOption, label: string, more = ''): string => {
     const deny = option.id === 'deny';
-    return `<button type="submit" name="option" value="${htmlEscape(option.id)}" class="option-submit${
+    return `<button type="submit" name="option" value="${htmlEscape(option.id)}" class="option-submit${more}${
       deny ? ' option-deny' : ''
-    }"${deny ? ' formnovalidate' : ''}>${htmlEscape(option.label)}</button>`;
-  }).join('\n');
+    }"${deny ? ' formnovalidate' : ''}>${htmlEscape(label)}</button>`;
+  };
+  const buttons = options.map((option) => {
+    const words = askConfirmWords({ ...message, options }, option);
+    return words === undefined ? submit(option, option.label) : `<details class="option-more">
+<summary>${htmlEscape(option.label)}</summary>
+<p>${htmlEscape(words)}</p>
+${submit(option, askConfirmLabel(option.label), ' option-confirm')}
+</details>`;
+  });
+  // Enter in a field presses the form's first button, opened or not. Where that answer asks first, the first one is this:
+  // it sends the form to a dialog, and there is none, so nothing is sent. ⛔ Not a disabled button: Enter in a checkbox
+  // passes over that to the next one (Chrome, measured 2026-12-26).
+  return [...(buttons[0]?.startsWith('<details') === true
+    ? ['<button type="submit" formmethod="dialog" class="enter-sends-nothing" tabindex="-1" aria-hidden="true"></button>'] : []),
+    ...buttons].join('\n');
+};
 
 const DEFAULT_DETAILS_HEADING = 'What this will do';
 
@@ -588,7 +615,7 @@ const renderOpenBody = (input: AskLandingRenderInput): string => {
   }${detailsBlock}
 <fieldset>
 <legend>Choose one</legend>
-${hasEditControls ? renderOptionButtons(ask.options) : renderOptionInputs(ask.options)}
+${hasEditControls ? renderOptionButtons(ask) : renderOptionInputs(ask.options)}
 </fieldset>${hasEditControls ? '' : '\n<button type="submit">Submit response</button>'}
 </form>`;
 };
@@ -627,7 +654,7 @@ const renderAnsweredBody = (ask: PendingAsk): string => {
 /** Render the `ask` landing page. Pure — given the same input it emits
  *  the same HTML. Dispatches on `ask.status`: `open` → the option form
  *  (uses `form_nonce` + `action`); `answered` / `handled` → the honest
- *  "already answered" page. */
+ *  "already answered" page, or that it closed with no answer. */
 export const renderAskLandingHtml = (
   input: AskLandingRenderInput,
 ): string => {
@@ -640,11 +667,13 @@ export const renderAskLandingHtml = (
       inner: renderOpenBody(input),
     });
   }
+  // 2026-12-27 — closed with no answer: a newer approval may still wait, so never "already answered".
+  const unanswered = closedUnanswered(ask);
   return renderShell({
-    title: ANSWERED_HEADING,
-    heading: ANSWERED_HEADING,
+    title: unanswered ? CLOSED_HEADING : ANSWERED_HEADING,
+    heading: unanswered ? CLOSED_HEADING : ANSWERED_HEADING,
     phrase: input.verification_phrase,
-    inner: renderAnsweredBody(ask),
+    inner: unanswered ? `<p class="notice">${htmlEscape(closedUnansweredWords(ask))}</p>` : renderAnsweredBody(ask),
   });
 };
 

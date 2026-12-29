@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { GrowthCase, GrowthDesk, GrowthEntry, GrowthIdeaChange, GrowthLibrary, GrowthProfile } from '@recued/contracts';
+import { growthSourceSelected, type GrowthCase, type GrowthDesk, type GrowthEntry, type GrowthGroup, type GrowthIdeaChange, type GrowthLibrary, type GrowthProfile } from '@recued/contracts';
 import { fields } from './resolve-request.js';
 import { integer, invalid, link, text } from './growth-sources.js';
-import { capacity, words } from './growth-daily.js';
+import { capacity, excluded, repeatedProblems, words } from './growth-daily.js';
 
 const identity=(e:GrowthEntry)=>JSON.stringify([e.section,e.name]);
 function readLibrary(input:GrowthLibrary):GrowthLibrary {
@@ -69,17 +69,19 @@ export function changeIdeas(d:GrowthDesk,p:GrowthProfile,now:number,x:GrowthIdea
   } else invalid('Choose an idea action.');
 }
 
-export function ideaMatches(d:GrowthDesk,p:GrowthProfile,cases:GrowthCase[]) {
+export function ideaMatches(d:GrowthDesk & {groups:GrowthGroup[]},p:GrowthProfile,cases:GrowthCase[],reads:boolean) {
   const covered=new Set(d.ideas?.flatMap(i=>i.entries.map(identity)));
   const topics=words(p.topics.join(' '));
   const suggested=(d.library?.entries??[]).flatMap((e,i)=>!covered.has(identity(e)) &&
     [...words(e.name+' '+e.detail)].some(w=>topics.has(w))?[i]:[]).slice(0,5);
-  const sources=cases.map(c=>({c,terms:words(c.title+' '+c.excerpt)}));
+  const sources=cases.filter(c=>reads && !c.dismissed && !c.feedback && c.source!=='owner' &&
+    !excluded(c,d) && growthSourceSelected(c,p)).map(c=>({c,terms:words(c.title+' '+c.excerpt)}));
   const matches=(d.ideas??[]).flatMap(idea=>{
     const question=words(idea.question+' '+idea.entries.map(e=>e.name).join(' '));
     const hits=sources.map(({c,terms})=>({id:c.id,terms:[...question].filter(w=>terms.has(w))}))
       .filter(hit=>hit.terms.length>=2 || hit.terms.some(w=>topics.has(w)));
-    return hits.length?[{idea:idea.id,cases:hits.map(h=>h.id),terms:[...new Set(hits.flatMap(h=>h.terms))].slice(0,6)}]:[];
+    return hits.length?[{idea:idea.id,cases:hits.map(h=>h.id),terms:[...new Set(hits.flatMap(h=>h.terms))]}]:[];
   });
-  return {suggested,matches};
+  const problems=reads?repeatedProblems(d,p,cases,matches):[];
+  return {suggested,matches:matches.map(m=>({...m,terms:m.terms.slice(0,6)})),problems};
 }

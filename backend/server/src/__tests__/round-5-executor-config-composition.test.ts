@@ -1694,6 +1694,29 @@ describe('composeExecutorConfig kernel dynamic imports', () => {
     expect(mocks.handleCollectionMailSend).toHaveBeenCalledTimes(1);
   });
 
+  it('names every email that went out to the saved drafts, before anything else can fail, and none that did not go', async () => {
+    const { compose, mocks } = await importComposerWithKernelMocks();
+    const { withPreapprovalIo } = await import('../preapproval-io-context.js');
+    const receipt = { source_id: 'provider-1', message_id: 'provider-1', sent_at: 1700000000000, _id: null, _collection: 'data.mail' as const };
+    const sent = vi.fn(async () => {}), draft = { draft_id: 'mad_1', revision: 3 };
+    const beforeSend = vi.fn(async (): Promise<object> => ({ id: 'watch-1' }));
+    const mailFollowUpSend = { beforeSend, afterSend: async () => { throw new Error('No receipt'); } } as never;
+    const config = await compose(buildDeps({ getExecuteDeps: () => ({ mailFollowUpSend, mailDraftSends: { sent } as never }) }));
+    const input = { instance: 'work', to: ['alex@example.test'], subject: 'A saved draft', body_text: 'Hello.', run_id: 'run-1' };
+    mocks.handleCollectionMailSend.mockRejectedValueOnce(new Error('The provider refused it')).mockResolvedValue(receipt);
+    await expect(kernelOf(config).mailSend!(input)).rejects.toThrow('The provider refused it');
+    expect(sent).not.toHaveBeenCalled();
+    await expect(kernelOf(config).mailSend!(input)).rejects.toThrow('No receipt');
+    expect(sent.mock.calls).toEqual([[input, receipt.sent_at, undefined]]);
+    await expect(withPreapprovalIo({ mailDraft: () => draft } as never, () => kernelOf(config).mailSend!(input))).rejects.toThrow('No receipt');
+    expect(sent.mock.calls[1]).toEqual([input, receipt.sent_at, draft]);
+    // It went out before a restart, which may have come before its draft was marked.
+    beforeSend.mockResolvedValueOnce({ id: 'watch-1', cached: receipt });
+    expect(await kernelOf(config).mailSend!(input)).toEqual(receipt);
+    expect(mocks.handleCollectionMailSend).toHaveBeenCalledTimes(3);
+    expect(sent.mock.calls[2]).toEqual([input, receipt.sent_at, undefined]);
+  });
+
   it('a fenced send that ends without an outcome asks the owner "Did this email go out?"', async () => {
     // The refusal/uncertain failure alone left the owner nothing on screen; the
     // dispatcher is where a recipe's send meets the late-bound notification block.

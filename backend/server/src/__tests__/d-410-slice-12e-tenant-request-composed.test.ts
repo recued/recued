@@ -10,8 +10,8 @@ describe('D-410 slice 12e, its second part — a tenant\'s email, through the co
     const at = source.indexOf('composeAiAutomation({');
     expect(at).toBeGreaterThan(-1);
     // Part 3 (ruling 34) — with the owner's asks, and the pause that holds a run of the automation.
-    expect(source.slice(at)).toMatch(/\n\s*\.\.\.aiAutomationTenantRequestsInputs\(\{\s*records: storage\.recordsStore, block: execution\.notificationBlock,\s*executeDeps: \(\) => execution\.executeDeps,\s*\}\),\n/u);
+    expect(source.slice(at)).toMatch(/\n\s*\.\.\.aiAutomationTenantRequestsInputs\(\{\s*records: storage\.recordsStore, eventBus: storage\.eventBus, block: execution\.notificationBlock,\s*executeDeps: \(\) => execution\.executeDeps,\s*\}\),\n/u);
     const helper = readFileSync(fileURLToPath(new URL('./helpers/mail-facts-live-server.ts', import.meta.url)), 'utf8');
-    expect(helper).toMatch(/\n\s*\.\.\.aiAutomationTenantRequestsInputs\(\{\s*records: opts\.tenantRecords \?\? storage\.recordsStore, block: execution\.notificationBlock,\s*executeDeps: \(\) => execution\.executeDeps,\s*\}\),\n/u);
+    expect(helper).toMatch(/\n\s*\.\.\.aiAutomationTenantRequestsInputs\(\{\s*records: opts\.tenantRecords \?\? storage\.recordsStore, eventBus: storage\.eventBus, block: execution\.notificationBlock,\s*executeDeps: \(\) => execution\.executeDeps,\s*\}\),\n/u);
   });
 });

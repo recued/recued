@@ -105,6 +105,40 @@ describe('D-270 card detail resolver', () => {
     expect(JSON.stringify(rows)).not.toMatch(/SECRET|4821/u);
   });
 
+  it('⛔ hides what its call says is a secret, in a field the pack marks too, but for one marked by a secret\'s own name (2026-12-26)', async () => {
+    const rows = async (args: Record<string, unknown>, marked: string[] = [], operation_id = 'pub.x.create') => Object.fromEntries((await mk({
+      resolveArgEditSchema: () => schema(...marked), getCheckpoint: async () => recipeCheckpoint(args, { approved_target: { operation_id } }) })(ask({ checkpoint_id: 'cp1' })))!.map(({ label, value }) => [label, value]));
+    // The name beside it, among the fields the pack marks, and in a group it marks without knowing what a call puts there.
+    const args = { 'body.key': 'STRIPE_SECRET_KEY', 'body.value': 'made-up-1', meeting_password: '4711', doorCode: '2580', config: { env: { DB_PASSWORD: 'made-up-2', NODE_ENV: 'test' } } };
+    const shown = { 'body.key': 'STRIPE_SECRET_KEY', 'body.value': HIDDEN_SECRET_VALUE, meeting_password: '4711', doorCode: '2580', config: `{"env":{"DB_PASSWORD":"${HIDDEN_SECRET_VALUE}","NODE_ENV":"test"}}` };
+    expect(await rows(args, Object.keys(args))).toEqual(shown);
+    // A pack that marks nothing: the same, each value a row of its own.
+    expect(await rows(args)).toEqual({ key: 'STRIPE_SECRET_KEY', value: HIDDEN_SECRET_VALUE, meeting_password: HIDDEN_SECRET_VALUE, doorCode: HIDDEN_SECRET_VALUE, 'config.env.DB_PASSWORD': HIDDEN_SECRET_VALUE, 'config.env.NODE_ENV': 'test' });
+    // What goes into an action that makes a secret.
+    for (const marked of [[], ['name', 'payload']]) {
+      expect(await rows({ name: 'Ledger', payload: 'made-up-1' }, marked, 'pub.x.secret.create')).toEqual({ name: 'Ledger', payload: HIDDEN_SECRET_VALUE });
+      expect(await rows({ name: 'Ledger', payload: 'open 9 to 5' }, marked)).toEqual({ name: 'Ledger', payload: 'open 9 to 5' });
+    }
+  });
+
+  it('⛔ a loop of long calls: a short key beside a long certificate, one an earlier version kept, and all that stands beside a long text (2026-12-26)', async () => {
+    const long = 'All of it. '.repeat(500), progress = { step_id: 's1', next_index: 0, source_length: 2, source_hash: 'h', results: [] };
+    const rows = async (args: Record<string, unknown>, marked: string[] = [], args_brief = heldArgsPreview(args).args_brief!) => (await mk({
+      resolveArgEditSchema: () => schema(...marked), getCheckpoint: async () => recipeCheckpoint(args, { foreach_progress: progress,
+        preflight_context: { foreach_cover: { total: 2, items: [{ summary: '', args_brief }, { summary: '', args_brief }] } } }) })(ask({ checkpoint_id: 'cp1' })))!;
+    const certified = await rows({ team: 'North', key: 'made-up-1', cert: `BEGIN ${long}` });
+    expect(certified).toEqual(expect.arrayContaining([{ label: 'team', value: 'North' }, { label: '1 · Key', value: HIDDEN_SECRET_VALUE }, { label: 'Cert, how it begins', value: expect.stringMatching(/^BEGIN All of it/u) }]));
+    const old = await rows({}, [], [{ path: ['name'], value: 'DOOR_PASSWORD' }, { path: ['value'], begins: 'made-up-1', hides: 'made-up-2', whole: 'x' }]);
+    expect(old.map(({ label, value }) => [label, value])).toEqual([['name', 'DOOR_PASSWORD'], ['1 · Value, how it begins', HIDDEN_SECRET_VALUE], ['2 · Value, how it begins', HIDDEN_SECRET_VALUE]]);
+    // A long list called "title" is a list, and no name of the value beside it.
+    const listed = await rows({ key: 'Door code', body: { title: [long], values: { text: 'made-up-1' } } });
+    expect(listed).toEqual(expect.arrayContaining([{ label: '1 · Values text', value: HIDDEN_SECRET_VALUE }]));
+    // A text the pack marks, inside what stands apart as a whole, is not said to be missing.
+    expect((await rows({ data: { a: { b: { text: long } }, title: 'Till 4' } }, ['data.a.b.text'])).map(({ label }) => label)).toEqual(['data.title', 'Data a b, how it begins']);
+    // A group the pack marks is no row where one of its texts stands apart; its others have rows of their own.
+    for (const marked of [[], ['data']]) expect((await rows({ data: { title: 'Till 4', text: long } }, marked)).map(({ label }) => label)).toEqual(['data.title', 'Data text, how it begins']);
+  });
+
   it('the same fact twice is one row, and two values under one name stay two', async () => {
     const rows = async (event: Record<string, unknown>) => (await mk({ getCheckpoint: async () => recipeCheckpoint({ to: 'a@b.c', event }) })(ask({ checkpoint_id: 'cp1' })))?.map((row) => row.label);
     expect(await rows({ to: 'a@b.c', room: '4' })).toEqual(['to', 'event.room', 'Not set']);
@@ -253,6 +287,14 @@ describe("D-177 §N.15.9 — an approval of several shows every member's rows", 
     ]);
   });
 
+  it('⛔ a hidden secret stays with its call: two that look alike need not be the same', async () => {
+    const rows = await mk({
+      getCheckpoint: held({ cp1: { to: 'a@b.c', subject: 'Hi', api_key: 'made-up-key-1' }, cp2: { to: 'a@b.c', subject: 'Hi', api_key: 'made-up-key-2' } }),
+    })(gathered('cp1', 'cp2'));
+    expect(rows?.slice(0, 2)).toEqual([{ label: 'to', value: 'a@b.c' }, { label: 'subject', value: 'Hi' }]);
+    expect(rows?.slice(2).map(({ label, value }) => [label.slice(0, 1), value])).toEqual([['1', HIDDEN_SECRET_VALUE], ['2', HIDDEN_SECRET_VALUE]]);
+  });
+
   it('members that are the same call show its rows once', async () => {
     const same = { to: 'a@b.c', subject: 'Hi' };
     const rows = await mk({ getCheckpoint: held({ cp1: same, cp2: same }) })(gathered('cp1', 'cp2'));
@@ -287,6 +329,13 @@ describe("D-177 §N.15.9 — an approval of several shows every member's rows", 
     const ran = (day: string) => write('episode.record', { day, records: [{ title: 'Ran 5 km', outcome: 'done' }] });
     expect(await page(ran('2026-12-22'), ran('2026-12-21'))).toEqual([{ label: 'Done', value: 'Ran 5 km' },
       { label: '1 · Day', value: 'Tue 22 Dec 2026' }, { label: '2 · Day', value: 'Mon 21 Dec 2026' }]);
+    // 2026-12-26 — what a schedule would run the recipe with, its key by name alone.
+    const keyed = (city: string) => write('recipe.schedule', { recipe_id: 'me/weekly', mode: 'recurring', cron_expression: '0 8 * * 1',
+      config: { city, api_key: `made-up-${city}`, body: `{"to":"${city}","pin":"made-up"}`, name: 'Door password', value: `made-up-${city}` } });
+    for (const rows of [heldCheckpointDetails({} as never, 'UTC', keyed('Rome') as never), await page(keyed('Rome'), keyed('Oslo'))]) {
+      expect(JSON.stringify(rows)).not.toContain('made-up');
+      expect(rows!.map(({ value }) => value)).toEqual(expect.arrayContaining(['Rome', HIDDEN_SECRET_VALUE, `{"to":"Rome","pin":"${HIDDEN_SECRET_VALUE}"}`]));
+    }
     // A schedule by its recipe's name and its times, one or several.
     const weekly = (recipe: string, name: string) => write('recipe.schedule', { recipe_id: recipe, mode: 'recurring', cron_expression: '0 8 * * 1' },
       { recipe_id: { [recipe]: name }, cron_expression: { '0 8 * * 1': 'Every Monday at 08:00' } });

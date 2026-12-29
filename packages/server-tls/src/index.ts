@@ -57,4 +57,5 @@ export {
 
 export type { NamedPrograms } from './program-handover.js';
 export { isThisComputer } from './reception-program-limits.js';
+export type { StaffPrograms } from './staff-program.js';
 export type { ReceptionPrograms } from './reception-program.js';

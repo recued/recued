@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GrowthCase, GrowthProfile, GrowthView } from '@recued/contracts';
 import { covers, daily, suggestion } from '../growth-daily.js';
 import { caseDetail, schedule } from '../growth-review.js';
+import { resultEditor } from '../growth-results.js';
 import { readSetup, setupForm } from '../growth-setup.js';
 
 const at = Date.parse('2026-12-23T08:00-08:00');
@@ -54,7 +55,42 @@ describe('growth setup',()=>{
   });
 });
 
+it('offers a reply record only on the addressed find and keeps its private note out of related cases',()=>{
+  const other=find('2',{});
+  const work={id:'response',cases:[answer.id,other.id],kept:at,route:{name:'Night team',url:answer.url,
+    audience:'Hotels',channel:'reply' as const,format:'text' as const,rules:'Public',policy:'assisted' as const,
+    step:'Try it',proof:profile.evidence[0]!},draft:{channel:'reply' as const,author:'template' as const,
+    title:'Try a rota',text:'An example',at,evidence:profile.evidence}};
+  const d={...view.daily!,replyReporting:true as const,work:[work]};
+  const editor=resultEditor(d,work);
+  expect(editor).toContain('Posted as written');
+  expect(editor).toContain('Rewrote and posted');
+  expect(editor).toContain('Skipped reply');
+  expect(editor).not.toContain('Relevant reply');
+  expect(resultEditor({...d,replyReporting:undefined},work)).not.toContain('Posted as written');
+  const reported={...d,results:[{kind:'action' as const,work:work.id,replyUse:'rewritten' as const,
+    date:d.today,id:'event',recorded:at,note:'<private> change'}]};
+  const detail=(c:GrowthCase)=>caseDetail(c,profile,undefined,at,{...view,cases:[answer,other],daily:reported});
+  expect(detail(answer)).toContain('&lt;private&gt; change');
+  expect(detail(answer)).toContain('Record a response');
+  expect(detail(other)).not.toMatch(/private&gt;|Record a response/);
+  expect(detail(other)).toContain('Private case note');
+  expect(resultEditor(reported,work)).toContain('Ad or unrelated response');
+});
+
 describe('growth review',()=>{
+  it('explains the scope of a rehearsal and renders sampled comments as public text',()=>{
+    const wide:GrowthProfile={...profile,github:{all:true,projects:['acme/rota'],replies:true},criteria:{maintainer:'prefer'}};
+    const html=schedule({...view,criteria_preview:{accepted:4,excluded:2,keptExcluded:1}},wide,true);
+    expect(html).toContain('across public GitHub');
+    expect(html).toContain('only in acme/rota');
+    expect(html).toContain('4 pass · 2 filtered out · 1');
+    const detail=caseDetail({...answer,issue:{state:'open',bot:false,comments:23,
+      discussion:{partial:true,text:'<b>It works</b>'}}},wide,undefined,at,view);
+    expect(detail).toContain('partial sample');
+    expect(detail).toContain('&lt;b&gt;It works&lt;/b&gt;');
+  });
+
   it('shows what the AI suggests and why, and lists what it set aside with a way back',()=>{
     const html = daily(view,profile,at,()=>'');
     expect(html).toContain('AI suggests · <strong>Answer it there · They ask for a &lt;b&gt;printed&lt;/b&gt; plan.</strong>');

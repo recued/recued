@@ -319,11 +319,26 @@ describe('D-158 P2b-ii — ask-landing POST', () => {
       ask_id: 'ask-test-1',
       option: 'yes',
       via: 'email',
+      landing_capability: true,
     });
     expect(res.statusCode).toBe(200);
     // The re-render reflects the now-answered ask.
     expect(currentAsk()?.status).toBe('answered');
     expect(res.ended.toLowerCase()).toContain('already been answered');
+  });
+
+  it('a yes on a page left open while a newer approval took its place is not recorded, and says so (D-177 N.10)', async () => {
+    const { handler, nonceStore, currentAsk } = makeHarness({ ask: buildAsk({ status: 'handled', replaced: true }) });
+    const res = makeRes();
+    await handler(
+      buildReq({ method: 'POST', url: '/ask/ask-test-1', headers: sameOriginHeaders(),
+        body: postBody({ ask_id: 'ask-test-1', option: 'yes', form_nonce: nonceStore.issue('ask-test-1', NOW) }) }),
+      res as unknown as ServerResponse,
+    );
+    expect(currentAsk()?.answer).toBeUndefined();
+    expect(res.statusCode).toBe(200);
+    expect(res.ended).toContain('A newer approval has replaced this one and asks for this too, so an answer here changes nothing.');
+    expect(res.ended).not.toMatch(/already been answered|nothing for you to do/iu);
   });
 
   it('rejects a replayed nonce with recovery HTML and no private reads or new nonce', async () => {
@@ -436,7 +451,7 @@ describe('D-158 P2b-ii — ask-landing POST', () => {
     await h.handler(buildReq({ method: 'POST', url: '/ask/ask-test-1?via=telegram', headers: sameOriginHeaders(),
       body: postBody({ ask_id: 'ask-test-1', option: 'yes', form_nonce: nonce!, via: 'telegram' }),
     }), answer as unknown as ServerResponse);
-    expect(h.submitAnswer).toHaveBeenCalledExactlyOnceWith({ ask_id: 'ask-test-1', option: 'yes', via: 'telegram' });
+    expect(h.submitAnswer).toHaveBeenCalledExactlyOnceWith({ ask_id: 'ask-test-1', option: 'yes', via: 'telegram', landing_capability: true });
     expect(h.currentAsk()?.status).toBe('answered');
   });
 

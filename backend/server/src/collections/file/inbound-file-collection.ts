@@ -207,8 +207,12 @@ export interface InboundFileCollection extends Collection {
    *  is gone (a benign race — retention pruned it before the async scan
    *  finished). The ClamAV pack's reactive recipe reaches this through the
    *  MCP-reserved `file-set-scan-status` kernel op; it is never an agent tool
-   *  (a forged `clean` verdict on a malicious upload must be impossible). */
-  setScanStatus(record_id: string, status: FileScanStatus): DataFileRecord | null;
+   *  (a forged `clean` verdict on a malicious upload must be impossible).
+   *
+   *  `scan` is whose word it is: the recipe that scanned, as the engine names it.
+   *  A file one scan flagged stays flagged whatever another says of it; only that
+   *  scan's own later verdict takes it back. The record returned has what stands. */
+  setScanStatus(record_id: string, status: FileScanStatus, scan?: string): DataFileRecord | null;
   /** SMB-finance slice 3 — read the CAS bytes for one record so a cli op can
    *  materialize a `file_ref` arg to a temp file (`CliInputMaterializeSpec`).
    *  Encapsulates the blob-store access so the engine wiring stays thin. Throws
@@ -310,6 +314,8 @@ export const sanitizeFileDisplayName = (raw: string): string => {
 };
 
 const STORAGE_REFS_TABLE = 'collection_file_inbound_storage_refs';
+/** Which scans flagged a file's bytes and have not taken it back (`setScanStatus`). */
+const SCAN_FLAGS_TABLE = 'file_scan_flags';
 
 interface StorageRefRow {
   storage_ref: string;
@@ -378,6 +384,11 @@ export const createInboundFileCollection = (
       storage_ref TEXT NOT NULL,
       PRIMARY KEY (slug, record_id)
     );
+    CREATE TABLE IF NOT EXISTS ${SCAN_FLAGS_TABLE} (
+      content_hash TEXT NOT NULL,
+      scan TEXT NOT NULL,
+      PRIMARY KEY (content_hash, scan)
+    ) WITHOUT ROWID;
   `);
 
   const refGet = db.prepare(
@@ -466,6 +477,15 @@ export const createInboundFileCollection = (
       UPDATE preapproval_resource_identity SET present=0, content_hash='', revision=revision+1
       WHERE kind='file_source' AND key='${slug.replaceAll("'", "''")}:' || OLD.record_id AND present=1;
     END`);
+  // What scans said of a file's bytes goes with the last file or kept version that has them.
+  for (const owner of [table.tableName, 'collection_file_attachment_versions']) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS ${quoteSqliteIdent(`${owner}_scan_flags_delete`)}
+      AFTER DELETE ON ${quoteSqliteIdent(owner)} BEGIN
+        DELETE FROM ${SCAN_FLAGS_TABLE} WHERE content_hash = OLD.blob_hash
+          AND NOT EXISTS (SELECT 1 FROM ${quoteSqliteIdent(table.tableName)} WHERE blob_hash = OLD.blob_hash)
+          AND NOT EXISTS (SELECT 1 FROM collection_file_attachment_versions WHERE blob_hash = OLD.blob_hash);
+      END`);
+  }
   const upsertWithRef = (record: CollectionRecord, storage_ref: FileStorageRef, archiveOnCreate = false): CollectionRecord | null => {
     if (attachmentLifecycle.version(record.record_id)) throw new Error('Retained attachment versions are immutable.');
     const stored = normalizeRecordForStorage(record, storage_ref);
@@ -666,15 +686,30 @@ export const createInboundFileCollection = (
 
   const setScanStatus = (
     record_id: string,
-    status: FileScanStatus,
+    said: FileScanStatus,
+    scan = '',
   ): DataFileRecord | null => {
     const version = attachmentLifecycle.getVersion(record_id);
+    const existing = version ?? hydrate(table.get(record_id));
+    if (!existing) return null;
+    const { content_hash } = existing.hot_fields;
+    // ⛔ ONE SCAN'S "CLEAN" NEVER LIFTS ANOTHER'S FLAG. Two scans that start on one file (ClamAV and Windows Defender)
+    // each write it, so the last to finish decided, and a file one had flagged was given out as clean (found
+    // 2026-12-27). A scan speaks for itself alone: its own later verdict takes its flag back, as a new check with
+    // newer definitions must. A flag is kept, never handed on: another copy of the same bytes has its own scans.
+    if (said === 'flagged') db.prepare(`INSERT OR IGNORE INTO ${SCAN_FLAGS_TABLE} (content_hash, scan) VALUES (?, ?)`).run(content_hash, scan);
+    else db.prepare(`DELETE FROM ${SCAN_FLAGS_TABLE} WHERE content_hash=? AND scan=?`).run(content_hash, scan);
+    const flagStands = said !== 'flagged'
+      && db.prepare(`SELECT 1 FROM ${SCAN_FLAGS_TABLE} WHERE content_hash=? LIMIT 1`).get(content_hash) !== undefined;
+    const sayOfVersions = (): void => {
+      db.prepare(`UPDATE collection_file_attachment_versions SET scan_status=? WHERE content_hash=?${flagStands ? " AND scan_status<>'flagged'" : ''}`)
+        .run(said, content_hash);
+    };
     if (version) {
-      db.prepare('UPDATE collection_file_attachment_versions SET scan_status=? WHERE content_hash=?').run(status, version.hot_fields.content_hash);
+      sayOfVersions();
       return attachmentLifecycle.getVersion(record_id);
     }
-    const existing = hydrate(table.get(record_id));
-    if (!existing) return null;
+    const status = flagStands && existing.hot_fields.scan_status === 'flagged' ? 'flagged' : said;
     // Idempotent — re-reporting the same verdict (a resumed run, a duplicate
     // reactive fire, a re-scan that confirms `clean`) must NOT emit a spurious
     // `updated`, which would re-trigger every `data.file.received.*.updated`
@@ -689,8 +724,7 @@ export const createInboundFileCollection = (
     // changes. `upsertWithRef` strips the in-memory `storage_ref` back into the
     // side table + `blob_hash` (via `normalizeRecordForStorage`).
     const prev = upsertWithRef(next, existing.storage_ref);
-    db.prepare('UPDATE collection_file_attachment_versions SET scan_status=? WHERE content_hash=?')
-      .run(status, existing.hot_fields.content_hash);
+    sayOfVersions();
     if (prev) emitter.updated(record_id, prev.hot_fields, undefined, { record: next.hot_fields });
     else emitter.created(record_id, { record: next.hot_fields });
     lastIndexedAt = nowOf();

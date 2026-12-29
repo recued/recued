@@ -65,6 +65,7 @@ import {
   OWNER_CHECK_PERSON_OPTIONS, isMailReconciliationId, isOwnerCheckPersonAskId, type ConnectionRow,
 } from '@recued/contracts';
 import {
+  closedUnanswered,
   extractAskId,
   emailReplyText,
   parseEmailReply,
@@ -318,7 +319,8 @@ export const composeInboundEmailAnswer = (
         : parseEmailReply({ subject: msg.subject, body_text: repliedText(msg) }, ask.options);
       if (reply === null) { await closeDayFrom(msg, closing, ctx); return; }
     }
-    if (!ask.delivery_group_id && ask.status !== 'open') return;
+    // D-177 N.10 (2026-12-27) — one that closed with no answer goes on: its answer changes nothing, and is told so below.
+    if (!ask.delivery_group_id && ask.status !== 'open' && !closedUnanswered(ask)) return;
     const destinations = ask.delivery_group_id
       ? (await block!.getAskDeliveryDestinations(ask.delivery_group_id)).filter(item => item.channel === 'email') : [];
     const candidates = ask.delivery_group_id
@@ -347,8 +349,10 @@ export const composeInboundEmailAnswer = (
     } } : {}) });
     // D-325 §5.1 — a reminder answered after it closed changed nothing. Email
     // cannot say so in place, so the reply joins the unmatched ones in Today and Yours.
+    // Any other request that closed with no answer: an email back says so.
     if (outcome === 'closed') await block!.recordLateAskReply(reply.ask_id, 'email', repliedText(msg));
-    log?.('info', 'inbound email reply recorded', { ask_id: reply.ask_id, option: reply.option, proof });
+    log?.('info', outcome === 'closed' ? 'inbound email reply came after its request had closed' : 'inbound email reply recorded',
+      { ask_id: reply.ask_id, option: reply.option, proof });
   };
 
   /** An answer under way, awaited by `dispose`; it never rejects. */

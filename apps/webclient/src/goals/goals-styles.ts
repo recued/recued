@@ -12,6 +12,8 @@ export const GOALS_STYLES = `
 .goals-list.goal-ideas > li { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
 .goal-ideas li > div { min-width: 0; flex: 1 1 15rem; overflow-wrap: anywhere; font-size: 14px; }
 .goals .goal-ideas p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.goal-examples { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+[data-recued-automation-route] .goals > .automation-section-hint { margin: 0; }
 .goal-line-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; min-width: 0; }
 [data-recued-automation-route] .goal-line-head > a.goal-line-words {
   min-width: 0; min-height: 0; display: inline; flex: 1 1 12rem; font-size: 15px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere;

@@ -2899,6 +2899,7 @@ const buildWsBinding = (
         }
         clients.set(ws, client);
         noteDeviceSeen(client);
+        announcePresence(client);
         wss.emit('connection', ws, req);
       });
     };
@@ -3252,21 +3253,36 @@ const buildWsBinding = (
       }
     };
 
-    ws.on('close', () => {
+    // Both, since a broken connection reports its error first and its close after: the first of the two takes the client off
+    // the list. One that `pair.revoke` closed is off it already, and has been announced as `revoked`.
+    const leave = (): void => {
       detachBridgeOnDisconnect();
-      clients.delete(ws);
+      const wasHere = clients.delete(ws);
       noteDeviceSeen(client);
       // D-121 Phase 6 — drop the bus subscription so a stale callback
       // doesn't keep the closed WS alive in the bus subscribers map.
       eventsDeps?.bus.unsubscribe(ws);
-    });
-
-    ws.on('error', () => {
-      detachBridgeOnDisconnect();
-      clients.delete(ws);
-      eventsDeps?.bus.unsubscribe(ws);
-    });
+      if (wasHere) announcePresence(client);
+    };
+    ws.on('close', leave);
+    ws.on('error', leave);
   });
+
+  /** Devices: tell the open pages that a paired device came or went, so "Online now" is true without a reload. Called with
+   *  the client just put on the list or just taken off it, and silent while the device has another connection: each tab of
+   *  a browser holds one. */
+  const announcePresence = (client: WsClient): void => {
+    const instanceId = resolveGatedClientInstanceId(client);
+    if (instanceId === null) return;
+    for (const other of clients.values()) {
+      if (other !== client && resolveGatedClientInstanceId(other) === instanceId) return;
+    }
+    try {
+      eventsDeps?.bus.emit({ kind: 'pair.list_changed', op: 'presence' });
+    } catch {
+      /* observability for the Devices list only */
+    }
+  };
 
   /** Devices: when each paired device was last here (its connect and its
    *  leave). Best-effort — a roster write must never cost a connection. */

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openMailActions, openMailAi, openMailOptions } from './helpers/mail-compose.js';
-import type { CalendarAvailabilityResult, CalendarOverlapRequest, CollectionListQuery, MailAttachmentVersionRequest, MailConversationAttachmentsRequest, MailDraft,
+import type { CalendarAvailabilityResult, CalendarOverlapRequest, CollectionListQuery, MailAttachmentVersionRequest, MailConversationAttachmentsRequest, MailDraft, MailDraftSource,
   MailMessageSnapshot, MailMessageStateChange, MailMessageAttachmentsSnapshot } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installSearchEverywhereFixture } from './helpers/search-everywhere-fixture.js';
@@ -348,7 +348,7 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       if (method === 'mail.drafts.create' || method === 'mail.drafts.update') {
         saved = { draft_id: 'mad_00000000-0000-4000-8000-000000000001', incarnation: 'draft-incarnation',
           revision: (saved?.revision ?? 0) + 1, content: structuredClone(args?.content) as MailDraft['content'],
-          origin_contract_id: null, created_at: 1_700_000_000_000, updated_at: 1_700_000_000_001 };
+          sent: null, origin_contract_id: null, created_at: 1_700_000_000_000, updated_at: 1_700_000_000_001 };
         return { result: structuredClone(saved) };
       }
       if (method === 'mail.drafts.get') return { result: structuredClone(seeded.find(draft => draft.draft_id === args?.draft_id) ?? saved) };
@@ -369,12 +369,16 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
         { entity_id: 'file:file:' + '1'.repeat(32), label: 'Scope notes.txt' },
       ] } };
       if (method === 'execute') {
-        const request = structuredClone(args) as { recipe_id: string; config: Record<string, unknown> };
+        const request = structuredClone(args) as { recipe_id: string; config: Record<string, unknown>; mail_draft?: MailDraftSource };
         executions.push(request);
         if (request.recipe_id === 'send-composed-mail') {
           if (sendHeld) { sendHeld = false; await new Promise<void>(done => { releaseSend = done; }); }
           if (sendOutcome === 'lost') return { error: { code: 'unavailable', message: 'The send response was lost.' } };
-          if (sendOutcome === 'sent') return { result: { success: true } };
+          if (sendOutcome === 'sent') {
+            // As the server does: the draft named by the composer is marked once its email has gone out.
+            if (saved && request.mail_draft?.draft_id === saved.draft_id) saved.sent = { at: '2023-11-14T22:13:20.002Z', revision: request.mail_draft.revision };
+            return { result: { success: true } };
+          }
           if (sendOutcome === 'incomplete') return { result: { success: false } };
           return { result: { success: false, awaiting_approval: true } };
         }
@@ -683,6 +687,13 @@ test('mailbox Drafts and the exact email open the same saved replies', async ({ 
   await email.getByRole('button', { name: 'Open draft', exact: true }).click();
   await expect(field(page, 'body')).toHaveValue('Saved from this message.');
   expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+
+  // Once that reply has gone out, the email offers a new one, not the draft to send a second time.
+  await page.evaluate(() => window.__mailCompose.setSendOutcome('sent'));
+  await dialog(page).getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(email.getByRole('button', { name: 'Reply', exact: true })).toBeVisible();
+  await expect(email.getByRole('button', { name: 'Open draft', exact: true })).toHaveCount(0);
 });
 
 test.describe('Bulk inbox triage', () => {

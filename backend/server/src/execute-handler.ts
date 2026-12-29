@@ -7,7 +7,7 @@ import { approvalRecoveryTarget, isOwnerRecipeSource } from './approval-recovery
 import { canonicalJsonString } from '@recued/recipes';
 import {
   MESSAGE_GAP_LIFT_REASON, collectRefs, projectResolvedArgs, evaluateScopeRestrictions, grantRefusalSentence, isApprovalWarning, isOwnersOwnCall, KITCHEN_DRAFT_FROM_JOB_SLUG, mergeValueLabels, neededSwitchRefusalSentence,
-  browserCodePassKey, callerPreapprovalCovers, readBrowserFailure, TYPED_FROM_MAX, type ApprovalValueLabels, type BrowserPassJob, type BrowserPassKey,
+  browserCodePassKey, callerPreapprovalCovers, readBrowserFailure, TYPED_FROM_MAX, type ApprovalValueLabels, type BrowserPassJob, type BrowserPassKey, type BrowserPassRow, type BrowserPassOffer,
 } from '@recued/contracts';
 import { createReadScope, assertKernelReadScope, SPHERE_READ_REFUSAL } from './situations/read-scope.js';
 /** Recipe execution handler for the headless server.
@@ -41,7 +41,7 @@ import type {
 import {
   buildPackOperationIndex, focusBlockStarterSettings, FOCUS_BLOCK_PACK, FOCUS_BLOCK_PUBLISHER,
   FOCUS_BLOCK_RECIPE_ID, isBookingWaitlistOfferMailReference, isProvablyReadOnly, mailDraftRecipeConfig, normalizeMailSend,
-  parseMailDraftContent, recipeSpendsPerRun, SEND_COMPOSED_MAIL_RECIPE_ID,
+  parseMailDraftContent, parseMailDraftSource, recipeSpendsPerRun, SEND_COMPOSED_MAIL_RECIPE_ID,
 } from '@recued/contracts';
 import {
   recoverPeerAskDelivery,
@@ -286,7 +286,11 @@ import { documentReminderSaid, heldDocumentReminderLabels } from './document-rem
 import { heldPeopleValueLabels } from './held-people-labels.js';
 import { heldRecordArgument, heldRecordValueLabels, heldCommitmentLabels, heldSharedRecordLabels } from './held-record-labels.js';
 import { heldCalendarValueLabels } from './held-calendar-labels.js';
-import { browserBatchReadsOnly, browserBatchUploads, describeHeldBrowserTarget, heldBrowserTargetRefusal, heldBrowserValueLabels } from './bridges/dom-adapter.js';
+import { browserBatchReadsOnly, browserBatchUploads, describeHeldBrowserTarget, HELD_BROWSER_DESCRIBE_TIMEOUT_MS,
+  heldBrowserTargetRefusal, heldBrowserValueLabels } from './bridges/dom-adapter.js';
+import type { HeldBrowserRead } from './bridges/held-browser-reads.js';
+import { listedBrowserCall } from './held-browser-approval.js';
+import { browserUploadPlan, useBrowserUpload } from './browser-upload-passes.js';
 import { browserBatchAdmissions } from './bridges/browser-batch-admission.js';
 import { allowCodesFrom, browserPassOfferFor, browserPassSiteFor, standingBrowserPass, useBrowserPass, useBrowserRequestPass } from './browser-passes.js';
 import { appReader, processPagesRead } from './bridges/pages-read.js';
@@ -325,7 +329,7 @@ import {
   stampExecuteResponseStandingDish,
 } from './types.js';
 import { recipeRunFactsFromAuditEntry } from './recipe-run-facts.js';
-import { foreachApprovalCover } from './foreach-approval-items.js';
+import { browserForeachApprovalCover, foreachApprovalCover } from './foreach-approval-items.js';
 import type { McpActionStore } from './mcp-action-store.js';
 import type { ApprovalRestartContinuationStore } from './storage/approval-restart-continuation-store.js';
 import {
@@ -1710,6 +1714,8 @@ export interface ExecuteHandlerDeps {
   refreshReviewedScheduleWake?: () => void;
   mailDraft?: import('@recued/ingredients').KernelDispatchers['mailDraft'];
   mailDraftForApproval?: import('./mail-draft-service.js').MailDraftService['contentForUpdate'];
+  /** D-261 § 1.5 — marks the saved draft an email was written from as sent. */
+  mailDraftSends?: import('./mail-draft-sends.js').MailDraftSends;
   kitchenDraftImport?: import('@recued/ingredients').KernelDispatchers['kitchenDraftImport'];
   /** D-402 slice A5 — an AI app's draft request. */
   kitchenDraftFromJob?: import('@recued/ingredients').KernelDispatchers['kitchenDraftFromJob'];
@@ -6751,8 +6757,10 @@ const handleExecuteInner = async (
     slug: string | undefined,
     input: unknown,
     step_id: string,
+    listRead?: HeldBrowserRead,
   ): Promise<HeldBrowserTarget | undefined> => describeHeldBrowserTarget({
     dispatcher: deps.executorConfig.bridgeDispatcherRef?.(),
+    ...(listRead ? { listRead } : {}),
     manifests: { get: (manifestSlug) => deps.executorConfig.manifests.get(manifestSlug) ?? null },
     slug,
     input,
@@ -6766,11 +6774,12 @@ const handleExecuteInner = async (
     slug: string | undefined,
     input: unknown,
     step_id: string,
+    listRead?: HeldBrowserRead,
   ): Promise<HeldBrowserTarget | undefined> => {
     const memo = browserTargetMemo(slug, input);
     const kept = lastBrowserTargetRead?.memo === memo ? lastBrowserTargetRead.read : undefined;
     lastBrowserTargetRead = undefined;
-    return kept ?? describeBrowserTarget(slug, input, step_id);
+    return kept ?? describeBrowserTarget(slug, input, step_id, listRead);
   };
   // D-341 slice A — how many of this run's browser writes the conversation's "Don't ask about
   // browser actions" let through: named in the run's answer, which the model reads.
@@ -6812,10 +6821,38 @@ const handleExecuteInner = async (
       allow: (sender, answer) => allowCodesFrom(deps.browserPasses, offer, sender, answer),
     };
   };
+  const recordPassUse = (pass: BrowserPassRow, codeFrom?: string) => {
+    // D-402 — the app's pass until this job ends says so: it stands only while the job does.
+    letThrough.record(pass.kind === 'session' && pass.channel_session_id?.startsWith('job:') === true ? 'job_pass' : 'site_pass');
+    if (deps.auditLog !== undefined) {
+      const at = Date.now();
+      void deps.auditLog.logActivity({
+        activity_id: `browser_pass_used_${run_id}_${at}_${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: at,
+        action: 'browser_pass_used',
+        target: pass.pass_id,
+        detail: JSON.stringify({
+          run_id, recipe_id: recipe.recipe_id, site: pass.key.site, kind: pass.kind,
+          principal: pass.key.principal.kind,
+          ...(pass.key.upload ? { upload: pass.key.upload.kind } : {}),
+          ...(codeFrom !== undefined ? { sign_in_codes_from: codeFrom } : {}),
+        }),
+      }).catch(() => {});
+    }
+  };
+  const activeUploadJob = (): BrowserPassJob | undefined => {
+    if (!browserJob || runSource?.channel !== 'mcp') return undefined;
+    const current = (deps.browserJobs ?? processBrowserJobs).activeJob({ mcp_token_id: runSource.mcp_token_id,
+      agent_id: runSource.agent_id });
+    return current && browserJobSession(current.job_id) === browserJob.channel_session_id ? browserJob : undefined;
+  };
+  const planUpload = (input: unknown, site: BrowserPassOffer | undefined) =>
+    browserUploadPlan(input, site, deps.executorConfig.browserFiles, record_id =>
+      runSource?.channel === 'mcp' && evaluateAdmission?.(DATA_FILE_READ_INGREDIENT_SLUG, { record_id })?.verdict === 'admit');
   const browserPasses: BrowserPassHooks | undefined =
     deps.browserPasses !== undefined && runIdentity !== undefined
       ? {
-          admit: async ({ slug, input }): Promise<boolean | 'ask'> => {
+          admit: async ({ slug, input }): ReturnType<BrowserPassHooks['admit']> => {
             const identity = runIdentity!;
             // D-335 slice X — a batch that only reads, scrolls, waits and points changes nothing and asks
             // nothing. Since 2026-11-23 it may open the tabs it reads too (the owner: "make all reads & open
@@ -6830,9 +6867,26 @@ const handleExecuteInner = async (
               browserBatchAdmissions.record(run_id, input, { open: 'any' });
               return true;
             }
-            // D-335 slice AQ — a batch that puts one of the owner's files into a page is always asked
-            // about: the file leaves the owner's files for the site, which no pass or switch stands in for.
-            if (stripCorePrefix(slug) === 'dom-act' && browserBatchUploads(input)) return false;
+            // D-430. Run before all general browser shortcuts, including the
+            // chat switch. No match must leave the transfer on the review path.
+            if (stripCorePrefix(slug) === 'dom-act' && browserBatchUploads(input)) {
+              const read = describeBrowserTarget(slug, input, 'browser-pass');
+              lastBrowserTargetRead = { memo: browserTargetMemo(slug, input), read };
+              const target = await read;
+              const job = activeUploadJob();
+              const site = browserPassOfferFor({
+                source: identity.source, recipe_id: recipe.recipe_id, channel_session_id: identity.channel_session_id,
+                site: browserPassSiteFor(slug, input, target && 'origin' in target ? target : undefined),
+                ...browserOfCall(input), ...(job ? { job } : {}),
+              });
+              const refresh = () => planUpload(input, site);
+              const plan = refresh();
+              const allowed = plan && useBrowserUpload(deps.browserPasses, plan, refresh, () => activeUploadJob()?.channel_session_id);
+              if (!allowed) return 'ask';
+              lastBrowserTargetRead = undefined;
+              recordPassUse(allowed.pass);
+              return allowed.permit;
+            }
             // D-341 slice B5 (ruling 11) — a scheduled prompt's own pre-approval of its browser
             // actions: every Browser Toolkit write of its runs, on any site, as the chat's switch lets
             // them through, standing for the prompt's text. The Bridge still refuses the owner's
@@ -6907,22 +6961,7 @@ const handleExecuteInner = async (
             lastBrowserTargetRead = undefined;
             // Slice X — a batch the pass let through may open a tab on the pass's site only.
             if (stripCorePrefix(slug) === 'dom-act') browserBatchAdmissions.record(run_id, input, { open: new Set([offer.key.site]), ...beforeTyping });
-            // D-402 — the app's pass until this job ends says so: it stands only while the job does.
-            letThrough.record(pass.kind === 'session' && pass.channel_session_id?.startsWith('job:') === true ? 'job_pass' : 'site_pass');
-            if (deps.auditLog !== undefined) {
-              const at = Date.now();
-              void deps.auditLog.logActivity({
-                activity_id: `browser_pass_used_${run_id}_${at}_${Math.random().toString(36).slice(2, 8)}`,
-                timestamp: at,
-                action: 'browser_pass_used',
-                target: pass.pass_id,
-                detail: JSON.stringify({
-                  run_id, recipe_id: recipe.recipe_id, site: offer.key.site, kind: pass.kind,
-                  principal: offer.key.principal.kind,
-                  ...(codePass !== undefined ? { sign_in_codes_from: typed!.code_from } : {}),
-                }),
-              }).catch(() => {});
-            }
+            recordPassUse(pass, codePass !== undefined ? typed?.code_from : undefined);
             return true;
           },
         }
@@ -7222,6 +7261,7 @@ const handleExecuteInner = async (
             const op = manifest?.operations?.[call.operation_id];
             if (!op || op.authority_args === undefined) return undefined;
             const result = computeOpenProjection({
+              action: op.operation_id ?? call.operation_id,
               mergedArgs: call.args,
               // D-177 N.2 — include the binding's path-template target ids so an
               // open grant must pin/classify them too (one authority set, two
@@ -7760,6 +7800,7 @@ const handleExecuteInner = async (
               trustedSurfaceDispatch: surfaceDispatch,
             });
             const result = computeOpenProjection({
+              action: slug,
               mergedArgs: merged,
               authorityPaths: [
                 ...WIRE_AUTHORITY_ARG_PATHS,
@@ -9618,8 +9659,10 @@ const handleExecuteInner = async (
           const resolvedMessage = mailing && loopMessages.get(gated_step_id);
           // The preview has a size limit. The gate also saw the whole input, for the self-check only.
           const preview = awaitingApproval.args_preview ?? (resolvedMessage && projectResolvedArgs(resolvedMessage));
-          const foreachCover = internal.trial !== true && awaitingApproval.resource_review === undefined && progress !== undefined
-            ? foreachApprovalCover({
+          const browserSlug = awaitingApproval.tool_slug && isBrowserActionSlug(awaitingApproval.tool_slug)
+            ? stripCorePrefix(awaitingApproval.tool_slug) : undefined;
+          const coverInput = internal.trial !== true && awaitingApproval.resource_review === undefined && progress !== undefined
+            ? {
                 recipe,
                 gated_step_id,
                 ...(awaitingApproval.execution_phase !== undefined
@@ -9641,9 +9684,15 @@ const handleExecuteInner = async (
                     : {}),
                 },
                 stores,
-                manifest: (slug) => deps.executorConfig.manifests.get(slug) ?? undefined,
-              })
+                manifest: (slug: string) => deps.executorConfig.manifests.get(slug) ?? undefined,
+              }
             : undefined;
+          const foreachCover = !coverInput ? undefined : browserSlug === undefined ? foreachApprovalCover(coverInput)
+            : await browserForeachApprovalCover(coverInput, {
+                sequence: browserSlug === 'dom-act',
+                timeoutMs: deps.heldBrowserDescribeTimeoutMs ?? HELD_BROWSER_DESCRIBE_TIMEOUT_MS,
+                read: (args, send) => heldBrowserTargetRead(browserSlug, args, gated_step_id, send),
+              });
           // The mailbox a held send goes from reads as its address on the
           // approval, not as the name the call passes it by.
           const heldStep = awaitingApproval.step_state[gated_step_id];
@@ -9685,6 +9734,7 @@ const handleExecuteInner = async (
           // the Bridge does not answer.
           const browserTarget = foreachCover === undefined
             ? await heldBrowserTargetRead(awaitingApproval.tool_slug, heldInput, gated_step_id)
+              ?? (browserSlug === 'dom-write' ? { site: '', unread: 'the field could not be read' } : undefined)
             : undefined;
           // D-335 slice F — what this hold's site answers would mint: who asked, the recipe
           // and the site as just read (the page's origin, or the address an open names).
@@ -9727,8 +9777,12 @@ const handleExecuteInner = async (
           const codeKey = siteOffer !== undefined && typedOrigin?.code_from !== undefined
             ? browserCodePassKey(siteOffer.key, typedOrigin.code_from) : undefined;
           const codeAsks = typedOrigin?.sign_in_code === true && !(codeKey !== undefined && passStands(codeKey));
-          const browserPassOffer = !codeAsks || siteOffer === undefined ? siteOffer
-            : codeKey !== undefined ? { ...siteOffer, key: codeKey } : undefined;
+          const uploading = browserSlug === 'dom-act' && browserBatchUploads(heldInput);
+          const browserPassOffer = uploading
+            ? !codeAsks && !reviewedEachTime(awaitingApproval.authorization_provenance?.lift_reason)
+              && awaitingApproval.resource_review === undefined ? planUpload(heldInput, siteOffer)?.offer : undefined
+            : !codeAsks || siteOffer === undefined ? siteOffer
+              : codeKey !== undefined ? { ...siteOffer, key: codeKey } : undefined;
           const typedSaid = typedOrigin === undefined ? undefined
             : typedFromOf(typedOrigin, { asks: codeAsks, allowed: !codeAsks ? undefined : siteOffer !== undefined && passStands(siteOffer.key) ? 'site' : callerYes() });
           // D-423 P3c — and the sign-in code one of its steps names and does not hold: when its email has come, the question
@@ -9748,7 +9802,8 @@ const handleExecuteInner = async (
           // D-428 §5.3 — nor in a run whose email's sender nothing confirms: a yes that stands would not count there, so
           // none is offered, and the ask says why (`starting_email`).
           const senderInDoubt = unconfirmedSender() !== undefined;
-          const triggerPreapprovalOffer = deps.triggerPreapprovals !== undefined && !senderInDoubt
+          // D-430. A trigger can never spend a pre-approval on a file transfer.
+          const triggerPreapprovalOffer = deps.triggerPreapprovals !== undefined && !senderInDoubt && !uploading
             && !(promptRun !== undefined && awaitingApproval.tool_slug !== undefined
               && isBrowserActionSlug(awaitingApproval.tool_slug))
             ? triggerPreapprovalOfferFor({
@@ -9773,7 +9828,7 @@ const handleExecuteInner = async (
           // D-341 slice B5 (ruling 11) — a scheduled prompt's held browser action offers its prompt's
           // own pre-approval of them, where an answer could grant one: one call (no foreach cover)
           // whose ask the owner's policy leaves waivable, below destructive, with no review lift, and
-          // never one putting the owner's files into a page (always asked, slice AQ).
+          // never one putting the owner's files into a page (separate upload permission, D-430).
           const heldOffer = triggerPreapprovalOffer ?? (
             deps.triggerPreapprovals !== undefined && deps.triggerPreapprovalGranter !== undefined
             && foreachCover === undefined
@@ -9785,13 +9840,14 @@ const handleExecuteInner = async (
               awaitingApproval.authorization_provenance?.pre_lift_approval === 'never'
               || awaitingApproval.authorization_provenance?.pre_lift_approval === 'ask'
             )
-            && !(stripCorePrefix(awaitingApproval.tool_slug) === 'dom-act' && browserBatchUploads(heldInput))
+            && !uploading
               ? scheduledPromptBrowserOffer(executionSource) : undefined);
           // D-177 N.15 (§N.15.6 1b) — what this hold's "Allow in this chat" would grant: the op as its
           // gate names it, on its connection, for the rest of this conversation; a stored recipe that
           // made the call at its version, an inline one (the AI's own call) none. Not where a site
           // pass or a pre-approval answers instead.
           const kindGrantOffer = deps.sessionGrantResolver !== undefined
+            && !uploading
             && browserPassOffer === undefined
             && !codeAsks
             && heldOffer === undefined
@@ -10163,6 +10219,7 @@ const handleExecuteInner = async (
                 // no "Allow this session": the gate would mint and match nothing for it.
                 const resolvedOffer =
                   deps.sessionGrantResolver !== undefined
+                  && !uploading
                   && !senderInDoubt
                   && awaitingApproval.resource_review === undefined
                   && !individualWorkflowReview
@@ -10319,6 +10376,10 @@ const handleExecuteInner = async (
                     : {}),
                   ...(foreachCover !== undefined ? { foreach_cover: foreachCover } : {}),
                 };
+                // A browser call may join others. Start from the complete call here, before
+                // the gate's short preview could put protected typing into a list.
+                const browserItem = browserSlug && !foreachCover && (internal.defer_ask || deps.batchApprovals)
+                  ? listedBrowserCall(awaitingApproval.args_preview ?? projectResolvedArgs(messageArgs), browserTarget) : undefined;
                 // D-177 §N.15.9 — a call the owner's chat round repeats keeps its ask for the round's
                 // end, to be asked once with the round's other held calls of its op (Q7, "After each
                 // round"). Never a foreach cover (it lists its own items), a request count to review,
@@ -10342,7 +10403,7 @@ const handleExecuteInner = async (
                     notifier: preflightNotifier,
                     checkpoint,
                     context: holdAskContext,
-                    item: {
+                    item: browserItem ?? {
                       summary: awaitingApproval.tool_slug ?? awaitingApproval.ingredient_slug,
                       ...(awaitingApproval.args_preview !== undefined ? { args_preview: awaitingApproval.args_preview } : {}),
                       ...(awaitingApproval.args_brief !== undefined ? { args_brief: awaitingApproval.args_brief } : {}),
@@ -10439,10 +10500,10 @@ const handleExecuteInner = async (
                     arg_shape_hash: awaitingApproval.arg_shape_hash,
                     canonical_payload_hash:
                       awaitingApproval.canonical_payload_hash,
-                    ...(awaitingApproval.args_preview !== undefined
-                      ? { args_preview: awaitingApproval.args_preview }
-                      : {}),
-                    ...(awaitingApproval.args_brief !== undefined ? { args_brief: awaitingApproval.args_brief } : {}),
+                    ...(browserItem ?? {
+                      ...(awaitingApproval.args_preview !== undefined ? { args_preview: awaitingApproval.args_preview } : {}),
+                      ...(awaitingApproval.args_brief !== undefined ? { args_brief: awaitingApproval.args_brief } : {}),
+                    }),
                     checkpoint,
                     ask_context: {
                       ...(awaitingApproval.tool_slug !== undefined
@@ -12360,13 +12421,19 @@ export const makeExecuteHandlers = (
           trigger_source: 'manual',
         }, client);
       },
-      'execute': async (args, client) => {
-        if (args.mail_follow_up === undefined) return handleRpcExecute(deps, args, client);
+      'execute': async ({ mail_draft, ...args }, client) => {
+        if (mail_draft !== undefined && (!client.instance_id || client.client_kind !== 'webclient' || args.recipe_id !== SEND_COMPOSED_MAIL_RECIPE_ID)) {
+          throw new RpcError('bad_request', 'Only an email from the composer can name its saved draft.', 400);
+        }
+        const draft = mail_draft === undefined ? undefined : parseMailDraftSource(mail_draft);
+        const bindDraft = (runId: string): void => { if (draft) deps.mailDraftSends?.starting(runId, draft); };
+        if (args.mail_follow_up === undefined) return handleRpcExecute(deps, args, client, draft ? { beforeRunStart: bindDraft } : {});
         if (!followUps?.send) throw new RpcError('not_configured', 'Reply watches from the composer are unavailable on this server.', 503);
         const token = followUps.authorize(client);
         const result = await followUps.send.execute(args, token, () => { followUps.authorize(client); }, beforeRunStart => {
           const { mail_follow_up: _preference, ...request } = args;
-          return handleRpcExecute(deps, { ...request, config: mailDraftRecipeConfig(parseMailDraftContent(request.config)) }, client, { beforeRunStart });
+          return handleRpcExecute(deps, { ...request, config: mailDraftRecipeConfig(parseMailDraftContent(request.config)) }, client,
+            { beforeRunStart: async runId => { await beforeRunStart(runId); bindDraft(runId); } });
         });
         followUps.authorize(client); return result;
       },

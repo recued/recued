@@ -8,7 +8,7 @@ import {
   goalAutomationKey, type Conn, type Goal, type GoalAutomationRef, type GoalEntry, type GoalPage, type GoalWaiting, type ServerPendingAsk, type ServerRpcRegistry,
   type TriggerPreapprovalTrigger,
 } from '@recued/contracts';
-import { renderAskCard } from '@recued/ui-shared/approval-card';
+import { approvalsShown, renderAskCard } from '@recued/ui-shared/approval-card';
 
 import { mountAsksPanel } from '../approvals/asks-panel.js';
 import { aiAutomationAskLinks, askEmailLinks, heldAskChatLink, heldBatchCallLinks } from '../approvals/pending-chat-plans-store.js';
@@ -195,6 +195,7 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
   };
   const paintWaits = (): void => {
     const waits = (page?.waits ?? []).filter((wait) => asks === undefined || asks.has(wait.ask_id) || !listed.has(wait.ask_id));
+    approvalsShown('goal', waits.map((wait) => wait.ask_id));
     const shown = waits.map(waitOf);
     const focused = waitsList.contains(doc.activeElement);
     for (const child of Array.from(waitsList.children)) if (!shown.includes(child as HTMLElement)) child.remove();
@@ -376,7 +377,7 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
     draft: () => (form?.hasDraft() === true ? 'goal' : (parts.tell.querySelector('textarea')?.value.trim() ?? '') !== '' ? 'told' : undefined),
     pending: () => head.busy || form?.pending() === true || panel.hasInFlightWork() || [...steps.values()].some((one) => one.panels.some((each) => each.pending())),
     dispose: () => {
-      disposed = true; stop?.(); clearTimeout(soon); panel.dispose(); form?.dispose();
+      disposed = true; stop?.(); clearTimeout(soon); panel.dispose(); form?.dispose(); approvalsShown('goal', undefined);
       for (const one of steps.values()) for (const each of one.panels) each.dispose();
       host.remove();
     },

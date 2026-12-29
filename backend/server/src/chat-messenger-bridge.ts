@@ -11,7 +11,7 @@ import { RpcError, type ChatDeliverySnapshot, type ChatDeliveryListRequest, type
 import type { OutboundAttachment, OutboundMessage, QuotedMessage, TransportSendResult, TypingRef } from '@recued/transport';
 import { MessengerAttachmentError, parseMessengerAttachmentPlan, type MessengerAttachmentSource } from './chat-messenger-attachments.js';
 import { readChatDeliveries } from './chat-delivery-read.js';
-import { appendNotice, ensureChatNoticeTables, noticeQuoteText, noticeRuleLine } from './chat-notices.js';
+import { appendNotice, ensureChatNoticeTables, noticeQuoteText, withoutNoticeRule } from './chat-notices.js';
 import type { ChatBroadcastEmitter } from './chat-orchestrator.js';
 import { createChatTurnQueueStore } from './storage/chat-turn-queue-store.js';
 import { decodeChatContentFromStorage, encodeChatContentForStorage, type ChatKeyProvider, type ChatStore } from './storage/chat-store.js';
@@ -591,9 +591,8 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
      *  the messenger gives it back; `nativeReply` finds it from then on. */
     async keepNotice(session: string, vendor: string, id: string, message: QuotedMessage) {
       if (options.signature === undefined) return undefined;
-      const rule = `\n\n${noticeRuleLine(vendor)}`;
       const kept = await appendNotice({ chatStore: store, signature: options.signature, broadcast: options.broadcast }, session, vendor,
-        { ...message, text: message.text.endsWith(rule) ? message.text.slice(0, -rule.length) : message.text }, message.sent_at ?? Date.now());
+        { ...message, text: withoutNoticeRule(vendor, message.text) }, message.sent_at ?? Date.now());
       db.prepare('INSERT OR IGNORE INTO chat_notice_receipts (session_id, vendor, vendor_message_id, message_id) VALUES (?, ?, ?, ?)')
         .run(session, vendor, id, kept.id);
       return { message_id: kept.id, role: kept.role, text: noticeQuoteText(kept) };

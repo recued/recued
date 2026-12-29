@@ -6571,13 +6571,13 @@ describe('D-174 P2 chat route — shell-frame Step 3 (composer L1 upgrades)', ()
       ...node.children.flatMap((child) => withClass(child, cls)),
     ];
     const at = (rows: FakeEl[], id: string): FakeEl => rows.find((row) => row.getAttribute(CHAT_ROUTE_MESSAGE_ATTR) === id)!;
-    const mount = async () => {
+    const mount = async (title = 'Agenda · Tue 3 Nov') => {
       const doc = makeFakeDocument(); const root = doc.createElement('div');
       const sends: Array<Record<string, unknown>> = [];
       const baseConn = stepConn();
       const rows = [
         { ...chatMessage(), id: 'notice:1', role: 'notice', content: '09:00  Dentist', ts: 1_000,
-          notice: { vendor: 'telegram', title: 'Agenda · Tue 3 Nov' } },
+          notice: { vendor: 'telegram', title } },
         { ...chatMessage(), id: 'asked', role: 'user', content: 'can I move it?', ts: 1_100,
           reply_to: { message_id: 'notice:1', preview: { role: 'notice', text: '09:00 Dentist', title: 'Agenda · Tue 3 Nov' } } },
         { ...chatMessage(), id: 'gate', content: "Pat Lee's email address is pat@x.com.", ts: 1_200,
@@ -6596,6 +6596,12 @@ describe('D-174 P2 chat route — shell-frame Step 3 (composer L1 upgrades)', ()
       await route.whenLoaded();
       return { root, route, sends, rows: collectByAttr(root, CHAT_ROUTE_MESSAGE_ATTR) };
     };
+
+    // 2026-12-27 (D-338 §18) — the evening's question is answered by typing, that evening.
+    it('says under the evening\'s question that a typed answer counts that evening', async () => {
+      const { rows } = await mount('Close the day · Tue 3 Nov');
+      expect(collectByAttr(at(rows, 'notice:1'), 'data-chat-notice-rule')[0]?.textContent).toBe('That evening, just type your answer. Later, reply to it.');
+    });
 
     it('draws a notice as a card with its title, the rule and a Reply, and no delivery line', async () => {
       const { route, rows } = await mount();

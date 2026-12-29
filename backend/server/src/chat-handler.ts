@@ -224,7 +224,7 @@ export interface ChatRpcDeps {
     /** D-177 §N.15.9 (1c-b) — whether the yes carries a change, and who is told the holds a
      *  round's one approval answered (`HeldPlanAnswerOptions`). */
     opts?: import('./chat-held-writes.js').HeldPlanAnswerOptions,
-  ) => Promise<'answered' | 'closed' | 'ignored' | 'no_ask' | 'expired'>;
+  ) => Promise<import('@recued/notification').SubmitAnswerOutcome | 'no_ask' | 'expired'>;
   /** D-336 slice E — apply the owner's change to a held proposal (`chat.plan.approve`'s
    *  `edited_args`): onto its hold's checkpoint, which the resume runs, and into the
    *  proposal's arguments, which the card shows. Throws `conflict` when the hold was already

@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { browserApprovalReference } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { clickActionGlyph } from './helpers/action-glyph.js';
+import { untilRead } from './helpers/second-click.js';
 
 /** Approvals browser journeys against the deterministic full-app harness. */
 const APPROVALS_REFRESH = 'data-recued-approvals-refresh';
@@ -567,6 +568,7 @@ test('Approvals returns a rejected decision to its exact retry action', async ({
   await expect(error).toHaveText('The approval decision could not be saved.');
   await expect(reject).toBeEnabled();
   await expect(reject).toBeFocused();
+  await untilRead(page);
   await page.keyboard.press('Enter');
   await expect.poll(
     () => page.evaluate(
@@ -669,6 +671,7 @@ test('Approvals returns a rejected ask answer to its exact retry option', async 
   );
   await expect(reject).toBeEnabled();
   await expect(reject).toBeFocused();
+  await untilRead(page);
   await page.keyboard.press('Enter');
   await expect.poll(
     () => page.evaluate(
@@ -700,6 +703,7 @@ test('Approvals returns a rejected Chat plan to its exact retry action', async (
   );
   await expect(approve).toBeEnabled();
   await expect(approve).toBeFocused();
+  await untilRead(page);
   await page.keyboard.press('Enter');
   await expect.poll(
     () => page.evaluate(

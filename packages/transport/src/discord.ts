@@ -17,6 +17,7 @@
  *     That lives in the provider; the transport only decodes.
  */
 
+import { buttonWords } from './button-words.js';
 import { decodeChoice, encodeChoice } from './callback.js';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -85,12 +86,15 @@ const fitDiscord = (text: string): string =>
   fitText(text, DISCORD_TEXT_BUDGET, 'Discord');
 export const DISCORD_BUTTON_LABEL_MAX = 80;
 
-/** Component type ids (`ACTION_ROW` / `BUTTON`) and the button style we render.
+/** Component type ids (`ACTION_ROW` / `BUTTON`) and the button styles we render.
  *  `2` is Secondary — deliberately NOT Primary/Success/Danger: colouring an option
- *  would editorialise an approval Recued has no business editorialising. */
+ *  would editorialise an approval Recued has no business editorialising. Danger is
+ *  for the one button that is no option but the second press of one the owner chose
+ *  (2026-12-26), as Recued's own card shows it. */
 const COMPONENT_ACTION_ROW = 1;
 const COMPONENT_BUTTON = 2;
 const BUTTON_STYLE_SECONDARY = 2;
+const BUTTON_STYLE_DANGER = 4;
 
 /** Interaction types we care about. `PING` is Discord's endpoint validation, and
  *  `MESSAGE_COMPONENT` is a button press. Both are handled in the PROVIDER (they
@@ -285,18 +289,19 @@ export const createDiscordTransport = (
     for (const opt of prompt.options) {
       // NEVER truncate a label: these prompts are approvals, and a clipped label can
       // change what the owner believes they are agreeing to.
-      if (opt.label.length > DISCORD_BUTTON_LABEL_MAX) {
+      const label = buttonWords(opt, DISCORD_BUTTON_LABEL_MAX);
+      if (label.length > DISCORD_BUTTON_LABEL_MAX) {
         return {
           ok: false,
           error: {
             kind: 'invalid_request',
             detail:
-              `Discord: option "${opt.id}" label is ${opt.label.length} chars, cap `
+              `Discord: option "${opt.id}" label is ${label.length} chars, cap `
               + `${DISCORD_BUTTON_LABEL_MAX} — shorten it rather than have it truncated`,
           },
         };
       }
-      const custom_id = encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id);
+      const custom_id = encodeChoice(opt.correlation_id ?? prompt.correlation_id, opt.id, opt.press);
       if (custom_id.length > DISCORD_CUSTOM_ID_MAX) {
         return {
           ok: false,
@@ -310,8 +315,8 @@ export const createDiscordTransport = (
       }
       buttons.push({
         type: COMPONENT_BUTTON,
-        style: BUTTON_STYLE_SECONDARY,
-        label: opt.label,
+        style: opt.press === 'confirmed' ? BUTTON_STYLE_DANGER : BUTTON_STYLE_SECONDARY,
+        label,
         custom_id,
       });
     }
@@ -399,11 +404,7 @@ export const createDiscordTransport = (
     if (choice === null) return null;
     const from = interactionUserId(env);
     if (from === null) return null;
-    const result: ParsedInboundChoice = {
-      correlation_id: choice.correlation_id,
-      option_id: choice.option_id,
-      from,
-    };
+    const result: ParsedInboundChoice = { ...choice, from };
     // The prompt the press answers — Discord echoes the whole message back.
     const message = env.message;
     if (message !== null && typeof message === 'object') {

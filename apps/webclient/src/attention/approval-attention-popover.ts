@@ -13,13 +13,18 @@
 import { CONNECTION_NAME_REGEX } from '@recued/ui-shared';
 import { renderAttentionSlot } from '@recued/ui-shared/top-bar';
 import {
-  AI_AUTOMATION_LEAD_CASE_HELD_WORDS, askDetailLabel, askWordsAroundRows, formatAskAge, notifyFirstGoesLine, splitSessionGrantTerms,
+  AI_AUTOMATION_LEAD_CASE_HELD_WORDS, answerClickCounts, approvalsShown, askDetailLabel, ASKS_AGAIN_ATTR, ASKS_AGAIN_STYLES,
+  askWordsAroundRows, formatAskAge,
+  notifyFirstGoesLine, sendAnswer, splitSessionGrantTerms,
 } from '@recued/ui-shared/approval-card';
 import {
   BROWSER_SECRET_ALWAYS_OPTION,
   BROWSER_SECRET_OFFER_OPTION,
   CONNECTION_AUTH_TYPES,
+  askConfirmLabel,
+  askConfirmWords,
   connectionCredentialRejectionCorrection,
+  riskConfirmWords,
 } from '@recued/contracts';
 import type {
   AiAutomationTakeOverResult,
@@ -95,6 +100,16 @@ export const ATTENTION_GATEWAY_ASK_PAUSED_ATTR =
 /** …and on each answer that waits for Resume (shown, not sent). */
 export const ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR =
   'data-recued-attention-gateway-ask-paused-option';
+/** 2026-12-26 — what a second click is asked for, on the row whose answer waits for it (value: the ask id). */
+export const ATTENTION_GATEWAY_ASK_CONFIRM_ATTR =
+  'data-recued-attention-gateway-ask-confirm';
+/** The buttons that answer a row, or ask whether that is meant, and where each names what it answers (`answerClickCounts`). */
+const ANSWERED_ATTR: Readonly<Record<string, string>> = {
+  'gateway-ask-answer': 'data-ask-id',
+  'approval-arm': 'data-approval-id',
+  'approval-decide-server': 'data-approval-id',
+  'chat-plan-decide': 'data-plan-id',
+};
 /** D-410 slice 4a, part 2 — why an AI automation's call asks, on its gateway-ask row. */
 export const ATTENTION_GATEWAY_ASK_WHY_ATTR =
   'data-recued-attention-gateway-ask-why';
@@ -152,7 +167,7 @@ export const ATTENTION_DIALOG_ATTR = 'data-recued-attention-dialog';
 export const ATTENTION_CLOSE_BUTTON_ATTR =
   'data-recued-attention-close-button';
 
-export const ATTENTION_TOPBAR_STYLES = `
+export const ATTENTION_TOPBAR_STYLES = `${ASKS_AGAIN_STYLES}
 [${ATTENTION_TOPBAR_HOST_ATTR}] {
   position: static;
   display: flex;
@@ -409,6 +424,9 @@ export const ATTENTION_TOPBAR_STYLES = `
   margin: 0;
   font-size: 13px;
   font-weight: 650;
+}
+[${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-confirm {
+  flex: 1 1 100%;
 }
 [${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-meta,
 [${ATTENTION_TOPBAR_HOST_ATTR}] .attention-row-reason {
@@ -1158,7 +1176,7 @@ const renderApprovalRow = (
   armed: ReadonlySet<string>,
 ): string => {
   const tier = approval.risk_tier;
-  const isDestructive = tier === 'destructive';
+  const confirmWords = riskConfirmWords(tier);
   const busy = resolving.has(approval.approval_id);
   const busyAttrs = busy
     ? ' aria-disabled="true" aria-busy="true"'
@@ -1170,8 +1188,8 @@ const renderApprovalRow = (
   const actionLabel = escapeHtml(humanizeIdentifier(approval.ingredient_slug));
   const riskLabel = escapeHtml(approvalRiskLabel(tier));
 
-  if (isDestructive && armed.has(approval.approval_id)) {
-    // Armed destructive: caution + Cancel + a danger Confirm. R20 — the REAL
+  if (confirmWords !== undefined && armed.has(approval.approval_id)) {
+    // Armed: caution + Cancel + a danger Confirm. R20 — the REAL
     // inline confirm that replaces the old hollow Review-then-route.
     return `
       <li class="attention-row attention-row--approval attention-row--server"
@@ -1181,7 +1199,6 @@ const renderApprovalRow = (
         <div class="attention-row-body">
           <h3 class="attention-row-title">${titleHtml}</h3>
           <span class="attention-row-meta">Approval &middot; ${actionLabel} &middot; ${riskLabel}</span>
-          <span class="attention-row-reason">This cannot be undone. Confirm only if the details are correct.</span>
         </div>
         <div class="attention-row-actions">
           <button type="button"
@@ -1200,11 +1217,12 @@ const renderApprovalRow = (
             Confirm
           </button>
         </div>
+        <span class="attention-row-reason attention-row-confirm">${escapeHtml(confirmWords)}</span>
       </li>
     `;
   }
-  if (isDestructive) {
-    // Unarmed destructive: Reject resolves immediately; Approve ARMS (no resolve).
+  if (confirmWords !== undefined) {
+    // Unarmed: Reject resolves immediately; Approve ARMS (no resolve).
     return `
       <li class="attention-row attention-row--approval attention-row--server"
         data-attention-kind="approval"
@@ -1234,7 +1252,7 @@ const renderApprovalRow = (
       </li>
     `;
   }
-  // Non-destructive: Reject + Approve (immediate).
+  // One click is enough: Reject + Approve (immediate).
   return `
     <li class="attention-row attention-row--approval attention-row--server"
       data-attention-kind="approval"
@@ -1408,6 +1426,7 @@ const renderGatewayAskRow = (
   resolving: ReadonlySet<string>,
   now: number,
   canTakeOver = false,
+  armedOptionId?: string,
 ): string => {
   const title = ask.title?.trim() || 'Gateway ask';
   // ⛔ This tag said "Connected action" on EVERY ask — a booking held on
@@ -1427,11 +1446,18 @@ const renderGatewayAskRow = (
   // D-188 — an approval the owner's pause holds back: only its declining answers work until
   // Resume, so the rest stay visible but unavailable, and the row says why.
   const pausedAllowed = ask.paused !== undefined ? new Set(ask.paused.allowed_options) : undefined;
+  // 2026-12-26 — the answer clicked once that asks for a second click (`askConfirmWords`, one rule for every surface).
+  const armedOption = ask.options.find((option) => option.id === armedOptionId);
+  const confirmWords = armedOption === undefined ? undefined : askConfirmWords(ask, armedOption);
+  const confirmId = `recued-attention-gateway-ask-confirm-${escapeHtml(ask.ask_id)}`;
   const optionButtons = ask.owner_review ? `
         <a class="attention-row-action attention-row-action--link" data-action="open-chat-plan"
           href="${escapeHtml(preapprovalHref(ask.owner_review.proposal_id))}">Read and decide</a>` : ask.options
     .map((option) => {
-      const label = option.label.trim() || option.id;
+      const armed = confirmWords !== undefined && option === armedOption;
+      const own = option.label.trim() || option.id;
+      const label = armed ? askConfirmLabel(own) : own;
+      const asksAgain = askConfirmWords(ask, option) === undefined ? '' : ` ${ASKS_AGAIN_ATTR}="${escapeHtml(askConfirmLabel(own))}"`;
       const held = pausedAllowed !== undefined && !pausedAllowed.has(option.id);
       const busyAttrs = busy
         ? ' aria-disabled="true" aria-busy="true"'
@@ -1441,11 +1467,11 @@ const renderGatewayAskRow = (
       const busyClass = busy ? ' is-busy' : '';
       return `
         <button type="button"
-          class="attention-row-action${optionModifierClass(label, option.id)}${busyClass}"
+          class="attention-row-action${armed ? ' attention-row-action--confirm' : optionModifierClass(own, option.id)}${busyClass}"
           data-action="gateway-ask-answer"
           data-ask-id="${escapeHtml(ask.ask_id)}"
-          data-option-id="${escapeHtml(option.id)}"
-          aria-label="${escapeHtml(`${label}: ${title}`)}"${busyAttrs}>
+          data-option-id="${escapeHtml(option.id)}"${asksAgain}
+          aria-label="${escapeHtml(`${label}: ${title}`)}"${armed ? ` aria-describedby="${confirmId}"` : ''}${busyAttrs}>
           ${escapeHtml(label)}
         </button>
       `;
@@ -1454,6 +1480,10 @@ const renderGatewayAskRow = (
   const pausedNote = ask.paused === undefined ? '' : `
         <p class="attention-row-meta" role="status"
           ${ATTENTION_GATEWAY_ASK_PAUSED_ATTR}="${escapeHtml(ask.ask_id)}">${escapeHtml(ask.paused.message)}</p>`;
+  // Under the buttons: above them it would push them down, and another answer would stand under the pointer.
+  const confirmNote = confirmWords === undefined ? '' : `
+        <span class="attention-row-reason attention-row-confirm" id="${confirmId}"
+          ${ATTENTION_GATEWAY_ASK_CONFIRM_ATTR}="${escapeHtml(ask.ask_id)}">${escapeHtml(confirmWords)}</span>`;
   // D-336 slice N — a held chat write links to its card in Chat, where it can be changed
   // before the yes: this row stays read-only (D-270). It closes the tray as the chat plan's
   // "Review in Chat" does (`open-chat-plan`).
@@ -1554,7 +1584,7 @@ const renderGatewayAskRow = (
       </div>
       <div class="attention-row-actions">${chatLink}${recordLink}${emailLinks}${takeOver}
         ${optionButtons}
-      </div>
+      </div>${confirmNote}
     </li>
   `;
 };
@@ -2506,6 +2536,7 @@ const renderUnifiedPopover = (state: {
   resolvingAsks: ReadonlySet<string>;
   resolvingPlans: ReadonlySet<string>;
   armedApprovals: ReadonlySet<string>;
+  armedAnswers: ReadonlyMap<string, string>;
   planResolution: PendingChatPlanResolution | null;
   /** D-410 slice 4a, part 2 — Take over is offered on an AI automation's ask, and what the last one did. */
   canTakeOver: boolean;
@@ -2606,7 +2637,8 @@ const renderUnifiedPopover = (state: {
                     state.armedApprovals,
                   )
                 : row.kind === 'ask'
-                  ? renderGatewayAskRow(row.ask, state.resolvingAsks, state.now, state.canTakeOver)
+                  ? renderGatewayAskRow(row.ask, state.resolvingAsks, state.now, state.canTakeOver,
+                    state.armedAnswers.get(row.ask.ask_id))
                   : row.kind === 'plan'
                     ? renderChatPlanRow(row.plan, state.resolvingPlans)
                     : row.kind === 'connection_recovery'
@@ -2884,12 +2916,15 @@ export const mountApprovalAttentionPopover = (
   let recoveryIntentActionError: string | null = null;
   const resolving = new Set<string>();
   const resolvingAsks = new Set<string>();
-  // R20 — destructive-gate armed flag + chat-plan resolve in-flight, host-owned
+  // R20 — the armed flag of a gate that asks twice + chat-plan resolve in-flight, host-owned
   // so a confirm-in-progress survives a benign re-render. Safety is the explicit
   // two-step: resolving needs a deliberate Confirm (no auto-confirm) over an
   // immutable pending gate. Armed flags for gates no longer pending are pruned
   // on render (a still-pending armed gate is kept).
   const armedApprovals = new Set<string>();
+  // …and each held call's answer that waits for its second click, until another answer to it, or the tray closing. One per
+  // call: ended by a click in another row, its line would go, and that row's buttons move away from the pointer.
+  const armedAnswers = new Map<string, string>();
   const resolvingPlans = new Set<string>();
   let planResolveError: SurfaceErrorEntry | null = null;
   let planResolveErrorPlanId: string | null = null;
@@ -3307,6 +3342,26 @@ export const mountApprovalAttentionPopover = (
     });
   };
 
+  /** The rows' unfolded parts, by the row and their place in it. */
+  const foldsOnScreen = (): Map<string, HTMLDetailsElement> => new Map(
+    Array.from(topbar.querySelectorAll?.<HTMLElement>('.attention-row') ?? []).flatMap((row) => {
+      const name = Array.from(row.attributes).filter((attr) => attr.name.startsWith('data-'))
+        .map((attr) => `${attr.name}=${attr.value}`).join(' ');
+      return Array.from(row.querySelectorAll('details')).map((details, n) => [`${name} ${String(n)}`, details] as const);
+    }));
+  const scroller = (): HTMLElement | null => topbar.querySelector?.<HTMLElement>('.attention-popover-body') ?? null;
+  /** What the owner is looking at, kept over a redraw. Without it the list jumped to its top and folded what they were
+   *  reading, a first click that asks for a second one included, and other approvals' buttons stood under the pointer. */
+  const keepView = (redraw: () => void): void => {
+    const scrolled = scroller()?.scrollTop ?? 0;
+    const unfolded = [...foldsOnScreen()].filter(([, details]) => details.open).map(([key]) => key);
+    redraw();
+    const folds = foldsOnScreen();
+    for (const key of unfolded) folds.get(key)?.setAttribute('open', '');
+    const list = scroller();
+    if (list !== null) list.scrollTop = scrolled;
+  };
+
   const restoreAttentionFocus = (
     identity: AttentionFocusIdentity | null,
   ): void => {
@@ -3397,6 +3452,22 @@ export const mountApprovalAttentionPopover = (
     return merged;
   };
 
+  // 2026-12-26 — one click gives a plain yes, so nothing may come up under the pointer of someone about to give it. While
+  // the list is open its rows stay where they are, and one that arrives joins at the end; opened again, the newest leads.
+  let shownRows: readonly string[] = [];
+  const keepPlaces = (rows: AttentionRow[]): AttentionRow[] => {
+    const place = (row: AttentionRow): number => {
+      const at = shownRows.indexOf(`${row.kind}:${row.id}`);
+      return at === -1 ? shownRows.length : at;
+    };
+    if (open) rows.sort((a, b) => place(a) - place(b));
+    // Not before both lists are there: the one that loads first would lead whatever its rows' times.
+    const there = open && approvalPhase !== 'loading' && askPhase !== 'loading';
+    shownRows = there ? rows.map((row) => `${row.kind}:${row.id}`) : [];
+    approvalsShown('bell', there ? rows.map((row) => row.id) : undefined);
+    return rows;
+  };
+
   const approvalBlockingCount = (): number =>
     Math.max(
       0,
@@ -3447,7 +3518,8 @@ export const mountApprovalAttentionPopover = (
         armedApprovals.delete(id);
       }
     }
-    const rows = mergedRows();
+    for (const id of [...armedAnswers.keys()]) if (!open || !asks.some((ask) => ask.ask_id === id)) armedAnswers.delete(id);
+    const rows = keepPlaces(mergedRows());
     const chatPlanState = opts.chatPlans?.state?.();
     const planResolution = opts.chatPlans?.latestResolution?.() ?? null;
     if (open && planResolution !== null) {
@@ -3644,6 +3716,7 @@ export const mountApprovalAttentionPopover = (
             resolvingAsks,
             resolvingPlans,
             armedApprovals,
+            armedAnswers,
             planResolution,
             canTakeOver: opts.runTakeOverCase !== undefined,
             caseTaken,
@@ -3663,7 +3736,7 @@ export const mountApprovalAttentionPopover = (
         </div>
       `
       : '';
-    topbar.innerHTML = `
+    keepView(() => { topbar.innerHTML = `
       <div class="webclient-attention-anchor">
         ${renderAttentionSlot({
           blockingCount: blockingCount(),
@@ -3686,7 +3759,7 @@ export const mountApprovalAttentionPopover = (
         })}
         ${popover}
       </div>
-    `;
+    `; });
     restoreAttentionFocus(focusIdentity);
   };
 
@@ -3876,7 +3949,7 @@ export const mountApprovalAttentionPopover = (
     approvalLiveError = null;
     render();
     try {
-      await opts.runApprovalResolve({ approval_id, decision });
+      await sendAnswer(approval_id, () => opts.runApprovalResolve({ approval_id, decision }));
       // Resolved — drop the row + its (now-stale) armed flag. On failure we
       // keep it armed so the Confirm stays up for a retry.
       armedApprovals.delete(approval_id);
@@ -3946,12 +4019,14 @@ export const mountApprovalAttentionPopover = (
     askSubmitError = null;
     render();
     try {
-      await opts.runPendingAskSubmitAnswer({ ask_id, option_id });
+      await sendAnswer(ask_id, () => opts.runPendingAskSubmitAnswer({ ask_id, option_id }));
       asks = asks.filter((ask) => ask.ask_id !== ask_id);
       askPhase = 'ready';
       render();
       await refreshAsks();
     } catch (err) {
+      // An "Always allow" the owner cancelled in the warning before it: nothing was answered, and nothing is confirmed.
+      if ((err as { code?: unknown } | null | undefined)?.code === 'aborted') armedAnswers.delete(ask_id);
       askSubmitError = { error: classifyRpcError(err), label: "Couldn't answer gateway ask", origin: 'action' };
       render();
     } finally {
@@ -3964,8 +4039,8 @@ export const mountApprovalAttentionPopover = (
     plan_id: string,
     decision: 'approve' | 'reject',
   ): Promise<void> => {
-    if (opts.runChatPlanResolve === undefined) return;
-    if (resolvingPlans.has(plan_id)) return;
+    const resolve = opts.runChatPlanResolve;
+    if (resolve === undefined || resolvingPlans.has(plan_id)) return;
     resolvingPlans.add(plan_id);
     planResolveError = null;
     planResolveErrorPlanId = null;
@@ -3974,7 +4049,7 @@ export const mountApprovalAttentionPopover = (
       const plan = planList().find(
         (candidate) => candidate.plan_id === plan_id,
       );
-      await opts.runChatPlanResolve({ plan_id, decision });
+      await sendAnswer(plan_id, () => resolve({ plan_id, decision }));
       if (plan !== undefined) {
         // Preserve an explicit post-decision handoff even if the broadcast is
         // lost immediately after the authoritative RPC succeeds.
@@ -4066,6 +4141,11 @@ export const mountApprovalAttentionPopover = (
     const actionEl = actionElementFromEvent(event);
     if (actionEl === null) return;
     const action = actionEl.getAttribute('data-action');
+    const answered = actionEl.getAttribute(ANSWERED_ATTR[action ?? ''] ?? '');
+    if (answered !== null && !answerClickCounts(answered, event)) {
+      event.preventDefault();
+      return;
+    }
     if (action === 'open-attention') {
       event.preventDefault();
       if (open) {
@@ -4533,12 +4613,23 @@ export const mountApprovalAttentionPopover = (
       if (actionEl.getAttribute(ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR) !== null) return;
       const askId = actionEl.getAttribute('data-ask-id');
       const optionId = actionEl.getAttribute('data-option-id');
-      if (askId !== null && optionId !== null) {
-        void submitGatewayAsk(askId, optionId);
+      if (askId === null || optionId === null || resolvingAsks.has(askId)) return;
+      const ask = asks.find((candidate) => candidate.ask_id === askId);
+      const option = ask?.options.find((candidate) => candidate.id === optionId);
+      if (armedAnswers.get(askId) !== optionId) {
+        armedAnswers.delete(askId);
+        if (ask !== undefined && option !== undefined && askConfirmWords(ask, option) !== undefined) {
+          armedAnswers.set(askId, optionId);
+          render();
+          focusAction({ 'data-action': 'gateway-ask-answer', 'data-ask-id': askId, 'data-option-id': optionId });
+          return;
+        }
       }
+      // Confirmed, it stays so while it is sent: one that fails is tried again from the same button.
+      void submitGatewayAsk(askId, optionId);
       return;
     }
-    // R20 — destructive gates arm an inline confirm here (replacing the old
+    // R20 — a gate that asks twice arms an inline confirm here (replacing the old
     // hollow expand-approval route): Approve → arm, Cancel → disarm, Confirm
     // routes back through `approval-decide-server` with decision=approve.
     if (action === 'approval-arm') {

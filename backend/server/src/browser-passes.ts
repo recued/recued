@@ -109,6 +109,7 @@ export const recordBrowserPassAnswer = (
   const store = deps?.browserPasses;
   const offer = readBrowserPassOffer(checkpoint.preflight_context?.browser_pass);
   if (store === undefined || offer === undefined) return;
+  if (offer.key.upload && checkpoint.arg_overrides && Object.keys(checkpoint.arg_overrides).length) return;
   const now = options.now ?? Date.now();
   try {
     if (outcome === 'approved' && options.pass !== undefined && options.decision_version === 1) {
@@ -124,6 +125,9 @@ export const recordBrowserPassAnswer = (
     console.warn(`[browser-passes] the pass on ${offer.host} was not kept: `
       + (error instanceof Error ? error.message : String(error)));
   }
+  // D-430. A series of one-time uploads is never evidence for offering
+  // unattended disclosure of all future files in Contracts.
+  if (offer.key.upload) return;
   // An approval the owner had to change first is no evidence for a standing pass (D-177
   // N.14's ruling, as D-329 applies it).
   if (outcome === 'approved' && checkpoint.arg_overrides !== undefined

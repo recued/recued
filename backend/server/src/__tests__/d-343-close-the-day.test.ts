@@ -45,9 +45,9 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
 const fixture = (options: { events?: SituationFact[]; quiet?: (at: number) => boolean; quietEnd?: (minute: number) => number | null;
-  opener?: boolean; deliveredTo?: string[] } = {}) => {
+  opener?: boolean; deliveredTo?: string[]; saved?: Buffer } = {}) => {
   let clock = EVENING;
-  const db = new Database(':memory:'); ensureWorkEntitySchema(db); ensureChatSchema(db);
+  const db = new Database(options.saved ?? ':memory:'); ensureWorkEntitySchema(db); ensureChatSchema(db);
   const work = createWorkEntityStore(db); autoRegisterRecuedBuiltinSources(work);
   // The morning's run is over by the evening; the dinner is still to come.
   const events = options.events ?? [event('work:run', 'Run 5 km', at('07:00'), at('07:45')), event('work:dinner', 'Dinner with Sam', at('21:30'), at('23:00'))];
@@ -113,6 +113,9 @@ describe('D-343 slice 4 — Close the day, beside the Agenda', () => {
     expect((await f.status()).next_at).toBeUndefined();
     expect(await f.change({ action: 'close_day.update', settings: { enabled: true } })).toEqual({ message: 'Close the day saved.' });
     expect(await f.status()).toMatchObject({ settings: { enabled: true, time: '21:00' }, next_at: at('21:00'), time_zone: 'UTC' });
+    // 2026-12-27 (§10.67) — until then the day of the morning's message goes on; none while it is off.
+    expect(f.scheduled.closeDayAt()).toBe('21:00'); f.scheduled.setCloseDay({ time: '19:15' }); expect(f.scheduled.closeDayAt()).toBe('19:15');
+    f.scheduled.setCloseDay({ enabled: false }); expect(f.scheduled.closeDayAt()).toBeUndefined(); f.scheduled.setCloseDay({ enabled: true, time: '21:00' });
     await expect(f.change({ action: 'close_day.update', settings: { time: '9pm' } })).rejects.toThrow('Choose a valid time to close the day');
     await f.scheduled.tick();
     expect(f.closing()).toEqual([]);
@@ -223,6 +226,32 @@ describe('2026-11-30 — How often: the evening asks as often as each pursuit sa
     // The monthly one a month after it was asked, not a day before.
     expect(await send(29)).toBe('Pursuit: Practise piano');
     expect(await send(30)).toBe('Pursuit: Paint');
+  });
+  // 2026-12-27 (D-343 §10.67) — "done! 25 min", answered to the morning's message, and that evening "Pursuit: Get back in shape", as if nobody had said.
+  it('says of a pursuit what the day\'s records hold of it already, done before skipped', async () => {
+    const f = fixture(); const daily = { evening: true, how_often: 'daily', every_time: true };
+    const [book, piano, spanish, walk] = ['Write my book', 'Practise piano', 'Learn Spanish', 'Get back in shape'].map(name => f.pursuit(name, daily));
+    const secret = f.pursuit('Run a marathon', { ...daily, sensitive: true }); const lesson = { collection: 'task', id: 't1' };
+    const store = createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)); let n = 0;
+    const record = (day: number, outcome: 'done' | 'skipped', subjects: Array<{ collection: string; id: string }>, hour = 9) => {
+      const from = at('00:00') + day * DAY + hour * 3_600_000; n += 1;
+      store.saveEpisode({ id: `owner-${String(n)}`, title: `Said ${String(n)}`, when: { from, to: from + 60_000 }, people: [], subjects, evidence: subjects, basis: 'declared',
+        assembly_rule: 'owner_record.v1', storage_reason: 'owner_record', sensitive: [], outcome } as never, from + 60_000);
+    };
+    const asset = (of: { id: string }) => ({ collection: 'asset', id: of.id });
+    // Each is asked about: by a step this morning, or, as here, by an earlier message of the same evening.
+    await f.change({ action: 'close_day.send_now' });
+    expect(evening(f)).toBe('Pursuits: Get back in shape, Learn Spanish, Practise piano, a pursuit in Yours and Write my book');
+    // The day before's says nothing of today.
+    record(-1, 'done', [asset(book!)], 23);
+    // Skipped in the morning, done after all, and the other way round. One that a class it was not about served. A private one.
+    record(0, 'skipped', [asset(walk!)]); record(0, 'done', [asset(walk!)], 0); record(0, 'done', [asset(piano!)]); record(0, 'skipped', [asset(piano!)], 0);
+    record(0, 'done', [lesson, asset(spanish!)]); record(0, 'skipped', [asset(secret)], 0);
+    await f.change({ action: 'close_day.send_now' });
+    expect(evening(f)).toBe('Pursuits: Get back in shape (done), Learn Spanish (done), Practise piano (done), a pursuit in Yours (skipped) and Write my book');
+    // The name alone is the link, and a reply's note still lists each one the evening asks about.
+    expect(f.closing().at(-1)!.mentions!.map(mention => mention.text)).toEqual(expect.arrayContaining(['Get back in shape', 'Write my book']));
+    expect(f.scheduled.closingPursuits('2026-10-19').filter(pursuit => pursuit.evening)).toHaveLength(5);
   });
   it('does not count a session recorded skipped as done', async () => {
     const f = fixture();
@@ -628,6 +657,8 @@ describe('2026-11-30 — what a pursuit\'s page and a day\'s record read of the 
     const piano = f.pursuit('Practise piano', { evening: true, how_often: 'daily' });
     const read = f.pursuit('Read more', {});
     const page = async (id: string) => (await f.yours.snapshot({ asset_id: id })).pursuit_schedule?.evening;
+    // A new pursuit's form follows the switch even before it has a schedule of its own.
+    expect((await f.yours.snapshot({})).close_day_on).toBe(true);
     // Never asked and never done: this evening, a daily one too (2026-12-16, D-342 §84: no longer every evening).
     expect(await page(spanish.id)).toEqual({ from: '2026-10-19' });
     expect(await page(piano.id)).toEqual({ from: '2026-10-19' });
@@ -644,6 +675,7 @@ describe('2026-11-30 — what a pursuit\'s page and a day\'s record read of the 
     expect(asks(14)).toEqual(['Learn Spanish', 'Practise piano']);
     await f.change({ action: 'close_day.update', settings: { enabled: false } });
     expect(await page(spanish.id)).toEqual({ off: 'close_day_off' });
+    expect((await f.yours.snapshot({})).close_day_on).toBe(false);
   });
   it('tells a record of a day which pursuits that day\'s evening asked about, as the notice listed them', async () => {
     const f = fixture();
@@ -741,6 +773,8 @@ describe('D-343 slice 4 — the pursuits a reply to the evening notice lists', (
     for (const entry of ['core.situation.read', 'core.work-entity.read', 'data.asset']) grants.set(agreement.contract_id, entry, true, EVENING);
     const query = createSituationQuery({ now: () => EVENING, sources: [], sourceForCollection: situationSourceAccess });
     const access = createSituationAccess({ contracts, query, now: () => EVENING, isVaultUnlocked: () => true,
+      closingPursuits: day => day === '2026-10-19'
+        ? [{ id: 'p2', name: 'Run a marathon', private: true, evening: true, rhythm_asked: 'slowly' }] : [],
       eveningPursuits: () => [{ id: 'p1', name: 'Learn Spanish', private: false }, { id: 'p2', name: 'Run a marathon', private: true }] });
     const owner: ExecutionSource = { channel: 'chat', actor: 'user_self', user_id: 'owner', chat_session_id: 'chat-1' };
     const app: ExecutionSource = { channel: 'mcp', actor: 'contracted_user', contract_id: agreement.contract_id,
@@ -748,6 +782,9 @@ describe('D-343 slice 4 — the pursuits a reply to the evening notice lists', (
     expect(access.eveningPursuits(owner)).toEqual([{ title: 'Learn Spanish', ref: { collection: 'asset', id: 'p1' }, private: false },
       { title: 'Run a marathon', ref: { collection: 'asset', id: 'p2' }, private: true }]);
     expect(access.eveningPursuits(app)).toEqual([]);
+    expect(access.closingPursuits(owner, '2026-10-19')).toEqual([{ title: 'Run a marathon', ref: { collection: 'asset', id: 'p2' },
+      private: true, evening: true, rhythm_asked: 'slowly' }]);
+    expect(access.closingPursuits(app, '2026-10-19')).toEqual([]);
   });
 });
 
@@ -853,5 +890,267 @@ describe('2026-12-22 — the close gives beside a pursuit the step this morning 
     f.setClock(EVENING);
     f.scheduled.setAgenda({ enabled: true, time: '07:00', day: 'tomorrow' });
     expect(Object.values(steps('2026-10-19'))).toEqual([null, null, null]);
+  });
+});
+
+describe('D-342 §109 — the evening asks once whether a pursuit should come up less often', () => {
+  type F = ReturnType<typeof fixture>;
+  const DAY = 86_400_000;
+  const daily = { how_often: 'daily', every_time: true, evening: true };
+  const weekly = { ...daily, how_often: 'weekly' };
+  const books = 'Read 12 books';
+  const slower = 'Read 12 books comes up every day. Would once a week be better?';
+  const other = 'Read 12 books comes up every week. Would every other week be better?';
+  const notice = async (f: F, offset: number) => {
+    f.setClock(EVENING + offset * DAY);
+    return (await f.scheduled.closeDayNoticeToday()).text;
+  };
+  const quiet = async (f: F, ...days: number[]) => {
+    for (const n of days) expect(await notice(f, n), `day ${n}`).not.toContain('be better?');
+  };
+  const change = (f: F, id: string, days: number, patch: Partial<Asset>) =>
+    f.work.writeAsset({ id, source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' }, ...patch } as never, EVENING + days * DAY);
+  const said = (f: F, id: string, day: number, outcome: 'done' | 'skipped', until?: string) => {
+    const ref = { collection: 'asset', id }; const from = EVENING + day * DAY;
+    createProactiveHistoryStore(f.db, createProactiveProposalStore(f.db)).saveEpisode({ title: books, when: { from, to: from + 60_000 },
+      people: [], subjects: [ref], evidence: [ref], basis: 'declared', assembly_rule: 'owner_record.v1', storage_reason: 'owner_record', sensitive: [],
+      outcome, ...(outcome === 'skipped' ? { declined: true } : {}), ...(until ? { until } : {}) } as never, from + 60_000);
+  };
+
+  it('counts only evenings that actually asked, including no and not today, and repeats a day without repeating a decision', async () => {
+    const f = fixture({ events: [] });
+    const p = f.pursuit(books, daily);
+    // Reading the list and looking at the page do not make notices.
+    for (const day of ['2026-10-19', '2026-10-20', '2026-10-21']) {
+      f.scheduled.eveningPursuits(day);
+      f.scheduled.closingPursuits(day);
+    }
+    await quiet(f, 3, 3, 4, 6, 6);
+    said(f, p.id, 4, 'skipped');
+    expect(f.scheduled.closingPursuits('2026-10-26')[0]).not.toHaveProperty('rhythm_asked');
+    const text = `${CLOSE_DAY_NOTHING_ON}\n\nPursuit: ${books}\n\n${slower}\n\n${CLOSE_DAY_ASK}`;
+    expect(await notice(f, 7)).toBe(text);
+    await f.change({ action: 'close_day.send_now' });
+    expect(f.closing()[0]?.text).toBe(text);
+    expect(f.closing()[0]?.mentions).toEqual([{ text: books, ref: { collection: 'asset', id: p.id } }]);
+    // Keep the question for a reply, without retaining a history of the evenings that led up to it.
+    expect(f.db.prepare('SELECT day FROM pursuit_rhythm_checks WHERE asset_id=?').all(p.id)).toEqual([{ day: '2026-10-26' }]);
+    expect(f.scheduled.closingPursuits('2026-10-26')[0]).toMatchObject({ id: p.id, rhythm_asked: 'weekly' });
+    expect(f.scheduled.closingPursuits('2026-10-27')[0]).not.toHaveProperty('rhythm_asked');
+    said(f, p.id, 8, 'done');
+    change(f, p.id, 9, { name: 'Read 20 books', settings: daily });
+    await quiet(f, 9, 10, 11, 12, 20);
+    expect(f.work.readAsset(p.id)?.settings).toEqual(daily);
+  });
+
+  it('reopens on the same question, even with a second pursuit waiting or the first set to private', async () => {
+    const f = fixture({ events: [] });
+    const p = f.pursuit('Algebra', { ...daily, sensitive: true });
+    const q = f.pursuit(books, daily);
+    await quiet(f, 0, 1, 2);
+    const g = fixture({ events: [], saved: f.db.serialize() });
+    const first = await notice(g, 3);
+    expect(first).toContain('A pursuit in Yours comes up every day. Would once a week be better?');
+    expect(first).not.toContain(p.name);
+    const h = fixture({ events: [], saved: g.db.serialize() });
+    expect(await notice(h, 3)).toBe(first);
+    const asked = (day: string) => h.scheduled.closingPursuits(day).filter(x => x.rhythm_asked).map(x => x.id);
+    expect(asked('2026-10-22')).toEqual([p.id]);
+    expect(await notice(h, 4)).toContain(slower);
+    expect(asked('2026-10-23')).toEqual([q.id]);
+    // A delayed answer to yesterday's question still has the marked item among those the notice asked about.
+    expect(h.scheduled.closingPursuits('2026-10-22').find(x => x.id === p.id)).toMatchObject({ evening: true, rhythm_asked: 'weekly' });
+    h.scheduled.takeOverStreams();
+    h.scheduled.setStream('daily', { include_private: true });
+    change(h, p.id, 5, { settings: weekly });
+    change(h, p.id, 6, { settings: daily });
+    await quiet(h, 6, 7, 8);
+    expect(await notice(h, 9)).toContain('Algebra comes up every day. Would once a week be better?');
+  });
+
+  it('uses the actual weekdays and offers Steadily a different change, once per choice including a change away and back between notices', async () => {
+    const f = fixture(); const p = f.pursuit(books, { ...daily, days: ['wed', 'fri', 'mon'] });
+    await quiet(f, 0, 1, 2, 3, 4, 5, 6);
+    const on = 'Read 12 books comes up on Mon, Wed, Fri. Would once a week be better?';
+    expect(await notice(f, 7)).toContain(on);
+    change(f, p.id, 8, { settings: weekly });
+    await quiet(f, 14, 21, 28, 29);
+    expect(await notice(f, 35)).toContain(other);
+    expect(f.scheduled.closingPursuits('2026-11-23')[0]).toMatchObject({ rhythm_asked: 'slowly' });
+    change(f, p.id, 36, { settings: { every_time: null } });
+    change(f, p.id, 37, { settings: weekly });
+    await quiet(f, 42, 49, 56);
+    expect(await notice(f, 63)).toContain(other);
+    change(f, p.id, 64, { settings: daily });
+    await quiet(f, 65, 67, 70);
+    expect(await notice(f, 72)).toContain(on);
+  });
+
+  it('leaves the old choices, Monthly, Off and those without an evening check alone', async () => {
+    const f = fixture();
+    for (const how_often of ['daily', 'weekly', 'monthly', 'off']) f.pursuit(how_often, { how_often, evening: true });
+    f.pursuit('On my own', { ...daily, evening: false });
+    await quiet(f, 0, 30, 60, 90, 120);
+  });
+
+  it('offers every other week for one day of the week, which already is once a week', async () => {
+    // As much as possible, only on Sunday (25 October first).
+    const f = fixture(); const p = f.pursuit(books, { ...daily, days: ['sun'] });
+    await quiet(f, 6, 13, 20);
+    expect(await notice(f, 27)).toContain(other);
+    expect(f.scheduled.closingPursuits('2026-11-15').find(item => item.id === p.id)).toMatchObject({ rhythm_asked: 'slowly' });
+  });
+
+  it('counts three new evenings after a pause, and does not renew an offer already made', async () => {
+    const f = fixture(); const p = f.pursuit(books, daily);
+    said(f, p.id, -1, 'done');
+    await quiet(f, 0, 1, 2);
+    said(f, p.id, 2, 'skipped', '2026-10-25');
+    expect(await notice(f, 3)).not.toContain(books);
+    await quiet(f, 4, 5, 6, 7, 8);
+    expect(await notice(f, 9)).toContain(slower);
+    said(f, p.id, 9, 'skipped', '2026-10-30');
+    await quiet(f, 11, 12, 13, 14, 15);
+  });
+
+  it('starts afresh even when the pause or Off falls entirely between two notices', async () => {
+    for (const pause of [true, false]) {
+      const f = fixture(); const p = f.pursuit(books, daily);
+      await quiet(f, 0, 1, 2);
+      if (pause) {
+        // Lifting an earlier pause leaves the new one in force.
+        change(f, p.id, 1, { settings: { pause_lifted_at: EVENING + DAY } });
+        said(f, p.id, 2, 'skipped', '2026-10-25');
+      } else {
+        change(f, p.id, 3, { settings: { how_often: 'off', every_time: null } });
+        change(f, p.id, 5, { settings: daily });
+      }
+      const g = fixture({ saved: f.db.serialize() });
+      await quiet(g, 6, 7, 8);
+      expect(await notice(g, 9)).toContain(slower);
+    }
+  });
+
+  it('starts at the actual return, including a pause lifted early or ended by work', async () => {
+    for (const lifted of [true, false]) {
+      const f = fixture(); const p = f.pursuit(books, daily);
+      await quiet(f, 0, 1, 2);
+      said(f, p.id, 2, 'skipped', '2026-11-01');
+      if (lifted) change(f, p.id, 5, { settings: { pause_lifted_at: EVENING + 5 * DAY } });
+      else said(f, p.id, 4, 'done');
+      await quiet(f, 5, 6, 7);
+      expect(await notice(f, 8)).toContain(slower);
+    }
+  });
+
+  it('keeps a session on the day a pause was set and lifted out of the next count', async () => {
+    const f = fixture(); const p = f.pursuit(books, daily);
+    createPursuitStepOffers(f.db).take([{ id: p.id, every_days: 1, every_time: true }], at('07:00'), 'UTC');
+    said(f, p.id, 0, 'done');
+    said(f, p.id, 0, 'skipped', '2026-10-25');
+    change(f, p.id, 0, { settings: { pause_lifted_at: EVENING + 120_000 } });
+    expect(await notice(f, 0)).toContain(`Pursuit: ${books}`);
+    expect(f.db.prepare('SELECT day FROM pursuit_rhythm_checks WHERE asset_id=?').all(p.id)).toEqual([]);
+    await quiet(f, 1, 2, 3);
+    expect(await notice(f, 4)).toContain(slower);
+  });
+
+  it('excludes evenings inside a pause entered later, but keeps evenings after it ended', async () => {
+    const f = fixture(); const p = f.pursuit(books, daily);
+    await quiet(f, 0, 1, 2);
+    said(f, p.id, 0, 'skipped', '2026-10-21');
+    said(f, p.id, 2, 'skipped');
+    await quiet(f, 3, 4);
+    expect(await notice(f, 5)).toContain(slower);
+  });
+
+  it.each(['session', 'progress', 'task'])('counts afresh after a %s even when reported after the evening', async kind => {
+    const f = fixture(); const p = f.pursuit(books, daily);
+    const part = f.pursuit('Book club', {}, { belongs_to: p.id });
+    await quiet(f, 0, 1, 2);
+    if (kind === 'session') said(f, p.id, 2, 'done');
+    if (kind === 'progress') change(f, part.id, 2, { readings: { progress: { value: 12, unit: 'pages', as_of: EVENING + 2 * DAY, evidence: [] } } });
+    if (kind === 'task') {
+      const dispatch = createWorkEntityDispatchers({ store: f.work, resolver: createWorkEntityResolver(f.work), now: () => EVENING + 2 * DAY });
+      const { task } = await dispatch.taskCreate({ title: 'Order the next book', pursuit_ids: [part.id] });
+      await dispatch.taskMarkDone({ id: task.id, completed_at: EVENING + 2 * DAY });
+    }
+    await quiet(f, 3, 4, 5);
+    expect(await notice(f, 6)).toContain(slower);
+  });
+
+  it('keeps evenings after a backdated session, and leaves out a day done after its morning offer', async () => {
+    const f = fixture(); const p = f.pursuit(books, daily);
+    await quiet(f, 0, 1, 2);
+    said(f, p.id, 0, 'done');
+    await quiet(f, 3);
+    expect(await notice(f, 4)).toContain(slower);
+    const g = fixture(); const q = g.pursuit(books, daily);
+    await quiet(g, 0, 1, 2);
+    createPursuitStepOffers(g.db).take([{ id: q.id, every_days: 1, every_time: true }], at('07:00') + 3 * DAY, 'UTC');
+    said(g, q.id, 3, 'done');
+    expect(await notice(g, 3)).toContain(`Pursuit: ${books}`);
+    expect(g.db.prepare('SELECT day FROM pursuit_rhythm_checks WHERE asset_id=?').all(q.id)).toEqual([]);
+    await quiet(g, 3, 4, 5, 6);
+    expect(await notice(g, 7)).toContain(slower);
+  });
+
+  it('drops a pending run on a change, and never offers Chat a superseded choice', async () => {
+    const f = fixture(); const p = f.pursuit(books, daily);
+    await quiet(f, 0, 1, 2);
+    change(f, p.id, 3, { settings: weekly });
+    await quiet(f, 9, 16, 23);
+    expect(await notice(f, 30)).toContain(other);
+    change(f, p.id, 31, { settings: daily });
+    expect(f.scheduled.closingPursuits('2026-11-18')[0]).not.toHaveProperty('rhythm_asked');
+  });
+
+  it('gives a date that has come and a date still in question priority, then asks on the next evening', async () => {
+    for (const arrived of [true, false]) {
+      // A date set in June is in its final stretch when the two noes come.
+      const f = fixture(); const p = f.work.writeAsset({ source_id: 'recued.asset', source: { kind: 'owner', ref: 'owner' },
+        name: books, class_id: PURSUIT_CLASS_ID, settings: daily, dates: { target_on: arrived ? '2026-10-22' : '2026-10-26' } } as never,
+      Date.parse('2026-06-01T00:00:00Z'));
+      await quiet(f, 0, 1, 2);
+      if (!arrived) { said(f, p.id, 1, 'skipped'); said(f, p.id, 2, 'skipped'); }
+      const text = await notice(f, 3);
+      expect(text).toContain(arrived ? 'How did it go?' : 'still the date?');
+      expect(text).not.toContain('be better?');
+      expect(await notice(f, 4)).toContain(slower);
+    }
+  });
+
+  it('chooses the one left longest, even outside the first names, ahead of a shorter run and beside an unrelated date', async () => {
+    const f = fixture({ events: [] }); const p = f.pursuit('Zither', { ...daily, days: ['mon', 'thu', 'fri'] });
+    await quiet(f, 0);
+    f.pursuit('Algebra', daily);
+    for (const title of ['B', 'C', 'D', 'E']) f.pursuit(title, { evening: true, how_often: 'daily' });
+    f.pursuit('Race', {}, { dates: { target_on: '2026-10-26' } } as never);
+    await quiet(f, 1, 3, 4);
+    const text = await notice(f, 7);
+    expect(text).toContain('How did it go?');
+    expect(text).toContain('Zither comes up on Mon, Thu, Fri. Would once a week be better?');
+    expect(text).not.toContain('Algebra comes up');
+    await f.change({ action: 'close_day.send_now' });
+    expect(f.closing()[0]?.mentions).toContainEqual({ text: p.name, ref: { collection: 'asset', id: p.id } });
+    expect(await notice(f, 8)).toContain('Algebra comes up every day. Would once a week be better?');
+  });
+
+  it('asks about only one each evening and links no private name', async () => {
+    const f = fixture({ events: [] });
+    const hidden = f.pursuit('Weekly counselling', { ...daily, sensitive: true });
+    f.pursuit('Algebra', daily);
+    await quiet(f, 0, 1, 2);
+    const first = await notice(f, 3);
+    const second = await notice(f, 4);
+    await f.change({ action: 'close_day.send_now' });
+    expect(f.closing()[0]?.mentions).toEqual([{ text: 'Algebra', ref: { collection: 'asset', id: expect.any(String) } }]);
+    for (const text of [first, second]) {
+      expect(text).not.toContain(hidden.name);
+      expect(text.match(/Would once a week be better[?]/gu)).toHaveLength(1);
+    }
+    expect([first, second].join('\n')).toContain('A pursuit in Yours comes up every day. Would once a week be better?');
+    expect([first, second].join('\n')).toContain('Algebra comes up every day. Would once a week be better?');
+    await quiet(f, 5, 6, 7);
   });
 });

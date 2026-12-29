@@ -21,7 +21,7 @@ import type { SelectedContactContext } from '../contacts/contact-context.js';
 import { checkDraftOrigin, mailDraftOrigin } from './draft-origin.js';
 import { sameReminderMailReference, type ReminderMailReference } from '@recued/contracts';
 import { createMailFollowUpSurface, type MailFollowUpCallers } from '../mail/mail-follow-up-surface.js';
-import { mailDraftRecipients, readMailDraftPage } from '../mail/mail-draft-search.js';
+import { mailDraftIsSent, mailDraftRecipients, readMailDraftPage } from '../mail/mail-draft-search.js';
 import { openMailSnoozeDialog } from '../mail/mail-snooze-dialog.js';
 import { openMailMoveFolderDialog } from '../mail/mail-move-folder-dialog.js';
 import { openMailLabelsDialog } from '../mail/mail-labels-dialog.js';
@@ -266,7 +266,8 @@ export const createMailMessageSurface = (opts: {
         }
         cursor = page.next_cursor;
       } while (cursor !== null);
-      replyDrafts = [...found.values()].sort((a, b) => b.updated_at - a.updated_at || a.draft_id.localeCompare(b.draft_id));
+      // A reply that has gone out stands in the conversation: only one still to be sent is offered here.
+      replyDrafts = [...found.values()].filter(row => !mailDraftIsSent(row)).sort((a, b) => b.updated_at - a.updated_at || a.draft_id.localeCompare(b.draft_id));
       if (replyDrafts.length < 2) draftsOpen = false;
     } catch {
       if (current()) draftCheckFailed = true;

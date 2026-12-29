@@ -136,6 +136,40 @@ export const pursuitCadence = (settings: Readonly<Record<string, unknown>> | und
   const how = pursuitHowOften(settings);
   return how === PURSUIT_OFF ? undefined : how;
 };
+/** 2026-12-26 (D-342 §109; the owner: "maybe that should be user's option to start slow, as much as possible or average
+ *  pace? it matters for long term pursuits", then "it should be a per pursuit setting right?") — how the owner goes about a
+ *  pursuit, the one question its form asks and the chat sets: `slowly`, only some of its due days, more as a date nears
+ *  (§84's scale); `steadily`, every week; `as_much_as_possible`, every day; `monthly`; or `off`. One choice, kept in two
+ *  settings: `how_often`, the days its steps come apart, and `every_time`, that each of those days brings one. A pursuit
+ *  from before has no `every_time` and goes on as it did: slowly, a Daily one on every fifth of its days. */
+export const PURSUIT_RHYTHMS = ['slowly', 'steadily', 'as_much_as_possible', 'monthly', 'off'] as const;
+export type PursuitRhythm = typeof PURSUIT_RHYTHMS[number];
+/** The one a new pursuit starts with, ticked in its form and set by the chat unless told another (the owner: "build it with
+ *  steadily ticked"). */
+export const PURSUIT_RHYTHM_NEW: PursuitRhythm = 'steadily';
+/** How the owner goes about a pursuit, from its settings; slowly when they say nothing, as every pursuit did before. */
+export const pursuitRhythm = (settings: Readonly<Record<string, unknown>> | undefined): PursuitRhythm => {
+  const how = pursuitHowOften(settings);
+  if (how === PURSUIT_OFF || how === 'monthly') return how;
+  return settings?.every_time !== true ? 'slowly' : how === 'daily' ? 'as_much_as_possible' : 'steadily';
+};
+/** The two settings a choice is kept in, both always given, so one choice leaves nothing of another behind (`every_time`
+ *  null: none). Slowly keeps a Daily one from before at every fifth of its days (`before`, the settings it has now). */
+export const pursuitRhythmSettings = (rhythm: PursuitRhythm, before?: Readonly<Record<string, unknown>>): {
+  how_often: PursuitHowOftenChoice; every_time: true | null } => ({
+  how_often: rhythm === 'as_much_as_possible' ? 'daily' : rhythm === 'steadily' ? 'weekly'
+    : rhythm !== 'slowly' ? rhythm : pursuitRhythm(before) === 'slowly' && pursuitHowOften(before) === 'daily' ? 'daily' : 'weekly',
+  every_time: rhythm === 'steadily' || rhythm === 'as_much_as_possible' ? true : null,
+});
+/** What a pursuit's steps are counted by: the days between them, its Days of week, and whether each of those days brings
+ *  one (`every_time`) or only a share of them. Everything that says when it comes up reads it here: the morning, the
+ *  evening, its page and its breaks. A weekly one's when it is Off, which nothing then reads. */
+export const pursuitStepRhythm = (settings: Readonly<Record<string, unknown>> | undefined): {
+  every_days: number; days: readonly PursuitDay[]; every_time?: true } => {
+  const rhythm = pursuitRhythm(settings);
+  return { every_days: PURSUIT_HOW_OFTEN_DAYS[pursuitCadence(settings) ?? 'weekly'], days: pursuitDays(settings),
+    ...(rhythm === 'steadily' || rhythm === 'as_much_as_possible' ? { every_time: true as const } : {}) };
+};
 /** 2026-12-08 (D-342 §47; the owner: "as long as user is able to take it off") — Milestone ideas (`settings.milestone_ideas`,
  *  the owner's own control): `false`, and the morning's milestone review passes the pursuit by; on when unset. */
 export const pursuitMilestoneIdeas = (settings: Readonly<Record<string, unknown>> | undefined): boolean => settings?.milestone_ideas !== false;
@@ -1066,6 +1100,13 @@ export interface YoursSnapshot {
    *  (`settings.milestone_ideas`). Absent from an older server, which would store either unread and go on bringing the
    *  pursuit up: the app then offers neither. */
   pursuit_off?: true;
+  /** 2026-12-26 (D-342 §109) — this server reads how the owner goes about a pursuit (`settings.every_time`,
+   *  `pursuitRhythm`). Absent from an older server, which would store it unread and bring the pursuit up on fewer days than
+   *  its form says: the app then asks How often, as before. */
+  pursuit_rhythms?: true;
+  /** Close the day is on. A new pursuit then starts with Ask me in the evening ticked.
+   *  Absent from older servers, where the box starts unticked. */
+  close_day_on?: boolean;
   /** 2026-12-11 (D-342 §56) — this server reads a pursuit's target as a total or a best (`attributes.target_kind`). Absent
    *  from an older server, which would store it unread and pace a best as a total: the app then offers no choice. */
   pursuit_target_kinds?: true;
@@ -1276,6 +1317,12 @@ export const observationTimeConflicts = (value: ReturnType<typeof assetObservati
   confirming: boolean, now: number) => !!value && value.as_of <= now && (at < value.as_of ||
     at === value.as_of && !(confirming && 'certainty' in value && value.certainty === 'conditional'));
 
+/** 2026-12-27 — the Progress a pursuit's form showed, null for none. It goes with a changed one (`asset.update`'s
+ *  `expected_progress`), so another saved meanwhile is told of and not written over. */
+export type PursuitProgressShown = { value: number; unit: string } | null;
+export const pursuitProgressShown = (reading: Asset['readings'][string] | undefined): PursuitProgressShown =>
+  reading ? { value: reading.value, unit: reading.unit } : null;
+
 export interface YoursAssetObservation {
   action: 'asset.observation.record';
   id: string;
@@ -1296,7 +1343,7 @@ export type YoursCommand =
   | { action: 'asset.create'; input: Omit<AssetCreateInput, 'source'>; class_id?: string }
   | (YoursAssetEditRequest & { action: 'asset.edit'; request_id: string; expected_revision: string;
       confirm_retirement?: boolean; confirm_household?: boolean; confirm_tasks?: boolean })
-  | { action: 'asset.update'; id: string; patch: AssetPatch; confirm_retirement?: boolean; pursuit_end_revision?: string }
+  | { action: 'asset.update'; id: string; patch: AssetPatch; confirm_retirement?: boolean; pursuit_end_revision?: string; expected_progress?: PursuitProgressShown }
   /** 2026-12-11 (D-342 §53; the owner: "yes go ahead with 1") — a pause started on a pursuit's page: the no until a day the
    *  chat records (`episode.record`'s `until`), kept on today's record in the pursuit's name. `until` is the first day it may
    *  come up again, after today and within a year; `reason` is why, in their words. */

@@ -45,6 +45,7 @@ import type {
 import { CHAT_HISTORY_WINDOW, LIST_PAGE_DEFAULT_LIMIT, RPC_WS_MAX_IN_FLIGHT_PER_CLIENT } from '@recued/contracts';
 import { RECIPES_ROUTE_RECIPE_CARD_ATTR, type RecipeExecuteCaller } from '../recipes/bootstrap-recipes-route.js';
 import { RunModal } from '@recued/ui-shared';
+import { ASK_CARD_OPTION_ATTR } from '@recued/ui-shared/approval-card';
 import { generateRecoveryKey } from '@recued/crypto';
 import type { WebclientLocalStore } from '../storage/local-store.js';
 import { createInMemoryWebclientLocalStore } from '../storage/local-store.js';
@@ -3888,6 +3889,35 @@ describe('D-148 § A.4 — bootstrapWebclient: route discriminator', () => {
     expect(
       findChildByAttr(routeContentRoot(fixture.root), 'data-recued-approvals-route'),
     ).not.toBeNull();
+    await handle.dispose();
+  });
+
+  it('D-177 N.10 — an answer that changed nothing is said, through the app\'s one connection', async () => {
+    // ⛔ From the page's own card, so that this holds for what the page sends and not for a wrapper called by hand
+    // (`d-177-answer-notices.test.ts` has the rest).
+    const fixture = buildOpts();
+    fixture.hashSource.setHash('#approvals');
+    const handle = await bootstrapWebclient(fixture.opts);
+    const answered = new Set<string>();
+    const reply = async (method: string, result: unknown): Promise<void> => {
+      await vi.waitFor(() => expect(fixture.transportControls.sendCalls().some((sent) => {
+        const call = sent as { type?: unknown; method?: unknown; request_id?: unknown } | null;
+        return call?.type === 'rpc' && call.method === method && !answered.has(String(call.request_id));
+      })).toBe(true));
+      answerAllRpc(fixture.transportControls, method, result, answered);
+      for (let i = 0; i < 6; i += 1) await flush();
+    };
+    await reply('approval.list', { approvals: [] });
+    await reply('chat.plans.pending.list', { plans: [] });
+    await reply('notification.pending_asks', { asks: [{ ask_id: 'older', title: 'Two changes', text: 'May they?', created_at: 1_000,
+      options: [{ id: 'approve', label: 'Approve' }, { id: 'deny', label: 'Deny' }] }] });
+    const page = findChildByAttr(routeContentRoot(fixture.root), 'data-recued-approvals-route')!;
+    const yes = findChildByAttrValue(page, ASK_CARD_OPTION_ATTR, 'approve');
+    expect(yes).not.toBeNull();
+    yes!.click();
+    await reply('notification.submitAnswer', { ok: true, changed_nothing: 'A newer approval asks for this too.' });
+    expect(subtreeText(findChildByAttr(fixture.root, NOTIFY_TOASTS_HOST_ATTR)!))
+      .toContain('Your answer did not countA newer approval asks for this too.');
     await handle.dispose();
   });
 
@@ -15812,6 +15842,9 @@ describe('D-209 — a dish save that moved a webhook door is told, whichever scr
       recipe_id: 'acme-order-paid', cron_expression: '0 8 * * *', config_overlay: { acme: 'acme-prod' },
     });
     await flush();
+    // D-432 — asked first whether it gets in the way of another automation.
+    answerAllRpc(fixture.transportControls, 'dishes.conflicts', { automations: [] }, answered);
+    await flush();
     answerAllRpc(fixture.transportControls, 'schedules.create', {
       schedule: { schedule_id: 'sch_1' },
       webhook_doors: [{
@@ -16107,12 +16140,14 @@ describe('D-410 slice 4a — an AI automation on the Automation page, through th
     // Confirmed, the dish's whole setting goes back with only "switched over" moved.
     routeRoot!.fireAttributeClick({ 'data-recued-automation-action': 'ai-switch-back-confirm:dish', 'data-rule-id': 'dsh_desk' });
     for (let i = 0; i < 4; i += 1) await flush();
+    answerAllRpc(fixture.transportControls, 'dishes.conflicts', { automations: [] }, answered);
+    for (let i = 0; i < 4; i += 1) await flush();
     expect(sentAfter('dishes.update', atSwitchBack).map((call) => call.args))
       .toEqual([{ dish_id: 'dsh_desk', ai_automation: { ...SETTINGS, switched_over: false } }]);
     await handle.dispose();
   });
 
-  it('ruling 17 — a rule switched on asks the server first what it would let an automation\'s records start', async () => {
+  it('ruling 17, D-432 — a rule switched on asks the server first what it would start, and whom it would get in the way of', async () => {
     // ⚠ The warning stands in front of the connection the composition root makes (`withRecordStartsWarning`), so the
     // change of every screen meets it. A page test hands the page its own callers, so it cannot see the warning gone.
     const FOLLOW = {
@@ -16143,20 +16178,24 @@ describe('D-410 slice 4a — an AI automation on the Automation page, through th
     const at = fixture.transportControls.sendCalls().length;
     const sent = () => fixture.transportControls.sendCalls().slice(at)
       .map((call) => call as { method?: unknown; args?: unknown })
-      .filter((call) => call.method === 'ai_automation.record_starts.preview' || call.method === 'triggers.update')
+      .filter((call) => ['ai_automation.record_starts.preview', 'dishes.conflicts', 'triggers.update'].includes(String(call.method)))
       .map((call) => [call.method, call.args]);
     const resumed = { trigger_id: 'trg_follow', enabled: true };
     routeRoot!.fireAttributeClick({ 'data-recued-automation-action': 'toggle:event_trigger:on', 'data-rule-id': 'trg_follow' });
     for (let i = 0; i < 4; i += 1) await flush();
     // Asked first, and nothing changed while it is asked.
-    expect(sent()).toEqual([['ai_automation.record_starts.preview', { method: 'triggers.update', request: resumed }]]);
-    // Nothing to warn of: the change goes as the page sent it.
+    const asked = [
+      ['ai_automation.record_starts.preview', { method: 'triggers.update', request: resumed }],
+      ['dishes.conflicts', { change: { method: 'triggers.update', request: resumed } }],
+    ];
+    expect(sent()).toEqual(asked);
+    // Nothing to warn of: the change goes as the page sent it, once both have answered.
     answerAllRpc(fixture.transportControls, 'ai_automation.record_starts.preview', { automations: [] }, answered);
     for (let i = 0; i < 4; i += 1) await flush();
-    expect(sent()).toEqual([
-      ['ai_automation.record_starts.preview', { method: 'triggers.update', request: resumed }],
-      ['triggers.update', resumed],
-    ]);
+    expect(sent()).toEqual(asked);
+    answerAllRpc(fixture.transportControls, 'dishes.conflicts', { automations: [] }, answered);
+    for (let i = 0; i < 4; i += 1) await flush();
+    expect(sent()).toEqual([...asked, ['triggers.update', resumed]]);
     await handle.dispose();
   });
 

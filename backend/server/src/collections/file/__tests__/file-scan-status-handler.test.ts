@@ -126,6 +126,78 @@ describe('InboundFileCollection.setScanStatus', () => {
   });
 });
 
+describe('two scans on one file', () => {
+  const CLAM = 'scan-inbound-file-clamav';
+  const DEFENDER = 'scan-inbound-file-defender';
+  const statusOf = (id: string) => h.collection.get(id)?.hot_fields.scan_status;
+  const said = () => h.db.prepare('SELECT scan FROM file_scan_flags ORDER BY scan').pluck().all();
+
+  it('⛔ a file one flagged stays flagged when the other calls it clean, whichever ends last', async () => {
+    const first = await ingestOne('src-1');
+    h.events.length = 0;
+    h.collection.setScanStatus(first.record_id, 'flagged', CLAM);
+    const out = h.collection.setScanStatus(first.record_id, 'clean', DEFENDER);
+    expect([out?.hot_fields.scan_status, statusOf(first.record_id)]).toEqual(['flagged', 'flagged']);
+    // Flagged once; the other's word changed nothing, so nothing is announced.
+    expect(h.events).toHaveLength(1);
+
+    const second = await h.collection.ingest({
+      bytes: Buffer.from('another file'), filename: 'b.pdf', mime_type: 'application/pdf', origin: 'reception_drop', source_id: 'src-2',
+    });
+    h.collection.setScanStatus(second.record_id, 'clean', DEFENDER);
+    h.collection.setScanStatus(second.record_id, 'flagged', CLAM);
+    expect(statusOf(second.record_id)).toBe('flagged');
+  });
+
+  it('⛔ nor does another scan that begins, or that could not check, lift a flag', async () => {
+    const rec = await ingestOne();
+    h.collection.setScanStatus(rec.record_id, 'flagged', CLAM);
+    for (const status of ['pending', 'unscanned', 'clean'] as const) {
+      expect(h.collection.setScanStatus(rec.record_id, status, DEFENDER)?.hot_fields.scan_status).toBe('flagged');
+    }
+  });
+
+  it('only the scan that flagged it takes it back: with two flags, both must', async () => {
+    const rec = await ingestOne();
+    h.collection.setScanStatus(rec.record_id, 'flagged', CLAM);
+    h.collection.setScanStatus(rec.record_id, 'flagged', DEFENDER);
+    h.events.length = 0;
+    expect(h.collection.setScanStatus(rec.record_id, 'clean', CLAM)?.hot_fields.scan_status).toBe('flagged');
+    expect(h.events).toHaveLength(0);
+    expect(h.collection.setScanStatus(rec.record_id, 'clean', DEFENDER)?.hot_fields.scan_status).toBe('clean');
+    expect(h.events.map((event) => event.event_kind)).toEqual(['updated']);
+  });
+
+  it('⛔ a kept version of it stays flagged too, by its own id and through another copy of the same bytes', async () => {
+    const rec = await ingestOne('src-1');
+    const [kept] = h.collection.attachmentLifecycle!.retainForMail([{ file_id: rec.record_id, media_class: 'document' }]);
+    const version = kept!.file_id;
+    expect(version).not.toBe(rec.record_id);
+    h.collection.setScanStatus(rec.record_id, 'flagged', CLAM);
+    expect(statusOf(version)).toBe('flagged');
+    expect(h.collection.setScanStatus(version, 'clean', DEFENDER)?.hot_fields.scan_status).toBe('flagged');
+    // Another copy has its own scans: only this one has looked at it, so it is clean, and lifts no other's flag.
+    const copy = await ingestOne('src-2');
+    expect(h.collection.setScanStatus(copy.record_id, 'clean', DEFENDER)?.hot_fields.scan_status).toBe('clean');
+    expect([statusOf(rec.record_id), statusOf(version)]).toEqual(['flagged', 'flagged']);
+    h.collection.setScanStatus(rec.record_id, 'clean', CLAM);
+    expect([statusOf(rec.record_id), statusOf(version)]).toEqual(['clean', 'clean']);
+  });
+
+  it('what a scan said of a file goes with the last copy of it', async () => {
+    const rec = await ingestOne('src-1');
+    const [kept] = h.collection.attachmentLifecycle!.retainForMail([{ file_id: rec.record_id, media_class: 'document' }]);
+    const copy = await ingestOne('src-2');
+    h.collection.setScanStatus(rec.record_id, 'flagged', CLAM);
+    expect(said()).toEqual([CLAM]);
+    h.db.prepare('DELETE FROM file_attachment_bindings WHERE version_id=?').run(kept!.file_id);
+    h.collection.delete(copy.record_id);
+    expect(said()).toEqual([CLAM]);
+    h.collection.delete(rec.record_id);
+    expect(said()).toEqual([]);
+  });
+});
+
 describe('handleFileSetScanStatus', () => {
   it('patches the verdict and returns a flat {record_id, scan_status}', async () => {
     const rec = await ingestOne();
@@ -134,6 +206,15 @@ describe('handleFileSetScanStatus', () => {
       { record_id: rec.record_id, status: 'clean' },
     );
     expect(out).toEqual({ record_id: rec.record_id, scan_status: 'clean' });
+  });
+
+  it('answers with what the file has now: a flag another scan put there stands', async () => {
+    const rec = await ingestOne();
+    handleFileSetScanStatus({ registry: h.registry }, { record_id: rec.record_id, status: 'flagged' }, 'one-scan');
+    expect(handleFileSetScanStatus({ registry: h.registry }, { record_id: rec.record_id, status: 'clean' }, 'another-scan'))
+      .toEqual({ record_id: rec.record_id, scan_status: 'flagged' });
+    expect(handleFileSetScanStatus({ registry: h.registry }, { record_id: rec.record_id, status: 'clean' }, 'one-scan'))
+      .toEqual({ record_id: rec.record_id, scan_status: 'clean' });
   });
 
   it('rejects a missing record_id (bad_request)', () => {

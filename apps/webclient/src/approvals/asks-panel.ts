@@ -73,7 +73,8 @@ export type AsksListCaller = () => Promise<{
 
 /** `notification.submitAnswer` caller seam — funnels into the block's
  *  first-answer-wins `submitAnswer` (D-158 I-6). Always resolves
- *  `{ ok: true }`; the card converges via `notification.ask_closed`. */
+ *  `{ ok: true }`; the card converges via `notification.ask_closed`. When
+ *  the answer changed nothing, the app says so (`answer-notices.ts`). */
 export type AsksSubmitAnswerCaller = (args: {
   ask_id: string;
   option_id: string;

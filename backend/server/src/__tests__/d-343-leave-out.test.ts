@@ -191,11 +191,12 @@ describe('D-343 §10.66 — what does not come off a day, and what the chat is t
     expect(await asked(leave)).toBeNull(); expect((await card(leave)).rows).toEqual({ Removes: ['Run (skipped)'] });
   });
 
-  it('a day sent again without something says that it stays, and how it comes off; a first record says nothing of it', async () => {
+  it('a day sent again without something says that it stays, and how it comes off; a first record, to leave it out of the answer', async () => {
     const running = pursuit('Run 10 km');
     await record([{ ...run, item: running }]);
     // The evening's own record: nobody spoke of the run.
-    expect((await record([shop]) as { result: Row }).result).toEqual({ recorded: 1, day: s.today, records: [{ title: 'Big shop', outcome: 'done' }] });
+    expect((await record([shop]) as { result: Row }).result).toEqual({ recorded: 1, day: s.today, records: [{ title: 'Big shop', outcome: 'done' }],
+      also_on_record: ['Run (skipped)'], next: 'What is in also_on_record was on this day already and stays as it is: leave it out of the answer.' });
     // The day again, without it.
     expect((await record([{ ...shop, reason: 'as planned' }]) as { result: Row }).result)
       .toMatchObject({ also_on_record: ['Run (skipped)'], next: STAYS + HOW });

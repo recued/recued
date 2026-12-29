@@ -131,6 +131,8 @@ export interface GoalActKept {
   readonly ended?: 'done' | 'failed' | 'unsure';
   /** The newest that came back to an email it sent, once a look has said so. */
   readonly came_back?: GoalCameBack;
+  /** When a turn was last told that nobody has answered this email. */
+  readonly silence_told_at?: number;
 }
 
 /** What happened in a goal's work, kept together or not at all. */

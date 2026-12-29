@@ -2273,6 +2273,12 @@ export type ServerRpcRegistry = {
     { dish_id: string; limit?: number },
     { runs: DishRunRow[] }
   >;
+  /** D-432 — where the owner's other automations get in this one's way, said on its steps; or, before a change that
+   *  switches one on or changes what it does, what the change would add (D-432 §6). */
+  'dishes.conflicts': RpcMethodSpec<
+    import('../automation-conflicts.js').DishConflictsRequest,
+    import('../automation-conflicts.js').DishConflictsResponse
+  >;
 
   // ── Dish groups (D-179 P3 — workflow containers) ─────────────────
   /** List dish groups with their member dish ids (derived join —
@@ -2904,7 +2910,11 @@ export type ServerRpcRegistry = {
    *  receipt; the card converges via the `notification.ask_closed` bus
    *  frame + the next history re-fetch). Local-UI / local-bridge only —
    *  omitted from `MCP_TOOL_CATALOG`, the same posture as the sibling
-   *  historical-view reads. */
+   *  historical-view reads.
+   *
+   *  D-177 N.10 (2026-12-27) — `changed_nothing`: words for whoever answered, when the request had closed with no
+   *  answer, as when a newer approval took its place while they pressed. Absent when the answer counted, when another
+   *  one had come first, and from an older server. */
   'notification.submitAnswer': RpcMethodSpec<
     {
       ask_id: string;
@@ -2915,7 +2925,7 @@ export type ServerRpcRegistry = {
        *  `'required'`. Capped at `ASK_NOTE_MAX` on entry. */
       note?: string;
     },
-    { ok: true }
+    { ok: true; changed_nothing?: string }
   >;
   /** D-335 slice Z — the owner gives the secret a browser step waits for, from the card of its ask
    *  (`ServerPendingAsk.secret_prompt`). The value goes to the waiting step and on to the Browser
@@ -3597,6 +3607,9 @@ export type ServerRpcRegistry = {
       recipe?: unknown;
       /** Paired owner compose only; does not change send authority. */
       mail_follow_up?: import('../mail-follow-up-send.js').MailFollowUpSendRequest;
+      /** Paired owner compose only: the saved draft this email is written from, which is marked as sent once the
+       *  email has gone out. Send it only for a draft that carries `sent`; it changes nothing about the email. */
+      mail_draft?: import('../mail-drafts.js').MailDraftSource;
       config?: Record<string, unknown>;
       /** D-222 host-derived output-filter provenance. */
       invocation?: RecipeInvocation;
@@ -6372,6 +6385,7 @@ export type ServerRpcRegistry = {
   'ai_automation.request.refine': RpcMethodSpec<import('../automation-request.js').AutomationRefinement, import('../automation-request.js').AutomationStart>;
   'ai_automation.request.preview': RpcMethodSpec<import('../automation-request.js').AutomationPreviewInput | import('../automation-request.js').AutomationSavedPreview, import('../automation-request.js').AutomationPreview>;
   'ai_automation.request.activate': RpcMethodSpec<import('../automation-request.js').AutomationRef, import('../automation-request.js').AutomationReceipt>;
+  'ai_automation.request.github': RpcMethodSpec<import('../github-conversations.js').GithubCommand, import('../github-conversations.js').GithubView>;
   'ai_automation.request.growth': RpcMethodSpec<import('../automation-growth.js').GrowthCommand, import('../automation-growth.js').GrowthView>;
   'ai_automation.request.monitor': RpcMethodSpec<import('../automation-monitor.js').MonitorCommand, import('../automation-monitor.js').AutomationMonitor>;
   'ai_automation.request.reply': RpcMethodSpec<import('../automation-request.js').AutomationReplyChoice, import('../mail-follow-up.js').MailFollowUp>;
@@ -9904,6 +9918,15 @@ export type ServerRpcRegistry = {
     import('../reception-program.js').ReceptionProgramRemoveInput,
     import('../reception-program.js').ReceptionProgramRemoveResult
   >;
+  'reception.staff.list': RpcMethodSpec<
+    Record<string, never>, import('../staff-program.js').StaffProgramListResult
+  >;
+  'reception.staff.set': RpcMethodSpec<
+    import('../staff-program.js').StaffProgramSetInput, import('../staff-program.js').StaffProgramSetResult
+  >;
+  'reception.staff.remove': RpcMethodSpec<
+    import('../staff-program.js').StaffProgramRemoveInput, import('../staff-program.js').StaffProgramRemoveResult
+  >;
   'reception.emergency_disable_all': RpcMethodSpec<
     import('../reception-registry.js').ReceptionEmergencyDisableAllInput | void,
     import('../reception-registry.js').ReceptionEmergencyDisableAllResult
@@ -10460,6 +10483,7 @@ export const SERVER_RPC_METHODS = [
   'dishes.update',
   'dishes.use_browser',
   'dishes.delete',
+  'dishes.conflicts',
   'dishes.history',
   'dishes.defaults',
   'dish_groups.list',
@@ -10963,7 +10987,7 @@ export const SERVER_RPC_METHODS = [
   // D-410 slice 4a — an AI automation's case: read, take over, hand back. `ai_automation.` is MCP-reserved.
   'ai_automation.case.get', 'ai_automation.case.take_over', 'ai_automation.case.hand_back',
   'ai_automation.request.check', 'ai_automation.request.preview', 'ai_automation.request.refine', 'ai_automation.request.rehearse', 'ai_automation.request.activate',
-  'ai_automation.request.reply', 'ai_automation.request.monitor', 'ai_automation.request.growth',
+  'ai_automation.request.reply', 'ai_automation.request.monitor', 'ai_automation.request.growth', 'ai_automation.request.github',
   'ai_automation.request.suggestions', 'ai_automation.request.history',
   'ai_automation.request.discard', 'ai_automation.request.control', 'ai_automation.request.status',
   // D-410 slice 12e, its fifth part — a tenant's request the owner says is done.
@@ -11823,6 +11847,9 @@ export const SERVER_RPC_METHODS = [
   'reception.program.list',
   'reception.program.set',
   'reception.program.remove',
+  'reception.staff.list',
+  'reception.staff.set',
+  'reception.staff.remove',
   'reception.emergency_disable_all',
   // D-149 P4 § A.5.1 — singleton config rpcs (admin-only; `reception.`
   // reserved prefix keeps them off MCP).

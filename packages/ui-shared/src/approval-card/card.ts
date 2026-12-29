@@ -4,9 +4,10 @@ import { BROWSER_SECRET_OTHER_CODE_LINE, renderResourceReview } from '@recued/co
  *  ONE interactive primitive both the webclient and the bridge side panel
  *  render for a pending D-158 `notification.ask` (I-12 / TR-9 / O-3 — no
  *  per-client copy). It renders the ask's title / body + one button per
- *  option; safe answers fire `onAnswer(optionId)` directly, while an
- *  approving answer on a generated write/admin/destructive ask requires a
- *  deliberate confirmation click. The host owns the
+ *  option. One click answers, but where a wrong click would last a second one
+ *  is asked for first: an answer that allows more than this one time, a thing
+ *  that cannot be undone, a change to account settings or access
+ *  (`askConfirmWords` in contracts, one rule for every surface). The host owns the
  *  actual submit — the bridge side panel round-trips to its service worker,
  *  which calls the `notification.submitAnswer` rpc; the webclient (a
  *  Slice-3b follow-on) will call the same rpc — and the notification block
@@ -30,11 +31,13 @@ import { BROWSER_SECRET_OTHER_CODE_LINE, renderResourceReview } from '@recued/co
  *  Spec: D-169 § N.5 #4 / I-11 / I-12 / TR-9. */
 
 import {
-  BROWSER_SECRET_OFFER_OPTION, MAIL_FACT_PICKED_NOTE, RUN_QUESTION_ONCE, TRIGGER_PREAPPROVAL_AI_NOTE, WRITE_STAYS_IN_RECUED_CLAUSE, askDetailLabel,
-  eventPickedNoteIn, humanizeAskField, internalReferencesLine, unconfirmedSenderNoteIn,
+  BROWSER_SECRET_OFFER_OPTION, MAIL_FACT_PICKED_NOTE, RUN_QUESTION_ONCE, TRIGGER_PREAPPROVAL_AI_NOTE, WRITE_STAYS_IN_RECUED_CLAUSE,
+  askConfirmLabel, askConfirmWords, askConsequence, askDetailLabel, askOptionIntent, eventPickedNoteIn, humanizeAskField,
+  internalReferencesLine, riskConfirmWords, unconfirmedSenderNoteIn,
 } from '@recued/contracts';
 
 import { formatClientDateTime } from '../date-time.js';
+import { answerClickCounts, ASKS_AGAIN_ATTR, ASKS_AGAIN_STYLES, sendAnswer } from './answer-clicks.js';
 
 /** One answer choice — mirrors the D-158 `AskOption` ({ id, label }) and
  *  the `ServerPendingAsk.options[]` wire shape without importing either. */
@@ -311,7 +314,7 @@ export const ASK_CARD_CHAT_LINK_ATTR = 'data-recued-ask-chat-link';
 export const ASK_CARD_SUMMARY_ATTR = 'data-recued-ask-summary';
 /** Collapsed technical details for generated write asks. */
 export const ASK_CARD_DETAILS_ATTR = 'data-recued-ask-details';
-/** Deliberate second-step prompt for an externally mutating answer. */
+/** What a second click is asked for (`askConfirmWords`): hidden until an answer that needs one is clicked. */
 export const ASK_CARD_CONFIRM_ATTR = 'data-recued-ask-confirm';
 /** D-188 — on a card the owner's pause holds back: why its approve waits (value: ask id). */
 export const ASK_CARD_PAUSED_ATTR = 'data-recued-ask-paused';
@@ -649,29 +652,6 @@ const browserWordsIn = (lines: readonly string[]): readonly string[] | null => {
   return own.slice(first, end === -1 ? undefined : end);
 };
 
-/** The composer's "why it was held" clause — line 2 of a generated ask
- *  (`buildPreflightAsk`): *"Write actions change your data in Recued, so
- *  Recued held it for you."* → *"Write actions change your data in Recued."*
- *
- *  ⛔ THE CARD USED TO HARDCODE "This action changes data outside Recued." on
- *  every projected ask — a second derivation of a fact the composer already
- *  states, and a false one for a booking, a commitment or an event on the local
- *  calendar, none of which leave the server (found on a live drive,
- *  2026-10-07). It was wrong for `destructive` too, which removes data rather
- *  than changing it elsewhere. The card now repeats the composer.
- *
- *  ⚠ LINE 2 ONLY, and only under a generated opening. `Reason:` is interpolated
- *  into the body raw and lands later, so scanning for the pattern anywhere
- *  would let a reason supply the sentence the owner reads as Recued's. */
-const askConsequence = (text: string): string | null => {
-  const lines = text.split(/\r?\n/);
-  if (!/^(?:Recipe .+ wants to run |An AI agent wants to run |".+" is waiting for your approval)/.test(lines[0]?.trim() ?? '')) {
-    return null;
-  }
-  const held = (lines[1] ?? '').trim().match(/^(.+), so Recued held (?:it|them) for you\.$/);
-  return held === null ? null : `${held[1]!}.`;
-};
-
 /** The notification block's generated approval prose has a stable first line
  *  followed by an indented key/value payload. Project it conservatively; an
  *  arbitrary/custom ask that does not match keeps its original text verbatim. */
@@ -909,18 +889,6 @@ const projectAiAutomationAsk = (
  *  `Empty` rows); re-exported so both cards keep importing it from here. */
 export { askDetailLabel };
 
-type AskOptionIntent = 'approve' | 'reject' | 'neutral';
-
-const askOptionIntent = (option: AskCardOption): AskOptionIntent => {
-  if (option.id === BROWSER_SECRET_OFFER_OPTION) return 'approve';
-  const value = `${option.id} ${option.label}`.toLocaleLowerCase();
-  // D-410 slice 10, part 3 — a held batch's Release lets every call in it go: an approving answer, confirmed as one.
-  // Its Hold lets none go and refuses none: neither.
-  if (/\b(approve|allow|accept|send|confirm|yes|release)\b/.test(value)) return 'approve';
-  if (/\b(deny|reject|decline|discard|cancel|no)\b/.test(value)) return 'reject';
-  return 'neutral';
-};
-
 /** The tier an older server put at the end of an approval's title:
  *  "Approve mail-send (write)". */
 const askRisk = (title: string | undefined): 'write' | 'admin' | 'destructive' | null => {
@@ -928,22 +896,6 @@ const askRisk = (title: string | undefined): 'write' | 'admin' | 'destructive' |
   return match === undefined || match === null
     ? null
     : match[1]!.toLocaleLowerCase() as 'write' | 'admin' | 'destructive';
-};
-
-/** The tier a generated approval states on its second line ("Write actions …",
- *  "Admin actions …", "Destructive actions …"; {@link askConsequence}).
- *
- *  ⛔ THE TITLE NO LONGER CARRIES IT. Approvals are titled by the recipe in the
- *  owner's words since 2026-10-19 ("Approve: Send a composed email"), so the
- *  tier that arms the two-step approve is read where the composer states it in
- *  full. A read-tier or custom ask states none. */
-const consequenceRisk = (text: string): 'write' | 'admin' | 'destructive' | null => {
-  const consequence = askConsequence(text);
-  if (consequence === null) return null;
-  if (/^Write actions\b/.test(consequence)) return 'write';
-  if (/^Admin actions\b/.test(consequence)) return 'admin';
-  if (/^Destructive actions\b/.test(consequence)) return 'destructive';
-  return null;
 };
 
 const keepAskChildren = (host: HTMLElement, nodes: readonly Node[]): void => {
@@ -955,6 +907,10 @@ const keepAskChildren = (host: HTMLElement, nodes: readonly Node[]): void => {
     else host.insertBefore(node, cursor);
   }
 };
+
+/** The answer each approval asks about a second time, and the card it asks on. A host draws its cards again whenever
+ *  another approval comes or goes: the question stays open through that, as long as the card it was asked on is there. */
+const asking = new Map<string, { readonly card: HTMLElement; readonly option_id: string }>();
 
 /** Render one pending ask as an interactive card. A host can retain the card
  *  for an unchanged review so its reason editor keeps native editing state. */
@@ -990,7 +946,6 @@ export const renderAskCard = (
     caseTitle !== '',
   );
   const titledRisk = askRisk(model.title);
-  const risk = titledRisk ?? consequenceRisk(model.text);
   // An older server's title names the operation and its tier, so the card says
   // the tier in words instead. A title in the owner's words is shown as it is.
   const title = projected !== null && titledRisk !== null
@@ -1372,7 +1327,8 @@ export const renderAskCard = (
         appendSummaryRow(humanizeAskField(field.key), field.value);
       }
     }
-    card.appendChild(summary);
+    // A call that sends nothing has nothing to list: no empty box.
+    if (summary.children.length > 0) card.appendChild(summary);
     // Beside the server's rows, only a sequence, whose steps no row lists; and never what the lines above say already.
     const said = typedFromSaid(model);
     const browser = (projected.browser ?? []).filter((line) => !said.has(line));
@@ -1571,12 +1527,6 @@ export const renderAskCard = (
   confirmation.className = 'rx-ask-card-confirm';
   confirmation.setAttribute(ASK_CARD_CONFIRM_ATTR, model.ask_id);
   confirmation.setAttribute('role', 'status');
-  // The composer's own clause when the ask carries one; the hedge only when it
-  // does not (a custom ask, or one composed with no tier).
-  const consequenceText = askConsequence(model.text);
-  confirmation.textContent = consequenceText !== null
-    ? `Say yes to this. ${consequenceText}`
-    : 'Say yes to this. It may change things outside Recued.';
   confirmation.hidden = true;
 
   const buttonOptions: Array<{ button: HTMLButtonElement; option: AskCardOption }> = [];
@@ -1635,6 +1585,13 @@ export const renderAskCard = (
       row.button.removeAttribute('aria-busy');
     }
   };
+  /** Every answer as it was before one of them was asked about a second time. */
+  const disarm = (): void => {
+    armedOptionId = null;
+    asking.delete(model.ask_id);
+    confirmation.hidden = true;
+    resetOptionButtons();
+  };
   const resetOptionButtons = (): void => {
     for (const row of buttonOptions) {
       const intent = askOptionIntent(row.option);
@@ -1642,6 +1599,16 @@ export const renderAskCard = (
       setOptionLabel(row.button, row.option.label);
       row.button.setAttribute('aria-pressed', 'false');
     }
+  };
+  const askAgain = (option: AskCardOption, button: HTMLButtonElement, words: string): void => {
+    armedOptionId = option.id;
+    asking.set(model.ask_id, { card: retained?.card ?? card, option_id: option.id });
+    resetOptionButtons();
+    button.className = 'rx-ask-card-btn rx-ask-card-btn--confirming';
+    setOptionLabel(button, askConfirmLabel(option.label));
+    button.setAttribute('aria-pressed', 'true');
+    confirmation.hidden = false;
+    confirmation.textContent = words;
   };
   for (const option of model.options) {
     const btn = doc.createElement('button');
@@ -1652,28 +1619,22 @@ export const renderAskCard = (
     btn.setAttribute('data-intent', intent);
     btn.setAttribute('aria-pressed', 'false');
     setOptionLabel(btn, option.label);
+    if (askConfirmWords(model, option) !== undefined) btn.setAttribute(ASKS_AGAIN_ATTR, askConfirmLabel(option.label));
     if (heldByPause(option)) {
       btn.setAttribute('aria-disabled', 'true');
       btn.setAttribute(ASK_CARD_PAUSED_OPTION_ATTR, '');
     }
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (event) => {
       // `aria-disabled` deliberately keeps the active option in the tab order,
       // so every activation path needs this explicit single-flight guard.
-      if (pending || heldByPause(option)) return;
-      if (risk !== null && intent === 'approve' && armedOptionId !== option.id) {
-        armedOptionId = option.id;
-        resetOptionButtons();
-        btn.className = 'rx-ask-card-btn rx-ask-card-btn--confirming';
-        setOptionLabel(btn, `Confirm ${option.label}`);
-        btn.setAttribute('aria-pressed', 'true');
-        confirmation.hidden = false;
+      if (pending || heldByPause(option) || !answerClickCounts(model.ask_id, event)) return;
+      const confirmWords = askConfirmWords(model, option);
+      if (confirmWords !== undefined && armedOptionId !== option.id) {
+        askAgain(option, btn, confirmWords);
         return;
       }
-      if (intent !== 'approve' && armedOptionId !== null) {
-        armedOptionId = null;
-        confirmation.hidden = true;
-        resetOptionButtons();
-      }
+      // Another answer than the one asked about a second time: that question is over.
+      if (armedOptionId !== null && armedOptionId !== option.id) disarm();
       // First submitted answer wins on this surface. Keep the chosen button
       // focusable while every option is guarded, so keyboard focus and visible
       // progress retain the exact async owner instead of falling to <body>.
@@ -1691,6 +1652,7 @@ export const renderAskCard = (
       if (noteRequiredError !== null) noteRequiredError.hidden = true;
       const ownedFocus = doc.activeElement === btn;
       const settledLabel = btn.textContent ?? option.label;
+      asking.delete(model.ask_id);
       pending = true;
       setBusy(option.id);
       const focusAfterBusy = doc.activeElement;
@@ -1711,15 +1673,15 @@ export const renderAskCard = (
           // change to every approval card in the product, to carry a field they
           // do not have. An ask with no note field has no note argument.
           const typed = model.note_prompt !== undefined ? noteEl.value.trim() : '';
-          if (typed === '') await handlers.onAnswer(option.id);
-          else await handlers.onAnswer(option.id, typed);
+          await sendAnswer(model.ask_id, () => (typed === '' ? handlers.onAnswer(option.id) : handlers.onAnswer(option.id, typed)));
         } catch (cause) {
           pending = false;
           clearBusy();
           setOptionLabel(btn, settledLabel);
           // D-410 ruling 17 — an answer the owner cancelled in the warning before it (an AI automation's records start
-          // the recipe it would always allow) sent nothing and failed at nothing: the card stays as it was, unanswered.
-          if ((cause as { code?: unknown } | null | undefined)?.code !== 'aborted') {
+          // the recipe it would always allow) sent nothing and failed at nothing: the card is as it was, unanswered.
+          if ((cause as { code?: unknown } | null | undefined)?.code === 'aborted') disarm();
+          else {
             errorEl.textContent = answerErrorText;
             errorEl.hidden = false;
           }
@@ -1731,6 +1693,11 @@ export const renderAskCard = (
     });
     buttonOptions.push({ button: btn, option });
     actions.appendChild(btn);
+  }
+  const open = asking.get(model.ask_id);
+  for (const { button, option } of open?.card.isConnected === true ? buttonOptions : []) {
+    const words = option.id === open?.option_id && !heldByPause(option) ? askConfirmWords(model, option) : undefined;
+    if (words !== undefined) askAgain(option, button, words);
   }
   // D-410 slice 4a, part 2 — Take over (ruling 15): the owner answers the case themselves. Not one of the answers: it
   // withdraws this ask and every other in the case, and keeps a reply among them in its Chat as a draft. A case the
@@ -1800,7 +1767,6 @@ export const renderAskCard = (
   })() : null;
   if (pending) setBusy(options.busyOptionId);
   if (takeOverRow !== null) card.appendChild(takeOverRow);
-  card.appendChild(confirmation);
   // D-234 § 234.4e — the reason sits ABOVE the buttons, deliberately: a field
   // discovered after the decision is a field nobody fills. Hidden entirely when
   // the ask invited no note, so an ordinary approval card is byte-identical.
@@ -1869,6 +1835,9 @@ export const renderAskCard = (
     card.appendChild(paused);
   }
   card.appendChild(actions);
+  // 2026-12-26 — under the buttons, on every card: above them it pushed them down, and another answer came to stand where
+  // the one just clicked had been.
+  card.appendChild(confirmation);
   if (secret !== undefined && offered && handlers.onSecret !== undefined) {
     const other = doc.createElement('details');
     other.className = 'rx-ask-card-secret-other';
@@ -1922,16 +1891,16 @@ export interface ApprovalCardLinks {
 
 export interface ApprovalCardHandlers {
   onResolve: (decision: ApprovalCardDecision) => void | Promise<void>;
-  /** R20 — a `destructive` gate does not resolve on the first Approve click;
-   *  it arms a confirm step. `onArm` fires on that first click (the host marks
+  /** R20 — a gate that asks twice (`riskConfirmWords`) does not resolve on the
+   *  first Approve click; it arms a confirm step. `onArm` fires on that first click (the host marks
    *  the card armed + re-renders → the danger-styled Confirm replaces Approve);
    *  `onDisarm` fires on Cancel. The host owns the armed flag so a confirm-in-
    *  progress survives a benign re-render (a background bus event shouldn't yank
    *  it away). There is NO auto-confirm — resolving needs a deliberate Confirm
    *  click — and a pending gate is immutable, so the armed decision stays bound
-   *  to exactly the reviewed operation. Both are no-ops for non-destructive
-   *  tiers, and an absent `onArm` makes a destructive card fall back to
-   *  immediate resolve (back-compat for any non-route consumer). */
+   *  to exactly the reviewed operation. Both are no-ops for a gate one click
+   *  answers, and an absent `onArm` makes every card resolve at once
+   *  (back-compat for any non-route consumer). */
   onArm?: () => void;
   onDisarm?: () => void;
 }
@@ -1948,8 +1917,8 @@ export interface ApprovalCardOptions {
   busyAction?: string;
   disabledReason?: string;
   errorMessage?: string | null;
-  /** R20 — host-owned armed state for a `destructive` gate's confirm step
-   *  (see `ApprovalCardHandlers.onArm`). Ignored for non-destructive tiers. */
+  /** R20 — host-owned armed state for the confirm step of a gate that asks
+   *  twice (see `ApprovalCardHandlers.onArm`). Ignored for any other. */
   armed?: boolean;
 }
 
@@ -1963,7 +1932,7 @@ export const APPROVAL_CARD_LINK_ATTR = 'data-recued-approval-link';
 export const APPROVAL_CARD_ERROR_ATTR = 'data-recued-approval-error';
 /** Stable hook on the stale/disabled reason line. */
 export const APPROVAL_CARD_STATUS_ATTR = 'data-recued-approval-status';
-/** Stable hook on the destructive-confirm caution line (armed state only). */
+/** Stable hook on the confirm step's caution line (armed state only). */
 export const APPROVAL_CARD_CAUTION_ATTR = 'data-recued-approval-caution';
 
 const formatEpochMs = (value: number): string => {
@@ -2052,12 +2021,12 @@ export const renderApprovalCard = (
   statusEl.textContent = options.disabledReason ?? '';
   statusEl.hidden = options.disabledReason === undefined;
 
-  const isDestructive = model.risk_tier === 'destructive';
   const armed = options.armed === true;
-  // A destructive gate arms a confirm step on the first Approve click (R20).
-  // Without an `onArm` handler the card keeps the immediate-resolve behavior
-  // (back-compat for non-route consumers).
-  const usesDestructiveConfirm = isDestructive && handlers.onArm !== undefined;
+  // R20 — a gate for something that cannot be undone, or that changes account
+  // settings or access (2026-12-26), arms a confirm step on the first Approve
+  // click. Without an `onArm` handler the card keeps the immediate-resolve
+  // behavior (back-compat for non-route consumers).
+  const confirmWords = handlers.onArm === undefined ? undefined : riskConfirmWords(model.risk_tier);
 
   const actions = doc.createElement('div');
   actions.className = 'rx-approval-card-actions';
@@ -2108,8 +2077,8 @@ export const renderApprovalCard = (
     }
   };
   /** A resolve button — fires `onResolve(decision)` behind the in-flight
-   *  guard. `actionAttr` is decoupled from `decision` so the destructive
-   *  "Confirm" carries its own hook while still resolving `approve`. */
+   *  guard. `actionAttr` is decoupled from `decision` so "Confirm" carries
+   *  its own hook while still resolving `approve`. */
   const makeResolveButton = (
     decision: ApprovalCardDecision,
     actionAttr: string,
@@ -2123,14 +2092,14 @@ export const renderApprovalCard = (
     setActionLabel(btn, actionAttr, label);
     btn.disabled = options.disabled === true;
     idleLabels.set(btn, label);
-    btn.addEventListener('click', () => {
-      if (pending || options.busy === true || btn.disabled) return;
+    btn.addEventListener('click', (event) => {
+      if (pending || options.busy === true || btn.disabled || !answerClickCounts(model.approval_id, event)) return;
       pending = true;
       setBusy(true, actionAttr);
       errorEl.hidden = true;
       void (async () => {
         try {
-          await handlers.onResolve(decision);
+          await sendAnswer(model.approval_id, () => handlers.onResolve(decision));
         } catch {
           pending = false;
           setDisabled(options.disabled === true);
@@ -2159,24 +2128,20 @@ export const renderApprovalCard = (
     setActionLabel(btn, actionAttr, label);
     btn.disabled = options.disabled === true;
     idleLabels.set(btn, label);
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (event) => {
       if (pending || options.busy === true || btn.disabled) return;
+      // Taking it back gives no answer, so it is never too quick.
+      if (actionAttr !== 'cancel' && !answerClickCounts(model.approval_id, event)) return;
       onClick();
     });
     buttons.push(btn);
     return btn;
   };
 
-  if (usesDestructiveConfirm && armed) {
-    // Armed: a caution line + Cancel + a danger-styled Confirm (resolves
-    // approve). This is the REAL confirm that replaces the old hollow
-    // Review-then-route for destructive gates.
-    const caution = doc.createElement('div');
-    caution.className = 'rx-approval-card-caution';
-    caution.setAttribute(APPROVAL_CARD_CAUTION_ATTR, model.approval_id);
-    caution.textContent =
-      'This cannot be undone. Say yes to go ahead.';
-    card.appendChild(caution);
+  if (confirmWords !== undefined && armed) {
+    // Armed: Cancel + a danger-styled Confirm (resolves approve), and a
+    // caution line under them. This is the REAL confirm that replaces the
+    // old hollow Review-then-route.
     actions.appendChild(
       makeToggleButton(
         'cancel',
@@ -2193,8 +2158,8 @@ export const renderApprovalCard = (
         'rx-approval-card-btn rx-approval-card-btn--confirm',
       ),
     );
-  } else if (usesDestructiveConfirm) {
-    // Unarmed destructive: Reject resolves immediately; Approve ARMS.
+  } else if (confirmWords !== undefined) {
+    // Unarmed: Reject resolves immediately; Approve ARMS.
     actions.appendChild(
       makeResolveButton(
         'reject',
@@ -2212,7 +2177,7 @@ export const renderApprovalCard = (
       ),
     );
   } else {
-    // Non-destructive (or no arm handler): Reject + immediate Approve.
+    // One click is enough (or no arm handler): Reject + immediate Approve.
     actions.appendChild(
       makeResolveButton(
         'reject',
@@ -2232,6 +2197,13 @@ export const renderApprovalCard = (
   }
 
   card.appendChild(actions);
+  if (confirmWords !== undefined && armed) {
+    const caution = doc.createElement('div');
+    caution.className = 'rx-approval-card-caution';
+    caution.setAttribute(APPROVAL_CARD_CAUTION_ATTR, model.approval_id);
+    caution.textContent = confirmWords;
+    card.appendChild(caution);
+  }
   card.appendChild(statusEl);
   card.appendChild(errorEl);
   setBusy(options.busy === true, options.busyAction);
@@ -2458,18 +2430,19 @@ export const renderChatPlanCard = (
     if (decision === 'approve' && !payloadAvailable) {
       btn.title = 'Recued needs the exact details before you can say yes.';
     }
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (event) => {
       if (
         pending
         || btn.disabled
         || btn.getAttribute('aria-disabled') === 'true'
+        || !answerClickCounts(model.plan_id, event)
       ) return;
       pending = true;
       setBusy(true, decision);
       errorEl.hidden = true;
       void (async () => {
         try {
-          await handlers.onResolve(decision);
+          await sendAnswer(model.plan_id, () => handlers.onResolve(decision));
         } catch {
           pending = false;
           setBusy(false);
@@ -2510,7 +2483,7 @@ export const renderChatPlanCard = (
  *  it is injected (the bridge side panel, the webclient). Colours read the
  *  global CSS custom properties each host shell defines, with neutral
  *  fallbacks so the card is legible even with no theme variables present. */
-export const ASK_CARD_STYLES = `
+export const ASK_CARD_STYLES = `${ASKS_AGAIN_STYLES}
 .rx-ask-card-resource-review {
   max-width: 100%;
   max-height: 24rem;
@@ -2973,8 +2946,8 @@ export const APPROVAL_CARD_STYLES = `
   border-color: var(--danger, var(--fail));
   color: var(--danger, var(--fail));
 }
-/* R20 — the destructive-gate confirm: a filled danger button so the second,
-   deliberate step reads unmistakably as the irreversible action. */
+/* R20 — the confirm step: a filled danger button so the second, deliberate
+   click reads unmistakably as the one with lasting effects. */
 .rx-approval-card-btn--confirm {
   border-color: var(--danger, var(--fail));
   background: var(--danger, var(--fail));

@@ -114,34 +114,36 @@ const card = (risk_tier: string, title?: string, text?: string, named?: 'named')
 
 describe('an approval in the owner\'s words, on the card', () => {
   for (const [tier, title] of [
-    ['write', 'Approve: Send a composed email'],
     ['admin', 'Approve: Send a composed email — changes account settings or access'],
     ['destructive', 'Approve: Send a composed email — cannot be undone'],
   ] as const) {
-    it(`${tier}: titled by the recipe, and approving still takes a second click`, () => {
+    it(`${tier}: titled by the recipe, and approving takes a second click`, () => {
       const c = card(tier);
       expect(c.title).toBe(title);
       expect(allText(c.el)).toContain(title);
       c.approve.click();
       expect(c.answered).toEqual([]);
-      expect(c.approve.textContent).toBe('Confirm Approve');
+      expect(c.approve.textContent).toBe('Confirm: Approve');
       c.approve.click();
       expect(c.answered).toEqual(['approve']);
     });
   }
 
-  it('a read-tier hold is answered with one click, as before', () => {
-    const c = card('read');
+  it.each(['write', 'read'])('a %s-tier hold is answered with one click (the owner, 2026-12-26)', (tier) => {
+    const c = card(tier);
     expect(c.title).toBe('Approve: Send a composed email');
     c.approve.click();
     expect(c.answered).toEqual(['approve']);
   });
 
-  it('an older server\'s title still reads as before: the tier in words, and a second click', () => {
-    const c = card('write', 'Approve mail-send (write)');
-    expect(allText(c.el)).toContain('Approve write action');
-    c.approve.click();
-    expect(c.answered).toEqual([]);
+  it('an older server\'s title still reads as before: the tier in words, and a second click where it lasts', () => {
+    const write = card('write', 'Approve mail-send (write)');
+    expect(allText(write.el)).toContain('Approve write action');
+    write.approve.click();
+    expect(write.answered).toEqual(['approve']);
+    const removal = card('destructive', 'Approve event-delete (destructive)');
+    removal.approve.click();
+    expect(removal.answered).toEqual([]);
   });
 });
 
@@ -384,13 +386,12 @@ describe('a body in the owner\'s words, read by the card', () => {
 
   it('the card reads the ids off the Technical line, and keeps them in the technical bits', () => {
     const c = card('write');
-    // Projected, not shown as raw text: the summary block exists.
-    expect(collectByAttr(c.el, 'data-recued-ask-summary')).toHaveLength(1);
+    // Projected, not shown as raw text. With no name for the action its id is not put in the summary either, which leaves
+    // nothing to list, so there is none (2026-12-26; an empty box before).
+    expect(collectByAttr(c.el, 'data-recued-ask-summary')).toHaveLength(0);
     expect(rows(technicalOf(c.el))).toEqual(expect.arrayContaining([
       ['Recipe', 'send-composed-mail'], ['Step', 'send'], ['Action', 'mail-send'],
     ]));
-    // With no name for the action, its id is not put in the summary either.
-    expect(allText(summaryOf(c.el)).join(' ')).not.toContain('mail-send');
     countsItsRows(c.el);
     // And the line itself is shown nowhere, as prose or as an argument.
     expect(allText(c.el).some((t) => t.includes('Technical:'))).toBe(false);
@@ -414,7 +415,7 @@ describe('a body in the owner\'s words, read by the card', () => {
     expect(rows(technicalOf(c.el)).map(([label]) => label)).not.toContain('Action');
     countsItsRows(c.el);
     c.approve.click();
-    expect(c.answered).toEqual([]);
+    expect(c.answered).toEqual(['approve']);
     // A newer server names it even there, and the id moves to the technical bits.
     const named = card('write', undefined, older, 'named');
     expect(rows(summaryOf(named.el))[0]).toEqual(['Action', 'Send mail']);

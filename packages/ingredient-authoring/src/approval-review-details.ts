@@ -22,42 +22,13 @@
  *  ⚠ DISPLAY ONLY. This never feeds `resolveArgEditSchema`, whose allowlist is
  *  also what reception may EDIT at approve time; nothing becomes editable here. */
 
-import { isRetryKey, readArgPath, type ArgEditField, type MetaFieldType } from '@recued/contracts';
+import { HIDDEN_SECRET_VALUE, isRetryKey, isSecretShapedKey, readArgPath, withoutSecrets, withoutSecretsOf, type ArgEditField, type MetaFieldType } from '@recued/contracts';
 
-export const HIDDEN_SECRET_VALUE = 'Hidden: this looks like a secret';
-
-const SECRET_WORD =
-  /(password|passphrase|passwd|passcode|secret|token|api[_-]?key|authori[sz]ation|credential|private[_-]?key|cookie|(?:^|[_-])(?:pin|otp|cvv|cvc|pwd)$|(?:security|verification)[_-]?code)/i;
-/** A field that NAMES or POINTS AT a secret is not one: `secret_name`, `token_id`. */
-const NAMES_A_SECRET = /(name|id|ids|type|count|url|uri|hint|expires?(_at)?|expiry)$/i;
 const TRANSPORT_PREFIX = /^(body|query|path|header|headers)\./;
-/** Plumbing, not what the action changes: a retry key says nothing to approve. */
-export { isRetryKey };
+/** Plumbing, not what the action changes: a retry key says nothing to approve. What a secret is, contracts says (`secret-fields.ts`). */
+export { HIDDEN_SECRET_VALUE, isRetryKey, isSecretShapedKey };
 /** Fields whose humanized key would read badly. */
 const LABELS: Readonly<Record<string, string>> = { body_raw: 'Data sent' };
-
-/** The last path segment decides: `body.client_secret` is one, `body.secret_name`
- *  is the name of one. */
-export const isSecretShapedKey = (key: string): boolean => {
-  const last = key.split('.').at(-1) ?? key;
-  return SECRET_WORD.test(last) && !NAMES_A_SECRET.test(last);
-};
-
-const hideSecretsIn = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(hideSecretsIn);
-  if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(
-    ([key, inner]) => [key, isSecretShapedKey(key) ? HIDDEN_SECRET_VALUE : hideSecretsIn(inner)],
-  ));
-};
-
-/** A string that is a JSON object or array has its secret-shaped members hidden;
- *  any other value is returned as it is. */
-const hideSecretsInJsonText = (text: string): string => {
-  const trimmed = text.trimStart();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return text;
-  try { return JSON.stringify(hideSecretsIn(JSON.parse(text))); } catch { return text; }
-};
 
 const metaTypeOf = (node: unknown): MetaFieldType => {
   const type = node !== null && typeof node === 'object' ? (node as { type?: unknown }).type : undefined;
@@ -69,15 +40,16 @@ const metaTypeOf = (node: unknown): MetaFieldType => {
   return 'string';
 };
 
-/** One value of a call as a review row: under its own name, and hidden when that name is a secret's. */
+/** One value of a call as a review row: under its own name, and hidden when that name is a secret's. `hide`: by what the rest of
+ *  its call says of it too (`withoutSecretsOf`). */
 export const reviewField = (
-  key: string, value: unknown, type: MetaFieldType,
+  key: string, value: unknown, type: MetaFieldType, hide: ReturnType<typeof withoutSecretsOf> = withoutSecrets,
 ): { readonly field: ArgEditField; readonly value: unknown } => {
-  const secret = isSecretShapedKey(key);
+  const shown = hide(key, value);
   return {
     // The transport prefix is plumbing; the card humanizes the rest.
-    field: { key, type: secret ? 'string' : type, label: LABELS[key] ?? key.replace(TRANSPORT_PREFIX, '') },
-    value: secret ? HIDDEN_SECRET_VALUE : typeof value === 'string' ? hideSecretsInJsonText(value) : hideSecretsIn(value),
+    field: { key, type: shown === HIDDEN_SECRET_VALUE ? 'string' : type, label: LABELS[key] ?? key.replace(TRANSPORT_PREFIX, '') },
+    value: shown,
   };
 };
 
@@ -86,6 +58,7 @@ export const reviewField = (
 export const defaultReviewDetails = (
   request_schema: unknown,
   args: Record<string, unknown>,
+  hide: ReturnType<typeof withoutSecretsOf> = withoutSecretsOf(args),
 ): { readonly fields: ArgEditField[]; readonly args: Record<string, unknown> } | null => {
   const properties = request_schema !== null && typeof request_schema === 'object'
     ? (request_schema as { properties?: unknown }).properties : undefined;
@@ -95,7 +68,7 @@ export const defaultReviewDetails = (
   if (carried.length === 0) return null;
   const shown: Record<string, unknown> = {};
   const fields = carried.map((key): ArgEditField => {
-    const row = reviewField(key, readArgPath(args, key), metaTypeOf((properties as Record<string, unknown>)[key]));
+    const row = reviewField(key, readArgPath(args, key), metaTypeOf((properties as Record<string, unknown>)[key]), hide);
     shown[key] = row.value;
     return row.field;
   });

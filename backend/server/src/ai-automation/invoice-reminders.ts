@@ -77,7 +77,8 @@ export interface InvoiceRemindersDeps {
     'requireReapproval' | 'clearReapproval' | 'reapproval' |
     'caseById' | 'caseByThread' | 'details' | 'step' | 'logAction' | 'settleAction' | 'waitingAsks' | 'noteAsk' | 'actionsOfCase'
     | 'noteLearnKeys' | 'learningOf' | 'teach' | 'resetLearning' | 'closeUnworked' | 'deferTimer' | 'limitCounts'
-    | 'openGettingPaidCase' | 'gettingPaidCaseOf' | 'openGettingPaidCases' | 'unthreadedGettingPaidCases' | 'reminderLanded'>;
+    | 'openGettingPaidCase' | 'gettingPaidCaseOf' | 'gettingPaidCasesOf' | 'openGettingPaidCases' | 'unthreadedGettingPaidCases'
+    | 'reminderLanded'>;
   /** The mail automations, in a stable order: the first switched over and on, with a model and its reminders on,
    *  reminds. */
   readonly dishes: () => readonly InvoiceReminderDish[];
@@ -145,6 +146,11 @@ export interface AiAutomationInvoiceReminders {
   readonly answer: (payload: Record<string, unknown>, option: string) => Promise<void>;
   /** Every open invoice gets its case, and every open case follows its book. */
   readonly sweep: () => Promise<void>;
+  /** The cases whose reminder waits for the owner's yes follow their book: one whose invoice is paid now is taken back. */
+  readonly followWaiting: () => Promise<void>;
+  /** 2026-12-26 — a client's invoices that came to be settled since, by their numbers: what a reminder in another case of
+   *  theirs must not ask for (§7.2). Read from the book now, since a payment just recorded has not closed its case yet. */
+  readonly settledSince: (sender_key: string, since: number) => Promise<readonly string[]>;
   /** D-410 slice 12b, its fourth part — the mailboxes an automation's setting offers its reminders' from
    *  (`ai_automation.invoice_reminders.mailboxes`), each held by the check a reminder makes before it goes. Null: no
    *  such automation. */
@@ -705,6 +711,21 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
     }
   };
 
+  const followWaiting = async (): Promise<void> => {
+    for (const open of deps.store.openGettingPaidCases()) {
+      if (deps.store.waitingAsks(open.case_id).length > 0) await inLane(open.case_id, () => followOne(open.case_id), undefined);
+    }
+  };
+
+  const settledSince = async (sender_key: string, since: number): Promise<readonly string[]> => {
+    const settled: string[] = [];
+    for (const { life } of deps.store.gettingPaidCasesOf(sender_key, since)) {
+      const facts = life.playbook === 'getting_paid' ? await readInvoice(life.invoice_key) : null;
+      if (facts !== null && facts !== 'unreadable' && (facts.status === 'settled' || facts.status === 'credited')) settled.push(facts.ref);
+    }
+    return settled;
+  };
+
   const sweep = async (): Promise<void> => {
     for (const open of deps.store.openGettingPaidCases()) await inLane(open.case_id, () => followOne(open.case_id), undefined);
     await claims?.drain();
@@ -799,6 +820,8 @@ export const createAiAutomationInvoiceReminders = (deps: InvoiceRemindersDeps): 
       if (payload !== null) await inLane(payload.case_id, () => answerNow(payload, option), undefined);
     },
     sweep,
+    followWaiting,
+    settledSince,
   };
 };
 

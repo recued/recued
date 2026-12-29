@@ -110,6 +110,31 @@ describe('browser-pass decisions across SQLite recovery', () => {
     expect(await env.checkpoints.get('held-1')).not.toBeNull();
   });
 
+  it('D-430 binds the owner’s folder choice to that app and origin, including after a revoke and interrupted restart', async () => {
+    let env = open();
+    const offer: BrowserPassOffer = { ...OFFER, channel_session_id: 'mcp:app', key: { ...OFFER.key,
+      principal: { kind: 'ai_app', contract_id: 'app' },
+      upload: { kind: 'folder', source: 'media', directory: 'launch', revision: '4'.repeat(64) } } };
+    const { ask_id } = await env.seed(1, false, offer);
+    const ask = (await env.asks.get(ask_id))!;
+    expect(ask.options.map(o => o.id)).toContain('allow_upload_folder');
+    expect(ask.message.text).toContain('media/launch');
+    expect(ask.message.text).toContain('all files the app can read now or later');
+    await env.block.submitAnswer({ ask_id, via: 'ui', option: 'allow_upload_folder' });
+    const [grant] = env.passes.listPasses(clock);
+    expect(grant?.key).toEqual(offer.key);
+    expect(env.passes.use({ ...offer.key, site: 'https://other.invalid' }, undefined, clock)).toBeUndefined();
+    expect(env.passes.use({ ...offer.key, principal: { kind: 'ai_app', contract_id: 'other' } }, undefined, clock)).toBeUndefined();
+    expect(env.passes.use({ ...offer.key, upload: { kind: 'any' } }, undefined, clock)).toBeUndefined();
+    await env.rpc['collection.contract.revokeBrowserPass']({ pass_id: grant!.pass_id });
+    db.close(); env = open(); await env.block.recoverPendingAsks();
+    expect(env.passes.listPasses(clock)).toEqual([]);
+    expect(env.decisions()).toHaveLength(1);
+    expect(() => env.passes.grantForDecision({ ...decision('upload_any'), offer })).toThrow();
+    expect(() => env.passes.grantForDecision({ ...decision('always', clock, 2), offer })).toThrow();
+    expect(() => env.passes.grantForDecision({ ...decision('upload_any', clock, 3) })).toThrow();
+  });
+
   // D-402 (2026-11-23) — an AI app's answer "until this job ends": a session pass whose conversation is its job, ending
   //   when the job does at the latest, kept as the session pass it is.
   it('keeps an AI app\'s pass until its job ends under the job, and no other conversation', async () => {

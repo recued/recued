@@ -52,7 +52,7 @@ export const STEP_QUIETEST_DAYS = 14;
  *  so a step passed over made its next an easy return. Now twice its own rhythm: 28 days for a weekly one with its date
  *  far off, 14 in its date's last stretch, where its steps come every week; a daily or a monthly one as before. */
 export const STEP_BREAK_DAYS = 14;
-export const stepAfterBreak = (candidate: Pick<StepCandidate, 'every_days' | 'days' | 'scale'>, last: number,
+export const stepAfterBreak = (candidate: StepRhythm, last: number,
   today: number): boolean =>
   (today - last) / DAY > Math.max(STEP_BREAK_DAYS, 2 * (stepAfter(candidate, last) - last) / DAY);
 /** 2026-12-16 (D-342 §84; the owner: *"at 80+% towards deadline, mention everytime"*) — how far along the way to a date,
@@ -80,6 +80,10 @@ export interface StepCandidate {
   readonly every_days: number;
   /** 2026-12-05 — its Days of week (`pursuitDays`): a step comes only on one of them. Every day when absent. */
   readonly days?: readonly PursuitDay[];
+  /** 2026-12-26 (D-342 §109; the owner: "maybe that should be user's option to start slow, as much as possible or average
+   *  pace?") — each of its due days brings a step, the owner having chosen Steadily or As much as possible
+   *  (`pursuitStepRhythm`): its floor is every one of them, so no date and no pace has more to give. Slowly when absent. */
+  readonly every_time?: true;
   /** 2026-12-06 (D-342 §38) — the sessions and finished tasks of its whole tree (the pursuit at its top and every pursuit
    *  under that) in the last {@link STEP_BALANCE_DAYS} days. Of those due the same morning, the tree worked on least goes
    *  first, then the one left longest. 0 when absent. */
@@ -108,6 +112,9 @@ export interface StepCandidate {
   readonly whole_on?: number;
 }
 
+/** What a pursuit's steps are counted by: its rhythm (`pursuitStepRhythm`) and what moves it off its floor. */
+export type StepRhythm = Pick<StepCandidate, 'every_days' | 'days' | 'every_time' | 'scale'>;
+
 /** The start of the owner's day an instant falls on (`calendarDayMs` of its date on `timeZone`'s clock). */
 export const pursuitDayMs = (instant: number, timeZone: string): number => calendarDayMs(assetDateAt(instant, timeZone)) ?? instant;
 /** Ascending, two equal values (two Infinity among them) even. */
@@ -119,9 +126,11 @@ const lastOn = (candidate: StepCandidate, offered: number | undefined, timeZone:
     offered !== undefined ? pursuitDayMs(offered, timeZone) : -Infinity, candidate.asked_on ?? -Infinity);
 /** 2026-12-16 (D-342 §84) — a pursuit's floor: {@link STEP_FLOOR_SHARE} of its due days, or more where that would leave
  *  it longer than {@link STEP_QUIETEST_DAYS} days (or one How often) without a step: a weekly one every other week, a
- *  monthly one every month, a daily one kept to one day of the week every other week. */
-export const stepFloorShare = (candidate: Pick<StepCandidate, 'every_days' | 'days'>): number => Math.min(1,
-  Math.max(STEP_FLOOR_SHARE, stepApartDays(candidate) / Math.max(STEP_QUIETEST_DAYS, candidate.every_days)));
+ *  monthly one every month, a daily one kept to one day of the week every other week. 2026-12-26 (D-342 §109) — every due
+ *  day where the owner chose it (`every_time`). */
+export const stepFloorShare = (candidate: Pick<StepRhythm, 'every_days' | 'days' | 'every_time'>): number =>
+  candidate.every_time === true ? 1 : Math.min(1,
+    Math.max(STEP_FLOOR_SHARE, stepApartDays(candidate) / Math.max(STEP_QUIETEST_DAYS, candidate.every_days)));
 /** The days between a pursuit's due days: its How often, or for a daily one a week over its Days of week. */
 const stepApartDays = (candidate: Pick<StepCandidate, 'every_days' | 'days'>): number =>
   candidate.every_days > 1 ? candidate.every_days : 7 / Math.max(1, (candidate.days ?? PURSUIT_DAYS).length);
@@ -129,7 +138,7 @@ const stepApartDays = (candidate: Pick<StepCandidate, 'every_days' | 'days'>): n
  *  of: its floor; twice that while it is behind; and for each date still ahead, its floor on the day the date counts from,
  *  rising to every due day at {@link STEP_EVERY_DAY_FROM} of the way (or {@link MILESTONE_URGENT_DAYS} days before it,
  *  where that is later), and every due day from then to the date itself. A date gone by moves nothing. */
-export const stepShareOn = (candidate: Pick<StepCandidate, 'every_days' | 'days' | 'scale'>, day: number): number => {
+export const stepShareOn = (candidate: StepRhythm, day: number): number => {
   const floor = stepFloorShare(candidate);
   let share = candidate.scale?.behind === true ? Math.min(1, 2 * floor) : floor;
   for (const { since, on } of candidate.scale?.dates ?? []) {
@@ -170,11 +179,24 @@ export const stepDueOn = (candidate: StepCandidate, offered: number | undefined,
   const from = lastOn(candidate, offered, timeZone);
   return from === -Infinity ? -Infinity : stepAfter(candidate, from);
 };
-/** The due day of the step after one on `from` (a `pursuitDayMs`), by {@link stepDueOn}'s count. */
-const stepAfter = (candidate: Pick<StepCandidate, 'every_days' | 'days' | 'scale'>, from: number): number => {
+/** 2026-12-26 (D-342 §109) — the one of its Days of week nearest `day`, the earlier of two as near: the day a session on
+ *  `day` was for. */
+const nearestOwnDay = (days: readonly PursuitDay[], day: number): number => {
+  for (let away = 0; away < 7; away += 1) {
+    for (const near of [day - away * DAY, day + away * DAY]) {
+      if (calendarDayMs(nextPursuitDay(days, new Date(near).toISOString().slice(0, 10))) === near) return near;
+    }
+  }
+  return day;
+};
+/** The due day of the step after one on `from` (a `pursuitDayMs`), by {@link stepDueOn}'s count. 2026-12-26 (D-342 §109) —
+ *  every week is counted from the day of the week a session was for: Saturday's, done on the Sunday, was followed by a
+ *  step 13 days later, the first Saturday a whole week on. */
+const stepAfter = (candidate: StepRhythm, from: number): number => {
   const days = candidate.days ?? PURSUIT_DAYS;
   const quietest = from + Math.max(STEP_QUIETEST_DAYS, candidate.every_days) * DAY;
-  for (let count = 1, due = from; ; count += 1) {
+  const start = candidate.every_time === true && candidate.every_days === 7 ? nearestOwnDay(days, from) : from;
+  for (let count = 1, due = start; ; count += 1) {
     const next = due + candidate.every_days * DAY;
     due = calendarDayMs(nextPursuitDay(days, new Date(next).toISOString().slice(0, 10))) ?? next;
     if (count >= stepEveryNth(stepShareOn(candidate, due)) || due >= quietest) return due;
@@ -186,7 +208,7 @@ const stepAfter = (candidate: Pick<StepCandidate, 'every_days' | 'days' | 'scale
  *  then every week, where §89 counted every week throughout and so sized each step at about half what the date
  *  needs. 2026-12-25 (D-342 §105) — with `apart`, only those that many days or more after the last one counted, `from`
  *  the first: a long race's long runs, whose steps between are easier ones. */
-export const stepsBetween = (candidate: Pick<StepCandidate, 'every_days' | 'days' | 'scale'>, from: number,
+export const stepsBetween = (candidate: StepRhythm, from: number,
   to: number, apart = 0): number => {
   if (!Number.isFinite(from) || !Number.isFinite(to)) return 0;
   let steps = 0; let counted = from;
@@ -336,6 +358,8 @@ export interface PursuitStepOffers {
   dateSince(id: string, target_on: string | undefined, made: number, today: number): number | undefined;
 }
 
+/** The days after which a morning that passed a pursuit over counts half toward its turn. */
+const PASS_HALVES = 7;
 export const createPursuitStepOffers = (db: Database.Database): PursuitStepOffers => {
   db.exec('CREATE TABLE IF NOT EXISTS pursuit_step_offers (asset_id TEXT PRIMARY KEY, offered_at INTEGER NOT NULL)');
   // 2026-12-01 — each pursuit's latest offer until its suggestions settle it: when it was taken, the offer it replaced
@@ -373,6 +397,19 @@ export const createPursuitStepOffers = (db: Database.Database): PursuitStepOffer
   const passedDrop = db.prepare('DELETE FROM pursuit_step_passed WHERE asset_id=?');
   const passedKeep = db.prepare(`INSERT INTO pursuit_step_passed (asset_id, passed_at) VALUES (?, ?)
     ON CONFLICT(asset_id) DO NOTHING`);
+  // 2026-12-26 (D-342 §109) — and how much each was passed over lately (a pass counts half a week later), kept once it is
+  //   marked again: pursuits that come every day take turns by it. By id, one of three came every morning and the other two
+  //   every second one; of five, two half the mornings and three a third of them (a year replayed).
+  db.exec('CREATE TABLE IF NOT EXISTS pursuit_step_turns (asset_id TEXT PRIMARY KEY, passes REAL NOT NULL, passed_at INTEGER NOT NULL)');
+  const turnsAll = db.prepare('SELECT asset_id, passes, passed_at FROM pursuit_step_turns');
+  const turnKeep = db.prepare(`INSERT INTO pursuit_step_turns (asset_id, passes, passed_at) VALUES (?, ?, ?)
+    ON CONFLICT(asset_id) DO UPDATE SET passes=excluded.passes, passed_at=excluded.passed_at`);
+  const passes = (at: number): Map<string, number> => new Map((turnsAll.all() as Array<{ asset_id: string; passes: number; passed_at: number }>)
+    .map((row) => [row.asset_id, row.passes * 2 ** (-Math.max(0, at - row.passed_at) / (PASS_HALVES * 86_400_000))]));
+  const passOver = (id: string, at: number): void => {
+    passedKeep.run(id, at);
+    turnKeep.run(id, (passes(at).get(id) ?? 0) + 1, at);
+  };
   /** What a read at `at` gets: the pursuits held for the run that took them, or else up to `most` of those due today, in
    *  the order a morning takes them (`fresh`: to record as offered). 2026-12-12 (D-342 §64) — one rule for the take and
    *  the peek. */
@@ -396,6 +433,9 @@ export const createPursuitStepOffers = (db: Database.Database): PursuitStepOffer
       if (at === undefined || pursuitDayMs(at, timeZone) >= today) return Infinity;
       return (candidate.last_done ?? -Infinity) > at ? Infinity : at;
     };
+    const turns = passes(at);
+    // Only one whose every due day brings a step: the turns of a pursuit from before stay as they were.
+    const turn = (candidate: StepCandidate): number => (candidate.every_time === true ? turns.get(candidate.id) ?? 0 : 0);
     const due = candidates
       .filter((candidate) => stepComesOn(candidate, offered.get(candidate.id), timeZone, at) === today);
     // 2026-12-22 (D-342 §39 amended again; the owner chose "Near date first") — the one whose own date is nearest
@@ -410,7 +450,8 @@ export const createPursuitStepOffers = (db: Database.Database): PursuitStepOffer
       // 2026-12-06 (D-342 §39) — a tree with a milestone near goes before them all, the nearest first.
       .sort((a, b) => Number(b === nearest) - Number(a === nearest) || before(waited(a), waited(b))
         || (a.urgent_on ?? Infinity) - (b.urgent_on ?? Infinity)
-        || (a.load ?? 0) - (b.load ?? 0) || last(a) - last(b) || a.id.localeCompare(b.id));
+        // 2026-12-26 (D-342 §109) — then the one passed over most lately.
+        || (a.load ?? 0) - (b.load ?? 0) || last(a) - last(b) || turn(b) - turn(a) || a.id.localeCompare(b.id));
     // 2026-12-11 (D-342 §54) — never a pursuit beside a part counted in it: a session on the part is one on the pursuit
     //   (§34), so a step for each asked for the same work twice. The first of the two in that order takes the morning, and
     //   the other, still due, comes on a later one as the one left longest. Two parts side by side count for neither, so
@@ -433,7 +474,7 @@ export const createPursuitStepOffers = (db: Database.Database): PursuitStepOffer
     // 2026-12-21 (D-342 §95) — the ones due today it did not mark: passed over, first the next morning they are due.
     for (const candidate of choice.due) {
       if (choice.fresh.includes(candidate)) passedDrop.run(candidate.id);
-      else passedKeep.run(candidate.id, at);
+      else passOver(candidate.id, at);
     }
     return choice.fresh.map((candidate) => candidate.id);
   })();
@@ -478,7 +519,7 @@ export const createPursuitStepOffers = (db: Database.Database): PursuitStepOffer
         else restore.run(row.prior_at, row.asset_id, row.held_at);
         settled.run(row.asset_id, row.held_at);
         // 2026-12-21 (D-342 §95) — and passed over by it: first the next morning it is due.
-        passedKeep.run(row.asset_id, row.held_at);
+        passOver(row.asset_id, row.held_at);
         return { id: row.asset_id, outcome: 'again' };
       });
     })(),
