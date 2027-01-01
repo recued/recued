@@ -23,6 +23,9 @@ shows you what there is to do, and only what concerns you.
 
 ### Before you update
 
+- **Recued asks you twice this time.** Your Recued reads the new year in "27.1.1" as a major
+  version. It installs like every other update: after "Confirm update", also press "Update anyway
+  (major)". In the terminal, run `recued update apply --force`.
 - **Update Recued first, then your packs.** 38 packs need this version, and an older Recued refuses
   them. With the new Quote Pipeline, for example, it would stop your quote sign-offs. Among the
   others are the packs for Shopify, Xero, Zoho CRM, dbt Cloud, Deel and Help Scout, the seller packs
