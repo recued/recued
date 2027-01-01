@@ -119,6 +119,13 @@ export const WORK_ENTITY_SOURCE_RUNTIME_ADAPTERS = {
           }
         }
       }
+      // An app that gives no time of completion: its last change is nearer to it than now, which the store would take. Every
+      // task finished in the last years would count as done today.
+      if (write.done === true && write.completed_at === undefined) {
+        const before = existingId === null ? null : store.readTask(existingId);
+        const completed_at = before?.done === true ? before.completed_at : write.source_updated_at;
+        if (completed_at !== undefined) write = { ...write, completed_at };
+      }
       return store.writeTask(write, now);
     },
     tombstone: (store, id, now) => store.deleteTask(id, { tombstone: true, now }),

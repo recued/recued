@@ -21,11 +21,14 @@
  *  future declared-Source sync runners (D-192 P3). */
 
 import type {
+  ConnectionOperationProfile,
   ConnectionVendorEntity,
   ExecutionSource,
+  ListPart,
   RecipeDefinition,
 } from '@recued/contracts';
-import { CONNECTION_VENDOR_ENTITIES, entityFieldsFromRegistry } from '@recued/contracts';
+import { CONNECTION_VENDOR_ENTITIES, entityFieldsFromRegistry, profileCatalogSlugs } from '@recued/contracts';
+import { readsInParts } from '@recued/engine';
 import {
   buildProjectionTemplate,
   deriveVendorSearchArgs,
@@ -67,6 +70,18 @@ const WATCH_POLL_RECIPE: RecipeDefinition = {
   output: { render: [] },
 };
 
+/** The catalog that lists `entity` on a connection. A connection can serve several packs, and not each lists every kind
+ *  (of Zoho's, only Sales has deals); one that names no search dialect is taken only when no other is there. */
+export const catalogListing = (
+  profile: ConnectionOperationProfile,
+  entity: string,
+  manifests: { get(slug: string): IngredientManifest | null },
+): string | undefined => {
+  const served = profileCatalogSlugs(profile);
+  const lists = served.filter((slug) => manifests.get(slug)?.operations?.[`${entity}.search`] !== undefined);
+  return lists.find((slug) => manifests.get(slug)?.surfaces?.api?.search_style !== undefined) ?? lists[0] ?? served[0];
+};
+
 /** Run one canonical watch poll for `(vendor, entity, connection)`.
  *
  *  `origin` (D-192 CRM escalation parity) — the dispatching caller's
@@ -76,13 +91,21 @@ const WATCH_POLL_RECIPE: RecipeDefinition = {
  *  `(channel × actor × contract_id)` and the catalog gateway's
  *  per-actor `contract.override` tightening applies. Absent (the
  *  reconciler / watch-manager cycles) → the background `system` /
- *  `reactive` posture stands byte-identical. */
+ *  `reactive` posture stands byte-identical.
+ *
+ *  `part` (D-437) — this part of the list only, where its pack says how it goes on; `next` is then where, or `null`. A
+ *  list whose pack does not say comes as it always did, without `next`.
+ *
+ *  `changed_since` — only what changed from that moment on: asked for where the vendor can be asked, else the list by
+ *  its last change, up to the first one before that moment. Refused (`config`) where the vendor can do neither. */
 export const runCanonicalWatchPoll = async (
   deps: CanonicalPollDeps,
   input: {
     vendor: string;
     entity: string;
     connection_name: string;
+    part?: ListPart;
+    changed_since?: number;
     origin?: {
       execution_source?: ExecutionSource;
       trigger_source: string;
@@ -90,7 +113,7 @@ export const runCanonicalWatchPoll = async (
     };
   },
 ): Promise<CanonicalPollOutcome> => {
-  const { vendor, entity, connection_name, origin } = input;
+  const { vendor, entity, connection_name, origin, changed_since } = input;
 
   const profile = deps.profiles.get(connection_name);
   if (profile === null) {
@@ -100,7 +123,7 @@ export const runCanonicalWatchPoll = async (
       reason: `connection '${connection_name}' has no operation profile (not enrolled?)`,
     };
   }
-  const catalogSlug = profile.catalog_slug;
+  const catalogSlug = catalogListing(profile, entity, deps.executorConfig.manifests);
   if (catalogSlug === undefined || catalogSlug.length === 0) {
     return {
       ok: false,
@@ -137,8 +160,12 @@ export const runCanonicalWatchPoll = async (
     };
   }
 
-  const searchStyle = manifest.surfaces?.api?.search_style;
-  const derived = deriveVendorSearchArgs(searchStyle, entity, rows, {});
+  const search = (args: Record<string, unknown>): ReturnType<typeof deriveVendorSearchArgs> =>
+    deriveVendorSearchArgs(manifest.surfaces?.api?.search_style, entity, rows, args);
+  let derived = search(changed_since === undefined
+    ? {} : { filter: { field: 'updated_at', operator: 'greater_or_equal', value: changed_since } });
+  const newestFirst = !derived.ok && changed_since !== undefined;
+  if (newestFirst) derived = search({ sort: { field: 'updated_at', direction: 'desc' } });
   if (!derived.ok) {
     return { ok: false, kind: 'config', reason: derived.reason };
   }
@@ -152,7 +179,7 @@ export const runCanonicalWatchPoll = async (
     };
   }
 
-  return runSourceMirrorFetch(deps, {
+  const outcome = await runSourceMirrorFetch(deps, {
     connection_name,
     manifest,
     catalogSlug,
@@ -169,5 +196,15 @@ export const runCanonicalWatchPoll = async (
     ...(origin?.correlation_id !== undefined
       ? { correlation_id: origin.correlation_id }
       : {}),
+    ...(input.part !== undefined && readsInParts(manifest, operationKey) ? { part: input.part } : {}),
   });
+  if (!outcome.ok || !newestFirst) return outcome;
+  const records = new Map([...outcome.records].filter(([, record]) => (changedAt(record) ?? changed_since) >= changed_since));
+  return records.size === outcome.records.size ? outcome : { ...outcome, records, next: null };
+};
+
+/** When a record was last changed, by its CRM's clock. */
+export const changedAt = (record: Record<string, unknown>): number | undefined => {
+  const at = typeof record.updated_at === 'string' ? Date.parse(record.updated_at) : record.updated_at;
+  return typeof at === 'number' && Number.isFinite(at) ? at : undefined;
 };

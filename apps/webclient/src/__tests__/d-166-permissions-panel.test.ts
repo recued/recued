@@ -507,7 +507,7 @@ describe('D-166 Permissions override inventory panel', () => {
     expect(wideRow.getAttribute('data-operation-id')).toBe('');
     expect(specificRow.getAttribute('data-operation-id')).toBe(DEALS_WRITE);
     expect(allText(wideRow).join(' ')).toContain('All actions');
-    expect(allText(specificRow).join(' ')).toContain('write');
+    expect(allText(specificRow).join(' ')).toContain('Write');
     expect(allText(specificRow).join(' ')).not.toContain(DEALS_WRITE);
     mount.dispose();
   });
@@ -787,6 +787,21 @@ describe('D-166 Permissions create form', () => {
     mount.dispose();
   });
 
+  it('says what an action does, with the id behind it that a rule goes by', async () => {
+    const [deals] = catalogFixture();
+    const VOID = `${DEALS}.invoice.void`;
+    const { host, mount } = mountFor({
+      withCreate: true,
+      catalog: [{ ...deals!, operations: [{ ...deals!.operations[0]!, operation_id: VOID, risk_tier: 'destructive' }] }],
+    });
+    await mount.whenLoaded();
+    await mount.whenCatalogLoaded();
+    mount.setCreateField('ingredient_id', DEALS);
+    expect(selectOptions(host, PERMISSIONS_CREATE_OPERATION_ATTR)).toContainEqual(
+      { value: VOID, label: 'Void invoice (invoice.void) · destructive' });
+    mount.dispose();
+  });
+
   it('updates operation options for the selected ingredient', async () => {
     const { host, mount } = mountFor({
       withCreate: true,
@@ -800,8 +815,8 @@ describe('D-166 Permissions create form', () => {
 
     expect(selectOptions(host, PERMISSIONS_CREATE_OPERATION_ATTR)).toEqual([
       { value: '', label: 'Everything this Ingredient does' },
-      { value: DEALS_READ, label: 'read (read)' },
-      { value: DEALS_WRITE, label: 'write (write)' },
+      { value: DEALS_READ, label: 'Read · read' },
+      { value: DEALS_WRITE, label: 'Write · write' },
     ]);
 
     mount.setCreateField('operation_id', DEALS_WRITE);
@@ -810,7 +825,7 @@ describe('D-166 Permissions create form', () => {
     const operationOptions = selectOptions(host, PERMISSIONS_CREATE_OPERATION_ATTR);
     expect(operationOptions).toEqual([
       { value: '', label: 'Everything this Ingredient does' },
-      { value: CONTACTS_WRITE, label: 'write (write)' },
+      { value: CONTACTS_WRITE, label: 'Write · write' },
     ]);
     expect(operationOptions.map((o) => o.value)).not.toContain(DEALS_WRITE);
     mount.dispose();

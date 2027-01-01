@@ -1,4 +1,5 @@
 import type { ReceptionIntakeRecipePairClaimConfigurationBlockerCode } from '@recued/contracts';
+import { actionNameOrId } from '@recued/contracts';
 import { badge, button, type ButtonVariant } from '@recued/ui-shared/primitives';
 import { e } from '@recued/ui-shared/template';
 import { serializeShellRoute } from '../shell/route.js';
@@ -41,6 +42,9 @@ const control = (action: string, label: string, disabled: boolean, variant: Butt
 
 const list = (items: readonly string[]) => `<ul class="rp-scope">${items.map(item =>
   `<li><code>${e(item)}</code></li>`).join('')}</ul>`;
+/** What the owner allows here goes by its id, so it stands beside the words. */
+const actions = (ids: readonly string[]) => `<ul class="rp-scope">${ids.map(id =>
+  `<li>${actionNameOrId(id) === id ? '' : `${e(actionNameOrId(id))} `}<code>${e(id)}</code></li>`).join('')}</ul>`;
 
 const endpoints = e(serializeShellRoute('reception', 'endpoints'));
 
@@ -154,9 +158,9 @@ const permissionPanel = (
     const existing = permission.operation_ids.filter(id => !permission.added.includes(id));
     return `<section class="rp-card rp-decision reception-door-consent">
       <h3 tabindex="-1" data-pair-focus="review-heading">Review permissions</h3>
-      <p>New access for <strong>${e(recipeName)}</strong></p>${list(permission.added)}
-      ${existing.length ? `<p>Other actions in this recipe</p>${list(existing)}` : ''}
-      ${permission.removed.length ? `<p>Access to remove</p>${list(permission.removed)}` : ''}
+      <p>New access for <strong>${e(recipeName)}</strong></p>${actions(permission.added)}
+      ${existing.length ? `<p>Other actions in this recipe</p>${actions(existing)}` : ''}
+      ${permission.removed.length ? `<p>Access to remove</p>${actions(permission.removed)}` : ''}
       <label class="rp-standing">
         <input type="checkbox" data-action="reception-pair-consent-standing" ${busy || revoked ? 'disabled' : ''} ${state.standingClosure ? 'checked' : ''}>
         <span>Let this ${booking ? 'booking link' : 'form'} run unattended</span>
@@ -166,7 +170,7 @@ const permissionPanel = (
         : permission.needs_unattended
           ? 'This recipe shows each visitor its result, so it cannot stop to ask you first. Tick the box to approve it.'
           : 'Anything that changes something still asks you every time.'}</p>
-      ${exceptions.length ? `<p>${exceptions.length === 1 ? 'One action still asks' : 'These actions still ask'} even with unattended access</p>${list(exceptions)}` : ''}
+      ${exceptions.length ? `<p>${exceptions.length === 1 ? 'One action still asks' : 'These actions still ask'} even with unattended access</p>${actions(exceptions)}` : ''}
       <div class="rp-actions rp-commit">
         ${control('consent-confirm', state.saving ? 'Approving…' : 'Approve permissions',
           busy || dirty || revoked || (permission.needs_unattended === true && !state.standingClosure), 'primary')}
@@ -183,11 +187,11 @@ const permissionPanel = (
   if (permission?.status === 'approved' || permission?.status === 'bound') {
     const approved = permission.status === 'approved' ? permission : null;
     return decision('Permissions approved', `${permission.operation_ids.length
-      ? list(permission.operation_ids) : '<p>No actions need access.</p>'}
+      ? actions(permission.operation_ids) : '<p>No actions need access.</p>'}
       ${approved?.connection_names.length ? `<p>Connections</p>${list(approved.connection_names)}` : ''}
       ${approved?.ingredient_ids.length ? `<details id="rp-ingredients"><summary data-pair-focus="ingredients">Ingredients</summary>${list(approved.ingredient_ids)}</details>` : ''}
       ${approved && permission.operation_ids.length ? `<p>Unattended access is ${approved.standing_closure ? 'on' : 'off'}.</p>` : ''}
-      ${approved?.standing_closure && approved.asks_anyway.length ? `<p>Still asks every time</p>${list(approved.asks_anyway)}` : ''}
+      ${approved?.standing_closure && approved.asks_anyway.length ? `<p>Still asks every time</p>${actions(approved.asks_anyway)}` : ''}
       <a href="${endpoints}">Manage link in Endpoints →</a>`);
   }
   return decision(permission?.status === 'rejoin' ? 'Rejoin required' : 'Permissions unavailable',

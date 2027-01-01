@@ -296,7 +296,7 @@ describe('detectTornSaga', () => {
   });
 
   it('classifies an ambiguous write collision at the highest risk and marks it non-compensable', () => {
-    const saga = detectTornSaga({
+    const landed = (sent_by?: Commit['sent_by']) => detectTornSaga({
       run_id: 'run-1',
       recipe_id: 'recipe-1',
       commits: [
@@ -309,10 +309,25 @@ describe('detectTornSaga', () => {
             path: '/collision',
             connection: 'ambiguous1',
           },
+          ...(sent_by === undefined ? {} : { sent_by }),
         }),
       ],
       getManifest: manifestLookup({ 'ambiguous-catalog': ambiguousWriteCatalog() }),
     });
+    const saga = landed();
+    // D-181 § 7c — a call that says which action it was is named by it; what can be undone does not change.
+    expect(landed({ operation: 'deal.create' })!.landed_writes).toMatchObject([{ operation_key: 'deal.create', risk_tier: 'write', unambiguous: false }]);
+    // Its pack has that action no more: named by it still, and what else goes to that address tells how much it may have done.
+    expect(landed({ operation: 'deal.gone' })!.landed_writes).toMatchObject([{ operation_key: 'deal.gone', risk_tier: 'destructive', unambiguous: false }]);
+    const sent = (operation: string, path: string) => detectTornSaga({ run_id: 'run-1', recipe_id: 'recipe-1', getManifest: hubspotCatalog,
+      commits: [commit({ ingredient: 'hubspot-catalog', sent_by: { operation }, args: { connection_kind: 'api', method: 'POST', path, connection: 'hs1' } })] });
+    expect(sent('deal.gone', '/crm/v3/objects/deals/search')).toBeNull();
+    // Never offered for an undo by what else goes there, nor where the pack sends that action to another address by now.
+    expect(sent('deal.create', '/crm/v3/objects/deals')!.landed_writes[0]!.unambiguous).toBe(true);
+    for (const [operation, path] of [['deal.gone', '/crm/v3/objects/deals'], ['deal.create', '/moved']] as const) {
+      expect(sent(operation, path)!.landed_writes[0]).toMatchObject({ operation_key: operation, unambiguous: false });
+    }
+    expect(sent('deal.search', '/moved')).toBeNull();
 
     expect(saga).not.toBeNull();
     expect(saga!.landed_writes).toEqual([
@@ -544,8 +559,7 @@ describe('buildSagaAsk', () => {
     );
 
     expect(ask.options).toEqual([SAGA_ASK_OPTIONS.undo, SAGA_ASK_OPTIONS.keep]);
-    // Composed from the write's own catalog slug + operation key — the raw
-    // `operation_id` remains the fallback for anything uncomposable.
+    // Composed from the write's own catalog slug + operation key. One without a key goes by its address: nothing names it.
     const at = momentInWords(DISPATCHED_AT);
     expect(ask.message).toEqual({ title: 'Stopped after changes were made',
       text: `“recipe-1” stopped before its end, and 2 changes had already gone through: Create deal · HubSpot (hubspot1) on ${at}; `
@@ -590,7 +604,7 @@ it('says what went through, where it stopped and what is unknown in words, by th
     new Map([['commit-create', plan('commit-create')]])).message;
   expect(told.text).toBe('“Open a deal for a new customer” stopped before its end, and 1 change had already gone through: '
     + 'Create deal · HubSpot (hubspot1) on 1 June 2026 at 10:00 UTC. It stopped at: Update deal · HubSpot (hubspot1). '
-    + 'Recued cannot tell whether this went through: Send mail. It asks you about it separately. Also done: Send mail. '
+    + 'Recued cannot tell whether this went through: Send an email. It asks you about it separately. Also done: Send an email. '
     + '“Undo” takes it back. You are asked before anything is undone. If you run it again, it starts from the beginning.');
   expect(`${told.title ?? ''} ${told.text}`).not.toMatch(/recipe|crash|side-effect|re-run|mail-send|\dT\d/iu);
 });

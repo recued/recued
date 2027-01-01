@@ -191,6 +191,18 @@ describe('packsUsingConnection', () => {
 });
 
 describe('renderConnectionsPage — "Used by packs" connection-detail section', () => {
+  it('counts a Xero grant once across the holder and its packs, still naming a missing write', () => {
+    const show = (grants: string[]) => renderConnectionsPage({
+      ...initialConnectionsPageState(),
+      connections: [{ kind: 'api', vendor: 'xero', name: 'books', display_name: 'Books', granted_scopes: grants,
+        pack_holders: { ledger: 'sales' } }],
+      installedPacks: [pack('sales', 'xero', ['accounting.invoices.read']), pack('ledger', 'xero', ['accounting.payments'])],
+    });
+    expect(show(['accounting.transactions'])).toContain('— covered');
+    expect(show(['accounting.transactions.read'])).toContain('missing accounting.payments');
+    expect(show(['accounting.transactions.read'])).not.toContain('missing accounting.invoices');
+  });
+
   const apiConn = (granted?: string[]): ConnectionView =>
     ({
       name: 'hubspot', kind: 'api', display_name: 'HubSpot',

@@ -62,8 +62,10 @@ export const HELD_RESULT_GATHER_MAX_MS = 6_000;
 /** A continuation interrupted (the server stopped in it), or one no model answered, is taken up
  *  again only this long after it was queued: past it, the work it was part of has moved on. */
 export const HELD_RESULT_RECOVERY_WINDOW_MS = 7 * 86_400_000;
-/** A conversation's next turn carries at most this many calls no model was told of. */
-export const HELD_RESULT_CARRY_MAX = 5;
+/** A conversation's next turn carries at most this many calls no model was told of: as many as one card has lines (D-433). */
+export const HELD_RESULT_CARRY_MAX = 10;
+/** D-433 — a card's last line tells what became of at most this many before it: more than its cards have lines. */
+const CARD_LINES_WAITING_MAX = 50;
 /** The first line of the record when an interrupted continuation runs again. */
 export const HELD_RESULT_RESUMED_LINE = 'Carried on after Recued restarted:';
 /** D-337 slice M — a continuation no model answered is tried again on its own after each of these
@@ -114,6 +116,8 @@ export interface HeldResultContinuation {
   /** D-410 slice 10 — no one's answer ended its wait: the owner was told it goes unless they stop it, nobody did, and it
    *  went when its time came (Notify first). */
   readonly unstopped?: true;
+  /** D-433 — the card it was a line of (`hold.card`): the conversation goes on once every line of it is settled. */
+  readonly card?: string;
 }
 
 export interface HeldResultContinuations {
@@ -328,7 +332,9 @@ export const createHeldResultContinuations = (deps: {
    *  writes no fixed follow-up for its run, through it. One folded into another is recorded so. */
   readonly turns?: Pick<HeldResultTurnStore, 'record'>
     & Partial<Pick<HeldResultTurnStore, 'fold' | 'answered' | 'acted' | 'interrupted' | 'refold' | 'unanswered' | 'untoldIn'
-      | 'retryDue' | 'retriesDue' | 'severalRequests'>>;
+      | 'retryDue' | 'retriesDue' | 'severalRequests' | 'untold'>>;
+  /** D-433 — is a line of this card still open (`cardIsOpen`)? Absent: none is, and each outcome is told as it comes. */
+  readonly cardIsOpen?: (session_id: string, card: string) => Promise<boolean>;
   /** Tell a messenger or email chat Recued's own lines, outside any turn: an interrupted
    *  continuation that is not run again (`createHeldRunReply`). */
   readonly note?: (note: {
@@ -369,6 +375,31 @@ export const createHeldResultContinuations = (deps: {
       deps.turns?.fold?.(taken, turn);
       return undefined;
     });
+  };
+  /** D-433 §6 — would this turn tell only of lines whose card still has another open? Then it says nothing yet. */
+  const waitsForItsCard = async (group: readonly QueuedChatCommand[]): Promise<boolean> => {
+    for (const { session_id, input: { held_card: card } } of group) {
+      if (typeof card !== 'string' || !(await deps.cardIsOpen?.(session_id, card).catch(() => false) ?? false)) return false;
+    }
+    return true;
+  };
+  /** D-433 — what became of the lines that said nothing yet (`waitsForItsCard`), oldest first: this turn's to tell from here. */
+  const takeWaiting = async (session_id: string, turn: string): Promise<QueuedChatCommand[]> => {
+    const { turns, queue } = deps;
+    if (turns?.untold === undefined || turns.unanswered === undefined || turns.refold === undefined || queue.commandOf === undefined) return [];
+    const taken: QueuedChatCommand[] = [];
+    for (const { turn_id } of [...turns.untold(session_id, now() - HELD_RESULT_RECOVERY_WINDOW_MS, CARD_LINES_WAITING_MAX)].reverse()) {
+      if (typeof (await queue.commandOf(turn_id).catch(() => undefined))?.input.held_card !== 'string') continue;
+      // None for one folded into another: it comes with that one.
+      const group = turns.unanswered(turn_id);
+      if (group === undefined || group.acted) continue;
+      const commands = await Promise.all(group.turns.map((id) => queue.commandOf!(id).catch(() => undefined)));
+      // ⛔ All of what the turn held, or none: `refold` counts all of it as told once this one is answered.
+      if (commands.some((command) => command === undefined)) continue;
+      turns.refold(turn_id, turn);
+      taken.push(...commands as QueuedChatCommand[]);
+    }
+    return taken;
   };
   /** D-337 slice M — submit a try again of `turn`, holding the calls of `group` (each record's
    *  command), as a quiet turn (`held_retry`), its `attempt + 1`-th. Its record, and the calls now
@@ -467,6 +498,17 @@ export const createHeldResultContinuations = (deps: {
     }
   };
 
+  /** The clock of the message a continuation goes on from, through the continuations between them. On the server's
+   *  instead, the answer read the owner's 13:00 as 22:00, and a time in its next step meant another hour. */
+  const clockOf = async (origin: unknown): Promise<string | undefined> => {
+    for (let at = origin, left = 20; typeof at === 'string' && left > 0; left -= 1) {
+      const input: QueuedChatCommand['input'] | undefined = (await deps.queue.commandOf?.(at).catch(() => undefined))?.input;
+      if (typeof input?.time_zone === 'string') return input.time_zone;
+      at = input?.continuation_of_turn_id;
+    }
+    return undefined;
+  };
+
   deps.queue.register(HELD_RESULT_QUEUE_FAMILY, async (command, turn, assertActive, complete) => {
     const own = command.input.held_results;
     if (!Array.isArray(own) || own.length === 0) throw new Error('A held result turn has no result.');
@@ -476,16 +518,19 @@ export const createHeldResultContinuations = (deps: {
     if (retrying && deps.turns?.untoldIn?.(turn) === false) return { turn_id: turn };
     const attempt = typeof command.input.held_retry_attempt === 'number' ? command.input.held_retry_attempt : 0;
     // A try again gathers none behind it: a continuation's first answer is never quiet.
-    const folded = retrying ? [] : await gatherBehind(turn, assertActive);
-    const held = [...own, ...folded.flatMap((next) => (Array.isArray(next.input.held_results) ? next.input.held_results : []))];
-    const fallbacks = [command, ...folded].flatMap((next) => (Array.isArray(next.input.held_fallbacks)
+    const group = [command, ...(retrying ? [] : await gatherBehind(turn, assertActive))];
+    if (!retrying && await waitsForItsCard(group)) return { turn_id: turn };
+    const telling = [...(retrying ? [] : await takeWaiting(command.session_id, turn)), ...group];
+    const held = telling.flatMap(heldCalls);
+    const fallbacks = telling.flatMap((next) => (Array.isArray(next.input.held_fallbacks)
       ? next.input.held_fallbacks.filter((line): line is string => typeof line === 'string' && line.length > 0)
       : []));
     const origin = command.input.continuation_of_turn_id;
     const source = command.input.held_source;
     const automationModel = isAiAutomationTurnSource(source) ? deps.aiAutomationModelPref?.(source) : undefined;
-    const colleagueAnswers = [command, ...folded].reduce((sum, next) => sum + heldColleagueCount(next), 0);
-    const unstoppedAnswers = [command, ...folded].reduce((sum, next) => sum + heldUnstoppedCount(next), 0);
+    const time_zone = await clockOf(origin);
+    const colleagueAnswers = telling.reduce((sum, next) => sum + heldColleagueCount(next), 0);
+    const unstoppedAnswers = telling.reduce((sum, next) => sum + heldUnstoppedCount(next), 0);
     let several: boolean;
     try { several = deps.turns?.severalRequests?.(turn) === true; } catch { several = true; }
     let answered = false;
@@ -496,11 +541,12 @@ export const createHeldResultContinuations = (deps: {
       const ack = await deps.runTurn({
         session_id: command.session_id,
         // Recued's record of each answer, one a line.
-        message: [command.message, ...folded.map((next) => next.message)].join('\n'),
+        message: telling.map((next) => next.message).join('\n'),
         picker_state: { current: 'self' },
         model_routing_snapshot: deps.queue.routing(command.session_id),
         // D-410 slice 3 — an AI automation's case goes on with the model its dish chose (§15.1, ruling 14).
         ...(automationModel !== undefined ? { model_pref: automationModel } : {}),
+        ...(time_zone !== undefined ? { time_zone } : {}),
         held_results: held as ChatPriorToolCall[],
         ...(colleagueAnswers > 0 ? { held_colleague_answers: colleagueAnswers } : {}),
         ...(unstoppedAnswers > 0 ? { held_unstopped_answers: unstoppedAnswers } : {}),
@@ -644,6 +690,8 @@ export const createHeldResultContinuations = (deps: {
             ...(continuation.unstopped === true && continuation.colleague === undefined ? { held_unstopped: 1 } : {}),
             // What the owner is told if the continuation's model does not answer.
             held_fallbacks: [heldResultFallback(continuation)],
+            // D-433 — its card: it says nothing while another line of that waits (`waitsForItsCard`).
+            ...(continuation.card !== undefined ? { held_card: continuation.card } : {}),
             ...(continuation.turn_id !== undefined ? { continuation_of_turn_id: continuation.turn_id } : {}),
             ...(carriedHeldSource(continuation.source) !== undefined ? { held_source: carriedHeldSource(continuation.source) } : {}),
           },
@@ -673,6 +721,8 @@ export const createHeldResultContinuations = (deps: {
 export interface CarriedHeldResults {
   readonly calls: readonly ChatPriorToolCall[];
   readonly run_ids: ReadonlySet<string>;
+  /** D-433 — lines of a card are among them: answered while another of it waited, not left by a model that could not answer. */
+  readonly of_a_card: boolean;
   /** The model answered the turn that carried them: they are told. */
   told(): void;
 }
@@ -691,12 +741,14 @@ export const createCarriedHeldResults = (deps: {
   const calls: ChatPriorToolCall[] = [];
   const run_ids = new Set<string>();
   const own: string[] = [];
+  let of_a_card = false;
   // Oldest first, as they settled.
   for (const row of [...rows].reverse()) {
     const command = await deps.queue.commandOf(row.turn_id).catch(() => undefined);
     const held = command === undefined ? [] : heldCalls(command);
     if (held.length === 0) continue;
     calls.push(...(held as ChatPriorToolCall[]));
+    if (typeof command?.input.held_card === 'string') of_a_card = true;
     run_ids.add(row.run_id);
     own.push(row.turn_id);
   }
@@ -704,6 +756,7 @@ export const createCarriedHeldResults = (deps: {
   return {
     calls,
     run_ids,
+    of_a_card,
     told: () => {
       try { deps.turns.told(own); } catch (error) {
         console.warn(`[chat] calls carried in ${session_id} were not recorded as told`, error);

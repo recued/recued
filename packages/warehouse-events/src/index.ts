@@ -8,4 +8,4 @@ export type {
   WarehouseEventListener,
   WarehouseEventPath,
 } from './types.js';
-export { caseLinkPattern, runLinkIssue, runLinkPattern, type FlowOutcome, type RunLinkOutcome } from './run-links.js';
+export { caseLinkPattern, runLinkIssue, runLinkPattern, coversStart, type RuleStart, type FlowOutcome, type RunLinkOutcome } from './run-links.js';

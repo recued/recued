@@ -335,6 +335,8 @@ const makeOptions = (
     chainRuleStore: { onChange: vi.fn(() => () => undefined), endForTurnOff: vi.fn(() => undefined) },
   },
   app: {
+    // Always present in a real boot: what a file's arrival starts listens to it from the first moment (D-427 § 3.5).
+    warehouseBus: createWarehouseEventBus(),
     authDeps: undefined,
     llmManager: undefined,
     cacheDeps: undefined,
@@ -2619,7 +2621,7 @@ describe('composeListeners', () => {
     }
   });
 
-  it('mounts only the live non-timestamped generic runtime and reports trusted readiness', async () => {
+  it('leaves webhooks that check the time off when the clock it names can not be used, and reports trusted readiness', async () => {
     const originalBase = process.env.RECUED_PUBLIC_BASE_URL;
     const originalReachable = process.env.RECUED_PUBLIC_REACHABLE;
     const originalClockAuthority = process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL;
@@ -2644,7 +2646,7 @@ describe('composeListeners', () => {
     };
     process.env.RECUED_PUBLIC_BASE_URL = 'https://hooks.example.test';
     process.env.RECUED_PUBLIC_REACHABLE = 'true';
-    delete process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL;
+    process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL = 'http://clock.example.test/current-time';
     try {
       listenerMocks.coordinator.status.mockReturnValue([
         {
@@ -3371,7 +3373,10 @@ describe('composeListeners', () => {
     }
   });
 
-  it('mounts timestamped HMAC only with a healthy boot-pinned HTTPS clock authority', async () => {
+  it.each([
+    ['the outside clock it names', 'https://clock.example.test/current-time'],
+    ['its own clock when it names none', undefined],
+  ])('mounts webhooks that check the time with %s', async (_which, outsideClock) => {
     const originalBase = process.env.RECUED_PUBLIC_BASE_URL;
     const originalReachable = process.env.RECUED_PUBLIC_REACHABLE;
     const originalClockAuthority = process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL;
@@ -3400,8 +3405,9 @@ describe('composeListeners', () => {
     });
     process.env.RECUED_PUBLIC_BASE_URL = 'https://hooks.example.test';
     process.env.RECUED_PUBLIC_REACHABLE = 'true';
-    process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL =
-      'https://clock.example.test/current-time';
+    if (outsideClock === undefined) delete process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL;
+    else process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL = outsideClock;
+    const probes = outsideClock === undefined ? 0 : 1;
     vi.stubGlobal('fetch', fetchImpl);
     try {
       listenerMocks.coordinator.status.mockReturnValue([
@@ -3465,21 +3471,23 @@ describe('composeListeners', () => {
         clock_ready: true,
         test_delivery_supported: true,
       });
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
-      const requestUrl = new URL(String(fetchImpl.mock.calls[0]![0]));
-      expect(requestUrl.origin + requestUrl.pathname)
-        .toBe('https://clock.example.test/current-time');
-      expect(requestUrl.searchParams.get('_recued_clock_probe'))
-        .toMatch(/^[0-9a-f]{32}$/);
-      expect(fetchImpl.mock.calls[0]![1]).toMatchObject({
-        cache: 'no-store',
-        credentials: 'omit',
-        redirect: 'error',
-      });
-      expect(new Headers(fetchImpl.mock.calls[0]![1]?.headers)
-        .get('x-recued-clock-nonce')).toBe(
-        requestUrl.searchParams.get('_recued_clock_probe'),
-      );
+      expect(fetchImpl).toHaveBeenCalledTimes(probes);
+      if (outsideClock !== undefined) {
+        const requestUrl = new URL(String(fetchImpl.mock.calls[0]![0]));
+        expect(requestUrl.origin + requestUrl.pathname)
+          .toBe('https://clock.example.test/current-time');
+        expect(requestUrl.searchParams.get('_recued_clock_probe'))
+          .toMatch(/^[0-9a-f]{32}$/);
+        expect(fetchImpl.mock.calls[0]![1]).toMatchObject({
+          cache: 'no-store',
+          credentials: 'omit',
+          redirect: 'error',
+        });
+        expect(new Headers(fetchImpl.mock.calls[0]![1]?.headers)
+          .get('x-recued-clock-nonce')).toBe(
+          requestUrl.searchParams.get('_recued_clock_probe'),
+        );
+      }
       await expect(runtimeReadiness(
         timestamped,
         webhookProfile(timestamped.profile_id)!,
@@ -3487,7 +3495,7 @@ describe('composeListeners', () => {
         profile_runtime_available: true,
         clock_ready: true,
       });
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(probes);
       const stripe = ingressStore.create({
         display_name: 'Stripe profile runtime proof',
         profile_id: 'stripe.event.v1',
@@ -3553,9 +3561,9 @@ describe('composeListeners', () => {
         test_delivery_supported: false,
       });
       // All timestamped adapters share the same bounded authority evidence;
-      // composing Stripe, Paddle, and either Slack profile does not add an
-      // unpinned clock path.
-      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      // composing Stripe, Paddle, and either Slack profile does not add
+      // another clock path, and the server's own clock asks nobody.
+      expect(fetchImpl).toHaveBeenCalledTimes(probes);
       await result.server.close();
     } finally {
       vi.unstubAllGlobals();
@@ -3767,6 +3775,7 @@ describe('composeListeners', () => {
         if (key === 'public_port') return 443;
         // D-273 — the composer now also reads the port-mapping toggle.
         if (key === 'network.auto_port_mapping') return false;
+        if (key === 'network.trusted_proxies') return 'own network';
         throw new Error(`unexpected key ${key}`);
       }),
     };
@@ -3779,6 +3788,46 @@ describe('composeListeners', () => {
         override: '192.168.1.121',
         defaultRouteGateway: '192.168.1.1',
       });
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('names what it cannot read in network.trusted_proxies, at the start and when it changes', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const runtimeConfig = createRuntimeConfigStore({ 'network.auto_port_mapping': false });
+    const passedOver = () => warnSpy.mock.calls.map(([said]) => String(said)).filter((said) => said.includes('network.trusted_proxies'));
+    try {
+      await composeListeners(makeOptions({ runtimeConfig }));
+      expect(passedOver()).toEqual([]);
+      runtimeConfig.set('network.trusted_proxies', 'own network, my proxy');
+      expect(passedOver()).toEqual([expect.stringContaining("passed over 'my proxy'")]);
+      warnSpy.mockClear();
+      await composeListeners(makeOptions({ runtimeConfig }));
+      expect(passedOver()).toEqual([expect.stringContaining("passed over 'my proxy'")]);
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('the page that asks the owner and the programs that Recued opens go by network.trusted_proxies', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const runtimeConfig = createRuntimeConfigStore({ 'network.auto_port_mapping': false });
+    const base = makeOptions(), stub = {};
+    try {
+      await composeListeners(makeOptions({
+        runtimeConfig, execution: { ...base.execution, notificationBlock: stubNotificationBlock() }, app: { ...base.app, keys: { keyProvider: () => () => undefined } },
+        storage: { ...base.storage, publicEndpointRegistryStoreRef: stub, receptionRateLimiterRef: stub, ipBlockStoreRef: stub },
+      }));
+      const [config] = (listenerMocks.createServerHandlerSet.mock.calls as unknown as Array<[import('../server.js').ServerConfig]>).at(-1)!;
+      const [{ program_visitor }] = listenerMocks.createProductionPathListenerCoordinator.mock.lastCall as unknown as [{ program_visitor: import('@recued/server-tls').ProgramVisitor }];
+      const request = { headers: { 'x-forwarded-for': '8.8.8.8' }, socket: { remoteAddress: '192.168.1.2' } } as never;
+      const visitor = () => [config.askLandingPortDeps!.abuse.visitorOf(request).address, program_visitor(request)];
+      expect(visitor()).toEqual(['8.8.8.8', '8.8.8.8']);
+      runtimeConfig.set('network.trusted_proxies', 'none');
+      expect(visitor()).toEqual(['192.168.1.2', null]);
     } finally {
       logSpy.mockRestore();
     }
@@ -3855,6 +3904,7 @@ describe('composeListeners', () => {
       get: vi.fn((key: string) => {
         if (key === 'public_port') return 8443;
         if (key === 'network.lan_bind_address') return '';
+        if (key === 'network.trusted_proxies') return 'own network';
         throw new Error(`unexpected key ${key}`);
       }),
     };

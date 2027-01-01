@@ -4,7 +4,7 @@
 
 import {
   aiAutomationAddressOf, defaultQuietHoursPolicy, goalAutomationKey, goalModelIssue, isEphemeralDishId, resolveServerTimeZone,
-  goalWakeOf, isExecutionSource, recipeGrantEntry,
+  MAIL_FACT_EVENT_PLATFORM, goalWakeOf, isExecutionSource, recipeGrantEntry,
   type AiAutomationPlaybookId, type Checkpoint, type Dish, type ExecutionSource, type Goal, type GoalAutomationRef, type PromptModelOptions, type RecipeDefinition,
   type RecordsPackRef, type ServerSchedule,
 } from '@recued/contracts';
@@ -16,6 +16,7 @@ import { RUN_OUTCOME_PLATFORM, type WarehouseEventBus } from '@recued/warehouse-
 import type { AiAutomationService } from '../ai-automation/ai-automation-service.js';
 import type { AutoRunSettingsStore, CircuitBreakerStore } from '../auto-run-scheduler.js';
 import { deleteChatSession } from '../chat-handler.js';
+import { isUnansweredText } from '../chat-turn-executor.js';
 import { cancelHeldWrite, createHeldWriteWithdrawal } from '../chat-held-writes.js';
 import { storedReplyTo, type MailCollection } from '../collections/mail/mail-collection.js';
 import type { DishHandlerDeps } from '../dish-handler.js';
@@ -24,9 +25,11 @@ import type { ExecuteHandlerDeps } from '../execute-handler.js';
 import { typedNumber } from '../goals/goal-answer.js';
 import { createGoalAutomations } from '../goals/goal-automations.js';
 import type { GoalMail } from '../goals/goal-email.js';
+import { readPromptAnswers, type GoalFindingsDeps } from '../goals/goal-findings.js';
 import { createGoalFacts, goalRecipeWords, type GoalAutomationStart, type GoalFactsDeps } from '../goals/goal-facts.js';
 import { goalMeasureText, goalQuiet } from '../goals/goal-look.js';
-import { listGoalNumbers, proveGoalNumber, readGoalNumber, type GoalNumberDeps } from '../goals/goal-number.js';
+import { createGoalMailNumbers, type GoalMailNumbers } from '../goals/goal-mail-number.js';
+import { goalFirstDaySetting, listGoalNumbers, proveGoalNumber, readGoalNumber, type GoalNumberDeps } from '../goals/goal-number.js';
 import { readGoalOpportunities, type ReadGoalOpportunities } from '../goals/goal-opportunities.js';
 import { goalPageLink } from '../goals/goal-page-link.js';
 import { createGoalAnswers, createGoalReplies, createGoalSilence, type GoalRepliesDeps } from '../goals/goal-replies.js';
@@ -44,6 +47,7 @@ import { bundledPackManifestOf } from '../pack-connection-slots.js';
 import { catalogsByVendor, isConnectionSetUpIn } from '../pack-connections-handler.js';
 import type { PreflightRunSettled } from '../preflight-resumer.js';
 import { resolveRecipePublisher } from '../recipe-grant-identity.js';
+import { runShownText } from '../run-shown-text.js';
 import { bindingsForCatalogs, createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
 import type { ScheduleHandlerDeps } from '../schedule-handler.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
@@ -121,6 +125,8 @@ export interface ComposeGoalsInput {
   readonly recipeOf: (recipe_id: string) => RecipeDefinition | null;
   readonly startsNow: GoalFactsDeps['startsNow'];
   readonly prompts: NonNullable<GoalFactsDeps['prompts']>;
+  /** What the last runs of a scheduled prompt answered, read in its Chat. */
+  readonly promptAnswers: GoalFindingsDeps['answers'];
   readonly block: Pick<NotificationBlock, 'ask' | 'cancelAsk' | 'getAsk' | 'listOpenAsks' | 'registerAskHandler'>;
   readonly notices: AiAutomationNoticeDeps;
   readonly auditLog: Pick<AuditLogStore, 'get'>;
@@ -139,6 +145,8 @@ export interface ComposeGoalsInput {
   readonly eventBus: Pick<EventBus, 'emit' | 'subscribe' | 'unsubscribe'>;
   readonly warehouseBus?: Pick<WarehouseEventBus, 'subscribe'>;
   readonly work: GoalWorkOnServer;
+  /** The emails a goal can count, and be woken by (D-444). */
+  readonly mail: GoalMailNumbers;
   /** What a goal is told of the owner's automations, and what their yes to a suggestion changes (slice 4). */
   readonly automations: GoalAutomationsOnServer;
   readonly now?: () => number;
@@ -160,7 +168,7 @@ export interface ComposedGoals {
  *  way to tell its owner anything. */
 export const goalInputs = (from: {
   readonly storage: Partial<Pick<StorageContext, 'db' | 'goalStore' | 'auditLog' | 'workflowStore' | 'runDecisionStore' | 'quietHoursStore'
-    | 'recordsStore' | 'serverTimeZoneStore' | 'workEntityStoreRef'>> & Pick<StorageContext, 'publicAddress' | 'eventBus'>;
+    | 'recordsStore' | 'serverTimeZoneStore' | 'workEntityStoreRef' | 'mailFactStoreRef'>> & Pick<StorageContext, 'publicAddress' | 'eventBus'>;
   readonly app: Partial<Pick<AppContext, 'chatOrchestratorRef' | 'chatDeps' | 'isVaultUnlocked' | 'keys' | 'serverState' | 'warehouseBus'
     | 'connectionStoreRef' | 'contractStoreRef' | 'contactStoreRef' | 'onChatRunSettled' | 'installOfferCatalogue'>>;
   readonly execution: Pick<ExecutionContext, 'executeDeps' | 'executorConfig' | 'notificationBlock'>;
@@ -186,7 +194,8 @@ export const goalInputs = (from: {
   const timeZone = (): string => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone);
   return {
     records: storage.recordsStore, store: goalStore, number: from.number, recordsChanged: (owner) => storage.recordsStore?.getNamespace(owner)?.quota.data_generation, executeDeps: execution.executeDeps, dishes: dishStore, recipeOf: (recipe_id) => recipeStore.get(recipe_id),
-    startsNow: from.startsNow, prompts: () => app.chatOrchestratorRef?.promptSchedules, block, notices: { ...notices, notify: notices.notify }, auditLog,
+    startsNow: from.startsNow, prompts: () => app.chatOrchestratorRef?.promptSchedules, promptAnswers: readPromptAnswers({ schedules: () => app.chatOrchestratorRef?.promptSchedules, chat: () => app.chatDeps?.store, unanswered: isUnansweredText }),
+    block, notices: { ...notices, notify: notices.notify }, auditLog,
     ...(checkpointStore !== undefined ? { checkpointOf: (id) => checkpointStore.get(id) } : {}),
     ...(workflowStates !== undefined && workflowStore !== undefined ? { workflows: { states: workflowStates, store: workflowStore } } : {}),
     ...(runDecisionStore !== undefined ? { decisions: runDecisionStore } : {}),
@@ -195,6 +204,7 @@ export const goalInputs = (from: {
     quiet: (at) => goalQuiet(storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), at, timeZone()),
     eventBus: storage.eventBus, ...(app.warehouseBus !== undefined ? { warehouseBus: app.warehouseBus } : {}),
     work: goalWorkOnServer({ ...from, db: storage.db }),
+    mail: createGoalMailNumbers({ facts: () => storage.mailFactStoreRef, mailboxes: mailboxesOf(from.collection), timeZone, now: Date.now }),
     automations: goalAutomationsOnServer({
       db: storage.db, execution, collection: from.collection, sourceLabel: (id) => storage.workEntityStoreRef?.getSource(id)?.source_label, dishes: from.dishDeps, schedules: from.scheduleDeps, prompts: () => app.chatOrchestratorRef?.promptSchedules,
       catalogue: app.installOfferCatalogue, suggestsPacks: () => app.chatDeps?.store.getInstallOffersEnabled?.() ?? true,
@@ -204,6 +214,9 @@ export const goalInputs = (from: {
   };
 };
 
+const mailboxesOf = ({ collectionRegistry }: Pick<CollectionContext, 'collectionRegistry'>) => (): MailCollection[] =>
+  collectionRegistry.list().filter((entry): entry is MailCollection => entry.platform === 'mail');
+
 /** A goal's own work on the server's own contexts (slice 3): its turns in its Chat, the accounts they may use, the packs it
  *  can be let use, the owner's mailboxes and task list, and the approvals it takes back when it is over. */
 const goalWorkOnServer = (from: Parameters<typeof goalInputs>[0] & { readonly db: NonNullable<StorageContext['db']> }): GoalWorkOnServer => {
@@ -212,7 +225,7 @@ const goalWorkOnServer = (from: Parameters<typeof goalInputs>[0] & { readonly db
   const block = execution.notificationBlock!;
   const bindings = app.contractStoreRef === undefined ? undefined : createConnectionCatalogBindingStore(app.contractStoreRef);
   const connections = app.connectionStoreRef;
-  const mailboxes = (): MailCollection[] => collection.collectionRegistry.list().filter((entry): entry is MailCollection => entry.platform === 'mail');
+  const mailboxes = mailboxesOf(collection);
   const claims = createMailSendClaimStore(db);
   const replies: GoalRepliesDeps = { mailboxes, claimOf: (reconciliation_id) => claims.get(reconciliation_id), now: Date.now };
   return {
@@ -362,7 +375,7 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
   const reads: GoalToolsDeps['reads'] = async ({ packs }) => (packs.length === 0 ? [] : (await goalReads(work.packs))(packs));
   const web: GoalToolsDeps['web'] = () => goalWeb(work.packs);
   const service = createGoalService({
-    store: input.store, facts, cameBack: work.mail.cameBack, answers: work.mail.answers, switchOff: (ref) => suggestions.switchOff(ref),
+    store: input.store, facts, promptAnswers: input.promptAnswers, cameBack: work.mail.cameBack, answers: work.mail.answers, switchOff: (ref) => suggestions.switchOff(ref),
     work: {
       reads, web,
       runTurn: async (turn) => await work.turns()?.run(turn) ?? { kind: 'refused' },
@@ -384,7 +397,7 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
       },
       withdraw: (act, because) => work.withdraw(act.ref, because), takeTask: work.takeTask,
     },
-    tasks: (ids) => new Map(ids.map((id) => [id, work.taskAt(id)])),
+    tasks: (ids) => new Map(ids.map((id) => [id, work.taskAt(id)])), packHere: (slug) => automations.packHere(slug),
     packs: () => goalPacks(work.packs), packNames: (packs) => Promise.all(packs.map(goalPackNames(work.packs))), models: work.models,
     forgetChat: work.forgetChat,
     numbers: {
@@ -399,13 +412,14 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
         const verdict = await proveGoalNumber(input.number, recipe_id);
         return 'proof' in verdict ? undefined : verdict.problems.join(' ');
       },
+      firstDay: (number) => goalFirstDaySetting(input.number, number),
       read: (number) => readGoalNumber({ number: input.number, execute: input.executeDeps }, number),
       records: (recipe_id) => Object.fromEntries((recipeUsesReader(work.packs)(input.recipeOf(recipe_id))?.packs ?? []).flatMap((pack) => {
         const dot = pack.indexOf('.'); const times = input.recordsChanged({ publisher: pack.slice(0, dot), pack_slug: pack.slice(dot + 1) });
         return times === undefined ? [] : [[pack, times]];
       })),
     },
-    timeZone: input.timeZone, unlocked: input.unlocked, mayRun: () => !input.paused(), quiet: input.quiet,
+    mail: input.mail, timeZone: input.timeZone, unlocked: input.unlocked, mayRun: () => !input.paused(), quiet: input.quiet,
     tell: (goal_id, message) => sendAiAutomationNotice(input.notices, { target: goal_id, place: goalPageLink(goal_id), message })
       .catch((error: unknown) => { input.log?.('a goal\'s notice was not sent', { goal_id, error: error instanceof Error ? error.message : String(error) }); }),
     question: {
@@ -420,7 +434,7 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
   const automations = createGoalAutomations({ ...input.automations.reads, dishes: input.dishes, recipeOf: input.recipeOf, startsNow: input.startsNow, prompts: input.prompts, facts,
     timeZone: input.timeZone });
   const suggestions = createGoalSuggestions({ store: input.store, service, automations, host: input.automations.host, timeZone: input.timeZone,
-    ...(input.now !== undefined ? { now: input.now } : {}) });
+    ...(input.now !== undefined ? { now: input.now } : {}), ...(input.log !== undefined ? { log: input.log } : {}) });
 
   block.registerAskHandler(GOAL_QUESTION_ASK_KIND, async (payload, given) => {
     const { goal_id } = payload;
@@ -469,17 +483,31 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
       input.log?.('a run\'s end was not noted for its goals', { dish_id: run.dish_id, error: error instanceof Error ? error.message : String(error) });
     }
   });
+  // What one of them showed, for the next turn of its goals. Not kept, the run is as good as it was.
+  (input.executeDeps.runShown ??= {}).goals = (dish_id, sections, at) => {
+    if (isEphemeralDishId(dish_id) || input.dishes.get(dish_id)?.ai_automation?.switched_over === true) return;
+    try { service.runShown(dish_id, at, () => runShownText(sections, input.timeZone())); } catch (error) {
+      input.log?.('what an automation found was not kept for its goals', { dish_id, error: error instanceof Error ? error.message : String(error) });
+    }
+  };
   // An email that came in may answer one a goal sent. What a mailbox reads for the first time is old: the hourly look has it.
   const stopMail = input.warehouseBus?.subscribe('data.mail.**', (event) => {
     if (event.event_kind === 'created' && event.in_drain !== true) service.mailCame();
   });
+  // An email of a kind that somebody named came to say something: a goal can wait for that.
+  const stopFacts = input.warehouseBus?.subscribe(`data.${MAIL_FACT_EVENT_PLATFORM}.**`, (event) => { service.mailFact(event); });
   // A task it gave its owner, ticked off or taken away from whatever page, Chat or app.
   const stopTasks = input.warehouseBus?.subscribe('data.work.task.**', (event) => { service.taskChanged(event.record_id); });
   // Each approval as it is raised, and then as it closes: whose step it holds can only be told while it waits, and the
-  // owner may answer within the second. And each change of a pack's records, which a goal's number may be read from.
+  // owner may answer within the second. And each change of a pack's records, which a goal's number may be read from, and each
+  // pack that is added, which a goal may have asked for.
   let asks: Promise<void> = Promise.resolve();
-  input.eventBus.subscribe(SUBSCRIBER, { kinds: ['notification.ask', 'notification.ask_listed', 'notification.ask_closed', 'records'] }, (event) => {
+  input.eventBus.subscribe(SUBSCRIBER, { kinds: ['notification.ask', 'notification.ask_listed', 'notification.ask_closed', 'records', 'pack_installed', 'mail_fact', 'chat.session_changed'] }, (event) => {
+    // Each run of a scheduled prompt is a turn in its own Chat.
+    if (event.kind === 'chat.session_changed') { if (event.field === 'queue') service.chatMoved(event.session_id); return; }
+    if (event.kind === 'mail_fact') { if (event.subkind === 'facts') service.mailRead(); return; }
     if (event.kind === 'records') { service.recordsChanged(`${event.publisher}.${event.pack_slug}`); return; }
+    if (event.kind === 'pack_installed') { service.packAdded(event.pack_slug); return; }
     if (event.kind !== 'notification.ask' && event.kind !== 'notification.ask_listed' && event.kind !== 'notification.ask_closed') return;
     const { kind, ask_id } = event;
     asks = asks.then(async () => {
@@ -502,10 +530,11 @@ export const composeGoals = (input: ComposeGoalsInput): ComposedGoals => {
       ...(input.now !== undefined ? { now: input.now } : {}) },
     goalsOfAsk: async (pending) => {
       const step = await facts.stepOf(pending);
-      return step === undefined ? [] : service.servedBy(step.automation, step.playbook);
+      return step === undefined ? [] : service.namedOn(step.automation, step.playbook);
     },
     dispose: async () => {
-      stopRuns?.(); stopMail?.(); stopTasks?.(); stopSettled?.();
+      delete input.executeDeps.runShown?.goals;
+      stopRuns?.(); stopMail?.(); stopFacts?.(); stopTasks?.(); stopSettled?.();
       input.eventBus.unsubscribe(SUBSCRIBER);
       await service.dispose();
     },

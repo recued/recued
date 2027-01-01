@@ -1,7 +1,7 @@
 /** D-322 — one owner-bound broker service shared by enrollment and execution. */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  RpcError, managedOAuthProvidersForTarget, managedOAuthScopeUnion,
+  RpcError, managedOAuthProvidersForTarget, managedOAuthScopeUnion, oauthScopeDefaults, xeroScopeImplies,
   type ConnectionAuth, type ConnectionRow, type ManagedOAuthAuth,
   type ManagedOAuthRequest, type ManagedOAuthResponse, type ManagedOAuthProfileView, type ManagedOAuthPermissionPreview,
   type ManagedOAuthConnectionUse, type ManagedOAuthImpactPreview, type ManagedOAuthAccountPreview,
@@ -128,7 +128,7 @@ const recordedGrants = (row: ConnectionRow): string[] | undefined => {
   catch { return undefined; }
 };
 export const oauthScopesCover = (target: string, tracked: readonly string[], required: readonly string[]): boolean => {
-  const host = new URL(target).hostname;
+  const { hostname: host, origin } = new URL(target);
   const canonical = (scope: string): string => {
     if (host === 'graph.microsoft.com') return scope.replace(/^https:\/\/graph\.microsoft\.com\//, '');
     if (host.endsWith('.googleapis.com') && scope === 'https://www.googleapis.com/auth/userinfo.email') return 'email';
@@ -136,6 +136,7 @@ export const oauthScopesCover = (target: string, tracked: readonly string[], req
     return scope;
   };
   const implies = (prior: string, wanted: string): boolean => {
+    if (origin === 'https://api.xero.com') return xeroScopeImplies(prior, wanted);
     if (host === 'graph.microsoft.com') return prior === 'Mail.ReadWrite' && wanted === 'Mail.Read'
       || prior === 'Calendars.ReadWrite' && wanted === 'Calendars.Read';
     if (!host.endsWith('.googleapis.com')) return false;
@@ -419,20 +420,24 @@ export const createManagedOAuthService = (deps: ManagedOAuthServiceDeps): Manage
       if (profile(saved.id).revision !== saved.revision) throw new RpcError('conflict', 'The OAuth broker profile changed. Authorize again.');
       assertPackRequirements(packs);
       if (scopeSnapshot() !== initialSnapshot) throw new RpcError('conflict', 'Connections or scope requirements changed. Refresh before authorizing.');
-      const requiredScopes = managedOAuthScopeUnion(requested, packs?.scopes ?? [],
+      // Only the editable field may explicitly request a legacy Xero scope. Expand saved
+      // requirements, app defaults and shared consent history before combining them with it.
+      const requirementsForConsent = (...sets: readonly (readonly string[])[]) =>
+        oauthScopeDefaults({ base_url: target }, managedOAuthScopeUnion(...sets), 'requirements');
+      const requiredScopes = managedOAuthScopeUnion(requested, requirementsForConsent(packs?.scopes ?? [],
         ...(a.switch_authentication && row ? [requirements(row), old?.type === 'managed_oauth'
-          ? old.required_scopes ?? old.requested_scopes : []] : []));
-      const needed = managedOAuthScopeUnion(requiredScopes, integration.default_scopes,
+          ? old.required_scopes ?? old.requested_scopes : []] : [])));
+      const needed = managedOAuthScopeUnion(requiredScopes, requirementsForConsent(integration.default_scopes,
         ...(account?.members.filter(m => m.row.name !== row?.name).map(m => managedOAuthScopeUnion(
-          m.auth.required_scopes ?? m.auth.requested_scopes, requirements(m.row))) ?? []));
+          m.auth.required_scopes ?? m.auth.requested_scopes, requirements(m.row))) ?? [])));
       const granted = managedOAuthScopeUnion(...(account?.grants ?? []));
       const staticGraph = new URL(target).hostname === 'graph.microsoft.com'
         && integration.default_scopes.some((scope) => scope === '.default' || scope.endsWith('/.default'));
       const reuse = remote !== undefined && !remote.auth_error && !a.force_reauthorization && !staticGraph
         && integration.scope_metadata === 'available' && account!.completed !== undefined
         && covers(target, account!.completed, needed);
-      const wanted = managedOAuthScopeUnion(requiredScopes, integration.default_scopes,
-        account?.required ?? [], account?.requested ?? [], granted);
+      const history = managedOAuthScopeUnion(integration.default_scopes, account?.required ?? [], account?.requested ?? [], granted);
+      const wanted = managedOAuthScopeUnion(requiredScopes, oauthScopeDefaults({ base_url: target }, history));
       // Unknown defaults and Entra's static profile must never be replaced by a union.
       const requestScopes = staticGraph ? [...integration.default_scopes]
         : integration.scope_metadata === 'available' ? authorizationScopes(target, wanted) : [];
@@ -725,8 +730,9 @@ export const createManagedOAuthService = (deps: ManagedOAuthServiceDeps): Manage
         candidates.push({ name: row.name, display_name: row.display_name || row.name, updated_at: row.updated_at,
           base_url: base, ...(config.vendor ? { vendor: config.vendor } : {}),
           authentication: auth.type === 'managed_oauth' ? 'broker' : auth.type === 'oauth2_refresh' ? 'direct_oauth' : 'token',
-          required_scopes: managedOAuthScopeUnion(requirements(row), auth.type === 'managed_oauth' ? auth.required_scopes ?? auth.requested_scopes
-            : auth.type === 'oauth2_refresh' ? auth.required_scopes ?? [] : []),
+          required_scopes: oauthScopeDefaults(config, managedOAuthScopeUnion(requirements(row),
+            auth.type === 'managed_oauth' ? auth.required_scopes ?? auth.requested_scopes
+              : auth.type === 'oauth2_refresh' ? auth.required_scopes ?? [] : []), 'requirements'),
           verification_url: managedOAuthDefaultVerificationUrl(base),
           ...(names ? { current: await accountPreview(auth, base) } : {}) });
       } catch { /* Invalid or unsupported saved credentials cannot join a migration. */ }

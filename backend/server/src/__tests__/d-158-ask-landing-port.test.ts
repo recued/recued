@@ -31,6 +31,7 @@ import {
   allowingAskLandingAbuseDeps,
   attachAskTestSocket,
 } from './ask-landing-test-helpers.js';
+import { createVisitorOf } from '../network/visitor.js';
 import { hashSourceIpServerWide } from '../ports/reception/server-secret-pepper.js';
 
 const NOW = 1_700_000_000_000;
@@ -541,7 +542,6 @@ describe('D-210 — /ask abuse controls and redacted access logging', () => {
   const makeAbuseHarness = (input: {
     blocked?: boolean;
     rate?: { ok: true } | { ok: false; retry_after_at: number };
-    trustForwardedFor?: boolean;
     pepperThrows?: boolean;
   } = {}) => {
     const accessLogs: Array<Record<string, unknown>> = [];
@@ -561,9 +561,7 @@ describe('D-210 — /ask abuse controls and redacted access logging', () => {
       },
       getStore: () => ({ appendAccessLog: (row) => accessLogs.push(row as never) }),
       getIpBlockStore: () => ({ isBlocked: () => input.blocked === true } as never),
-      ...(input.trustForwardedFor !== undefined
-        ? { trustForwardedFor: input.trustForwardedFor }
-        : {}),
+      visitorOf: createVisitorOf(() => 'own network'),
     };
     const handler = createAskLandingPortHandler({
       getAsk,
@@ -610,30 +608,17 @@ describe('D-210 — /ask abuse controls and redacted access logging', () => {
     });
   });
 
-  it('uses X-Forwarded-For only when the listener explicitly trusts it', async () => {
-    const remote = '203.0.113.10';
-    const forwarded = '198.51.100.22';
-    const untrusted = makeAbuseHarness({ trustForwardedFor: false });
-    await untrusted.handler(buildReq({
-      method: 'GET',
-      url: '/ask/ask-test-1',
-      headers: { 'x-forwarded-for': `${forwarded}, 10.0.0.1` },
-      remoteAddress: remote,
-    }), makeRes() as unknown as ServerResponse);
-    expect(untrusted.consumePreVerify).toHaveBeenCalledWith(expect.objectContaining({
-      source_ip_hash: hashSourceIpServerWide(remote, Buffer.alloc(32, 9)),
-    }));
-
-    const trusted = makeAbuseHarness({ trustForwardedFor: true });
-    await trusted.handler(buildReq({
-      method: 'GET',
-      url: '/ask/ask-test-1',
-      headers: { 'x-forwarded-for': `${forwarded}, 10.0.0.1` },
-      remoteAddress: remote,
-    }), makeRes() as unknown as ServerResponse);
-    expect(trusted.consumePreVerify).toHaveBeenCalledWith(expect.objectContaining({
-      source_ip_hash: hashSourceIpServerWide(forwarded, Buffer.alloc(32, 9)),
-    }));
+  it('counts the visitor a proxy of the own network names, and nobody else’s word', async () => {
+    const counted = async (remoteAddress: string, headers: Record<string, string> = {}) => {
+      const harness = makeAbuseHarness();
+      await harness.handler(buildReq({ method: 'GET', url: '/ask/ask-test-1', headers, remoteAddress }), makeRes() as unknown as ServerResponse);
+      return harness.consumePreVerify.mock.calls;
+    };
+    const as = (address: string, many: boolean) => [[expect.objectContaining({ source_ip_hash: hashSourceIpServerWide(address, Buffer.alloc(32, 9)), many })]];
+    const chain = { 'x-forwarded-for': '192.0.2.1, 198.51.100.22' };
+    expect(await counted('127.0.0.1', chain)).toEqual(as('198.51.100.22', false));
+    expect(await counted('203.0.113.10', chain)).toEqual(as('203.0.113.10', false));
+    expect(await counted('127.0.0.1')).toEqual(as('127.0.0.1', true));
   });
 
   it('logs terminal outcomes without persisting the raw bearer', async () => {

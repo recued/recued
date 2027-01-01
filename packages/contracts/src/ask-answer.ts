@@ -85,6 +85,8 @@ export const askOptionIntent = (option: AskAnswer): AskOptionIntent => {
 /** What a held action's title ends with, after the recipe's or the operation's own name, where its kind changes the
  *  decision. Written by the composer and read here. */
 export const ASK_TITLE_CANNOT_BE_UNDONE = ' — cannot be undone';
+/** The same level, of an action whose name does not say that it deletes (`nameSaysItDeletes`): a paused campaign can go on. */
+export const ASK_TITLE_NOT_ALWAYS_UNDONE = ' — can’t always be undone';
 export const ASK_TITLE_CHANGES_ACCESS = ' — changes account settings or access';
 
 /** Why a held action waited: line 2 of a generated ask (`buildPreflightAsk`): *"Write actions change your data in Recued,
@@ -105,22 +107,25 @@ export const askConsequence = (text: string): string | null => {
 /** The kind of a held action whose approval has lasting effects, as its ask states it: at the end of its title (an older
  *  server: "Approve mail-send (destructive)"), or on its second line, for a title that names nothing. Nothing for a
  *  write, or an ask that states no kind. */
-const statedRisk = (ask: AnswerableAsk): 'destructive' | 'admin' | undefined => {
+const statedRisk = (ask: AnswerableAsk): keyof typeof RISK_SAID | undefined => {
   const title = ask.title?.trimEnd() ?? '';
-  if (title.endsWith(ASK_TITLE_CANNOT_BE_UNDONE) || /\(destructive\)$/i.test(title)) return 'destructive';
+  if (title.endsWith(ASK_TITLE_CANNOT_BE_UNDONE) || /\(destructive\)$/i.test(title)) return 'deletes';
+  if (title.endsWith(ASK_TITLE_NOT_ALWAYS_UNDONE)) return 'destructive';
   if (title.endsWith(ASK_TITLE_CHANGES_ACCESS) || /\(admin\)$/i.test(title)) return 'admin';
   const consequence = askConsequence(ask.text) ?? '';
-  return consequence.startsWith('Destructive actions') ? 'destructive'
+  return consequence.startsWith('Destructive actions') ? (consequence.endsWith('cannot be undone.') ? 'deletes' : 'destructive')
     : consequence.startsWith('Admin actions') ? 'admin' : undefined;
 };
 
+/** `destructive`: where only the level is known, the words that are true for all of it. */
 const RISK_SAID = {
-  destructive: 'This cannot be undone',
+  deletes: 'This cannot be undone',
+  destructive: 'This can’t always be undone',
   admin: 'This changes account settings or access',
 } as const;
 
 const confirmWords = (risk: string | undefined, lasts: boolean): string | undefined => {
-  const said = risk === 'destructive' || risk === 'admin' ? RISK_SAID[risk] : undefined;
+  const said = risk !== undefined && Object.hasOwn(RISK_SAID, risk) ? RISK_SAID[risk as keyof typeof RISK_SAID] : undefined;
   if (said === undefined && !lasts) return undefined;
   const why = said === undefined ? 'This allows more than this one time'
     : lasts ? `${said}, and you allow it more than this one time` : said;

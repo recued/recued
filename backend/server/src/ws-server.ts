@@ -4,6 +4,7 @@ import type { KitchenDraftStore } from './kitchen-draft-store.js';
 import { makeAutomationRehearsalHandlers, type AutomationRehearsalDeps } from './automation-rehearsal-handler.js';
 import { makeArrivalOffersHandlers, type ArrivalOffersRpcDeps } from './arrival-offers-handler.js';
 import { makeGoalsHandlers, type GoalsRpcDeps } from './goals-handler.js';
+import { makeImportsHandlers, type ImportsRpcDeps } from './imports-handler.js';
 import { makeArrivalSuggestionsHandlers, type ArrivalSuggestionsRpcDeps } from './arrival-suggestions-handler.js';
 /** WebSocket server — real-time channel between server and its paired clients.
  *
@@ -152,6 +153,7 @@ import {
   makeHostnameHandlers,
   type HostnameRpcDeps,
 } from './hostname-handler.js';
+import { visitorOfSettings } from './network/visitor.js';
 import {
   makeNetworkHandlers,
   makePortMappingHandlers,
@@ -589,16 +591,19 @@ export const RPC_WS_MAX_IN_FLIGHT_GLOBAL = 256;
  *  stranger's to spend: at most this many checks run at once (more are turned
  *  away as a transient failure, which clients retry)… */
 export const UPGRADE_VERIFY_MAX_IN_FLIGHT = 4;
-/** …and an address whose checks keep failing is refused without one for a
- *  while. Generous, because behind a reverse proxy every client shares one
- *  address: ten DEFINITE failures in a minute, then thirty seconds of quick
- *  refusals; any success clears the count. */
+/** …and a visitor (`network/visitor.ts`) whose checks keep failing is refused
+ *  without one for a while: ten DEFINITE failures in a minute, then thirty
+ *  seconds of quick refusals; any success clears the count. */
 export const UPGRADE_FAILURES_BEFORE_COOLDOWN = 10;
+/** The same for all that comes through one connecting address. A proxy may name
+ *  nobody, or whom the visitor wrote: a new name each time would buy checks
+ *  without end. */
+export const UPGRADE_FAILURES_THROUGH_ONE_ADDRESS = 60;
 export const UPGRADE_FAILURE_WINDOW_MS = 60_000;
 export const UPGRADE_COOLDOWN_MS = 30_000;
 const UPGRADE_FAILURE_SOURCES_MAX = 1024;
 /** ⛔ …and ONE PAIRING refused again and again is refused without a check first, and those
- *  refusals do not count against its address. Behind a proxy or tunnel every client is one
+ *  refusals do not count against its address. Behind a proxy or tunnel every client can be one
  *  address, so a single dead pairing retrying (a revoked Bridge before 0.0.6 reconnected every
  *  ~40 ms) put the address cooldown on all of them: a valid client was refused 19 times in 20,
  *  measured 2026-11-03. Keyed on the token id AND the address, so on a server reached directly a
@@ -1511,6 +1516,7 @@ export interface AttachWebSocketOptions {
   arrivalOffersRpcDeps?: ArrivalOffersRpcDeps;
   /** D-419 slice 1 — the owner's goals. Absent: this server has none to show. */
   goalsRpcDeps?: GoalsRpcDeps;
+  importsRpcDeps?: ImportsRpcDeps;
   /** D-348 §8.8 slice 4c — path 2's suggestions (`automation.arrival_suggestions.*`). Absent ⇒ `not_configured`. */
   arrivalSuggestionsRpcDeps?: ArrivalSuggestionsRpcDeps;
   permissionRegressionDeps?: PermissionRegressionDeps;
@@ -1715,6 +1721,7 @@ const buildWsBinding = (
     automationRehearsalDeps,
     arrivalOffersRpcDeps,
     goalsRpcDeps,
+    importsRpcDeps,
     arrivalSuggestionsRpcDeps,
     permissionRegressionDeps,
     packUpdateDeps,
@@ -2010,6 +2017,7 @@ const buildWsBinding = (
     makeAutomationRehearsalHandlers(automationRehearsalDeps),
     makeArrivalOffersHandlers(arrivalOffersRpcDeps),
     makeGoalsHandlers(goalsRpcDeps),
+    makeImportsHandlers(importsRpcDeps),
     makeArrivalSuggestionsHandlers(arrivalSuggestionsRpcDeps),
     makePermissionRegressionHandlers(permissionRegressionDeps),
     // D-247 D14.1 — `recipe.delete`. Rides the same writable store, plus the
@@ -2486,10 +2494,12 @@ const buildWsBinding = (
   const activeRpcDispatchCountBySocket = new WeakMap<object, number>();
   const activeDataSocketDispatches = new Set<Promise<void>>();
   const activeUpgradeVerifications = new Set<Promise<void>>();
-  /** Definite bearer-check failures per source address (see
+  /** Definite bearer-check failures per visitor (see
    *  UPGRADE_FAILURES_BEFORE_COOLDOWN). Bounded: a spray of addresses cannot
    *  grow it without limit. */
   const upgradeFailures = new Map<string, { count: number; since: number; coolUntil: number }>();
+  /** The same, per connecting address (`UPGRADE_FAILURES_THROUGH_ONE_ADDRESS`). */
+  const failuresThrough = new Map<string, { count: number; since: number; coolUntil: number }>();
   /** The same, per pairing at an address (`UPGRADE_PAIRING_FAILURES_BEFORE_COOLDOWN`). */
   const pairingFailures = new Map<string, { count: number; since: number; coolUntil: number }>();
   const coolingDown = (
@@ -2524,6 +2534,7 @@ const buildWsBinding = (
   };
   const noteUpgradeFailure = (source: string, now: number): void =>
     noteFailure(upgradeFailures, source, now, UPGRADE_FAILURES_BEFORE_COOLDOWN, UPGRADE_COOLDOWN_MS);
+  const visitorOf = visitorOfSettings(runtimeConfig);
   const pairingKey = (source: string, token_id: string): string => `${source}\u0000${token_id}`;
   let upgradeAdmissionOpen = true;
   let rpcAdmissionOpen = true;
@@ -3114,12 +3125,14 @@ const buildWsBinding = (
       }
       // The expensive check is bounded (see UPGRADE_VERIFY_MAX_IN_FLIGHT):
       // a source that keeps failing, or a full queue, is turned away first.
-      const source = req.socket?.remoteAddress ?? 'unknown';
+      const { address: source, many } = visitorOf(req);
+      const through = req.socket?.remoteAddress ?? 'unknown';
       const startedAt = Date.now();
       const pairing = pairingKey(source, structured.token_id);
       // A pairing refused again and again first, and not counted against the address: one dead
       // pairing must not cool down every client behind the same proxy.
-      if (coolingDown(pairingFailures, pairing, startedAt) || upgradeSourceCoolingDown(source, startedAt)) {
+      if (coolingDown(pairingFailures, pairing, startedAt) || upgradeSourceCoolingDown(source, startedAt)
+        || coolingDown(failuresThrough, through, startedAt)) {
         try { socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\n\r\n'); } catch { /* closed */ }
         try { socket.destroy(); } catch { /* destroyed */ }
         return;
@@ -3143,11 +3156,14 @@ const buildWsBinding = (
             const failedAt = Date.now();
             noteFailure(pairingFailures, pairing, failedAt,
               UPGRADE_PAIRING_FAILURES_BEFORE_COOLDOWN, UPGRADE_PAIRING_COOLDOWN_MS);
-            noteUpgradeFailure(source, failedAt);
+            if (!many) noteUpgradeFailure(source, failedAt);
+            noteFailure(failuresThrough, through, failedAt,
+              UPGRADE_FAILURES_THROUGH_ONE_ADDRESS, UPGRADE_COOLDOWN_MS);
             rejectBearer();
             return;
           }
           upgradeFailures.delete(source);
+          failuresThrough.delete(through);
           pairingFailures.delete(pairing);
           // Stamp last_used_at — best-effort; a touch failure shouldn't block
           // the accepted upgrade (the verify already succeeded so the bearer is

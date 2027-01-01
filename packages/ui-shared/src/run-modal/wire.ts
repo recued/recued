@@ -17,6 +17,7 @@ import {
   canonicalJSONStringify,
   CRON_PRESETS,
   DEFAULT_MISSED_SCHEDULE_POLICY,
+  fileSettingsOf,
   isMissedSchedulePolicy,
   parsePreparePreapproval,
   readMonthlyWorkingDay,
@@ -59,6 +60,7 @@ import type { TableDraft } from '../table-setting.js';
 import { TABLE_SETTING_STYLES, wireTableSettings, type TableSettingsHandle } from '../table-setting-view.js';
 import { stampZone } from '../two-clock.js';
 
+import { fileCreateArgs } from './file-trigger.js';
 import { mailFactCreateArgs } from './mail-fact-trigger.js';
 import {
   configTextAsDish,
@@ -81,6 +83,7 @@ import {
   RUN_MODAL_CONNECTION_ATTR,
   RUN_MODAL_DISH_ATTR,
   RUN_MODAL_FACT_ATTR,
+  RUN_MODAL_FILE_ATTR,
   RUN_MODAL_PATTERN_ATTR,
   RUN_MODAL_PRESET_ATTR,
   RUN_MODAL_MISSED_POLICY_ATTR,
@@ -108,6 +111,7 @@ import type {
   RunModalNextStep,
   RunModalState,
   RunModalTab,
+  RunModalTriggerKind,
   WireRunModalOptions,
 } from './types.js';
 
@@ -202,6 +206,9 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     firstPreset,
     initialDishId(opts.dishes, opts.dish_id),
   );
+  // D-427 §3.5 — a recipe that asks for a file is started by one, most often.
+  const files = fileSettingsOf(opts.recipe.recipe);
+  if (files.length > 0) state = { ...state, trigger_kind: 'file' };
   type TabArguments = Pick<RunModalState, 'config_text' | 'target_values' | 'context_values' | 'connection_choice'>;
   const tabArguments = (): TabArguments => ({ config_text: state.config_text,
     target_values: state.target_values, context_values: state.context_values, connection_choice: state.connection_choice });
@@ -1052,11 +1059,20 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     paint(captureFocusIdentity());
   };
 
+  const loadFileFolders = async (): Promise<void> => {
+    if (files.length === 0 || opts.fileFolders === undefined || state.file_folders !== null) return;
+    const file_folders = await opts.fileFolders().catch(() => null);
+    if (destroyed) return;
+    state = { ...state, file_folders };
+    paint(captureFocusIdentity());
+  };
+
   const loadTriggers = async (
     restoreFocus?: RunModalFocusIdentity | null,
   ): Promise<void> => {
     if (opts.triggersList === undefined) return;
     void loadMailFactTemplates();
+    void loadFileFolders();
     try {
       const { triggers } = await opts.triggersList();
       if (destroyed) return;
@@ -1110,7 +1126,8 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     const addFocus = captureFocusIdentity();
     // D-315 §5.1 — "A mail fact" sends the shorthand; the server validates it
     // as it validates a recipe's, and a refusal comes back with its reason.
-    const shorthand = state.trigger_kind === 'mail_fact' ? mailFactCreateArgs(state.mail_fact, state.mail_fact_types) : null;
+    const shorthand = state.trigger_kind === 'mail_fact' ? mailFactCreateArgs(state.mail_fact, state.mail_fact_types)
+      : state.trigger_kind === 'file' ? fileCreateArgs(state.file_start, files) : null;
     if (shorthand !== null && 'error' in shorthand) {
       state = { ...state, trigger_error: shorthand.error };
       paint(addFocus);
@@ -1120,15 +1137,20 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
     // An empty pattern never creates a row (the rendered Add is disabled;
     // this guards the imperative path).
     if (shorthand === null && pattern.length === 0) return Promise.resolve();
-    return runTriggerMutation(() =>
-      create({
+    return runTriggerMutation(async () => {
+      const { trigger } = await create({
         recipe_id: opts.recipe.recipe_id,
         publisher_id: opts.publisherId ?? opts.recipe.publisher_id,
         ...(shorthand !== null ? shorthand : { pattern }),
         // D-319 — the trigger fires as its dish, with the dish's settings.
         ...(state.dish_id !== null ? { dish_id: state.dish_id } : {}),
-      }),
-    );
+      });
+      // D-427 §3.5 — a server from before such starts drops the setting, and would run the recipe without the file.
+      if (state.trigger_kind === 'file' && trigger.fills === undefined) {
+        await opts.triggersDelete?.({ trigger_id: trigger.trigger_id });
+        throw new Error('This server is too old to hand a recipe the file that arrives. Update Recued on it, then add this again.');
+      }
+    });
   };
 
   const toggleTrigger = (ruleId: string, to: boolean): Promise<void> => {
@@ -1320,11 +1342,11 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       void addTrigger();
       return;
     }
-    if (action === 'trigger-kind:pattern' || action === 'trigger-kind:mail_fact') {
+    if (action === 'trigger-kind:file' || action === 'trigger-kind:pattern' || action === 'trigger-kind:mail_fact') {
       const kindFocus = captureFocusIdentity();
       state = {
         ...state,
-        trigger_kind: action === 'trigger-kind:mail_fact' ? 'mail_fact' : 'pattern',
+        trigger_kind: action.slice('trigger-kind:'.length) as RunModalTriggerKind,
         trigger_error: null,
       };
       paint(kindFocus);
@@ -1486,6 +1508,13 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
         const fields = draft.fields.filter((field) => field !== name);
         state = { ...state, mail_fact: { ...draft, fields: on ? [...fields, name] : fields } };
       }
+      overlay.querySelector?.(`[${RUN_MODAL_TRIGGER_ERROR_ATTR}]`)?.remove();
+      return;
+    }
+    // D-427 §3.5 — the "A file that arrives" form, kept in place: no part of it changes another.
+    if (target.hasAttribute(RUN_MODAL_FILE_ATTR)) {
+      const part = target.getAttribute(RUN_MODAL_FILE_ATTR) as keyof RunModalState['file_start'];
+      state = { ...state, file_start: { ...state.file_start, [part]: target.value ?? '' }, trigger_error: null };
       overlay.querySelector?.(`[${RUN_MODAL_TRIGGER_ERROR_ATTR}]`)?.remove();
       return;
     }
@@ -1868,6 +1897,10 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
       state = { ...state, trigger_kind: kind, trigger_error: null };
       paint(captureFocusIdentity());
       if (kind === 'mail_fact') void loadMailFactTemplates();
+    },
+    setFileStart: (draft) => {
+      state = { ...state, file_start: { ...state.file_start, ...draft }, trigger_error: null };
+      paint(captureFocusIdentity());
     },
     setMailFact: (draft) => {
       state = { ...state, mail_fact: { ...state.mail_fact, ...draft }, trigger_error: null };

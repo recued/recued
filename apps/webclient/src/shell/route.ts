@@ -147,6 +147,11 @@ export const parseShellRoute = (hash: string): ShellRoute => {
   return { surface, segments };
 };
 
+/** Whether an address that a server sent is a page of this app, before it becomes a link: never a script, never another site,
+ *  and no page that this version of the app doesn't know, which would open Chat instead. */
+export const isShellAddress = (address: string): boolean =>
+  address.startsWith('#') && WEBCLIENT_ROUTE_ID_SET.has(address.slice(1).split('/')[0] ?? '');
+
 /** Resolve a hash to just its top-level surface (the route discriminator). */
 export const parseRouteFromHash = (hash: string): WebclientRouteId =>
   parseShellRoute(hash).surface;

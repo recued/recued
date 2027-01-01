@@ -73,7 +73,7 @@ const driveOnce = async (
 ): Promise<string | null> => {
   reconciler.delta!.loadStartRef('acme-dynamics', priorToken);
   const slims: GenericEngagementSlimRecord[] = [];
-  for await (const s of reconciler.listUpdatedSince(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
+  for await (const s of reconciler.listUpdatedSince!(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
   for (const s of slims) reconciler.selfIngest!(conn(), 'acme-dynamics', s);
   return reconciler.delta!.takeWatermark('acme-dynamics');
 };

@@ -178,6 +178,46 @@ describe('seller_tiers / seller_customers converge onto the current lifecycle-so
     }
   });
 
+  it('D-443 — a database from before lets a buyer hold a second access after the start, keeping rows, indexes and what it recorded', () => {
+    const db = new Database(':memory:');
+    try {
+      // The last release's table: today's sources and columns, and one access per buyer and door.
+      const current = SELLER_LIFECYCLE_SOURCES.map((s) => `'${s}'`).join(', ');
+      db.exec(legacyDdl().replaceAll(legacyEnum, current).replace(
+        '    status_email_marker      TEXT,\n',
+        '    status_email_marker      TEXT,\n    period_set_by            TEXT,\n    permissions_stamp        TEXT,\n',
+      ));
+      const subscribe = (id: string, subscription: string): void => {
+        insertCustomer(db, 'paddle', id);
+        db.prepare(`UPDATE ${SELLER_CUSTOMERS_TABLE} SET external_subscription_id = ? WHERE customer_id = ?`)
+          .run(subscription, id);
+      };
+      subscribe('cust_old', 'sub_old');
+      db.prepare(`UPDATE ${SELLER_CUSTOMERS_TABLE} SET access_state = 'closed', period_set_by = 'package', permissions_stamp = 'stamp'`).run();
+      const before = db.prepare(`SELECT * FROM ${SELLER_CUSTOMERS_TABLE}`).all();
+      const tiersBefore = tableSql(db, SELLER_TIERS_TABLE);
+      // The case is real: until now the buyer who came back had no place.
+      expect(() => subscribe('cust_new', 'sub_new')).toThrow(/UNIQUE constraint failed/);
+
+      ensureSellerSchema(db);
+      expect(db.prepare(`SELECT * FROM ${SELLER_CUSTOMERS_TABLE}`).all()).toEqual(before);
+      expect(tableSql(db, SELLER_CUSTOMERS_TABLE)).not.toContain('UNIQUE');
+      expect(tableSql(db, SELLER_TIERS_TABLE)).toBe(tiersBefore);
+      expect(indexNames(db, SELLER_CUSTOMERS_TABLE)).toEqual(expect.arrayContaining([
+        'idx_seller_customers_contract', 'idx_seller_customers_email', 'idx_seller_customers_tier',
+        'uq_seller_customers_open_package', 'uq_seller_customers_subscription',
+      ]));
+      subscribe('cust_new', 'sub_new');
+      expect(() => subscribe('cust_again', 'sub_new')).toThrow(/UNIQUE constraint failed/);
+
+      const version = schemaVersion(db);
+      ensureSellerSchema(db);
+      expect(schemaVersion(db), 'a second start rebuilt a table').toBe(version);
+    } finally {
+      db.close();
+    }
+  });
+
   it('narrows a CHECK that still admits the retired placeholder, and refuses while a row carries it', () => {
     const db = new Database(':memory:');
     try {

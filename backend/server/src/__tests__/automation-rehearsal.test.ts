@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
-import { MAIL_FACT_EVENT_PLATFORM, parseRehearsalDocument } from '@recued/contracts';
+import { MAIL_FACT_EVENT_PLATFORM, parseRehearsalDocument, type RehearsalConfiguration } from '@recued/contracts';
 import { rehearsalFixture } from './automation-rehearsal-fixture.js';
 import { CRASH_CASE_TIMEOUT_MS, CRASH_WRITER_LIMIT_MS, resourceFixtureDisposers } from './preapproval-resources-fixture.js';
 import { createAutomationRehearsalStore } from '../storage/automation-rehearsal-store.js';
@@ -66,6 +66,15 @@ for (const kind of ['trigger', 'schedule', 'timer'] as const) {
     expect(again.mutation_revision).toBe(applied.mutation_revision); expect(refresh).toHaveBeenCalledTimes(1);
   });
 }
+it('D-427 §3.5 — rehearses a start that takes the arrived file: the file may be empty, and only an arrival may start it', async () => {
+  const f = await rehearsalFixture('trigger'), target = { kind: 'trigger' as const, id: 'takes-file' };
+  f.sources.triggers.create({ trigger_id: target.id, recipe_id: f.testedRecipe.recipe_id, publisher_id: 'core', dish_id: f.dish.dish_id,
+    enabled: false, pattern: 'data.file.bank.file.created', created_at: f.clock.now, fills: 'sheet' });
+  const candidate = { ...f.host.context(target).current!, enabled: true } as Extract<RehearsalConfiguration, { kind: 'trigger' }>;
+  f.host.project(target, candidate);
+  expect(f.settingsGate).toHaveBeenLastCalledWith({ recipe_id: f.testedRecipe.recipe_id, dish_id: f.dish.dish_id, fills: 'sheet' });
+  expect(() => f.host.project(target, { ...candidate, pattern: 'data.task.main.task.created' })).toThrow('Only a file that arrives');
+});
 /** Chat runs a recipe Recued ships though its pack is not installed, and so do a trigger and a schedule; a timer starts installed recipes alone. */
 for (const [kind, takes] of [['trigger', true], ['schedule', true], ['timer', false]] as const) {
   it(`${takes ? 'takes' : '⛔ refuses'} a ${kind} of a recipe Recued ships whose pack is not installed`, async () => {

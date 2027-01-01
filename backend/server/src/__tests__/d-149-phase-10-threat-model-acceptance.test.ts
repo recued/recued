@@ -313,9 +313,9 @@ describe('D-149 P10 § A.11 T-4 — File-upload oversize / DoS (indexed via P7)'
     ).toBe(50);
   });
 
-  it('drop_link per-ip window caps at 5/hour (tighter than the 60/min global)', () => {
+  it('drop_link per-ip window caps at 60/hour (tighter than the 60/min global)', () => {
     const window = RECEPTION_RATE_LIMIT_DEFAULTS.per_endpoint_kind.drop_link;
-    expect(window.max_requests).toBe(5);
+    expect(window.max_requests).toBe(60);
     expect(window.window_ms).toBe(3_600_000);
   });
 });
@@ -719,12 +719,12 @@ describe('D-149 P10 § A.11 T-12 — Cross-submission visitor-email link absent 
 // ────────────────────────────────────────────────────────────────
 
 describe('D-149 P10 § A.11 T-13 — Capacity exhaustion', () => {
-  it('per-endpoint daily cap fires before unbounded growth (drop_link 50; intake_form 1000; status_link 5000)', () => {
+  it('per-endpoint daily cap fires before unbounded growth (drop_link 50; intake_form and scheduling_link 1000; status_link 5000)', () => {
     const caps = RECEPTION_RATE_LIMIT_DEFAULTS.per_endpoint_daily_cap;
     expect(caps.drop_link).toBe(50);
     expect(caps.intake_form).toBe(1_000);
     expect(caps.status_link).toBe(5_000);
-    expect(caps.scheduling_link).toBe(100);
+    expect(caps.scheduling_link).toBe(1_000);
     expect(caps.approval_link).toBe(100);
     // reception_page is uncapped (singleton, server-wide rate-limit applies).
     expect(caps.reception_page).toBe(Number.POSITIVE_INFINITY);

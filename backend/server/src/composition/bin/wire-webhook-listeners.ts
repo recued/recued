@@ -62,6 +62,7 @@ import {
 import type { VendorReconciler } from '../../housekeeping/reconciliation/vendor-reconciler.js';
 import type { EnrichmentStore } from '../../storage/enrichment-store.js';
 import type { CrmRecordMirrorStore } from '../../storage/crm-record-mirror-store.js';
+import type { HousekeepingStateStore } from '../../housekeeping/state-store.js';
 import {
   resolveConnectionVendor,
   type ConnectionStoreSqlite,
@@ -87,6 +88,8 @@ export interface ComposeWebhookListenersDeps {
    *  with the reconciliation cycle + the Salesforce CometD funnel). Absent ⇒
    *  the funnel skips the mirror write; the cycle catches up. */
   readonly crmRecordMirror?: CrmRecordMirrorStore;
+  /** D-437 — whether a connection's list is still being read for the first time (`WebhookFunnelDeps.readingState`). */
+  readonly readingState?: Pick<HousekeepingStateStore, 'get'>;
   /** Warehouse bus the funnel's synthetic events emit on. */
   readonly warehouseBus?: WarehouseEventBus;
   /** WatchSource governance registry — receives the webhook provider +
@@ -267,6 +270,7 @@ export const composeWebhookListeners = async (
       bus: deps.warehouseBus!,
       // D-190 — mirror records on accelerated HTTP-webhook changes too.
       ...(deps.crmRecordMirror ? { crmRecordMirror: deps.crmRecordMirror } : {}),
+      ...(deps.readingState ? { readingState: deps.readingState } : {}),
       // Public HTTP receiver: per-message auth REQUIRED. OAuth-bound
       // vendors stay in-process-only (see module doc).
       requireMessageAuth: true,

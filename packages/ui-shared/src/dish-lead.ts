@@ -8,7 +8,9 @@
  *  owner runs it. Pure, so a test needs no DOM. */
 
 import type { RecipeDefinition, RecipeEventTrigger } from '@recued/contracts';
-import { FILE_EVENT_FOLDER_SHAPE, FILE_EVENT_NAME_SHAPE, FILE_EVENT_SENT, eventPatternSegments, settingOfEventSegment } from '@recued/contracts';
+import {
+  FILE_EVENT_FOLDER_SHAPE, FILE_EVENT_NAME_SHAPE, FILE_EVENT_SENT, PAID_ORDER_EVENT_PLATFORM, eventPatternSegments, settingOfEventSegment,
+} from '@recued/contracts';
 
 import { humanizeFactName, withIndefiniteArticle } from './run-modal/mail-fact-trigger.js';
 import { gateArgValue } from './timer-gate-args.js';
@@ -37,6 +39,14 @@ const NOUN: ReadonlyArray<readonly [RegExp, string]> = [
   [/^run(\.|$)/, 'a run'],
   [/^record(\.|$)/, 'a record'],
 ];
+
+/** D-196 §4.7 — a paid order's event, by what it sells and through whom it was paid. */
+const PAID_ORDER = new RegExp(`^data\\.${PAID_ORDER_EVENT_PLATFORM}(?:\\.([^.]+))?(?:\\.([^.]+))?`);
+const PAID_FOR: Readonly<Record<string, string>> = { pass: 'a one-time pass', plan: 'a subscription' };
+const PAID_THROUGH: Readonly<Record<string, string>> = { stripe: 'Stripe', paddle: 'Paddle', lemonsqueezy: 'Lemon Squeezy' };
+const paidOrderInWords = ([, through = '', sells = '']: readonly (string | undefined)[]): string =>
+  `an order${PAID_FOR[sells] === undefined ? '' : ` for ${PAID_FOR[sells]}`} is paid`
+  + (PAID_THROUGH[through] === undefined ? '' : ` through ${PAID_THROUGH[through]}`);
 
 /** What a setting part of a pattern names, by the kind of record. */
 const PLACE: ReadonlyArray<readonly [RegExp, string]> = [
@@ -144,6 +154,8 @@ const rawEventInWords = (
   if (/^run(\.|$)/.test(pattern)) return last === 'failed' ? 'a run fails' : 'a run finishes';
   const vendor = /^data\.connection\.api\.([a-z0-9_-]+)\.([a-z0-9_-]+)/.exec(pattern);
   const narrowed = filterInWords(pattern, filter);
+  const paid = PAID_ORDER.exec(pattern);
+  if (paid !== null) return [paidOrderInWords(paid), ...narrowed.only].join(', ');
   const noun = narrowed.noun ?? (vendor !== null
     ? `a ${vendor[1]} ${vendor[2]}`
     : NOUN.find(([test]) => test.test(pattern))?.[1] ?? 'something it watches');
@@ -176,8 +188,10 @@ const rawEventInWords = (
 /** One trigger ROW in words — "a calendar invite arrives". A row's pattern is
  *  already concrete, so nothing is read from settings. */
 export const eventTriggerInWords = (
-  trigger: { readonly pattern: string; readonly filter?: Readonly<Record<string, unknown>> },
-): string => rawEventInWords(trigger.pattern, () => undefined, trigger.filter);
+  trigger: { readonly pattern: string; readonly filter?: Readonly<Record<string, unknown>>; readonly fills?: string },
+): string => rawEventInWords(trigger.pattern, () => undefined, trigger.filter)
+  // D-427 §3.5 — the recipe works on that file rather than on the one its settings name.
+  + (trigger.fills !== undefined ? ', and the recipe uses that file' : '');
 
 /** One declared trigger in words; a setting it names is read as `settingOf`
  *  reads it. */

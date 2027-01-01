@@ -338,8 +338,8 @@ export const isLlmGatewayPaidAcknowledged = (
  *  string, the store column is plain TEXT, and the only gate a customer token
  *  passes is the template's `door_types`). It partitions tier identity
  *  `(door_id, lifecycle_source, entitlement_key)` and customer identity
- *  `(lifecycle_source, source_customer_id, door_id)` so one server can sell
- *  two products whose tier keys clash. The webclient presents it as
+ *  `(lifecycle_source, source_customer_id, door_id)`, plus the subscription since
+ *  D-443, so one server can sell two products whose tier keys clash. The webclient presents it as
  *  "Category", defaults it to this value, and keeps it behind Advanced; the
  *  provider packs ship the same default on their `door_id` variable. Keep the
  *  two in step — a pack answering a different category than the tiers were
@@ -791,7 +791,8 @@ export interface SellerManualTierReapplyCustomer {
   /** What someone set by hand, as opposed to the package's own rule. */
   readonly changed_by_hand: { readonly end_date: boolean; readonly permissions: boolean };
   /** What the length counts from: their last purchase or enrollment for this
-   *  package, else when they joined. */
+   *  package, else when they joined. A pass bought while another still ran counts
+   *  from that one's end (D-443). */
   readonly started_at: number;
   readonly end_before: number | null;
   /** The end after re-applying; `end_before` when the length is not re-applied

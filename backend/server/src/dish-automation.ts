@@ -51,6 +51,8 @@ export interface DishAutomation {
    *  turns on besides its recipe's timer. Optional for a harness double;
    *  absent reads as none. */
   ownRows?(dish_id: string): number;
+  /** D-427 §3.5 — what each of those fills in with the file that arrives: a setting's key, or nothing. */
+  filledBy?(dish_id: string): readonly (string | undefined)[];
 }
 
 export interface DishAutomationDeps {
@@ -207,6 +209,11 @@ export const createDishAutomation = (deps: DishAutomationDeps): DishAutomation =
       const triggers = deps.triggers;
       const removedTriggers = triggers !== undefined
         && each(triggersOf(dish.dish_id), `removing a trigger of ${dish.dish_id}`, (trigger) => triggers.store.remove(trigger.trigger_id));
+      // D-444 — an email that was to follow it still starts what it starts: only the drawing goes.
+      if (triggers !== undefined) {
+        each(triggers.store.list().filter((trigger) => trigger.after_dish_ids?.includes(dish.dish_id)), `taking a start out of the flow of ${dish.dish_id}`,
+          (trigger) => triggers.store.update(trigger.trigger_id, { after_dish_ids: trigger.after_dish_ids!.filter((id) => id !== dish.dish_id) }) !== null);
+      }
       const schedules = deps.schedules;
       if (schedules !== undefined) {
         each(schedulesOf(dish.dish_id), `removing a schedule of ${dish.dish_id}`, (schedule) => {
@@ -231,5 +238,6 @@ export const createDishAutomation = (deps: DishAutomationDeps): DishAutomation =
       emitAutomationRule(deps.eventBus, 'dish');
     },
     ownRows: (dish_id) => triggersOf(dish_id).length + schedulesOf(dish_id).length,
+    filledBy: (dish_id) => [...triggersOf(dish_id).map(({ fills }) => fills), ...schedulesOf(dish_id).map(() => undefined)],
   };
 };

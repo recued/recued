@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type BulkPackManifest,type PackUpdateApply } from '@recued/contracts';
+import { type BulkPackManifest,type PackUpdateApply,type RecipeDefinition } from '@recued/contracts';
 import { runRecipeRegression } from '@recued/engine';
 import { packUpdateFixture } from './pack-update-fixture.js';
 import { regressionRecipe,regressionSuite } from './recipe-regression-fixture.js';
@@ -10,9 +10,9 @@ import { writePackUpdateGroup } from '../pack-update-plan.js';
 import { recordsManifestReviewHash } from '../records/index.js';
 import { recipeReleaseDigest as digest } from '../storage/recipe-release-authority.js';
 
-export const packUpdatePlanFixture = async () => {
-  const f = await packUpdateFixture();
-  const dependencyActive = { ...regressionRecipe(),recipe_id: 'required-recipe' };
+export const packUpdatePlanFixture = async (more: Partial<RecipeDefinition> = {}) => {
+  const f = await packUpdateFixture(more);
+  const dependencyActive = { ...regressionRecipe(),recipe_id: 'required-recipe',...more };
   const dependencyCandidate = { ...structuredClone(dependencyActive),version: 7,ttl: 20 };
   const dependency: BulkPackManifest = { ...structuredClone(f.manifest),slug: 'required-pack',name: 'Required fixture pack',version: 3,
     recipes: [{ slug: dependencyActive.recipe_id,version: 7 }] };

@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildPickAskInputForSlot,
   concreteSlotCandidates,
+  connectionsServingCanonicalOp,
   derivePickCandidates,
   unboundConcreteConnectionSlots,
   type PickCandidateDeps,
@@ -57,6 +58,7 @@ const manifest = (
       operation,
       opSpec(operation),
     ])),
+    surfaces: { api: { search_style: 'hubspot_search', write_style: 'hubspot_properties' } },
   } as unknown as IngredientManifest;
 };
 
@@ -167,6 +169,28 @@ describe('derivePickCandidates', () => {
         vendor: 'hubspot',
       },
     ]);
+  });
+
+  it('takes the pack that serves the recipe, not the first pack on the connection', () => {
+    const deps = depsWith(
+      [['acme-hubspot', { allowed_operations: [], catalog_slug: SALESFORCE_CATALOG, catalogs: { [SALESFORCE_CATALOG]: { allowed_operations: [] }, [HUBSPOT_CATALOG]: { allowed_operations: [] } } }]],
+      { [SALESFORCE_CATALOG]: manifest(SALESFORCE_CATALOG, ['lead.search']), [HUBSPOT_CATALOG]: manifest(HUBSPOT_CATALOG, ['deal.search']) },
+    );
+    expect(derivePickCandidates(recipeForOps(['deal.search']), 'crm', deps).candidates)
+      .toEqual([{ connection_name: 'acme-hubspot', catalog_slug: HUBSPOT_CATALOG, vendor: 'hubspot' }]);
+    expect(connectionsServingCanonicalOp('deal', 'search', deps)).toHaveLength(1);
+  });
+
+  it('leaves out a CRM whose pack names no dialect to search in, so a search over every CRM still runs', () => {
+    const silent = { ...manifest(SALESFORCE_CATALOG, ['opportunity.search', 'opportunity.read', 'opportunity.update']), surfaces: { api: {} } } as unknown as IngredientManifest;
+    const deps = depsWith(
+      [['acme-hubspot', profile(HUBSPOT_CATALOG)], ['older-pack', profile(SALESFORCE_CATALOG)]],
+      { [HUBSPOT_CATALOG]: manifest(HUBSPOT_CATALOG, ['deal.search', 'deal.read', 'deal.update']), [SALESFORCE_CATALOG]: silent },
+    );
+    const serving = (verb: string) => connectionsServingCanonicalOp('deal', verb, deps).map((c) => c.connection_name);
+    expect(serving('search')).toEqual(['acme-hubspot']);
+    expect(serving('update')).toEqual(['acme-hubspot']);
+    expect(serving('read')).toEqual(['acme-hubspot', 'older-pack']); // one record by its ID needs no dialect
   });
 
   it('lowers a D-182 core.crm.* op before deriving candidates (else alias `core` suppresses all)', () => {

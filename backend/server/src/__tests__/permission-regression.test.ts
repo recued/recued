@@ -231,6 +231,25 @@ it('uses declared catalog op authority and per-operation risk without lending to
   expect(result.qualification).not.toBeNull(); expect(f.credential.grants['permission-api']).toBeUndefined();
 });
 
+it('offers every permission by the name of its switch, app by app, and tells two of one name apart', async () => {
+  const f = await permissionFixture(), read = { risk_tier: 'read' as const, approval: 'never' as const, groups: [] };
+  for (const [slug, keys] of [['zebra-billing', ['refund.create', 'balance.read']], ['acme-people', ['users.update_user', 'users.patch_user', 'users.delete_user']]] as const) {
+    f.manifests.register({ slug, name: 'Zebra Billing Catalog', description: 'Generated catalog for zebra-billing.', author: 'fixture', kind: 'connection',
+      category: 'data', risk_tier: 'read', input: { operation: null, args: null }, output: { result: 'result' },
+      operations: Object.fromEntries(keys.map(key => [key, { operation_id: `fixture.${slug}.${key}`, ...read }])),
+      surfaces: { api: { transport: 'rest', default_base_url: 'https://fixture.invalid', auth: { kind: 'none' },
+        executes: Object.fromEntries(keys.map(key => [key, { kind: 'rest' as const, method: 'GET' as const, path_template: '/item' }])) } } });
+  }
+  const { catalog } = await f.store.read(f.contract.contract_id, f.actor, f.check), label = (key: string) => catalog.find(item => item.entry_key === key)?.label;
+  expect(label(f.update)).toBe('Change a calendar event'); expect(label(f.remove)).toBe('Delete a calendar event');
+  expect(label('data.mail')).toBe('Your mail'); expect(label('enrichment.contact_timeline_rollup')).toBe('Contact timeline rollup');
+  expect(catalog.filter(item => /^fixture\.(?:zebra|acme)-/u.test(item.entry_key)).map(item => item.label)).toEqual([
+    'Delete user · Acme People', 'Update user · Acme People (users.patch_user)', 'Update user · Acme People (users.update_user)',
+    'Create refund · Zebra Billing', 'Read balance · Zebra Billing']);
+  expect(new Set(catalog.map(item => item.label)).size).toBe(catalog.length);
+  expect(catalog.map(item => item.label).filter(text => /warehouse|catalog|_rollup| collection$| topic$/iu.test(text))).toEqual([]);
+});
+
 it('requires the grant writer and activation history to share one physical realm', async () => {
   const first = await permissionFixture(), second = await permissionFixture();
   expect(() => createPermissionRegressionStore(first.db, first.codec, second.host)).toThrow('same realm');

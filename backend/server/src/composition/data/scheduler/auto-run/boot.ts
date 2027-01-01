@@ -83,6 +83,8 @@ export const bootAutoRunScheduler = (
     launchStart(handle);
   };
 
+  // D-268 amendment 4 — through `handle`, so that it survives a rebuild.
+  (executeDeps.waitedRunEnded ??= {}).auto_run = (id, result) => handle?.waitedRunEnded?.(id, result);
   start();
 
   ctx.registry.register({

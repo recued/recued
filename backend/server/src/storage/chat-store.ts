@@ -28,6 +28,7 @@ import { createFileAttachmentLifecycle } from './file-attachment-lifecycle.js';
 import { createChatSavedDraftStore, ensureChatSavedDraftSchema, type ChatSavedDraftStore } from './chat-saved-draft-store.js';
 import type Database from 'better-sqlite3';
 import { REQUEST_EVIDENCE_LIMITS, type RequestEvidenceWindow } from '../chat-request-evidence.js';
+import { toolCallsAsRead, toolRowAsRead } from '../chat-tool-row.js';
 import {
   chatToolCallFromMetadata, createChatToolCallStore, settleChatToolCall,
   type ChatToolCallStore, type ChatToolCallSettlement, type StoredChatToolCall,
@@ -1322,6 +1323,7 @@ const messageFromRow = async (
       getKey,
     );
     content = decodeStoredPromptParts(stored, role).primary.text;
+    if (role === 'tool') content = toolRowAsRead(content, row.ts);
   } catch (err) {
     if (err instanceof ChatVaultLockedError) {
       // Operational failure — vault is locked; the caller must see
@@ -1351,7 +1353,8 @@ const messageFromRow = async (
         { session_id: row.session_id, message_id: row.message_id },
         getKey,
       );
-      tool_calls = parseToolCalls(storedToolCalls);
+      const stored = parseToolCalls(storedToolCalls);
+      tool_calls = stored && toolCallsAsRead(stored, row.ts);
     } catch (err) {
       if (err instanceof ChatVaultLockedError) throw err;
       tool_calls = undefined;
@@ -3979,7 +3982,8 @@ export const createChatStore = (
         { session_id: row.session_id, message_id: row.message_id },
         getKey,
       );
-      const content = decodeStoredPromptParts(stored, row.role).primary.text;
+      const decoded = decodeStoredPromptParts(stored, row.role).primary.text;
+      const content = row.role === 'tool' ? toolRowAsRead(decoded, row.ts) : decoded;
       return {
         readable: true,
         item_id: row.message_id,

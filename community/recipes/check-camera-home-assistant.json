@@ -1,6 +1,6 @@
 {
   "recipe_id": "check-camera-home-assistant",
-  "version": 3,
+  "version": 4,
   "chat_exposed": true,
   "ttl": 0,
   "metadata": {
@@ -374,7 +374,7 @@
       "id": "sensor_changed_before",
       "transform": "coalesce",
       "values": [
-        "{{context.recipe.sensor_changed}}",
+        "{{context.recipe.movement_seen}}",
         "{{step.sensor_changed}}"
       ]
     },
@@ -670,6 +670,30 @@
           "value": "{{step.alert_text}}"
         }
       ]
+    },
+    {
+      "id": "look_missed",
+      "transform": "all",
+      "conditions": [
+        "{{step.ready}} equal false",
+        "{{step.idle}} equal false",
+        "{{step.alert_tried}} equal false"
+      ]
+    },
+    {
+      "id": "movement_open",
+      "transform": "any",
+      "conditions": [
+        "{{step.look_missed}} equal true",
+        "{{step.alert_tried}} not_equal {{step.alert_reached}}"
+      ]
+    },
+    {
+      "id": "movement_seen",
+      "transform": "ternary",
+      "if": "{{step.movement_open}}",
+      "then": "{{step.sensor_changed_before}}",
+      "else": "{{step.sensor_changed}}"
     }
   ]
 }

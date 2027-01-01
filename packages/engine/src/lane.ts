@@ -132,7 +132,7 @@ export const invokeGoverned = async (
 export class RunKilledError extends Error {
   readonly code = 'run_killed';
   constructor() {
-    super('run killed by the owner via the live active-list');
+    super('The run was stopped before it finished.');
     this.name = 'RunKilledError';
   }
 }

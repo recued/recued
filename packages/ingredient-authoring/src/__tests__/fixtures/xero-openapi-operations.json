@@ -7,11 +7,11 @@
   "document_count": 13,
   "total_path_count": 297,
   "total_operation_count": 477,
-  "selected_operation_count": 453,
-  "excluded_operation_count": 24,
+  "selected_operation_count": 438,
+  "excluded_operation_count": 39,
   "pack_counts": {
     "xero-accounting-ledger": 74,
-    "xero-accounting-operations": 73,
+    "xero-accounting-operations": 58,
     "xero-accounting-sales": 66,
     "xero-app-store": 4,
     "xero-assets": 6,
@@ -27,23 +27,24 @@
   },
   "method_counts": {
     "DELETE": 29,
-    "GET": 254,
+    "GET": 245,
     "PATCH": 1,
-    "POST": 108,
-    "PUT": 61
+    "POST": 106,
+    "PUT": 57
   },
   "risk_counts": {
     "admin": 10,
     "destructive": 130,
-    "read": 254,
-    "write": 59
+    "read": 245,
+    "write": 53
   },
   "exclusion_counts": {
     "application/octet-stream": 22,
-    "multipart/form-data": 2
+    "multipart/form-data": 2,
+    "withdrawn": 15
   },
   "pagination_operation_count": 52,
-  "capture_operation_count": 27,
+  "capture_operation_count": 25,
   "release_manifest": {
     "url": "https://raw.githubusercontent.com/XeroAPI/Xero-OpenAPI/e952d0bda3628facbf7afc5990ad6a0e7e77bd1e/manifest.json",
     "sha256": "da2a6f9292e899a8db3810444cb8a6c2278f158839427154d3b6cf467485e98b",
@@ -115,8 +116,8 @@
       ],
       "path_count": 138,
       "operation_count": 235,
-      "selected_operation_count": 213,
-      "excluded_operation_count": 22,
+      "selected_operation_count": 198,
+      "excluded_operation_count": 37,
       "paths": {
         "/Accounts": {
           "get": {
@@ -17923,10 +17924,10 @@
       "path": "/ExpenseClaims",
       "wire_path": "/api.xro/2.0/ExpenseClaims",
       "operation_id": "getExpenseClaims",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_expense_claims",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -17947,44 +17948,44 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "If-Modified-Since",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.if-modified-since"
+          "emitted_key": null
         },
         {
           "name": "where",
           "in": "query",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.where"
+          "emitted_key": null
         },
         {
           "name": "order",
           "in": "query",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.order"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
@@ -18329,38 +18330,13 @@
         "ExpenseClaims[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.if-modified-since",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "query.where",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "query.order",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "ExpenseClaims",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -18368,10 +18344,10 @@
       "path": "/ExpenseClaims",
       "wire_path": "/api.xro/2.0/ExpenseClaims",
       "operation_id": "createExpenseClaims",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "create_expense_claims",
+      "op": null,
       "request_media": [
         "application/json"
       ],
@@ -18394,22 +18370,22 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "Idempotency-Key",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.idempotency-key"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [
@@ -19092,32 +19068,13 @@
         "ExpenseClaims[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.idempotency-key",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "body.ExpenseClaims",
-          "type": "array",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "ExpenseClaims",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -19125,10 +19082,10 @@
       "path": "/ExpenseClaims/{ExpenseClaimID}",
       "wire_path": "/api.xro/2.0/ExpenseClaims/{{ExpenseClaimID}}",
       "operation_id": "getExpenseClaim",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_expense_claim",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -19149,22 +19106,22 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ExpenseClaimID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ExpenseClaimID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
@@ -19509,26 +19466,13 @@
         "ExpenseClaims[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ExpenseClaimID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "result_path": "ExpenseClaims",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -19536,10 +19480,10 @@
       "path": "/ExpenseClaims/{ExpenseClaimID}",
       "wire_path": "/api.xro/2.0/ExpenseClaims/{{ExpenseClaimID}}",
       "operation_id": "updateExpenseClaim",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "update_expense_claim",
+      "op": null,
       "request_media": [
         "application/json"
       ],
@@ -19562,33 +19506,33 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "Idempotency-Key",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.idempotency-key"
+          "emitted_key": null
         },
         {
           "name": "ExpenseClaimID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ExpenseClaimID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [
@@ -20271,38 +20215,13 @@
         "ExpenseClaims[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.idempotency-key",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "ExpenseClaimID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body.ExpenseClaims",
-          "type": "array",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "ExpenseClaims",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -20310,10 +20229,10 @@
       "path": "/ExpenseClaims/{ExpenseClaimID}/History",
       "wire_path": "/api.xro/2.0/ExpenseClaims/{{ExpenseClaimID}}/History",
       "operation_id": "getExpenseClaimHistory",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_expense_claim_history",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -20334,22 +20253,22 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ExpenseClaimID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ExpenseClaimID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
@@ -20358,26 +20277,13 @@
         "HistoryRecords[].DateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ExpenseClaimID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "result_path": "HistoryRecords",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -20385,10 +20291,10 @@
       "path": "/ExpenseClaims/{ExpenseClaimID}/History",
       "wire_path": "/api.xro/2.0/ExpenseClaims/{{ExpenseClaimID}}/History",
       "operation_id": "createExpenseClaimHistory",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "create_expense_claim_history",
+      "op": null,
       "request_media": [
         "application/json"
       ],
@@ -20411,33 +20317,33 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "Idempotency-Key",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.idempotency-key"
+          "emitted_key": null
         },
         {
           "name": "ExpenseClaimID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ExpenseClaimID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [
@@ -20448,38 +20354,13 @@
         "HistoryRecords[].DateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.idempotency-key",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "ExpenseClaimID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body.HistoryRecords",
-          "type": "array",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "HistoryRecords",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -41463,10 +41344,10 @@
       "path": "/Receipts",
       "wire_path": "/api.xro/2.0/Receipts",
       "operation_id": "getReceipts",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_receipts",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -41487,55 +41368,55 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "If-Modified-Since",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.if-modified-since"
+          "emitted_key": null
         },
         {
           "name": "where",
           "in": "query",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.where"
+          "emitted_key": null
         },
         {
           "name": "order",
           "in": "query",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.order"
+          "emitted_key": null
         },
         {
           "name": "unitdp",
           "in": "query",
           "required": false,
           "schema_type": "number",
-          "emitted_type": "number",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.unitdp"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
@@ -41552,44 +41433,13 @@
         "Receipts[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.if-modified-since",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "query.where",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "query.order",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "query.unitdp",
-          "type": "number",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "Receipts",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -41597,10 +41447,10 @@
       "path": "/Receipts",
       "wire_path": "/api.xro/2.0/Receipts",
       "operation_id": "createReceipt",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "create_receipt",
+      "op": null,
       "request_media": [
         "application/json"
       ],
@@ -41623,33 +41473,33 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "unitdp",
           "in": "query",
           "required": false,
           "schema_type": "number",
-          "emitted_type": "number",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.unitdp"
+          "emitted_key": null
         },
         {
           "name": "Idempotency-Key",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.idempotency-key"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [
@@ -41676,38 +41526,13 @@
         "Receipts[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.unitdp",
-          "type": "number",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "header.idempotency-key",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "body.Receipts",
-          "type": "array",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "Receipts",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -41715,10 +41540,10 @@
       "path": "/Receipts/{ReceiptID}",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}",
       "operation_id": "getReceipt",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_receipt",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -41739,33 +41564,33 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         },
         {
           "name": "unitdp",
           "in": "query",
           "required": false,
           "schema_type": "number",
-          "emitted_type": "number",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.unitdp"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
@@ -41782,32 +41607,13 @@
         "Receipts[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.unitdp",
-          "type": "number",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "Receipts",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -41815,10 +41621,10 @@
       "path": "/Receipts/{ReceiptID}",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}",
       "operation_id": "updateReceipt",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "update_receipt",
+      "op": null,
       "request_media": [
         "application/json"
       ],
@@ -41841,44 +41647,44 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         },
         {
           "name": "unitdp",
           "in": "query",
           "required": false,
           "schema_type": "number",
-          "emitted_type": "number",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "query.unitdp"
+          "emitted_key": null
         },
         {
           "name": "Idempotency-Key",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.idempotency-key"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [
@@ -41905,44 +41711,13 @@
         "Receipts[].User.UpdatedDateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.unitdp",
-          "type": "number",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "header.idempotency-key",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "body.Receipts",
-          "type": "array",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "Receipts",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -41950,10 +41725,10 @@
       "path": "/Receipts/{ReceiptID}/Attachments",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}/Attachments",
       "operation_id": "getReceiptAttachments",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_receipt_attachments",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -41974,48 +41749,35 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
       "request_internal_paths": [],
       "response_read_only_paths": [],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "result_path": "Attachments",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -42023,10 +41785,10 @@
       "path": "/Receipts/{ReceiptID}/Attachments/{AttachmentID}",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}/Attachments/{{AttachmentID}}",
       "operation_id": "getReceiptAttachmentById",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_receipt_attachment_by_id",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -42047,88 +41809,57 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         },
         {
           "name": "AttachmentID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "AttachmentID"
+          "emitted_key": null
         },
         {
           "name": "contentType",
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.contenttype"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
       "request_internal_paths": [],
       "response_read_only_paths": [],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "AttachmentID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.contenttype",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
+      "emitted_args": [],
       "result_path": null,
       "pagination": null,
-      "response_capture": {
-        "kind": "file_ref",
-        "mime_type": "application/octet-stream",
-        "filename_source": {
-          "kind": "header"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "response_capture": null,
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -42136,10 +41867,10 @@
       "path": "/Receipts/{ReceiptID}/Attachments/{FileName}",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}/Attachments/{{FileName}}",
       "operation_id": "getReceiptAttachmentByFileName",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_receipt_attachment_by_file_name",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -42160,88 +41891,57 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         },
         {
           "name": "FileName",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "FileName"
+          "emitted_key": null
         },
         {
           "name": "contentType",
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.contenttype"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
       "request_internal_paths": [],
       "response_read_only_paths": [],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "FileName",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.contenttype",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
+      "emitted_args": [],
       "result_path": null,
       "pagination": null,
-      "response_capture": {
-        "kind": "file_ref",
-        "mime_type": "application/octet-stream",
-        "filename_source": {
-          "kind": "header"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "response_capture": null,
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -42417,10 +42117,10 @@
       "path": "/Receipts/{ReceiptID}/History",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}/History",
       "operation_id": "getReceiptHistory",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "get_receipt_history",
+      "op": null,
       "request_media": [],
       "selected_request_media": null,
       "request_body_shape": null,
@@ -42441,22 +42141,22 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [],
@@ -42465,26 +42165,13 @@
         "HistoryRecords[].DateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "result_path": "HistoryRecords",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -42492,10 +42179,10 @@
       "path": "/Receipts/{ReceiptID}/History",
       "wire_path": "/api.xro/2.0/Receipts/{{ReceiptID}}/History",
       "operation_id": "createReceiptHistory",
-      "selected": true,
-      "exclusion_reason": null,
+      "selected": false,
+      "exclusion_reason": "Xero is retiring Classic Expenses in February 2027. Its newer Expenses product has no equivalent public API.",
       "pack": "xero-accounting-operations",
-      "op": "create_receipt_history",
+      "op": null,
       "request_media": [
         "application/json"
       ],
@@ -42518,33 +42205,33 @@
           "in": "header",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.xero-tenant-id"
+          "emitted_key": null
         },
         {
           "name": "Idempotency-Key",
           "in": "header",
           "required": false,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "header.idempotency-key"
+          "emitted_key": null
         },
         {
           "name": "ReceiptID",
           "in": "path",
           "required": true,
           "schema_type": "string",
-          "emitted_type": "string",
+          "emitted_type": null,
           "serialization": "scalar",
           "pagination_owned": false,
           "credential_owned": false,
-          "emitted_key": "ReceiptID"
+          "emitted_key": null
         }
       ],
       "request_read_only_paths": [
@@ -42555,38 +42242,13 @@
         "HistoryRecords[].DateUTC"
       ],
       "response_write_only_paths": [],
-      "emitted_args": [
-        {
-          "key": "header.xero-tenant-id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.idempotency-key",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "ReceiptID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body.HistoryRecords",
-          "type": "array",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "result_path": "HistoryRecords",
+      "emitted_args": [],
+      "result_path": null,
       "pagination": null,
       "response_capture": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent"
+      "risk": null,
+      "approval": null,
+      "idempotency": null
     },
     {
       "spec": "accounting",
@@ -58581,12 +58243,6 @@
           "affects_target": true
         },
         {
-          "key": "body.isEligibleForKiwiSaver",
-          "type": "boolean",
-          "required": false,
-          "affects_target": true
-        },
-        {
           "key": "body.esctRatePercentage",
           "type": "number",
           "required": false,
@@ -58643,6 +58299,18 @@
         {
           "key": "body.studentLoanAsAt",
           "type": "string",
+          "required": false,
+          "affects_target": true
+        },
+        {
+          "key": "body.kiwiSaverStatus",
+          "type": "string",
+          "required": false,
+          "affects_target": true
+        },
+        {
+          "key": "body.registeredForGST",
+          "type": "boolean",
           "required": false,
           "affects_target": true
         }
@@ -71459,37 +71127,6 @@
         "Total": {
           "type": "number",
           "format": "double"
-        }
-      }
-    },
-    {
-      "recipe_id": "expense-claim-directory-xero",
-      "spec": "accounting",
-      "operation_id": "getExpenseClaims",
-      "pack": "xero-accounting-operations",
-      "op": "get_expense_claims",
-      "result_path": "ExpenseClaims",
-      "workflow_path": null,
-      "fields": {
-        "ExpenseClaimID": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "Status": {
-          "type": "string",
-          "format": null
-        },
-        "Total": {
-          "type": "number",
-          "format": "double"
-        },
-        "AmountDue": {
-          "type": "number",
-          "format": "double"
-        },
-        "PaymentDueDate": {
-          "type": "string",
-          "format": null
         }
       }
     },

@@ -3,7 +3,7 @@
  *  so each kind stands here beside its near misses. */
 import { describe, expect, it } from 'vitest';
 
-import { DEAL, DEAL_CHANGED, MAIL, NEW_MAIL, aiOn, conflictsOf, linesOf, step, type Automation, type Step } from './owners-automations.js';
+import { DEAL, DEAL_CHANGED, MAIL, NEW_MAIL, aiOn, conflictsOf, linesOf, step, taskOfFile, type Automation, type Step } from './owners-automations.js';
 
 const setsDeal = (id: string, properties: Record<string, unknown>, more: Partial<Automation> = {}): Automation => ({
   id, on: [DEAL_CHANGED], steps: [step(`set_${id}`, 'acme.crm.deal.update', { deal_id: DEAL, properties })], ...more,
@@ -239,6 +239,16 @@ describe('one takes away what the other works on', () => {
     const opens: Automation = { id: 'o', on, steps: [step('open', 'core.storage.file.read', place)] };
     expect(linesOf([puts, opens], 'o')).toEqual(['open: “Auto p” moves or deletes the same file. If it goes first, this step does not find it.']);
     expect(linesOf([puts, opens], 'p')).toEqual(['put: “Auto o” works on the same file, which this step moves or deletes. If this goes first, “Auto o” does not find it.']);
+  });
+  it('knows a file that a start fills in for the one its event names, and not one the owner picked (D-427 §3.5)', () => {
+    const byEvent = taskOfFile('a', {}, '{{context.event.payload.record_id}}');
+    const filled = taskOfFile('b', { fills: 'file' });
+    const twice = (id: string, other: string): string[] => [`make_${id}: “Auto ${other}” also makes a task from the same file, with the same title. You can end up with two.`];
+    expect(linesOf([byEvent, filled], 'a')).toEqual(twice('a', 'b'));
+    expect(linesOf([byEvent, filled], 'b')).toEqual(twice('b', 'a'));
+    expect(linesOf([filled, taskOfFile('c', { fills: 'file' })], 'c')).toEqual(twice('c', 'b'));
+    expect(linesOf([byEvent, taskOfFile('b')], 'a')).toEqual([]);
+    expect(linesOf([byEvent, { ...filled, on: ['data.file.receipts.file.created'] }], 'a')).toEqual([]);
   });
   it('is silent when each works on the email of its own event', () => {
     expect(linesOf([gone, { ...files, on: ['data.mail.**.updated'] }], 'f')).toEqual([]);

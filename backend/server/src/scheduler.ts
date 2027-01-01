@@ -35,7 +35,7 @@ import {
 } from '@recued/scheduler';
 import { selectRecurringScheduleTick } from './automation-start-decisions.js';
 import { handleExecute, type ExecuteHandlerDeps } from './execute-handler.js';
-import { executeResponseAuditRunId, type ExecuteRequest } from './types.js';
+import { executeResponseAuditRunId, type ExecuteRequest, type ExecuteResponse } from './types.js';
 import { withScheduleFailureTest } from './storage/schedule-failure-tests.js';
 import type { ScheduleStore } from './schedule-store.js';
 import { skipScheduleForMailboxSync } from './schedule-mailbox-sync.js';
@@ -50,6 +50,9 @@ import {
   automationNameOf,
   describeFilesUnsavedNotice,
   filesUnsavedOf,
+  firstErrorOf,
+  runWasStopped,
+  settleWaitedRun,
   type AutomationUnitRef,
 } from './automation-failure-reporter.js';
 import { isRunRefusedForNow } from './pause-approval.js';
@@ -147,6 +150,9 @@ export interface SchedulerHandle {
    *  and returns the list of schedule_ids that fired. */
   tick(): Promise<string[]>;
   refreshReviewedWake?(): void;
+  /** D-268 amendment 4 — how a run a schedule started ended that had waited for the owner's yes or for a peer: on that
+   *  schedule's books as its fire's own end would have been. The fire's times stand. */
+  waitedRunEnded?(schedule_id: string, result: ExecuteResponse, request: ExecuteRequest): void;
 }
 
 /** Truncate a timestamp to the start of its minute. */
@@ -229,13 +235,29 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
     return typeof runAt === 'number' && Number.isFinite(runAt) ? runAt : null;
   };
 
-  /** A run the restart stopped: the drain kills what is still running once
-   *  its grace is up. That is the server going away, not the recipe failing,
-   *  so it moves no failure counter and sends the owner no failure notice — an
-   *  update would otherwise page them about every schedule it interrupted. An
-   *  owner's own kill outside a stop is still booked as before. */
-  const stoppedByRestart = (code: unknown, terminated?: string): boolean =>
-    (terminated === 'killed' || code === 'run_killed') && (stopped || draining());
+  /** Off with failures on its count, Recued turned it off: the owner's own switch clears them (`schedule-handler.ts`). */
+  const stoppedOverFailures = (schedule: Schedule): boolean =>
+    !isOneShot(schedule) && !schedule.enabled && (schedule.consecutive_failures ?? 0) > 0;
+
+  const waitedRunEnded = (schedule_id: string, result: ExecuteResponse, request: ExecuteRequest): void => {
+    const schedule = config.store.get(schedule_id);
+    if (schedule === null || runWasStopped(result)) return;
+    // What it ran then: the owner may have given it something else to run since, which is not what this says anything of.
+    const { recipe_id = schedule.recipe_id, dish_id } = request;
+    const already_off = isOneShot(schedule) || recipe_id !== schedule.recipe_id || dish_id !== schedule.dish_id ? 'otherwise' as const
+      : schedule.enabled ? undefined : stoppedOverFailures(schedule) ? 'over_failures' as const : 'otherwise' as const;
+    const ended = settleWaitedRun(result, { unit: unitOfSchedule({ ...schedule, recipe_id, dish_id }), already_off, tell: config.onAutomationFailure,
+      prior_consecutive_failures: schedule.consecutive_failures ?? 0, threshold: config.failureThreshold ?? CIRCUIT_BREAKER_THRESHOLD });
+    if (ended === undefined) return;
+    config.store.updateRun(schedule_id, {
+      ...(already_off !== undefined ? {}
+        : { consecutive_failures: ended.consecutive_failures, ...(ended.disarm ? { enabled: false } : {}) }),
+      // The row says how its last fire went: this run's, until a later one.
+      ...(ended.error !== undefined && schedule.held_run_id !== undefined && schedule.held_run_id === executeResponseAuditRunId(result)
+        ? { last_status: 'error' as const, last_error: ended.error } : {}),
+    });
+    emitSchedule(config.executeDeps.eventBus, 'updated');
+  };
 
   const skipForMailboxSync = (schedule: Schedule, at: number): boolean =>
     skipScheduleForMailboxSync(config.store, schedule, at, now(),
@@ -264,10 +286,9 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       return false;
     }
     const oneShot = isOneShot(schedule);
-    // The owner can add or undo a skip while this run is executing.
-    const nextRun = () => oneShot ? null : nextScheduleMatch(
-      config.store.get(schedule.schedule_id) ?? schedule, fireAt + 60_000, config.serverTimeZone?.(),
-    );
+    // The owner can add or undo a skip while this run is executing, and a run that had waited can stop the schedule.
+    const rowNow = (): Schedule => config.store.get(schedule.schedule_id) ?? schedule;
+    const nextRun = () => oneShot ? null : nextScheduleMatch(rowNow(), fireAt + 60_000, config.serverTimeZone?.());
     const visibleFailure = (failure: unknown): string => {
       const presented = presentAutomationFailure(failure);
       if (presented.redacted) {
@@ -295,21 +316,23 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       needs?: readonly RunNeed[],
       // D-402 slice E4b — the failing run, so a hand-off's notice can carry it on in Chat.
       run_id?: string,
-    ): { consecutive_failures: number; enabled?: false } => {
+    ): { consecutive_failures?: number; enabled?: false } => {
       const unit = unitOfSchedule(schedule);
+      const row = rowNow();
+      if (stoppedOverFailures(row)) return {};
       const report = decideAutomationFailure({
         unit,
         code,
         total_refusal,
         reason,
-        prior_consecutive_failures: schedule.consecutive_failures ?? 0,
+        prior_consecutive_failures: row.consecutive_failures ?? 0,
         threshold: config.failureThreshold ?? CIRCUIT_BREAKER_THRESHOLD,
         needs,
         run_id,
       });
       // A `conditional` code is the recipe deciding not to act and being right
       // to. It leaves the counter alone — it is not an episode and never was.
-      if (report.not_a_failure) return { consecutive_failures: schedule.consecutive_failures ?? 0 };
+      if (report.not_a_failure) return { consecutive_failures: row.consecutive_failures ?? 0 };
       if (report.notice) {
         try {
           config.onAutomationFailure?.(report.notice, unit);
@@ -483,12 +506,14 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       // shape failures (bad_request / recipe_not_found) throw RpcError and
       // land in the catch block below.
       const mailSkip = automatedMailSkipReason(result);
+      // By the owner, or by a restart, whose drain kills what is still
+      // running once its grace is up. Neither is the recipe failing, so it
+      // moves no failure counter and sends the owner no failure notice — an
+      // update would otherwise page them about every schedule it interrupted.
+      const runStopped = runWasStopped(result);
       const lastError = mailSkip ?? (result.success || heldForAnswer
         ? null
-        : visibleFailure(
-          (result.errors[0] as { message?: string } | undefined)?.message
-            ?? 'execution failed',
-        ));
+        : visibleFailure(firstErrorOf(result)?.message ?? 'execution failed'));
       // D-268 — a run can report `success: true` and still have produced
       // nothing: a `foreach` is continue-on-error by design, so a step whose
       // every item was refused leaves the run green. `runYieldIsTotalRefusal`
@@ -501,9 +526,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
       const failed = !result.success && !heldForAnswer;
       const firstCode = (result.errors[0] as { code?: string } | undefined)?.code;
       const auditRunId = executeResponseAuditRunId(result);
-      const failurePart = heldForAnswer || mailSkip !== undefined ? {}
-        : failed && stoppedByRestart(firstCode, result.run_terminated)
-        ? { consecutive_failures: schedule.consecutive_failures ?? 0 }
+      const failurePart = heldForAnswer || mailSkip !== undefined || runStopped ? {}
         : failed || totalRefusal
         ? failurePatch(
           lastError ?? 'This run attempted items and every one was refused.',
@@ -514,7 +537,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
           (result as { run_needs?: readonly RunNeed[] }).run_needs,
           auditRunId,
         )
-        : { consecutive_failures: 0 };
+        : stoppedOverFailures(rowNow()) ? {} : { consecutive_failures: 0 };
       config.store.updateRun(schedule.schedule_id, {
         last_run_at: fireAt,
         next_run_at: nextRun(),
@@ -555,7 +578,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
         next_run_at: nextRun(),
         last_status: 'error',
         last_error: reason,
-        ...(stoppedByRestart(code)
+        ...(code === 'run_killed'
           ? {}
           : failurePatch(reason, typeof code === 'string' ? code : undefined, false, undefined,
             typeof (e as { run_id?: unknown } | null)?.run_id === 'string' ? (e as { run_id: string }).run_id : undefined)),
@@ -806,6 +829,7 @@ export const createScheduler = (config: SchedulerConfig): SchedulerHandle => {
 
   return {
     refreshReviewedWake,
+    waitedRunEnded,
     start() {
       if (handle !== null) return;
       stopped = false;

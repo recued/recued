@@ -27,6 +27,13 @@ const findings = (step: Record<string, unknown>): string[] =>
     .map((i) => i.message);
 
 describe('kernel required-input validator rule', () => {
+  it('D-438 keeps campaign arguments required on installed, lowered steps', () => {
+    expect(findings({ id: 'read', ingredient: 'campaign-review', input: {} }))
+      .toEqual(['campaign-review requires input.campaign']);
+    expect(findings({ id: 'choose', ingredient: 'campaign-decide', input: { campaign: 'default', revision: 1 } }))
+      .toEqual(['campaign-decide requires input.id', 'campaign-decide requires input.decision']);
+  });
+
   it('D-434 still checks the two required fields after the op is lowered', () => {
     const ingredient = 'webhook-conversation-track';
     const event_ref = '{{context.webhook.event_ref}}';

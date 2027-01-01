@@ -61,6 +61,7 @@ import {
 } from './validate/references.js';
 import { validateQualityChecks } from './validate/quality.js';
 import { validateContracts } from './validate/contracts.js';
+import { validateImport } from './validate/import.js';
 import { validateKernelArguments } from './validate/kernel-arguments.js';
 
 /** Validation severity tiers.
@@ -132,6 +133,7 @@ export const validateRecipe = (input: unknown): ValidationResult => {
   validateConnectionSettings(r, add);
   validateVariables(r, declaredStepIds, add);
   validateOutput(r, declaredStepIds, add);
+  validateImport(r, add);
   validateReferences(r, declaredStepIds, add);
   validateForwardReferences(r, add);
   validateQualityChecks(r, add);

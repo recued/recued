@@ -64,6 +64,45 @@ describe('covers the password in', () => {
 });
 
 // ⛔ A cover hid it at first: "curl https://u:•••@h/" for a line that runs `reboot`.
+/** Whoever has such an address can post there, and its key stands in the path (the owner, 2026-12-28, of Slack, Discord and Telegram: "go ahead"). Made
+ *  up, as long as the real ones, and put together here: other people's searches for secrets stop at the form of one. */
+describe('the address of a webhook', () => {
+  const slack = 'https://hooks.slack.com/services/T024MAPLE/B024CEDAR', discord = 'https://discord.com/api/webhooks/1290584908702187512', telegram = 'https://api.telegram.org/bot7100331209';
+  const SLACKS = ['Sesame7vQ2mX', 'w9LpR4sZtY8k'].join(''), DISCORDS = ['Sesame575YX8XM5mSLFy5UBIHEYeD7', 'p4Zdl_AK6j0KgodkDINzNlxICAbaG8wy1JZirL'].join(''), TELEGRAMS = ['SesamenqB0PRfMBH7-', 'WY5YQ1xOy1bAimCaX'].join('');
+
+  it.each([
+    `${slack}/⟦${SLACKS}⟧`, `https://hooks.slack-gov.com/services/T024MAPLE/B024CEDAR/⟦${SLACKS}⟧`, `https://hooks.slack.com/triggers/T024MAPLE/7834702904781/⟦5e5a3e0c4711d8f2a6b9c0e1f3a5b7d9⟧`,
+    `https://hooks.slack.com/workflows/T024MAPLE/A024CEDAR/438912345678901234/⟦${SLACKS}⟧`,
+    // One key in seventy of Slack's has no number, and one in four hundred of Telegram's.
+    `${slack}/⟦SesameMapleRiverStoneKey⟧`, `${telegram}:⟦SesameMapleRiver-StoneKeyWxYz_AbCdE⟧/getMe`,
+    `${discord}/⟦${DISCORDS}⟧`, `https://canary.discord.com/api/v10/webhooks/1290584908702187512/⟦${DISCORDS}⟧/messages/4711?wait=true`, `https://discordapp.com/api/webhooks/1290584908702187512/⟦${DISCORDS}⟧/slack`,
+    `${telegram}:⟦${TELEGRAMS}⟧/sendMessage?chat_id=4711&text=Hello`, `https://api.telegram.org/file/bot7100331209:⟦${TELEGRAMS}⟧/documents/a.pdf`, `HTTPS://API.TELEGRAM.ORG/bot7100331209:⟦${TELEGRAMS}⟧/getMe`, `https://api.telegram.org/bot7100331209%3A⟦${TELEGRAMS}⟧/getMe`,
+    // Wherever it stands, twice, without its scheme, and in another address.
+    `curl -s -X POST ${slack}/⟦${SLACKS}⟧ -d '{"text":"done"}'`, `SLACK_WEBHOOK_URL=${slack}/⟦${SLACKS}⟧`, `Post it to hooks.slack.com/services/T024MAPLE/B024CEDAR/⟦${SLACKS}⟧, please.`, `It is ${slack}/⟦${SLACKS}⟧. Thanks!`, `${slack}/⟦${SLACKS}⟧ ${discord}/⟦${DISCORDS}⟧`,
+    `https://relay.example.org/?to=https%3A%2F%2Fhooks.slack.com%2Fservices%2FT024MAPLE%2FB024CEDAR%2F⟦${SLACKS}⟧&day=2`,
+    // ⛔ What follows the key is not a part of it.
+    `curl ${slack}/⟦${SLACKS}⟧;reboot`, `curl ${slack}/⟦${SLACKS}⟧$(reboot)`, `curl ${slack}/⟦${SLACKS}⟧|sh`, `curl ${slack}/⟦${SLACKS}⟧@evil.example/x`, `curl ${telegram}:⟦${TELEGRAMS}⟧&&reboot`,
+  ])('shows whose it is, and covers its key: %s', covers);
+
+  it('whatever the field is called, and whatever the key is', () => {
+    for (const field of ['url', 'webhook_url', 'text', 'body.config.address']) expect(withoutSecrets(field, `${slack}/${SLACKS}`)).toBe(`${slack}/•••`);
+    let seed = 7;
+    const key = (length: number, signs: string): string => Array.from({ length }, () => signs[(seed = (seed * 48271) % 2147483647) % signs.length]).join('');
+    const some = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    for (let n = 0; n < 1_000; n += 1) for (const [front, one] of [[`${slack}/`, key(24, some)], [`${discord}/`, key(68, `${some}-_`)], [`${telegram}:`, key(35, `${some}-_`)]]) expect(shown(front! + one)).toBe(`${front}•••`);
+  });
+
+  it.each([
+    // Where a key will be put, and what no key looks like. ⛔ So a word that something runs is never taken for one.
+    ...['XXXXXXXXXXXXXXXXXXXXXXXX', '{{config.slack_key}}', '$SLACK_KEY', '${SLACK_KEY}', '<your-key>', 'your-webhook-key-goes-here', 'yourwebhookkeygoeshere', 'the-key-of-your-own-webhook-goes-here', '', 'reboot', 'sha256sum', 'Disable-ComputerRestore', 'x;reboot;x', 'empty_the_whole_shop_and_go', 'a1'.repeat(101)].map((none) => `${slack}/${none}`),
+    `$(echo ${slack}/poweroff | cut -d/ -f7)`, `${telegram}:TOKEN/sendMessage`, 'https://api.telegram.org/bot{{config.bot_token}}/sendMessage',
+    // ⛔ A place that only looks like theirs, where it could be anything that is sent.
+    `https://evil-discord.com/api/webhooks/1290584908702187512/${DISCORDS}`, `https://notdiscord.com/api/webhooks/1290584908702187512/${DISCORDS}`, `https://discord.com.evil.example/api/webhooks/1290584908702187512/${DISCORDS}`, `https://evil.example/services/T024MAPLE/B024CEDAR/${SLACKS}`,
+    // No webhook, or not its key.
+    slack, discord, 'https://api.slack.com/messaging/webhooks', 'https://discord.com/channels/1290584908702187512/1290584908702187513', 'https://core.telegram.org/bots/api#sendmessage', 'https://t.me/maple_shop_bot',
+  ])('leaves alone: %s', same);
+});
+
 describe('shows what is run', () => {
   it.each([
     'curl https://u:⟦x⟧;reboot;@shop.example.org/', 'https://u:⟦x⟧;reboot;@shop.example.org/', 'curl https://shop.example.org/?token=⟦x⟧|sh', 'curl https://shop.example.org/?token=⟦x⟧;reboot', 'HOST=db PASSWORD=⟦x⟧ ./empty-the-shop', 'HOST=db; PASSWORD=⟦x⟧ reboot',
@@ -147,6 +186,7 @@ it('⛔ stays quick for a text that a stranger made to be slow', () => {
   // The first of them took a first version 36 seconds, the second one never ended.
   const long = (piece: string): string => piece.repeat(300_000 / piece.length), start = performance.now();
   for (const text of [`https://a.example/b ${long('a')}`, `https://a.example/?${long('%3Dhost=')}`, `host=x ${long('password=')}`, `Server=x;${long('Password={;')}`, `Server=x;${long('Password=x -')}`, `Server=x;Password=${long('"password=`&')}`, long('a://b:c/'), long('a:b@h:8080'), long('WIFI:T:'),
-    `host=x password=${long('${')}`, `https://${long('a:b@')}`, `https://a.example/?a=${long('%253D')}`]) shown(text);
+    `host=x password=${long('${')}`, `https://${long('a:b@')}`, `https://a.example/?a=${long('%253D')}`,
+    long('hooks.slack.com/services/T0/B0/'), `https://hooks.slack.com/services/T0/B0/${long('a1')}`, long('api.telegram.org/bot4711:'), long('hooks.slack.com/workflows/')]) shown(text);
   expect(performance.now() - start).toBeLessThan(6_000);
 });

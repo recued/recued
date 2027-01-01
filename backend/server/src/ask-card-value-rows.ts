@@ -17,6 +17,10 @@ const names: Readonly<Record<string, string>> = {
   // 2026-12-26 — of an appointment, and of what someone sent through one of the owner's links.
   timezone: 'Time zone', is_all_day: 'All day', 'metadata.reception_visitor_name': 'Visitor name', 'metadata.reception_mime_type': 'File type',
 };
+/** D-437 §5 — of the yes to an import, which is a call of a pack's own batch: it names what it saves instead of bringing it. */
+const ofAnImport: Readonly<Record<string, Partial<ServerPendingAskDetail>>> = {
+  import_id: { label: 'Import' }, on_changed: { label: 'Records with other values here' }, review_id: { detail: true },
+};
 /** 2026-12-26 — how long an appointment takes, which stood there as "Duration minutes: 60". */
 const lengthSaid = (minutes: number): string => (minutes >= 120 && minutes % 30 === 0 ? `${minutes / 60} hours`
   : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`);
@@ -80,6 +84,7 @@ export const readableCallRows = (
     const key = keys.get(row.label);
     if (!key || row.detail) return [row];
     const value = readArgPath(shown, key);
+    if (shown.import_id && shown.review_id && Object.hasOwn(ofAnImport, key)) return [{ ...row, ...ofAnImport[key] }];
     if (packRecords) {
       const changes = changeRows(key, value, byRecipe(key));
       if (changes) return [...changes.map(change => ({ ...row, ...change })),

@@ -794,6 +794,8 @@ export interface RecipeOutput {
   exchange?: RecipeExchangeOutput;
   /** D-419 §5.2 — the numbers it gives for a goal to follow, beside what it renders. */
   measures?: RecipeMeasure[];
+  /** D-437 §4.2 — one part of a long import: its records, and where the vendor's list goes on. */
+  import?: RecipeImport;
 }
 
 /** The most numbers one recipe gives. */
@@ -829,6 +831,42 @@ export interface ResolvedRecipeMeasure {
   complete: boolean;
   not_counted?: string;
 }
+
+/** D-437 §4.2 — an import. The recipe reads one part of a vendor's list and shapes its records; Recued runs it again for
+ *  each part, keeps the records and the place together, shows what would change, and saves them after one yes.
+ *
+ *  §5 — or an app hands the list in, a part with each run (`list` and `last` in place of `next`). The rest is the same.
+ *
+ *  ⛔ Such a recipe only reads: no saving, no sending, no AI step. So a part can always be run again. */
+export interface RecipeImport {
+  /** The records of this part: one ref to a list of {@link ImportRecord}. */
+  rows: string;
+  /** Where the list goes on: `{{step.<id>.next_position}}` of the step that reads `from` `{{context.import.position}}`. */
+  next?: string;
+  /** The app's own name for the list it hands in: one ref to a setting. Runs that give the same name add to one list. */
+  list?: string;
+  /** Beside `list`: one ref that is true with the last part, and false before. */
+  last?: string;
+  /** How many records there are, if the vendor says. */
+  total?: string;
+  /** The vendor account the part came from. When it changes, the import stops. */
+  account?: string;
+  /** The pack's batch operation that saves them (`recued-core.month-end-closer.task.batch`). Left out: the records are only
+   *  kept, for an app to work on. A list that an app hands in always names it. */
+  save?: string;
+}
+
+/** One record of an import. */
+export interface ImportRecord {
+  /** Made from the vendor's own ID, so that the same record has it again next time. */
+  id: string;
+  /** Its kind, where `save` can save several. */
+  entity?: string;
+  values: Record<string, unknown>;
+}
+
+/** What one part gave, as the finished run's steps had it. Nothing of it has been checked. */
+export interface ResolvedImportPart { rows: unknown; next?: unknown; list?: unknown; last?: unknown; total?: unknown; account?: unknown }
 
 /** D-232 § 19.3 — "output to exchange store and fire".
  *

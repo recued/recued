@@ -125,6 +125,25 @@ describe('the switch-on form', () => {
     editor.confirm();
     expect(editor.onConfirm).toHaveBeenCalledWith({}, {});
   });
+
+  it('D-427 §3.5 — a file may be left for each run, or for what starts it, unless a schedule is chosen here', () => {
+    const variables = { file: { label: 'Statement', type: 'file_ref' }, template } as unknown as Record<string, VariableDefault>;
+    const filled = { currentOverlay: { template: 'mtpl_a' }, variables, requireSettings: true };
+    const later = mount({ ...filled, filesLater: true });
+    later.confirm();
+    expect(later.onConfirm).toHaveBeenCalledWith({ template: 'mtpl_a' }, {});
+    // The other settings are still asked for, and so is the file on a form that starts a run.
+    for (const opts of [{ ...filled, currentOverlay: {}, filesLater: true }, filled]) {
+      const { onConfirm, confirm } = mount(opts);
+      confirm();
+      expect(onConfirm).not.toHaveBeenCalled();
+    }
+    const scheduled = mount({ ...filled, filesLater: true, schedules: [{ label: 'Daily', cron: '0 9 * * *' }] });
+    Object.assign(scheduled.overlay, { querySelector: (selector: string) =>
+      (selector === `[${CONFIG_EDITOR_SCHEDULE_ATTR}]` ? { value: '0 9 * * *' } : null) });
+    scheduled.confirm();
+    expect(scheduled.onConfirm).not.toHaveBeenCalled();
+  });
 });
 
 describe('a refused save says why', () => {
@@ -233,6 +252,8 @@ describe('what starts it — a trigger narrowed by its filter', () => {
       .toBe('a calendar invite arrives');
     // `received` is the store of files that arrive, not a folder.
     expect(eventTriggerInWords({ pattern: 'data.file.received.*.created' })).toBe('a file arrives');
+    expect(eventTriggerInWords({ pattern: 'data.file.bank.file.created', fills: 'sheet' }))
+      .toBe('a file arrives in the “bank” folder, and the recipe uses that file');
     expect(eventTriggerInWords({ pattern: 'data.file.scans.*.created' }))
       .toBe('a file arrives in the “scans” folder');
     expect(eventTriggerInWords({ pattern: 'data.calendar.local.*.updated' }))

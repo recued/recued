@@ -72,6 +72,7 @@ import { checklistHref, serveDocumentChecklist } from './handlers/document-check
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 import { receptionSourceKey } from '../../watch/source-registry.js';
 import { writeJson } from '../common/respond.js';
+import { createVisitorOf, type VisitorOf } from '../../network/visitor.js';
 import type { PublicEndpointRegistryStore } from '../../storage/public-endpoint-registry-store.js';
 import type { AuditLogStore } from '@recued/storage';
 import type { ReceptionRegistryCache } from './registry-cache.js';
@@ -119,7 +120,10 @@ import {
   createApprovalLinkPacketHandler,
   type ApprovalLinkNonceStore,
 } from './handlers/approval-link.js';
-import { writeReceptionLinkUnavailableResponse } from './handlers/reception-link-response.js';
+import { writeReceptionLinkHtmlResponse } from './handlers/reception-link-response.js';
+import {
+  renderReceptionLinkUnavailableHtml, renderReceptionRefusedHtml, renderReceptionTryLaterHtml,
+} from './handlers/reception-page-render.js';
 import type { ApprovalIntentStore } from '../../storage/reception-approval-store.js';
 import {
   createStatusLinkPacketHandler,
@@ -211,17 +215,13 @@ export interface ReceptionPortHandlerDeps {
   readonly getRateLimiter: () => ReceptionRateLimiter;
   readonly getPepper: () => Buffer;
   readonly now: () => number;
-  /** Codex review P1 #4 fold — trust gate for `X-Forwarded-For`. Direct
-   *  LAN / public listeners (no reverse proxy in front) MUST NOT trust
-   *  caller-supplied XFF — an anonymous visitor could rotate the
-   *  header per request to poison source-IP hashes + bypass per-IP
-   *  rate-limit buckets. Default false (cautious). Operators behind a
-   *  trusted proxy / Pro tunnel flip this on at boot.
-   *
-   *  Future hardening: a `trustedProxyCIDRs: string[]` config would
-   *  let mixed deployments accept XFF only when the socket peer is in
-   *  a configured CIDR; v1 ships the binary toggle. */
-  readonly trustForwardedFor?: boolean;
+  /** Whom a visit is counted for, behind a proxy too (`network/visitor.ts`).
+   *  Absent: the address the connection comes from. */
+  readonly visitorOf?: VisitorOf;
+  /** Hold a form to the scheme a proxy names in `X-Forwarded-Proto` as well
+   *  (`handlers/same-origin.ts`). Off unless the owner switched it on: where
+   *  two proxies stand in a row, the inner one often says http. */
+  readonly trustForwardedProto?: boolean;
   /** D-188 — master "Pause server" flag. When true, the reception door is
    *  CLOSED: every visitor-facing path (page render, static assets, intake
    *  submits, status) is rejected (503 server_paused) EXCEPT the `_health`
@@ -452,25 +452,6 @@ const redactUrl = (rawUrl: string): string => {
   return out.length === 0 ? path : `${path}?${out}`;
 };
 
-/** Best-effort client IP. Codex review P1 #4 fold — `X-Forwarded-For`
- *  is trusted ONLY when the deployment is behind a known proxy /
- *  Pro tunnel (caller sets `trustForwardedFor: true`). On direct LAN
- *  / public listeners the header is caller-supplied + would let an
- *  anonymous visitor rotate the value per request, poisoning the
- *  source-IP hashes + bypassing per-IP rate-limit buckets. The hash
- *  function in `server-secret-pepper.ts` is the single boundary at
- *  which the raw IP turns into the persisted shape. */
-const clientIp = (req: IncomingMessage, trustForwardedFor: boolean): string => {
-  if (trustForwardedFor) {
-    const fwd = req.headers['x-forwarded-for'];
-    if (typeof fwd === 'string' && fwd.length > 0) {
-      const [first] = fwd.split(',');
-      if (first) return first.trim();
-    }
-  }
-  return req.socket.remoteAddress ?? '0.0.0.0';
-};
-
 const writeAccessLog = (
   deps: ReceptionPortHandlerDeps,
   input: {
@@ -505,25 +486,41 @@ const writeAccessLog = (
   }
 };
 
-/** Content negotiation for link page visits and approval form responses. */
-const writeGoneResponse = (
-  req: IncomingMessage,
-  res: ServerResponse,
-  route: NonNullable<ReturnType<typeof parsePath>>,
-  newer_link = false,
-): void => {
-  const isPageVisit = req.method === 'GET' && route.action_rest.length === 0
-    && (route.action === null || route.kind === 'drop_link' && route.action === 'checklist');
-  const isApprovalRequest = route.kind === 'approval_link' && (req.method === 'GET' || req.method === 'POST');
-  const acceptsHtml = req.headers.accept?.split(',').some(value => {
+/** A person's browser asks for a page by name. A page's script, a webhook or a program does not, and a step of an upload is
+ *  no page, whatever asks for it. */
+const asksForPage = (req: IncomingMessage): boolean => {
+  const route = parsePath((req.url ?? '').split('?')[0]!);
+  if (route?.kind === 'drop_link' && route.action === 'uploads') return false;
+  return req.headers.accept?.split(',').some(value => {
     const [media, ...parameters] = value.trim().split(';');
     const quality = parameters.find(parameter => parameter.trim().startsWith('q='));
     return media?.trim().toLowerCase() === 'text/html' && (!quality || Number(quality.trim().slice(2)) > 0);
-  });
+  }) === true;
+};
+
+/** Nothing has been done with the request. A person reads that on a page, a program gets the code. */
+const refuse = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  error: { readonly code: string; readonly message?: string },
+  page: (sent: boolean) => string = sent => renderReceptionRefusedHtml(status, sent),
+): void => {
   res.setHeader('vary', 'Accept');
-  if (acceptsHtml && (isPageVisit || isApprovalRequest)) {
-    writeReceptionLinkUnavailableResponse(res, newer_link);
-  } else writeJson(res, 410, { error: { code: 'gone' } });
+  if (asksForPage(req)) writeReceptionLinkHtmlResponse(res, page(req.method === 'POST'), status);
+  else writeJson(res, status, { error });
+};
+
+/** More often than a limit allows. */
+const writeTooOften = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  wait_ms: number,
+  code: 'rate_limited' | 'capacity_full' = 'rate_limited',
+): void => {
+  const seconds = Math.max(1, Math.ceil(wait_ms / 1000));
+  res.setHeader('Retry-After', String(seconds));
+  refuse(req, res, 429, { code }, sent => renderReceptionTryLaterHtml({ seconds, sent, day: code === 'capacity_full' }));
 };
 
 /** D-149 P12 § A.20.5 — IP-block-list membership check. Returns `false`
@@ -565,6 +562,8 @@ export const createReceptionPortHandler = (
     };
   }
 
+  const visitorOf = deps.visitorOf ?? createVisitorOf(() => 'none');
+
   // D-149 P4 — singleton handler is deps-bound; built once per dispatcher
   // boot so the registry cursor isn't re-resolved per request.
   const receptionPageHandler = createReceptionPagePacketHandler({
@@ -579,7 +578,7 @@ export const createReceptionPortHandler = (
     ? createSellerClaimHandler({
         getClaimStore: deps.getSellerClaimStore,
         now: deps.now,
-        trustForwardedProto: deps.trustForwardedFor === true,
+        trustForwardedProto: deps.trustForwardedProto === true,
       })
     : null;
 
@@ -607,7 +606,7 @@ export const createReceptionPortHandler = (
           calendarSlug: deps.receptionManageCalendarSlug,
           runReschedule: (input) => deps.getReceptionManageRescheduleRunner!().run(input),
           now: deps.now,
-          trustForwardedProto: deps.trustForwardedFor === true,
+          trustForwardedProto: deps.trustForwardedProto === true,
           ...(deps.bookingWaitlist ? { bookingHolds: deps.bookingWaitlist.busy } : {}),
         })
       : null;
@@ -656,7 +655,7 @@ export const createReceptionPortHandler = (
       ? createSchedulingLinkBookHandler({
           getStore: deps.getStore,
           getPepper: deps.getPepper,
-          trustForwardedProto: deps.trustForwardedFor === true,
+          trustForwardedProto: deps.trustForwardedProto === true,
           getSubmissionStore: deps.getIntakeFormSubmissionStore!,
           getCalendarReader: deps.getSchedulingCalendarReader!,
           getFormNonceStore: deps.getSchedulingFormNonceStore!,
@@ -680,7 +679,7 @@ export const createReceptionPortHandler = (
     ? createBookingWaitlistHandlers({
         waitlist: deps.bookingWaitlist, getStore: deps.getStore, getPepper: deps.getPepper,
         getFormNonceStore: deps.getSchedulingFormNonceStore, book: schedulingBookHandler,
-        trustProxy: deps.trustForwardedFor === true, now: deps.now,
+        trustProxy: deps.trustForwardedProto === true, now: deps.now,
       })
     : null;
 
@@ -737,7 +736,8 @@ export const createReceptionPortHandler = (
         timeZone: deps.timeZone,
         getStore: deps.getStore,
         getPepper: deps.getPepper,
-        trustForwardedProto: deps.trustForwardedFor === true,
+        visitorOf,
+        trustForwardedProto: deps.trustForwardedProto === true,
         getSubmissionStore: deps.getIntakeFormSubmissionStore!,
         getFormNonceStore: deps.getIntakeFormNonceStore!,
         getFormSubmissionPiiKey: deps.getIntakeFormSubmissionPiiKey!,
@@ -818,7 +818,7 @@ export const createReceptionPortHandler = (
         getStore: deps.getStore,
         ...(deps.canReceiveDocumentUpload ? { canReceiveDocumentUpload: deps.canReceiveDocumentUpload } : {}),
         getPepper: deps.getPepper,
-        trustForwardedProto: deps.trustForwardedFor === true,
+        trustForwardedProto: deps.trustForwardedProto === true,
         getDropBlobStore: deps.getDropBlobStore!,
         getBlobStore: deps.getBlobStore!,
         getDropLinkNonceStore: deps.getDropLinkNonceStore!,
@@ -848,7 +848,7 @@ export const createReceptionPortHandler = (
         getStore: deps.getStore,
         getPepper: deps.getPepper,
         now: deps.now,
-        trustForwardedProto: deps.trustForwardedFor === true,
+        trustForwardedProto: deps.trustForwardedProto === true,
         ...(deps.getDropLinkNonceStore ? { getDropLinkNonceStore: deps.getDropLinkNonceStore } : {}),
       })
     : null;
@@ -903,7 +903,7 @@ export const createReceptionPortHandler = (
         getApprovalIntentStore: deps.getApprovalIntentStore!,
         getApprovalLinkNonceStore: deps.getApprovalLinkNonceStore!,
         getApprovalIntentPiiKey: deps.getApprovalIntentPiiKey!,
-        trustForwardedProto: deps.trustForwardedFor === true,
+        trustForwardedProto: deps.trustForwardedProto === true,
         auditLog: deps.auditLog!,
         now: deps.now,
         ...(deps.receptionDeploymentMode !== undefined
@@ -932,16 +932,16 @@ export const createReceptionPortHandler = (
     : null;
 
   const pollHandler = deps.availabilityPolls
-    ? createAvailabilityPollHandler(deps.availabilityPolls, deps.now, deps.trustForwardedFor === true)
+    ? createAvailabilityPollHandler(deps.availabilityPolls, deps.now, deps.trustForwardedProto === true)
     : null;
   const sessionSignupHandler = deps.sessionSignups
-    ? createSessionSignupHandler(deps.sessionSignups, deps.trustForwardedFor === true)
+    ? createSessionSignupHandler(deps.sessionSignups, deps.trustForwardedProto === true)
     : null;
   const formCorrectionHandler = deps.formCorrections
-    ? createFormCorrectionHandler(deps.formCorrections, deps.now, deps.trustForwardedFor === true, deps.intakeAttachmentStorage)
+    ? createFormCorrectionHandler(deps.formCorrections, deps.now, deps.trustForwardedProto === true, deps.intakeAttachmentStorage)
     : null;
   const intakeDetailsHandler = deps.intakeDetails
-    ? createIntakeDetailsHandler(deps.intakeDetails, deps.now, deps.trustForwardedFor === true)
+    ? createIntakeDetailsHandler(deps.intakeDetails, deps.now, deps.trustForwardedProto === true)
     : null;
   const calendarBusyHandler = deps.calendarBusyShares ? createCalendarBusyHandler(deps.calendarBusyShares, id => {
     const now = deps.now();
@@ -949,7 +949,7 @@ export const createReceptionPortHandler = (
     return rate.ok ? undefined : Math.max(1, Math.ceil((rate.retry_after_at - now) / 1000));
   }) : null;
   const fileDownloadHandler = deps.fileDownloadLinks ? createFileDownloadHandler(deps.fileDownloadLinks, {
-    trustProxy: deps.trustForwardedFor === true,
+    trustProxy: deps.trustForwardedProto === true,
     isPaused: () => deps.isPaused?.() === true,
     retryAfterSeconds: linkId => {
       const now = deps.now();
@@ -961,7 +961,7 @@ export const createReceptionPortHandler = (
   const procedureAcknowledgmentHandler = deps.procedureAcknowledgments
     ? createProcedureAcknowledgmentHandler(deps.procedureAcknowledgments, {
       now: deps.now,
-      trustProxy: deps.trustForwardedFor === true,
+      trustProxy: deps.trustForwardedProto === true,
       isPaused: () => deps.isPaused?.() === true,
       retryAfterSeconds: id => {
         const now = deps.now();
@@ -971,7 +971,7 @@ export const createReceptionPortHandler = (
     }) : null;
   const taskHandoffHandler = deps.taskHandoffs ? createTaskHandoffHandler(deps.taskHandoffs, {
     now: deps.now,
-    trustProxy: deps.trustForwardedFor === true,
+    trustProxy: deps.trustForwardedProto === true,
     isPaused: () => deps.isPaused?.() === true,
     retryAfterSeconds: id => {
       const now = deps.now();
@@ -983,7 +983,7 @@ export const createReceptionPortHandler = (
     ? createBookingIntakeHandler({
         intake: deps.bookingIntake, get: intakeFormGetHandler, submit: intakeFormSubmitHandler,
         sourceIpHash: (req, endpointId) => hashSourceIpEndpointScoped(
-          clientIp(req, deps.trustForwardedFor === true), endpointId, deps.getPepper(),
+          visitorOf(req).address, endpointId, deps.getPepper(),
         ),
       })
     : null;
@@ -1009,7 +1009,7 @@ export const createReceptionPortHandler = (
       return;
     }
     if (!pathname || !pathname.startsWith('/reception/') && pathname !== '/reception') {
-      writeJson(res, 404, { error: { code: 'not_found' } });
+      refuse(req, res, 404, { code: 'not_found' });
       return;
     }
     const isSellerClaimPath = pathname === RECEPTION_SELLER_CLAIM_PATH;
@@ -1027,17 +1027,39 @@ export const createReceptionPortHandler = (
       res.setHeader('pragma', 'no-cache');
       res.setHeader('referrer-policy', 'no-referrer');
     }
+    // D-149 P4 § A.5.1 — static-asset subtree. Substrate-bundled
+    // closed-list of assets; path-traversal-safe lookup. Served BEFORE
+    // the singleton/per-kind path because the static-asset URLs share
+    // the `/reception/` prefix + are intentionally token-less.
+    if (
+      req.method === 'GET' &&
+      pathname &&
+      pathname.startsWith(RECEPTION_PAGE_STATIC_PATH_PREFIX)
+    ) {
+      const asset = lookupReceptionStaticAsset(pathname);
+      if (!asset) {
+        writeJson(res, 404, { error: { code: 'not_found' } });
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('content-type', asset.content_type);
+      res.setHeader('cache-control', asset.cache_control);
+      res.setHeader('x-content-type-options', 'nosniff');
+      res.setHeader('content-length', String(asset.bytes.byteLength));
+      res.end(asset.bytes);
+      return;
+    }
+
     // D-188 — a paused server closes the reception door: every reception
-    // path (page, assets, intake submits, status) returns 503, EXCEPT the
-    // `_health` probe handled above. Checked after the prefix 404 so a
-    // non-reception path still 404s, and before intake so no visitor
-    // request lands while paused.
+    // path (page, intake submits, status) returns 503, EXCEPT the
+    // `_health` probe and the fixed assets handled above: the page that
+    // says it is closed needs its style sheet. Checked after the prefix
+    // 404 so a non-reception path still 404s, and before intake so no
+    // visitor request lands while paused.
     if (deps.isPaused?.()) {
-      writeJson(res, 503, {
-        error: {
-          code: 'server_paused',
-          message: 'server is paused — reception is closed until the owner resumes',
-        },
+      refuse(req, res, 503, {
+        code: 'server_paused',
+        message: 'server is paused — reception is closed until the owner resumes',
       });
       return;
     }
@@ -1048,7 +1070,7 @@ export const createReceptionPortHandler = (
     // key posture for the same source-IP hashing used by every other path.
     if (isSellerClaimPath) {
       if (!sellerClaimHandler) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       let claimPepper: Buffer;
@@ -1056,12 +1078,12 @@ export const createReceptionPortHandler = (
         claimPepper = deps.getPepper();
       } catch (err) {
         if (err instanceof RpcError) {
-          writeJson(res, err.status ?? 503, { error: { code: err.code } });
+          refuse(req, res, err.status ?? 503, { code: err.code });
           return;
         }
         throw err;
       }
-      const claimIp = clientIp(req, deps.trustForwardedFor === true);
+      const { address: claimIp, many } = visitorOf(req);
       const claimRateKey = hashSourceIpServerWide(claimIp, claimPepper);
       const claimSourceHash = hashSourceIpEndpointScoped(
         claimIp,
@@ -1084,11 +1106,12 @@ export const createReceptionPortHandler = (
           url_path_redacted: claimUrlPathRedacted,
           metadata: { rejection_reason: RECEPTION_IP_BLOCKED_REJECTION_REASON },
         });
-        writeJson(res, 403, { error: { code: 'forbidden' } });
+        refuse(req, res, 403, { code: 'forbidden' });
         return;
       }
       const claimRate = deps.getRateLimiter().consumePreVerify({
         source_ip_hash: claimRateKey,
+        many,
         endpoint_kind: 'reception_page',
         now: claimNow,
       });
@@ -1101,12 +1124,7 @@ export const createReceptionPortHandler = (
           outcome: 'rate_limited',
           url_path_redacted: claimUrlPathRedacted,
         });
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((claimRate.retry_after_at - claimNow) / 1000),
-        );
-        res.setHeader('Retry-After', String(retryAfterSeconds));
-        writeJson(res, 429, { error: { code: 'rate_limited' } });
+        writeTooOften(req, res, claimRate.retry_after_at - claimNow);
         return;
       }
       const claimResult = await sellerClaimHandler(req, res);
@@ -1125,7 +1143,7 @@ export const createReceptionPortHandler = (
     if (credentialDoor) {
       const { path, handler, accessId } = credentialDoor;
       if (!handler) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       let pepper: Buffer;
@@ -1133,12 +1151,12 @@ export const createReceptionPortHandler = (
         pepper = deps.getPepper();
       } catch (err) {
         if (err instanceof RpcError) {
-          writeJson(res, err.status ?? 503, { error: { code: err.code } });
+          refuse(req, res, err.status ?? 503, { code: err.code });
           return;
         }
         throw err;
       }
-      const ip = clientIp(req, deps.trustForwardedFor === true);
+      const { address: ip, many } = visitorOf(req);
       const rateKey = hashSourceIpServerWide(ip, pepper);
       const sourceHash = hashSourceIpEndpointScoped(
         ip,
@@ -1157,11 +1175,12 @@ export const createReceptionPortHandler = (
           url_path_redacted: safePath,
           metadata: { rejection_reason: RECEPTION_IP_BLOCKED_REJECTION_REASON },
         });
-        writeJson(res, 403, { error: { code: 'forbidden' } });
+        refuse(req, res, 403, { code: 'forbidden' });
         return;
       }
       const rate = deps.getRateLimiter().consumePreVerify({
         source_ip_hash: rateKey,
+        many,
         endpoint_kind: 'reception_page',
         now,
       });
@@ -1174,12 +1193,7 @@ export const createReceptionPortHandler = (
           outcome: 'rate_limited',
           url_path_redacted: safePath,
         });
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((rate.retry_after_at - now) / 1000),
-        );
-        res.setHeader('Retry-After', String(retryAfterSeconds));
-        writeJson(res, 429, { error: { code: 'rate_limited' } });
+        writeTooOften(req, res, rate.retry_after_at - now);
         return;
       }
       const result = await handler(req, res);
@@ -1211,7 +1225,7 @@ export const createReceptionPortHandler = (
     if (isLookupPath) {
       const lookupSecret = pathname === null ? null : parseLookupSecretFromPath(pathname);
       if (!lookupHandler || lookupSecret === null) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       let lookupPepper: Buffer;
@@ -1219,12 +1233,12 @@ export const createReceptionPortHandler = (
         lookupPepper = deps.getPepper();
       } catch (err) {
         if (err instanceof RpcError) {
-          writeJson(res, err.status ?? 503, { error: { code: err.code } });
+          refuse(req, res, err.status ?? 503, { code: err.code });
           return;
         }
         throw err;
       }
-      const lookupIp = clientIp(req, deps.trustForwardedFor === true);
+      const { address: lookupIp, many } = visitorOf(req);
       const lookupRateKey = hashSourceIpServerWide(lookupIp, lookupPepper);
       const lookupSourceHash = hashSourceIpEndpointScoped(
         lookupIp,
@@ -1246,11 +1260,12 @@ export const createReceptionPortHandler = (
           url_path_redacted: lookupUrlPathRedacted,
           metadata: { rejection_reason: RECEPTION_IP_BLOCKED_REJECTION_REASON },
         });
-        writeJson(res, 403, { error: { code: 'forbidden' } });
+        refuse(req, res, 403, { code: 'forbidden' });
         return;
       }
       const lookupRate = deps.getRateLimiter().consumePreVerify({
         source_ip_hash: lookupRateKey,
+        many,
         endpoint_kind: 'reception_page',
         now: lookupNow,
       });
@@ -1263,12 +1278,7 @@ export const createReceptionPortHandler = (
           outcome: 'rate_limited',
           url_path_redacted: lookupUrlPathRedacted,
         });
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil((lookupRate.retry_after_at - lookupNow) / 1000),
-        );
-        res.setHeader('Retry-After', String(retryAfterSeconds));
-        writeJson(res, 429, { error: { code: 'rate_limited' } });
+        writeTooOften(req, res, lookupRate.retry_after_at - lookupNow);
         return;
       }
       // ⚠ AWAITED. The handler became async when the viewback recipe landed, and
@@ -1294,38 +1304,15 @@ export const createReceptionPortHandler = (
       return;
     }
 
-    // D-149 P4 § A.5.1 — static-asset subtree. Substrate-bundled
-    // closed-list of assets; path-traversal-safe lookup. Served BEFORE
-    // the singleton/per-kind path because the static-asset URLs share
-    // the `/reception/` prefix + are intentionally token-less.
-    if (
-      req.method === 'GET' &&
-      pathname &&
-      pathname.startsWith(RECEPTION_PAGE_STATIC_PATH_PREFIX)
-    ) {
-      const asset = lookupReceptionStaticAsset(pathname);
-      if (!asset) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
-        return;
-      }
-      res.statusCode = 200;
-      res.setHeader('content-type', asset.content_type);
-      res.setHeader('cache-control', asset.cache_control);
-      res.setHeader('x-content-type-options', 'nosniff');
-      res.setHeader('content-length', String(asset.bytes.byteLength));
-      res.end(asset.bytes);
-      return;
-    }
-
     const route = parsePath(pathname);
     if (!route) {
-      writeJson(res, 404, { error: { code: 'not_found' } });
+      refuse(req, res, 404, { code: 'not_found' });
       return;
     }
 
     const now = deps.now();
     const url_path_redacted = redactUrl(rawUrl);
-    const ip = clientIp(req, deps.trustForwardedFor === true);
+    const { address: ip, many } = visitorOf(req);
 
     // D-149 P4 § A.5.1 — singleton reception_page path. No token
     // extract; no HMAC verify; no per-endpoint daily cap (uncapped per
@@ -1341,7 +1328,7 @@ export const createReceptionPortHandler = (
         singletonPepper = deps.getPepper();
       } catch (err) {
         if (err instanceof RpcError) {
-          writeJson(res, err.status ?? 503, { error: { code: err.code } });
+          refuse(req, res, err.status ?? 503, { code: err.code });
           return;
         }
         throw err;
@@ -1368,11 +1355,12 @@ export const createReceptionPortHandler = (
           url_path_redacted,
           metadata: { rejection_reason: RECEPTION_IP_BLOCKED_REJECTION_REASON },
         });
-        writeJson(res, 403, { error: { code: 'forbidden' } });
+        refuse(req, res, 403, { code: 'forbidden' });
         return;
       }
       const singletonPreVerify = deps.getRateLimiter().consumePreVerify({
         source_ip_hash: singletonRateKey,
+        many,
         endpoint_kind: 'reception_page',
         now,
       });
@@ -1385,12 +1373,7 @@ export const createReceptionPortHandler = (
           outcome: 'rate_limited',
           url_path_redacted,
         });
-        const retry_after_sec = Math.max(
-          1,
-          Math.ceil((singletonPreVerify.retry_after_at - now) / 1000),
-        );
-        res.setHeader('Retry-After', String(retry_after_sec));
-        writeJson(res, 429, { error: { code: 'rate_limited' } });
+        writeTooOften(req, res, singletonPreVerify.retry_after_at - now);
         return;
       }
       writeAccessLog(deps, {
@@ -1419,7 +1402,7 @@ export const createReceptionPortHandler = (
       pepper = deps.getPepper();
     } catch (err) {
       if (err instanceof RpcError) {
-        writeJson(res, err.status ?? 503, { error: { code: err.code } });
+        refuse(req, res, err.status ?? 503, { code: err.code });
         return;
       }
       throw err;
@@ -1451,7 +1434,7 @@ export const createReceptionPortHandler = (
         url_path_redacted,
         metadata: { rejection_reason: RECEPTION_IP_BLOCKED_REJECTION_REASON },
       });
-      writeJson(res, 403, { error: { code: 'forbidden' } });
+      refuse(req, res, 403, { code: 'forbidden' });
       return;
     }
 
@@ -1459,7 +1442,7 @@ export const createReceptionPortHandler = (
     // (`/reception/drop/<id>/uploads…`). The DATA plane (chunk / probe /
     // finalize / delete) is gated by the unguessable `upload_id` + the core
     // disk caps, NOT the link-style request limiter: a chunked GiB upload is
-    // 60+ requests, which would blow the drop_link 5/hr per-IP + 50/day buckets.
+    // 60+ requests, which would blow the drop_link 60/hr per-IP + 50/day buckets.
     // CREATE and nonce refresh run the per-IP pre-verify; NO resumable verb consumes
     // the per-endpoint daily cap (the daily cap counts COMPLETED uploads,
     // enforced in the service's create gate against the drop store). The IP
@@ -1481,6 +1464,7 @@ export const createReceptionPortHandler = (
     if (!isResumableUpload || isResumableAdmission) {
       const preVerify = deps.getRateLimiter().consumePreVerify({
         source_ip_hash: rate_limit_ip_key,
+        many,
         endpoint_kind: route.kind,
         ...(checklistRoute ? { fileTransfer: 'checklist' } : completionFileRoute ? { fileTransfer: 'completion-files' } : {}),
         now,
@@ -1494,9 +1478,7 @@ export const createReceptionPortHandler = (
           outcome: 'rate_limited',
           url_path_redacted,
         });
-        const retry_after_sec = Math.max(1, Math.ceil((preVerify.retry_after_at - now) / 1000));
-        res.setHeader('Retry-After', String(retry_after_sec));
-        writeJson(res, 429, { error: { code: 'rate_limited' } });
+        writeTooOften(req, res, preVerify.retry_after_at - now);
         return;
       }
     }
@@ -1515,7 +1497,7 @@ export const createReceptionPortHandler = (
         outcome: 'invalid_token',
         url_path_redacted,
       });
-      writeJson(res, 401, { error: { code: 'unauthorized' } });
+      refuse(req, res, 401, { code: 'unauthorized' });
       return;
     }
 
@@ -1562,16 +1544,20 @@ export const createReceptionPortHandler = (
         outcome: 'invalid_token',
         url_path_redacted,
       });
-      writeJson(res, 401, { error: { code: 'unauthorized' } });
+      refuse(req, res, 401, { code: 'unauthorized' });
       return;
     }
 
-    const { bearer_secret_hmac } = cached, { endpoint_id } = route;
+    const { bearer_secret_hmac, summary: { revocation_reason } } = cached, { endpoint_id } = route;
     /** 2026-12-24 — the client's own link (its secret is right), and a reminder has brought them another since: the page
      *  says so. Anyone else reads that the link is unavailable and no more. */
     const hasNewerLink = (): boolean => route.kind === 'drop_link' && bearer !== null
       && verifyBearerSecret({ submitted_secret: bearer, stored_hmac: bearer_secret_hmac, pepper })
       && deps.documentChecklists?.clientHasNewerLink(endpoint_id) === true;
+    const ended = (): void => refuse(req, res, 410, { code: 'gone' }, sent => renderReceptionLinkUnavailableHtml(
+      // A one-time link closes itself once a file has arrived: to somebody who sends it twice, that it did not would be wrong.
+      hasNewerLink(), sent && revocation_reason !== 'one_time_drop_consumed',
+    ));
     if (cached.summary.revoked_at !== null) {
       writeAccessLog(deps, {
         endpoint_id: route.endpoint_id,
@@ -1581,7 +1567,7 @@ export const createReceptionPortHandler = (
         outcome: 'revoked',
         url_path_redacted,
       });
-      writeGoneResponse(req, res, route, hasNewerLink());
+      ended();
       return;
     }
     if (cached.summary.expires_at !== null && cached.summary.expires_at <= now) {
@@ -1593,7 +1579,7 @@ export const createReceptionPortHandler = (
         outcome: 'expired',
         url_path_redacted,
       });
-      writeGoneResponse(req, res, route, hasNewerLink());
+      ended();
       return;
     }
     if (!cached.summary.enabled) {
@@ -1605,7 +1591,7 @@ export const createReceptionPortHandler = (
         outcome: 'invalid_token',
         url_path_redacted,
       });
-      writeJson(res, 401, { error: { code: 'unauthorized' } });
+      refuse(req, res, 401, { code: 'unauthorized' });
       return;
     }
     if (cached.summary.kind !== route.kind) {
@@ -1619,7 +1605,7 @@ export const createReceptionPortHandler = (
         outcome: 'invalid_token',
         url_path_redacted,
       });
-      writeJson(res, 401, { error: { code: 'unauthorized' } });
+      refuse(req, res, 401, { code: 'unauthorized' });
       return;
     }
 
@@ -1637,7 +1623,7 @@ export const createReceptionPortHandler = (
         outcome: 'invalid_token',
         url_path_redacted,
       });
-      writeJson(res, 401, { error: { code: 'unauthorized' } });
+      refuse(req, res, 401, { code: 'unauthorized' });
       return;
     }
 
@@ -1660,9 +1646,7 @@ export const createReceptionPortHandler = (
           outcome: 'capacity_full',
           url_path_redacted,
         });
-        const retry_after_sec = Math.max(1, Math.ceil((postVerify.retry_after_at - now) / 1000));
-        res.setHeader('Retry-After', String(retry_after_sec));
-        writeJson(res, 429, { error: { code: 'capacity_full' } });
+        writeTooOften(req, res, postVerify.retry_after_at - now, 'capacity_full');
         return;
       }
     }
@@ -1730,7 +1714,7 @@ export const createReceptionPortHandler = (
         if (schedulingBookHandler) {
           await schedulingBookHandler(req, res, ctx);
         } else {
-          writeJson(res, 503, { error: { code: 'not_configured' } });
+          refuse(req, res, 503, { code: 'not_configured' });
         }
         return;
       }
@@ -1744,7 +1728,7 @@ export const createReceptionPortHandler = (
         return;
       }
       // Any other method / action combo on the scheduling kind is a 404.
-      writeJson(res, 404, { error: { code: 'not_found' } });
+      refuse(req, res, 404, { code: 'not_found' });
       return;
     }
 
@@ -1758,7 +1742,7 @@ export const createReceptionPortHandler = (
       // The intake_form URL space takes no per-action verb; any
       // additional path segment beyond endpoint_id is a 404.
       if (route.action !== null) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       if (req.method === 'GET') {
@@ -1778,7 +1762,7 @@ export const createReceptionPortHandler = (
           // to enforce its advertised per-IP cap; never pass the raw address.
           await intakeFormSubmitHandler(req, res, ctx, source_ip_hash);
         } else {
-          writeJson(res, 503, { error: { code: 'not_configured' } });
+          refuse(req, res, 503, { code: 'not_configured' });
         }
         return;
       }
@@ -1803,16 +1787,16 @@ export const createReceptionPortHandler = (
           res.setHeader('Referrer-Policy', 'no-referrer');
           res.end();
         } else if (!checklistRoute) {
-          writeJson(res, 404, { error: { code: 'not_found' } });
+          refuse(req, res, 404, { code: 'not_found' });
         } else if (deps.documentChecklists && deps.getDropLinkNonceStore && dropLinkUploadHandler) {
           await serveDocumentChecklist({
             req, res, endpoint: { ...ctx, endpoint_id: route.endpoint_id }, bearer, url: endpointUrl,
             uploads: deps.documentChecklists, upload: dropLinkUploadHandler,
-            authority: deps, nonces: deps.getDropLinkNonceStore(), trustProxy: deps.trustForwardedFor === true,
+            authority: deps, nonces: deps.getDropLinkNonceStore(), trustProxy: deps.trustForwardedProto === true,
             uploadStarted: emitVerifiedMutationArrival,
           });
         } else {
-          writeJson(res, 503, { error: { code: 'not_configured' } });
+          refuse(req, res, 503, { code: 'not_configured' });
         }
         return;
       }
@@ -1834,7 +1818,7 @@ export const createReceptionPortHandler = (
       // The drop_link URL space takes no per-action verb; any
       // additional path segment beyond endpoint_id is a 404.
       if (route.action !== null) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       if (req.method === 'GET') {
@@ -1851,7 +1835,7 @@ export const createReceptionPortHandler = (
         if (dropLinkUploadHandler) {
           await dropLinkUploadHandler(req, res, ctx);
         } else {
-          writeJson(res, 503, { error: { code: 'not_configured' } });
+          refuse(req, res, 503, { code: 'not_configured' });
         }
         return;
       }
@@ -1872,7 +1856,7 @@ export const createReceptionPortHandler = (
         return;
       }
       if (route.action !== null) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       if (req.method === 'GET') {
@@ -1889,7 +1873,7 @@ export const createReceptionPortHandler = (
         if (approvalLinkConsumeHandler) {
           await approvalLinkConsumeHandler(req, res, ctx);
         } else {
-          writeJson(res, 503, { error: { code: 'not_configured' } });
+          refuse(req, res, 503, { code: 'not_configured' });
         }
         return;
       }
@@ -1904,7 +1888,7 @@ export const createReceptionPortHandler = (
     // kind-registry 503 stub.
     if (route.kind === 'status_link') {
       if (route.action !== null) {
-        writeJson(res, 404, { error: { code: 'not_found' } });
+        refuse(req, res, 404, { code: 'not_found' });
         return;
       }
       if (req.method === 'GET') {

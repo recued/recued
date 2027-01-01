@@ -11,10 +11,13 @@
  *     and a preview over the mailboxes (§6.1, §6.2);
  *   - a run's status from the run log, and a recipe's name;
  *   - the `mail_fact` broadcast when a template or a standards switch changes;
- *   - the dispatcher observer that links a run to the email that caused it.
+ *   - the dispatcher observer that links a run to the email that caused it;
+ *   - the question to the owner about an email with no clear answer (D-444
+ *     §10.2), looked at whenever facts or templates change.
  */
 
 import type { MailFactEmailRef } from '@recued/contracts';
+import type { NotificationBlock } from '@recued/notification';
 import type { AuditLogStore } from '@recued/storage';
 
 import type { CollectionInstanceStore } from '../collections/instance-store.js';
@@ -34,6 +37,7 @@ import { createMailFactBackfill } from './backfill.js';
 import type { MailFactWriter } from './fact-writer.js';
 import type { MailFactMailAccess, MailFactRpcDeps } from './mail-fact-rpc-handler.js';
 import type { CollectionRecord } from '@recued/contracts';
+import { createMailFactOwnerAsks } from './owner-ask.js';
 import { mailFactRunLinkOf } from './run-link.js';
 import { MAIL_TEMPLATE_DRAFT_MANIFEST } from './template-draft.js';
 
@@ -132,6 +136,7 @@ export const mailFactScreensRpcDeps = (deps: MailFactScreensDeps): MailFactRpcDe
             mailboxes,
             ...storedEmailOf(deps.mail),
             standardsOff: () => deps.store.standardsOff(),
+            signatureSeen: deps.store.signatureSeen,
           },
         }
       : {}),
@@ -166,6 +171,46 @@ export const mailFactScreensRpcDeps = (deps: MailFactScreensDeps): MailFactRpcDe
         }
       : {}),
     now,
+  };
+};
+
+/** D-444 §10.2 — the questions about emails with no clear answer, taking answers from now on and looked at whenever facts
+ *  or templates change. Before the notification block recovers what was answered while the server was down. */
+export const wireMailFactOwnerAsks = (deps: {
+  readonly store: MailFactStore;
+  readonly writer: Pick<MailFactWriter, 'answerByOwner'>;
+  readonly notifier: NotificationBlock;
+  readonly mail: Pick<MailFactMailAccessDeps, 'registry' | 'blobs'>;
+  readonly eventBus: Pick<EventBus, 'emit' | 'subscribe' | 'unsubscribe'>;
+  /** Whether the server may ask now: its vault is open and it is not paused. */
+  readonly canRun?: () => boolean;
+  readonly log?: (message: string, detail: unknown) => void;
+}): { look(): Promise<void>; dispose(): Promise<void> } => {
+  const { eventBus, mail } = deps;
+  const announcer = createMailFactAnnouncer((subkind) => { eventBus.emit({ kind: 'mail_fact', subkind }); });
+  const asks = createMailFactOwnerAsks({
+    store: deps.store,
+    answerByOwner: deps.writer.answerByOwner,
+    notifier: deps.notifier,
+    mailbox: (slug) => mail.registry.get('mail', slug) as MailCollection | undefined,
+    bodyOf: (record) => materializeMailBody(record, mail.blobs),
+    onChanged: () => announcer.announce('facts'),
+    ...(deps.canRun ? { canRun: deps.canRun } : {}),
+    ...(deps.log ? { log: deps.log } : {}),
+  });
+  asks.register();
+  const subscriber = { subscriber: 'mail-fact-owner-asks' };
+  eventBus.subscribe(subscriber, { kinds: ['mail_fact'] }, (event) => {
+    if (event.kind === 'mail_fact' && event.subkind !== 'backfill') void asks.look();
+  });
+  void asks.look();
+  return {
+    look: asks.look,
+    dispose: () => {
+      eventBus.unsubscribe(subscriber);
+      announcer.dispose();
+      return asks.dispose();
+    },
   };
 };
 

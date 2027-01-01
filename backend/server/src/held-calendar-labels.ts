@@ -17,6 +17,23 @@ const isCalendarCollection = (c: Collection): c is CalendarCollection =>
 const calendarOf = (registry: Pick<CollectionRegistry, 'list'> | undefined, slug: string): CalendarCollection | undefined =>
   registry?.list().filter(isCalendarCollection).find((collection) => collection.slug === slug);
 
+/** D-336 (spec §56) — an event named by the `record_id` calendar.search shows first (`cal:<hash>`), where the chat's
+ *  `calendar.update` takes its `source_id`: that id names one event on one calendar, so it is taken as that event, on its own
+ *  calendar. Live, the model passed it as `source_id` in each of two runs (§54, §56), refused each time as not found, and once
+ *  told the user the event was still waiting for approval. Undefined for any other id.
+ *  ⛔ Whatever reads that call's event asks this first. The look at the event before the owner is asked (`resource-review.ts`)
+ *  did not, so every change named so ended in an error that gave no reason (9 of 9, live, until 2026-12-28). */
+export const calendarEventOfRecordId = (
+  registry: () => Pick<CollectionRegistry, 'list'> | undefined, id: string,
+): { slug: string; source_id: string } | undefined => {
+  if (!id.startsWith('cal:')) return undefined;
+  for (const calendar of registry()?.list().filter(isCalendarCollection) ?? []) {
+    const row = calendar.table.getByRecordId(id);
+    if (row !== null) return { slug: calendar.slug, source_id: row.source_id };
+  }
+  return undefined;
+};
+
 /** An event as Recued has it now, for what an update of it would replace (`changed-since-written.ts`). */
 export const calendarEventNow = (registry: Pick<CollectionRegistry, 'list'> | undefined, slug: string, source_id: string) =>
   calendarOf(registry, slug)?.table.get(source_id)?.event;

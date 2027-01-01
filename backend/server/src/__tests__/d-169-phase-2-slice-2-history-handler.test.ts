@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { PendingAsk } from '@recued/notification';
 import type { ActivityEntry, AuditEntry, AuditLogStore } from '@recued/storage';
 import {
+  handleAskHiddenValues,
   handleExecutionRecent,
   handleNotificationRecent,
   handlePendingAsks,
@@ -373,6 +374,8 @@ describe('D-169 P2 Slice 2 history handlers', () => {
       'notification.submitAnswer',
       // D-335 slice Z — the secret a browser step waits for, given from its ask's card.
       'notification.giveSecret',
+      // 2026-12-28 — what an approval covers, once the owner asks for it on its card.
+      'notification.askHiddenValues',
     ]);
 
     await expect(
@@ -433,5 +436,20 @@ describe('D-188 a held approval while the server is paused', () => {
     expect(unreadable.asks[0]).not.toHaveProperty('paused');
     const older = await handlePendingAsks({ listOpenAsks: async () => [approval('held')] } as HistoryDeps);
     expect(older.asks[0]).not.toHaveProperty('paused');
+  });
+});
+
+describe('notification.askHiddenValues', () => {
+  it('answers with the rows without covers for an approval that waits, and with nothing for any other', async () => {
+    const rows = (shown?: boolean) => [{ label: 'Password', value: shown === true ? 'sesame-1' : 'Hidden: this looks like a secret' }];
+    const resolveAskDetails = vi.fn(async (_ask: PendingAsk, shown?: boolean) => rows(shown));
+    const deps = { listOpenAsks: async () => [pendingAsk({ ask_id: 'open' })], resolveAskDetails };
+    expect(await handleAskHiddenValues(deps, { ask_id: 'open' })).toEqual({ details: rows(true) });
+    // Answered by now, or never asked; and a request that names none.
+    expect(await handleAskHiddenValues(deps, { ask_id: 'answered' })).toEqual({ details: null });
+    expect(await handleAskHiddenValues(deps, undefined as never)).toEqual({ details: null });
+    expect(resolveAskDetails).toHaveBeenCalledTimes(1);
+    resolveAskDetails.mockRejectedValueOnce(new Error('sesame-1 cannot be read'));
+    expect(await handleAskHiddenValues(deps, { ask_id: 'open' })).toEqual({ details: null });
   });
 });

@@ -8,7 +8,7 @@ import type { ChatDispatchContext } from '@recued/contracts';
 
 import { chainCallName, chainCallPinLabels } from '../chain-call-name.js';
 
-const manifests: Record<string, { name: string }> = { 'mail-send': { name: 'Send mail' } };
+const manifests: Record<string, { name: string }> = { 'mail-send': { name: 'Send mail' }, 'acme-ring': { name: 'Ring a bell' } };
 const getManifest = (slug: string) => manifests[slug];
 
 describe('D-348 slice 3 — a call by its name', () => {
@@ -18,7 +18,8 @@ describe('D-348 slice 3 — a call by its name', () => {
   });
 
   it('a recipe step by its operation, else its ingredient', () => {
-    expect(chainCallName({ op: 'step:send-composed-mail@h|mail-send||' }, getManifest)).toBe('Send mail');
+    expect(chainCallName({ op: 'step:send-composed-mail@h|mail-send||' }, getManifest)).toBe('Send an email');
+    expect(chainCallName({ op: 'step:r@h|acme-ring||' }, getManifest)).toBe('Ring a bell');
     expect(chainCallName({ op: 'step:r@h|crm|recued-core/hubspot.deal.update|hubspot' }, getManifest))
       .toBe('Update deal · HubSpot');
   });

@@ -705,12 +705,12 @@ describe('createContactKnownValueIndexBuilder', () => {
   it('a contact named after a desk\'s address hides no word, in what was read or in Recued\'s own instructions; a person\'s name is hidden still', async () => {
     const getIndex = createContactKnownValueIndexBuilder(() => fakeStore([
       { email: 'email@mail.crm.example', name: 'email' }, { email: 'support@app.example', name: 'support' }, { email: 'updates@app.example', name: 'updates' },
-      { email: 'recued@post.example', name: 'recued' }, { email: 'karri@app.example', name: 'karri' },
+      { email: 'recued@post.example', name: 'recued' }, { email: 'karri@app.example', name: 'karri' }, { email: 'contracts@cleaners.example', name: 'contracts' },
     ]));
-    const read = 'Karri from support: updates go out by email from support@app.example. Recued sends none.';
-    const user_message = 'An email goes only when Recued has asked. Updates wait.';
+    const read = 'Karri from support: updates on contracts go out by email from support@app.example. Recued sends none.';
+    const user_message = 'An email goes only when Recued has asked. Updates wait. Warn me before supplier contracts renew.';
     const { packet } = await egress(withRecall(makePlan(piiEgress.noopFieldPrivacyResolver), getIndex), priorPrompt({ user_message, call: memorySearchEntry(read) }));
-    expect(firstOutputString(packet)).toBe('cap_pii.Person1 from support: updates go out by email from m1@d1.invalid. Recued sends none.');
+    expect(firstOutputString(packet)).toBe('cap_pii.Person1 from support: updates on contracts go out by email from m1@d1.invalid. Recued sends none.');
     expect((packet as { user_message: string }).user_message).toBe(user_message);
   });
 

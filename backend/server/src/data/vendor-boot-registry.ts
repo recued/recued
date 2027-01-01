@@ -35,6 +35,7 @@ import type { EngagementStore } from '../storage/engagement-store.js';
 import type { EnrichmentStore } from '../storage/enrichment-store.js';
 import type { CrmRecordMirrorStore } from '../storage/crm-record-mirror-store.js';
 import type { ConnectionLookup } from '../housekeeping/reconciliation/vendor-reconciler.js';
+import type { HousekeepingStateStore } from '../housekeeping/state-store.js';
 import type { VendorMergeClient } from './vendor-merge.js';
 import type { UpstreamMergeObjectType } from '@recued/contracts';
 
@@ -85,6 +86,8 @@ export interface VendorBootDeps {
    *  changes mirror records immediately. Optional — absent ⇒ the funnel relies on
    *  the reconciliation cycle to mirror on its next pass. */
   crmRecordMirror: CrmRecordMirrorStore | undefined;
+  /** D-437 — whether a connection's list is still being read for the first time (`WebhookFunnelDeps.readingState`). */
+  readingState?: Pick<HousekeepingStateStore, 'get'> | undefined;
   upstreamMergeRegistry: UpstreamMergeRegistry | undefined;
   warehouseBus: WarehouseEventBus;
   /** Vendor-agnostic connection lookup. The composer builds this once

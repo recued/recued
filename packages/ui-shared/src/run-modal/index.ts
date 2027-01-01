@@ -24,6 +24,8 @@ export type {
   RunModalMailFactTemplatesCaller,
   RunModalMailFactTypesCaller,
   RunModalMailFactDraft,
+  RunModalFileDraft,
+  RunModalFileFoldersCaller,
   RunModalTriggerKind,
   RunModalNextStep,
 } from './types.js';
@@ -42,6 +44,8 @@ export {
   type MailFactVariableChoice,
   type MailFactWhereOption,
 } from './mail-fact-trigger.js';
+
+export { fileCreateArgs, fileSources } from './file-trigger.js';
 
 export {
   initialRunModalState,
@@ -63,6 +67,7 @@ export {
   RUN_MODAL_CONFIG_ATTR,
   RUN_MODAL_CONNECTION_ATTR,
   RUN_MODAL_FACT_ATTR,
+  RUN_MODAL_FILE_ATTR,
   RUN_MODAL_TARGET_ATTR,
   RUN_MODAL_TARGET_WARNING_ATTR,
   RUN_MODAL_CONTEXT_ATTR,

@@ -8,7 +8,7 @@
  *     (`contents[]`), maps each op's ingredient to the connection slot it
  *     dispatches through (`http` / `connection` / `mcp` shared config), and
  *     unions every op's `required_scopes` per slot.
- *   - `scopeCoverage(needed, granted)` compares a needed set against a
+ *   - `scopeCoverage(needed, granted, vendor?)` compares a needed set against a
  *     connection's granted set. `granted === undefined` (a non-oauth or
  *     pre-field row) → `known: false`: the consumer renders "coverage
  *     unknown" (a soft hint), never a hard "missing" warning.
@@ -21,8 +21,8 @@
  *  (`ingredient-catalog.ts`).
  *
  *  Two deliberate follow-ups (kept OUT to keep this slice tight):
- *   - per-vendor scope-name NORMALIZATION (Google returns canonical-URL
- *     scopes, vendors alias names) — this does EXACT string compare, so a
+ *   - general scope-name NORMALIZATION (Google returns canonical-URL
+ *     scopes, vendors alias names) — apart from Xero this uses exact names, so a
  *     registered vendor whose granted names differ from its `required_scopes`
  *     could read as "missing." Surface coverage as a soft hint until that
  *     lands.
@@ -32,6 +32,7 @@
  *     (readiness UI's) job. */
 
 import type { BulkPackManifest, PackCompositionContentRef, PackContentRef } from './bulk-pack.js';
+import type { ConnectionView } from './connection.js';
 import type { IngredientRow, PackOperationRow } from './op-model.js';
 
 /** The connection-slot name an ingredient's ops dispatch through — the
@@ -165,10 +166,6 @@ export interface ScopeCoverage {
   missing: string[];
 }
 
-/** Compare a needed scope set against a connection's granted set. Exact
- *  string match (OAuth scopes are case-sensitive); per-vendor name
- *  normalization is a follow-up (see module header). `granted === undefined`
- *  → unknown coverage (`known: false`, no missing). */
 /** ⛔⛔⛔ SCOPES A PROVIDER GRANTS WITHOUT ECHOING. Microsoft Entra issues a refresh
  *  token for `offline_access` and then OMITS it from the token response's `scope`
  *  field — as it omits the OIDC trio. A raw set difference therefore reports them
@@ -193,17 +190,66 @@ export const UNECHOED_AUTHORIZATION_SCOPES: ReadonlySet<string> = new Set([
   'email',
 ]);
 
+// Xero's table, checked 2026-12-30: https://developer.xero.com/documentation/guides/oauth2/scopes/
+// Broad grants remain valid on existing tokens. Journals and 1099 reports
+// have separate permissions, so never infer coverage from a name prefix.
+const transactions = new Set(['accounting.invoices', 'accounting.payments', 'accounting.banktransactions', 'accounting.manualjournals']);
+const reports = new Set(['aged', 'balancesheet', 'banksummary', 'budgetsummary', 'executivesummary',
+  'profitandloss', 'trialbalance', 'taxreports'].map(report => 'accounting.reports.' + report + '.read'));
+const readWrite = new Set([...transactions, 'accounting.transactions', 'accounting.settings', 'accounting.contacts',
+  'accounting.attachments', 'assets', 'files', 'projects', 'payroll.employees', 'payroll.payruns', 'payroll.payslip',
+  'payroll.timesheets', 'payroll.settings']);
+
+/** Defaults for new consent, never the recorded grant or the owner's edited field.
+ * Older Xero apps keep their earlier consent. A replacement app cannot ask for broad scopes.
+ * https://developer.xero.com/documentation/guides/oauth2/scopes/ (Scopes are additive). */
+export const oauthScopeDefaults = (
+  target: ConnectionView | { vendor?: string; base_url?: string },
+  scopes: readonly string[],
+  purpose: 'request' | 'requirements' = 'request',
+): string[] => {
+  let xero = target.vendor === 'xero';
+  if (typeof target.base_url === 'string' && target.base_url) {
+    try { xero = new URL(target.base_url).origin === 'https://api.xero.com'; }
+    catch { xero = false; }
+  }
+  if (!xero) return [...scopes];
+  const current = scopes.flatMap(scope => {
+    if (scope === 'accounting.transactions') return [...transactions];
+    if (scope === 'accounting.transactions.read') return [...transactions].map(name => name + '.read');
+    if (scope === 'accounting.reports.read') return [...reports];
+    return [scope];
+  });
+  // A provider may not echo the sign-in scopes. Reconnect still needs a refresh token.
+  if (purpose === 'request') current.push('email', 'offline_access', 'openid', 'profile');
+  return [...new Set(current)].sort();
+};
+
+/** Additional permissions implied by a Xero grant. Never change the recorded grant. */
+export const xeroScopeImplies = (granted: string, needed: string): boolean => {
+  if (granted === 'accounting.reports.read') return reports.has(needed);
+  const read = needed.endsWith('.read');
+  const resource = read ? needed.slice(0, -5) : needed;
+  if (read && granted === resource && readWrite.has(resource)) return true;
+  return transactions.has(resource) && (granted === 'accounting.transactions'
+    || (read && granted === 'accounting.transactions.read'));
+};
+
+/** Case-sensitive. An unspecified vendor always gets exact matching. */
 export const scopeCoverage = (
   needed: readonly string[],
   granted: readonly string[] | undefined,
+  vendor?: string,
 ): ScopeCoverage => {
   if (granted === undefined) return { known: false, covered: false, missing: [] };
   const have = new Set(
     granted.map((s) => s.trim()).filter((s) => s !== ''),
   );
+  const xero = vendor === 'xero' ? [...have] : undefined;
   const missing = [
     ...new Set(needed.map((s) => s.trim()).filter(
-      (s) => s !== '' && !have.has(s) && !UNECHOED_AUTHORIZATION_SCOPES.has(s),
+      (s) => s !== '' && !have.has(s) && !UNECHOED_AUTHORIZATION_SCOPES.has(s)
+        && !xero?.some(grant => xeroScopeImplies(grant, s)),
     )),
   ].sort();
   return { known: true, covered: missing.length === 0, missing };

@@ -3,10 +3,11 @@
 import type { AutomationConflictChange, RpcError } from '@recued/contracts';
 import { describe, expect, it } from 'vitest';
 
+import { NEW_DISH_ID } from '../../ai-automation/record-starts-preview.js';
 import { makeDishHandlers, type DishHandlerDeps } from '../../dish-handler.js';
 import type { WsClient } from '../../ws-server.js';
 import type { AutomationConflictsDeps } from '../conflicts.js';
-import { DEAL, DEAL_CHANGED, NEW_MAIL, aiOn, conflictsOf, step, type Automation } from './owners-automations.js';
+import { DEAL, DEAL_CHANGED, FILE_ARRIVED, NEW_MAIL, aiOn, conflictsOf, step, taskOfFile, type Automation } from './owners-automations.js';
 
 const setsDeal = (id: string, properties: Record<string, unknown>, more: Partial<Automation> = {}): Automation => ({
   id, on: [DEAL_CHANGED], steps: [step(`set_${id}`, 'acme.crm.deal.update', { deal_id: DEAL, properties })], ...more,
@@ -41,6 +42,18 @@ describe('what a change would newly put in the way', () => {
     const ruleOff = conflictsOf([a, setsDeal('b', { dealstage: 'lost' })]);
     (ruleOff.world.triggers[1] as { enabled: boolean }).enabled = false;
     expect((await ruleOff.reader.ofChange('triggers.update', { trigger_id: 't-b-0', enabled: true })).map(({ name }) => name)).toEqual(['Auto b']);
+  });
+
+  it('of several made at once: one switched on and given its first times meets another by both together', async () => {
+    const byHand = setsOne('two', { clock: false, off: true }); const { reader } = conflictsOf([setsOne('one'), byHand], {}, [setsOne('three', { clock: false })]);
+    const on = { method: 'dishes.update' as const, request: { dish_id: 'two', enabled: true } }; const times = { method: 'schedules.create' as const, request: { dish_id: 'two', enabled: true } };
+    const met = async (...changes: Parameters<typeof reader.ofChanges>[0][number][]) => (await reader.ofChanges(changes)).map(({ dish_id, conflicts }) => [dish_id, ...conflicts.flatMap(({ others }) => others.map(({ name }) => name))]);
+    expect(await met(on)).toEqual([]); expect(await met(times)).toEqual([]);
+    expect(await met(on, times)).toEqual([['two', 'Auto one']]);
+    // A recipe switched on for the first time: the times are of the automation that makes.
+    expect(await met({ method: 'dishes.create', request: { recipe_id: 'r-three' } }, { method: 'schedules.create', request: { dish_id: NEW_DISH_ID } })).toEqual([[undefined, 'Auto one']]);
+    // One that is refused leaves nothing to compare.
+    expect(await met({ method: 'dishes.update', request: { dish_id: 'gone', enabled: true } }, on, times)).toEqual([]);
   });
 
   it('nothing for a rename, a switch-off, one that is gone, or a change that meets no one', async () => {
@@ -89,6 +102,13 @@ describe('what a change would newly put in the way', () => {
     expect(await gained([setsOne('a'), waits], 'schedules.create', { recipe_id: 'r-b', cron_expression: '0 9 * * *' })).toEqual([['b', 'Auto b', 'same_field Auto a']]);
     expect(await gained([setsOne('a'), waits], 'schedules.create', { recipe_id: 'r-b', dish_id: 'b', enabled: false })).toEqual([]);
     expect(await gained([setsOne('a')], 'schedules.create', { recipe_id: 'r-b' }, { installed: [setsOne('b')] })).toEqual([['new', 'Recipe b', 'same_field Auto a']]);
+  });
+
+  it('a new start that fills in the file that arrived, and none that leaves the file the owner picked (D-427 §3.5)', async () => {
+    const both = [taskOfFile('a', { fills: 'file' }), taskOfFile('b', { on: [] })];
+    const start = { recipe_id: 'r-b', publisher_id: 'owner', pattern: FILE_ARRIVED, dish_id: 'b' };
+    expect(await gained(both, 'triggers.create', { ...start, fills: 'file' })).toEqual([['b', 'Auto b', 'made_twice Auto a']]);
+    expect(await gained(both, 'triggers.create', start)).toEqual([]);
   });
 
   it('a rule with the one value it takes: two that never take one deal do not start together', async () => {

@@ -175,6 +175,33 @@ describe('resolveConnectionAgnosticRecipe - single-object response projection', 
     expect(recipe.steps[1]).not.toHaveProperty('array');
   });
 
+  it('takes the record from where the operation itself says it sits, never from the envelope of a list', () => {
+    const objectOf = (op: 'deal.read' | 'deal.update', result_path?: string): unknown => {
+      const ctx = hubspotCtx();
+      const { recipe } = resolveOne(
+        opStep({ id: 'deal', op, args: { id: '5', ...(op === 'deal.update' ? { name: 'Acme' } : {}) } }),
+        { ...ctx, operation_families: ctx.operation_families.map((row) => (row.operation === op && result_path !== undefined ? { ...row, result_path } : row)) },
+      );
+      return (recipe.steps[1] as unknown as { object: unknown }).object;
+    };
+    expect(objectOf('deal.read')).toBe('{{step.deal__raw.result}}');
+    expect(objectOf('deal.read', 'data')).toBe('{{step.deal__raw.result.data}}');
+    expect(objectOf('deal.read', 'data.0')).toBe('{{step.deal__raw.result.data.0}}');
+    expect(objectOf('deal.update', 'data')).toBe('{{step.deal__raw.result.data}}');
+  });
+
+  it('gives a deal one of the three outcomes when its vendor names a stage or a status', () => {
+    const { recipe } = resolveOne(opStep({ id: 'deal', op: 'deal.read', args: { id: '5' } }), {
+      ...hubspotCtx(),
+      entity_fields: [
+        { entity: 'deal', field_path: 'id', maps_to: 'id', type: 'string', reviewed: true },
+        { entity: 'deal', field_path: 'Stage', maps_to: 'close_state', type: 'string', reviewed: true },
+      ],
+    });
+    expect((recipe.steps[1] as unknown as { expression: Record<string, unknown> }).expression.close_state)
+      .toBe('{{item.Stage | close_state}}');
+  });
+
   it('rewrites Salesforce deal.read through opportunity.read with an opportunity_id selector', () => {
     const { recipe } = resolveOne(
       opStep({

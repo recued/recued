@@ -88,6 +88,7 @@ import {
   BRIDGE_FORM_OBSERVATION_KEY,
   isBridgeFormObservation,
   type BrowserSubmission,
+  BROWSER_RECORD_FAILURES, type BrowserSavedIssue,
   isBridgeFrameWait,
   type BridgeFrameWait,
   BRIDGE_COMMAND_MAX_TIMEOUT_MS,
@@ -118,6 +119,7 @@ import {
   browserDataReferenceName,
   browserDataOutputName,
   browserCollectNeedsStructure,
+  browserSavedFormNeedsStructure,
   browserActNamesTabs,
   browserActReadsOnly,
   browserActCallUploads,
@@ -140,6 +142,7 @@ import {
   stripCorePrefix,
   BRIDGE_DESCRIBE_OUTPUT_KEYS,
   BRIDGE_FORM_DATA_OUTPUT_KEYS,
+  BRIDGE_DRAFT_FORM_OUTPUT_KEYS,
   BRIDGE_TRANSCRIPT_OUTPUT_KEYS,
   BRIDGE_INSPECT_CEILING_CHARS,
   BRIDGE_INSPECT_MAX_CHARS,
@@ -195,6 +198,7 @@ import {
   type BrowserActSecret,
   type BrowserActStep,
   type BrowserDataStep,
+  type BrowserDraftFailure,
   type BrowserFailureDetails,
   type BrowserControlBlocked,
   type BrowserControlCorrection,
@@ -213,6 +217,7 @@ import {
   isBrowserJsonRowsRecovery,
   isBrowserCompletedData,
   isBrowserClickObstruction,
+  isBrowserTargetMismatch,
   type BrowserBatchProgress,
   type BrowserCompletedData,
   type BrowserFilterBranch,
@@ -254,7 +259,10 @@ import { processPagesRead, type PagesRead } from './pages-read.js';
 import { browserSecrets as processBrowserSecrets, type BrowserSecretSource } from './browser-secrets.js';
 import { browserTrials as processBrowserTrials, type BrowserTrials } from './browser-trials.js';
 import type { BrowserTrialPrompt } from '@recued/contracts';
-import { browserCollectHint, browserCollectionFacts, collectBrowserPages } from './browser-collect.js';
+import { browserDraft, draftReason } from './browser-draft.js';
+import { browserCollectHint, browserCollectionFacts, collectBrowserPages, draftIdentifier, inspectSavedForm, inspectSavedRecord, type SavedRecordSnapshot } from './browser-collect.js';
+import { readCollectionCheckpoint, saveCollectionCheckpoint, type CollectionPrefix } from './browser-collection-checkpoint.js';
+import { prepareDetailVisits } from './browser-detail-progress.js';
 import { BROWSER_CHOICE_TABLE_TIMEOUT_MS, readBrowserChoiceTable } from './browser-choice-table.js';
 import { browserTableColumns } from './browser-table-columns.js';
 import { withBrowserReadContinuation } from './browser-read-continuation.js';
@@ -275,7 +283,10 @@ import { browserDataHint } from './browser-data-hints.js';
 import { readBrowserSitemap } from './browser-sitemap.js';
 import { browserRetainedData } from './browser-retained-data.js';
 import { limitBrowserFailureDetails } from './browser-failure-budget.js';
-import { submissionStop } from './browser-submission.js';
+import { numericStop, routeStop, rowsStop, searchStop } from './browser-search.js';
+import { rangeStop } from './browser-top.js';
+import { beforeChangeStop, browserFormGuard, matchesCreatedRecord, recordStop, stopBrowserForm, submissionStop } from './browser-submission.js';
+import { currentClickAttempt } from './browser-click-loop.js';
 import { completedBrowserFiles } from '@recued/contracts';
 import { browserEntryView, type BrowserReadRange } from './browser-entry-view.js';
 import { browserRouting, browserBridgeId, browserCallRouting, browserPageOwner, browserTabKey } from './browser-routing.js';
@@ -1222,6 +1233,7 @@ export const createBridgeDomAdapter = (
         //   and a page that had finished loading was still loading to the wait until it gave up.
         const idempotency_key = poll ? `${keyed}:poll:${randomUUID()}` : keyed;
         const scope = currentPreapprovalIo();
+        const guard = !scope ? browserFormGuard(sendAs ?? action) : undefined;
         const capturesDownload = !scope && resolved.slug === CORE_DOM_CLICK_SLUG && canGenerateDownload(action, args.key)
           && typeof args.page === 'string' && options.files !== undefined;
         const request: DispatchRequest = {
@@ -1232,7 +1244,7 @@ export const createBridgeDomAdapter = (
           step_id,
           ingredient,
           action: sendAs ?? action,
-          args: screenshot?.mime_type === 'image/png' ? { ...args, format: 'png' } : args,
+          args: guard ? { ...args, form_guard: guard } : screenshot?.mime_type === 'image/png' ? { ...args, format: 'png' } : args,
           expects_output_keys: capturesDownload ? [...expects_output_keys, BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY] : expects_output_keys,
           idempotency_key,
           // A wait carries its own budget, longer than the wait.
@@ -1502,6 +1514,7 @@ export const createBridgeDomAdapter = (
       const browserScope = continuationScope(resolved);
       return runBrowserActSteps({ resolved, dispatcher, manifest, assertHandoff, flows, dataStore, dataScope: dataScope(resolved),
         observedView: page => pageReadStore.part(page, 1),
+        settledIdentity: page => pageReadStore.settledIdentity(page),
         observePage: (output, action, before) => {
           // A later step can search this document before the batch returns.
           // A completed condition check can observe changes in the same document.
@@ -1781,6 +1794,8 @@ export const createBridgeDomAdapter = (
     const loading = read.loading === true;
     const observation = (state: 'changed' | 'unchanged' | 'snapshot', changes?: PageChanges, part?: OutlinePart) =>
       browserPageObservation({ ...fresh, page: after, state, loading, source_truncated: fresh.truncated,
+        ...(resolved.slug === CORE_DOM_CLICK_SLUG && after !== page && read.loading === false && read.truncated === false
+          ? { document_response_status: read.document_response_status, ...(typeof read.settled === 'boolean' ? { settled: read.settled } : {}) } : {}),
         ...(changes ? { changes } : {}), ...(part ? { part } : {}) });
     if ((after === page || readSince) && pageReadStore.age(after) !== undefined) {
       const outcome = pageReadStore.refresh(after, fresh);
@@ -1879,7 +1894,8 @@ export const createBridgeDomAdapter = (
    *  its step's number), so two reads of one page in a batch, one before an action and one after,
    *  never answer the same. */
   const readForBatch = (base: ResolvedCall, poll = false) => async (page: string, step: Extract<BrowserActStep, { do: 'read' }>,
-    n: number, observation: boolean | 'before_action' = false, recover = false, addressIndex?: number): Promise<Record<string, unknown>> => {
+    n: number, observation: boolean | 'before_action' = false, recover = false, addressIndex?: number,
+    captureDetail?: (snapshot: unknown) => void): Promise<Record<string, unknown>> => {
     const dispatcher = options.getDispatcher();
     const manifest = options.manifests.get(CORE_DOM_INSPECT_SLUG);
     if (!dispatcher || !manifest) {
@@ -1922,7 +1938,7 @@ export const createBridgeDomAdapter = (
       readsKept(dispatchThrough(manifest, dispatcher, captureProviderHandoffFence(), observation ? 'reread' : undefined,
         observation ? 4_000 : undefined, poll),
         current, position),
-      rereads, source => { scoped = source; });
+      rereads, source => { scoped = source; }, captureDetail);
     const answer = recover ? await readCurrentDocument(call, read) : await read(call);
     rememberTableRead(call, answer);
     const kept = retainRead(base, answer, step.data_format, scoped);
@@ -2626,6 +2642,7 @@ const inspectAsOutlineInner = async (
   dispatchCall: (call: ResolvedCall) => Promise<unknown>,
   rereads: Rereads,
   captureRegion?: (snapshot: PageReadSnapshot) => void,
+  captureDetail?: (snapshot: unknown) => void,
 ): Promise<unknown> => {
   const slug = CORE_DOM_INSPECT_SLUG;
   const text = (key: string): string | undefined => {
@@ -2696,6 +2713,7 @@ const inspectAsOutlineInner = async (
   if (block === undefined && find === undefined && from === undefined) {
     const outputs = await dispatchCall(resolved);
     const whole = text('ref') === undefined && text('selector') === undefined;
+    if (whole) captureDetail?.(outputs);
     return form === 'outline' || form === 'text'
       ? keep(store, outputs, text('page'), whole, shape, chars)
       : whole ? outputs : withFieldEvidence(outputs, false);
@@ -2941,6 +2959,7 @@ const keep = (store: PageReadStore, answer: unknown, asked: string | undefined, 
   const title = typeof outputs.title === 'string' ? outputs.title : '';
   const controls = outputs.loading !== true ? browserControlEvidence(outputs.html, { whole, truncated }) : undefined;
   const { start, record_block, page_range, confirmation, page_message } = store.outline(page, { url, title, html: outputs.html, truncated, whole, control_evidence: controls,
+    settled: outputs.settled === true && outputs.truncated === false && Number(outputs.document_response_status ?? 200) < 400,
     ...(typeof outputs.loading === 'boolean' ? { loading: outputs.loading } : {}) });
   if (whole || outputs.loading === true) store.markLoading(page, outputs.loading === true);
   // Observed selectors/fields remain useful while unrelated resources load.
@@ -3136,7 +3155,8 @@ interface BatchTab {
   rowSchemaRejectedAt?: number;
   lastAction?: { step: number; before_page: string; before_url?: string; ref?: string; target?: BrowserPostActionState['target'];
     status: BrowserPostActionState['action_status']; boundary: boolean; filledChoice?: true; changedChoice?: true;
-    file_links_absent_before?: true; submissionRequested?: true; submission?: BrowserSubmission };
+    file_links_absent_before?: true; submissionRequested?: true; formAttempt?: string; submission?: BrowserSubmission;
+    createdRecord?: { page: string; url: string } };
   freshRead?: Record<string, unknown>;
   postAction?: BrowserPostActionState;
   lastCheck?: { step: number; status: 'passed' | 'failed' | 'unknown' };
@@ -3293,7 +3313,7 @@ const observedJsonFieldOn = (read: Record<string, unknown> | undefined, page: st
 
 const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandoff, flows, defaultTimeoutMs, readPage,
   changesOn, mayOpen, asksBeforeTyping, findByText, controlOf, positionOf, secretFor, wasTyped, workedOn, trialAsk, readPart, askPage, classifyRows, settledOn, readyOn, capturesDownloads, keepFile, readFile, pdfShown,
-  savedByServer, hrefOf, pdfAfterClick, fillTargetCorrection, fillTargetBlocked, observedView, dataStore, dataScope, retainTable, observePage,
+  savedByServer, hrefOf, pdfAfterClick, fillTargetCorrection, fillTargetBlocked, observedView, settledIdentity, dataStore, dataScope, retainTable, observePage,
   uncertainPage, retiredTable, observedTable, recordJsonRowRejection, rejectedJsonRowGroups }: {
   resolved: ResolvedCall;
   dispatcher: BridgeDispatcher;
@@ -3311,7 +3331,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   rejectedJsonRowGroups: (page: string, url: string, ref: string, arrays: readonly BrowserJsonRowGroup[]) => readonly string[] | undefined;
   defaultTimeoutMs?: number;
   /** Slice X — a `read` step's answer: the page as Inspect a web page answers it. */
-  readPage: (page: string, step: ReadStep, n: number, observation?: boolean | 'before_action', recover?: boolean, addressIndex?: number) => Promise<Record<string, unknown>>;
+  readPage: (page: string, step: ReadStep, n: number, observation?: boolean | 'before_action', recover?: boolean, addressIndex?: number,
+    captureDetail?: (snapshot: unknown) => void) => Promise<Record<string, unknown>>;
   /** Slice X — what a tab's actions changed (slice T), from the handle the batch first reached it at;
    *  `readSince`, a page it loaded that a read step of the batch has answered since. */
   changesOn: (first: string, now: string, readSince: boolean) => Promise<BrowserPageChangeAnswer>;
@@ -3328,6 +3349,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   /** 2026-11-21 — a refused fill's target behind the open dialog, in a fresh, whole read (`control_blocked`). */
   fillTargetBlocked?: (page: string, ref: string) => BrowserControlBlocked | undefined;
   observedView?: (page: string) => { url: string; title: string; text: string } | undefined;
+  settledIdentity: (page: string) => string | undefined;
   /** D-347 follow-up — that control's place among those called the same on `page` (`findControl`). */
   positionOf: (page: string, ref: string) => ControlPosition | undefined;
   /** Slice Z — the secret a step types into the field the Bridge described on `page`. */
@@ -3370,6 +3392,16 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   const target = reqDomArg(resolved.input, 'target', slug);
   const parsed = parseBrowserActSteps(resolved.input.steps, { page: resolved.input.page });
   if (!parsed.ok) throw browserActInputError(parsed);
+  const clickAttempt = !currentPreapprovalIo() && !trialAsk && resolved.stepMeta?.recipe_id === 'act-on-web-page'
+    && parsed.steps[0]?.do === 'click' && !parsed.steps[0].url && parsed.steps.slice(1).every(step =>
+      step.do === 'read' && !step.url && !step.page) ? currentClickAttempt() : undefined;
+  // A complete Bridge capture can be shown in parts. Only the page store
+  // knows whether the underlying HTML itself was truncated.
+  const clickView = (page: string, read: Record<string, unknown> | undefined): string | undefined => {
+    if (read?.page !== page || !isBrowserReadState(read.read_state) || read.read_state.source !== 'bridge_read') return;
+    const { scope } = read.read_state;
+    if (scope.kind === 'page' || scope.kind === 'page_part' && scope.from === 1) return settledIdentity(page);
+  };
   const tableForRead = (page: string, url: string) => !currentPreapprovalIo() && isPatternWithinGrantedOrigins(url, [target])
     ? observedTable(page, url) : undefined;
   // A recipe can send its prepared text to another authorized target in the
@@ -3456,6 +3488,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     }
   };
   const readGroups = new Map<number, readonly string[]>();
+  let details: ReturnType<typeof prepareDetailVisits> | undefined;
   let expandedSteps = parsed.steps.length;
   const bindReadAddresses = (n: number, addresses: readonly string[]) => {
     authorizeReadAddresses(addresses);
@@ -3514,7 +3547,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   // reference resolves at its fill step, after its data result is available.
   const steps = parsed.steps.map((step, index) => {
     if (step.do === 'read') {
-      if (step.urls !== undefined) bindReadAddresses(index + 1, step.urls);
+      if (step.track_details && step.urls_from) {
+        details = prepareDetailVisits(dataStore, dataScope, step.urls_from, step.track_details);
+        bindReadAddresses(index + 1, details.addresses);
+      } else if (step.urls !== undefined) bindReadAddresses(index + 1, step.urls);
       else if (step.urls_from !== undefined && BROWSER_DATA_REF.test(step.urls_from)) {
         bindReadAddresses(index + 1, readAddressesFromData(index + 1, step.urls_from, step.url_field));
       }
@@ -3696,6 +3732,21 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   if (boundBrowsers.size > 1 || explicitBridge && [...boundBrowsers].some(id => id !== browserOf(explicitBridge)))
     throw new IngredientError('DOM_PAGE_NOT_MATCHING', 'One batch must use one Browser Bridge. Split steps for different browsers into separate calls.', { executed: false });
   let batchBridge: string | undefined = explicitBridge ?? [...boundBridges][0];
+  const first = steps[0];
+  const resume = first?.do === 'collect' && first.resume_from ? readCollectionCheckpoint(dataStore, dataScope, first) : undefined;
+  if (resume) {
+    authorizeReadAddresses([resume.prefix.next_url]);
+    if (batchBridge && browserOf(resume.bridge) !== browserOf(batchBridge)) {
+      throw browserDataError('resume the collection with the browser that read the previous pages');
+    }
+    batchBridge ??= resume.bridge;
+  }
+  if (details) {
+    if (batchBridge && browserOf(details.bridge) !== browserOf(batchBridge)) {
+      throw browserDataError('tracked detail visits must use the browser that read the listing');
+    }
+    batchBridge ??= details.bridge;
+  }
   const asked = typeof resolved.input.page === 'string' && resolved.input.page.trim() !== '' ? resolved.input.page.trim() : undefined;
   const firstBrowserStep = steps.find(step => step.do !== 'data');
   if (asked === undefined && firstBrowserStep?.page === undefined && firstBrowserStep?.url === undefined
@@ -3867,6 +3918,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     return selector === undefined ? undefined : { selector, until: success?.gone ? 'gone' : 'shown',
       ...(success?.text !== undefined ? { text: success.text } : {}) };
   };
+  const draft = browserDraft(steps);
   /** One command through the Bridge; a tab's page, address and title follow what it answers. */
   const send = async (n: number, phase: number, action: BridgeAction, args: Record<string, unknown>,
     label: string, timeout_ms?: number, on?: BatchTab, secret?: BrowserActSecret, scope?: string): Promise<Record<string, unknown>> => {
@@ -3881,7 +3933,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         : action === 'upload_files' ? { ...args, files: undefined } : args;
     const commandStep = scope === undefined ? step_id : `${step_id}#${scope}`;
     const capturesDownload = capturesDownloads && on !== undefined && canGenerateDownload(action, args.key);
-    const expectsOutputKeys = (action === 'upload_file' || action === 'upload_files') && args.delivery === 'drop'
+    const expectsOutputKeys = action === 'inspect' && args.data_format === 'form_data'
+      ? [...(draft ? BRIDGE_DRAFT_FORM_OUTPUT_KEYS : BRIDGE_FORM_DATA_OUTPUT_KEYS)]
+      : (action === 'upload_file' || action === 'upload_files') && args.delivery === 'drop'
       ? ['dropped', 'page', 'url', 'title']
       : action === 'fill' && args.delivery === 'paste' ? [...BRIDGE_PASTE_OUTPUT_KEYS] : expectsKeysForAction(action);
     if (action === 'scroll' && readBridgeScrollAmount(args.percent, args.viewports, args.to)) expectsOutputKeys.push('scroll_position');
@@ -3898,6 +3952,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       && choice.step < n && choice.before_page === args.page && currentPreapprovalIo() === undefined
       && steps.slice(choice.step, n - 1).every(step => step.do === 'wait' || step.do === 'data');
     const uploadPermit = (action === 'upload_file' || action === 'upload_files') ? resolved.stepMeta?.browser_upload : undefined;
+    const guard = !currentPreapprovalIo() ? browserFormGuard(action, true) : undefined;
+    const commandArgs = secret !== undefined ? { ...args, secret } : args;
     const request: DispatchRequest = {
       browser_routing: true,
       // The dispatcher intersects this narrower destination with the recipe
@@ -3909,7 +3965,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ingredient,
       action,
       // Slice Z — and says it is one, so that it is covered in what this tab answers later (`typed-secrets.ts`).
-      args: secret !== undefined ? { ...args, secret } : args,
+      args: guard ? { ...commandArgs, form_guard: guard } : commandArgs,
       expects_output_keys: args.table_walk === undefined ? expectsOutputKeys
         : [...new Set([...expectsOutputKeys, ...BRIDGE_TABLE_OUTPUT_KEYS, 'table_window'])],
       ...(['click', 'press', 'submit'].includes(action) && readinessFor(steps[n - 1]) !== undefined
@@ -3972,6 +4028,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       } else if ((translated?.submit_attempted === true || translated?.submitted === true || translated?.sent === true)
         && translated.form_dialog_closed !== true && translated.form_navigation_local !== true) {
         on.lastAction.submissionRequested = true;
+        if (guard) on.lastAction.formAttempt = guard.attempt;
         const observation = translated[BRIDGE_FORM_OBSERVATION_KEY];
         on.lastAction.submission = { status: 'unverified', reason: 'check_incomplete', automatic_retry: false,
           ...(isBridgeFormObservation(observation) ? { observation } : {}) };
@@ -4040,7 +4097,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       : ` The supplied batch page handle was ${current.page}; no fresh tab snapshot was returned.`;
   };
   const stop = (n: number, reason: string, code: IngredientError['code'] = 'DOM_CHECK_FAILED',
-    more: Record<string, unknown> & Pick<BrowserFailureDetails, 'linked_read_recovery'> = {}, pageUnavailable = false): never => {
+    more: Record<string, unknown> & Pick<BrowserFailureDetails, 'linked_read_recovery' | 'search_failure' | 'record_failure' | 'before_change' | 'draft_failure'> = {}, pageUnavailable = false): never => {
     if (code === 'DOM_CHECK_FAILED' && current?.lastCheck?.step === n) current.lastCheck.status = 'failed';
     const sofar = done.length === 0 ? 'No step was confirmed complete.'
       : `Done: ${done.map((line, i) => `${i + 1}. ${line}`).join('; ')}.`;
@@ -4094,7 +4151,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const fileHint = savedFile
       ? ` The download at step ${savedFile.step} is already saved as ${savedFile.file_ref}. Reuse this file to continue. If the task calls for closing its source tab, close page ${savedFile.source_page} before uploading on the attachment page.`
       : downloads.length ? ' Generated files are already saved. Continue with the file refs in completed_files.' : '';
-    const submission = current?.lastAction?.step === n ? current.lastAction.submission : undefined;
+    const last = current?.lastAction;
+    const submission = last && (last.step === n || last.step + 1 === n && last.submission?.reason === 'saved_state_unverified')
+      ? last.submission : undefined;
+    if (submission?.status === 'unverified') stopBrowserForm(current?.lastAction?.formAttempt);
     // A still-loading page can be read later. Preserve its recovery instructions.
     const warning = submission && submission.reason !== 'check_incomplete' && submissionStop(submission);
     throw browserFailure(new IngredientError(code, `Stopped at step ${n} of ${steps.length}: ${reason}.${warning ? ' ' + warning : ''}${fileHint} ${sofar}${readHint}${where(unconfirmed)}`,
@@ -4103,8 +4163,13 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       { batch_progress, ...completed, ...completedBrowserFiles(completedFiles),
         ...(code === 'DOM_CHECK_FAILED' && current?.failedCheck?.step === n ? { check_failure: current.failedCheck } : {}),
         ...(code === 'DOM_CHECK_FAILED' && current?.failedReady?.step === n ? { ready_failure: current.failedReady } : {}),
+        ...(more.draft_failure ? { draft_failure: more.draft_failure } : {}),
+        ...(more.before_change ? { before_change: more.before_change } : {}),
+        ...(more.record_failure ? { record_failure: more.record_failure } : {}),
+        ...(more.search_failure ? { search_failure: more.search_failure } : {}),
         ...(isBrowserControlLookup(more.control_lookup) ? { control_lookup: more.control_lookup } : {}),
         ...(isBrowserClickObstruction(more.click_obstruction) ? { click_obstruction: more.click_obstruction } : {}),
+        ...(isBrowserTargetMismatch(more.target_mismatch) ? { target_mismatch: more.target_mismatch } : {}),
         ...(isBrowserControlCorrection(more.control_correction) ? { control_correction: more.control_correction } : {}),
         ...(isBrowserFormNavigationBoundary(more.navigation_boundary) ? { navigation_boundary: more.navigation_boundary } : {}),
         ...(dataFailure ? { data_failure: dataFailure } : {}),
@@ -4119,6 +4184,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (error instanceof IngredientError) {
       return stop(n, trimmed(error.message), error.code, {
         ...(error.details?.rescout === true || refChanged(error) ? { rescout: true } : {}),
+        ...(isBrowserTargetMismatch(error.details?.target_mismatch) ? { target_mismatch: error.details.target_mismatch } : {}),
         ...readBrowserFailure(error)?.details,
       }, error.details?.bridge_error_code === 'selector_not_found' && error.message === BRIDGE_PAGE_GONE_MESSAGE);
     }
@@ -4456,7 +4522,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     : Promise<{ ref?: string; selector?: string; navigation_guard?: BrowserLinkTransition }> => {
     let navigation_guard: BrowserLinkTransition | undefined;
     const current = steps[n - 1];
-    const recovery: BrowserLookupRecovery | undefined = current?.do === 'click' && current.count === undefined
+    const recovery: BrowserLookupRecovery | undefined = current?.do === 'click' && !current.require_target && current.count === undefined
       && current.point === undefined && current.modifiers === undefined && current.download_wait === undefined && on.url
       ? { before_url: on.url,
       recovered: (guard: BrowserLinkTransition) => { navigation_guard = guard; } }
@@ -4544,6 +4610,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (typeof read.title === 'string') on.title = read.title;
     const result = browserPostActionState(afterReads ? { ...state(), view_after_reads: true } : state(), read);
     if (result.view_status === 'fresh') {
+      if (clickAttempt && action.status === 'acknowledged' && !action.submission && !observedTabs.size && !completedFiles.length) {
+        clickAttempt.after(on.page, clickView(on.page, read));
+      }
       on.finalSnapshot = on.page;
       on.freshRead = read;
       const failure = on.failedCheck;
@@ -4586,6 +4655,61 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge: step ${String(cardStep + 1)} names its element by the card `
       + 'it sits in, which the connected Browser Bridge cannot check at the step (0.0.14 or later can). Nothing was done.',
     { slug, executed: false });
+  }
+  // The record must come from a new document on this browser. An existing
+  // tab can show a stale or optimistic version even at the right address.
+  const final = steps.at(-1);
+  const keepOptions = final?.do === 'read' && browserSavedFormNeedsStructure(final.verify_saved);
+  const recordRead = keepOptions ? { ...PAGE_OUTLINE_READ, preserve_structure: true, structure_scoped: true } : PAGE_OUTLINE_READ;
+  const openRecord = async (n: number, address: string, owner?: string): Promise<BrowserSavedIssue | (ListedBrowserTab & { html: string })> => {
+    const opened = await send(n, 6, 'open_tab', { url: address }, address, BRIDGE_COMMAND_MAX_TIMEOUT_MS);
+    if (!isListedTab(opened) || opened.url !== address || reached(opened.page)) return 'unexpected_document';
+    const bridge = browserPageOwner(opened.page)?.bridge_id;
+    if (!bridge || owner && bridge !== owner || batchBridge && browserOf(bridge) !== browserOf(batchBridge)) return 'unexpected_document';
+    batchBridge ??= bridge;
+    const read = await send(n, 7, 'reread', { page: opened.page, ...recordRead },
+      'the saved record', BRIDGE_COMMAND_MAX_TIMEOUT_MS);
+    if (read.page !== opened.page || read.url !== address) return 'unexpected_document';
+    if (read.document_response_status !== 200) return 'response_unverified';
+    if (keepOptions && read.structure_complete !== true && !(read.structure_complete === false && read.structure_scoped === true)) return 'page_incomplete';
+    if (read.loading !== false || read.settled !== true || read.truncated !== false || typeof read.html !== 'string') return 'page_incomplete';
+    return { page: opened.page, title: opened.title, url: address, html: read.html };
+  };
+  let beforeRecord: SavedRecordSnapshot | undefined;
+  let recordState: 'complete' | 'pending' | undefined;
+  let copiedMessage: { step: number; value: string } | undefined;
+  const draftStop = (n: number, reason: BrowserDraftFailure) =>
+    stop(n, draftReason[reason] + '. Stop for review. Do not submit or repeat the fills', 'DOM_CHECK_FAILED', { draft_failure: reason });
+  const checkDraft = async (n: number, on: BatchTab) => {
+    if (!draft) return;
+    if (on.url !== draft.url || on.closed !== undefined || on.unanswered) return draftStop(n, 'document_changed');
+    const form = await send(n, 8, 'inspect', { page: on.page, selector: draft.selector, data_format: 'form_data', ...PAGE_HTML_READ },
+      'the draft form', BRIDGE_COMMAND_MAX_TIMEOUT_MS).catch(() => undefined);
+    signal?.throwIfAborted();
+    assertHandoff();
+    const issue = draft.check(n, on.page, form);
+    if (issue) draftStop(n, issue);
+  };
+  if (draft) authorizeReadAddresses(steps.flatMap(s => s.url ? [s.url] : []));
+  if (final?.do === 'read' && (final.verify_saved || final.check_record) && final.url) {
+    // A grant for just the listing cannot authorize a record beneath it.
+    authorizeReadAddresses([final.verify_saved?.from_navigation ? final.url + '*' : final.url]);
+    const canInspectForm = !final.verify_saved?.form || dispatcher.runs?.({ ingredient, action: 'inspect',
+      args: { selector: final.verify_saved.form, data_format: 'form_data', ...PAGE_HTML_READ },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === true;
+    if (!mayOpen(final.url) || !canInspectForm || (['open_tab', 'reread'] as const).some(action =>
+      dispatcher.runs?.({ ingredient, action, args: action === 'open_tab' ? { url: final.url } : recordRead,
+        ...(batchBridge ? { bridge_id: batchBridge } : {}) }) !== true)) {
+      throw new IngredientError('ROLE_RESTRICTION', 'The saved record requires permission and Bridge support to open and read a new tab. Nothing was done.',
+        { slug, executed: false });
+    }
+  }
+  const checkedClick = steps.findIndex(step => step.do === 'click' && step.require_target !== undefined
+    && dispatcher.runs?.({ ingredient, action: 'click', args: { require_target: step.require_target },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) !== true);
+  if (checkedClick !== -1) {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to verify the target before clicking at step ${checkedClick + 1}. Nothing was done.`,
+      { slug, executed: false });
   }
   const horizontalStep = steps.findIndex(step => step.do === 'scroll' && isHorizontalScrollDirection(step.to));
   if (horizontalStep !== -1 && dispatcher.runs?.({ ingredient, action: 'scroll', args: { to: 'right' },
@@ -4686,6 +4810,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   for (let index = 0; index < steps.length; index += 1) {
     const n = index + 1;
     let resolvedStep = steps[index]!;
+    if (copiedMessage?.step === n) {
+      if (resolvedStep.do !== 'type' || resolvedStep.value === undefined) return draftStop(n, 'message_mismatch');
+      resolvedStep = { ...resolvedStep, value: copiedMessage.value };
+    }
     if ('ref' in resolvedStep && resolvedStep.ref !== undefined && !isBrowserElementRef(resolvedStep.ref)) {
       stop(n, 'ref must be an observed element reference such as e12. Use the current page evidence or an observed selector');
     }
@@ -4746,6 +4874,138 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       continue;
     }
 
+    if (step.do === 'read' && step.draft_source && step.url) {
+      if (!draft?.includesSource) return draftStop(n, 'message_mismatch');
+      if (!mayOpen(step.url)) return draftStop(n, 'source_unverified');
+      const tab = await openRecord(n, step.url).catch(() => undefined);
+      signal?.throwIfAborted();
+      assertHandoff();
+      if (!tab || typeof tab === 'string') return draftStop(n, 'source_unverified');
+      if (step.draft_source.copy) {
+        let identifier: string | undefined;
+        try { identifier = draftIdentifier(step.draft_source, tab.html); }
+        catch { return draftStop(n, 'source_unverified'); }
+        if (!identifier) return draftStop(n, 'identifier_unverified');
+        copiedMessage = draft.bind(identifier);
+        if (!copiedMessage) return draftStop(n, 'message_mismatch');
+        // This text was unknown at admission. Apply the same late check
+        // as a fill from retained data before writing even the first field.
+        if (await asksBeforeTyping(identifier, copiedMessage.step) || await asksBeforeTyping(copiedMessage.value, copiedMessage.step)) {
+          return stop(n, 'the source may contain a sign-in code that needs separate approval', 'NOT_AUTHORIZED');
+        }
+      } else if (typeof inspectSavedRecord(step.draft_source, tab.html) === 'string') return draftStop(n, 'source_mismatch');
+      current = adopt(tab.page, tab.url, tab.title, true);
+      current.seen = 'read';
+      did(n, current, placeOf(tab.url), 'checked the draft source record');
+      continue;
+    }
+    if (step.do === 'read' && step.verify_draft) {
+      if (!current || !draft) return draftStop(n, 'form_unverified');
+      await checkDraft(n, current);
+      current.finalSnapshot = current.page;
+      did(n, current, placeOf(current.url), 'verified draft fields for review without requesting submission');
+      continue;
+    }
+
+    if (step.do === 'read' && step.check_record && step.url) {
+      const check = step.check_record, address = step.url;
+      const inspect = async () => {
+        const tab = await openRecord(n, address);
+        if (typeof tab === 'string') return tab;
+        const complete = inspectSavedRecord(check, tab.html, 'state');
+        if (typeof complete !== 'string') return { tab, state: 'complete' as const };
+        // A discrepancy is never permission to edit. Check the entire
+        // declared starting state against this same immutable snapshot.
+        if (complete !== 'value_mismatch' || !check.pending) return complete;
+        const pending = inspectSavedRecord({ ...check, fields: check.pending }, tab.html, 'state');
+        return typeof pending === 'string' ? pending : { tab, state: 'pending' as const };
+      };
+      const result = await inspect().catch(() => 'read_failed' as const);
+      signal?.throwIfAborted();
+      assertHandoff();
+      if (typeof result === 'string') {
+        const reason = BROWSER_RECORD_FAILURES.find(issue => issue === result) ?? 'read_failed';
+        return stop(n, recordStop(reason).slice(0, -1), 'DOM_CHECK_FAILED', { record_failure: reason });
+      }
+      recordState = result.state;
+      current = adopt(result.tab.page, address, result.tab.title, true);
+      current.seen = 'read';
+      current.reads.push({ step: n, record_state: recordState, checked_fields: check.fields.length });
+      did(n, current, placeOf(address), 'verified the record as ' + recordState);
+      continue;
+    }
+
+    if (step.do === 'read' && step.capture_before && step.url) {
+      const check = final?.do === 'read' && final.verify_saved;
+      const address = step.url, expected = step.capture_before;
+      const capture = async () => {
+        const tab = await openRecord(n, address);
+        if (!check || check.form !== undefined || typeof tab === 'string') return 'baseline_unverified' as const;
+        const before = inspectSavedRecord(check, tab.html, 'before');
+        if (typeof before === 'string') return 'baseline_unverified' as const;
+        if (before.alreadyPresent) return 'already_present' as const;
+        if (expected !== true && typeof inspectSavedRecord({ ...check, fields: expected.fields }, tab.html, 'state') === 'string') {
+          return 'baseline_unverified' as const;
+        }
+        return { tab, before };
+      };
+      const result = await capture().catch(() => 'baseline_unverified' as const);
+      signal?.throwIfAborted();
+      assertHandoff();
+      if (typeof result === 'string') return stop(n, beforeChangeStop(result).slice(0, -1), 'DOM_CHECK_FAILED', { before_change: result });
+      beforeRecord = result.before;
+      current = adopt(result.tab.page, address, result.tab.title, true);
+      current.seen = 'read';
+      current.reads.push({ step: n, captured_before: true });
+      did(n, current, placeOf(address), 'checked the original record before editing');
+      continue;
+    }
+
+    // A normal addressed read may reuse an old tab or the optimistic
+    // post-submit view. Always open a separate document, without replaying
+    // the form or moving the handle for the action and its receipt.
+    if (step.do === 'read' && step.verify_saved && step.url) {
+      const on = current, action = on?.lastAction, submission = action?.submission;
+      if (!on || !action || action.step !== n - 1 || submission?.reason !== 'confirmation_observed') {
+        return stop(n, 'the preceding submission was not confirmed. Do not resubmit');
+      }
+      const check = step.verify_saved;
+      const address = check.from_navigation ? action.createdRecord?.url : step.url;
+      const change = beforeRecord ? check.append_to ? 'one_item_appended' as const : 'fields_replaced' as const : undefined;
+      const receipt = { checked_fields: check.fields.length, ...(check.form ? { form: true as const } : {}), ...(change ? { change } : {}) };
+      const verify = async (): Promise<BrowserSavedIssue | undefined> => {
+        if (!address || check.from_navigation && (action.createdRecord?.page !== on.page || on.url !== address
+          || !isPatternWithinGrantedOrigins(address, [target]) || !mayOpen(address))) return 'destination_unverified';
+        const owner = browserPageOwner(on.page);
+        if (!owner) return 'unexpected_document';
+        const opened = await openRecord(n, address, owner.bridge_id);
+        if (typeof opened === 'string') return opened;
+        const result = check.form !== undefined ? inspectSavedForm(check, opened.html) : inspectSavedRecord(check, opened.html, beforeRecord);
+        if (typeof result === 'string') return result;
+        if (typeof result === 'function') {
+          const form = await send(n, 8, 'inspect', { page: opened.page, selector: check.form, data_format: 'form_data', ...PAGE_HTML_READ },
+            'the reopened form', BRIDGE_COMMAND_MAX_TIMEOUT_MS);
+          if (form.page !== opened.page || form.url !== address) return 'unexpected_document';
+          if (!result(form)) return 'control_unverified';
+        }
+        const record = adopt(opened.page, address, opened.title, true);
+        record.seen = 'read';
+        record.reads.push({ step: n, verified_saved: true, ...receipt,
+          ...(typeof result !== 'function' && result.items !== undefined ? { before_items: beforeRecord?.items, after_items: result.items } : {}) });
+        did(n, record, placeOf(address), 'verified the record identity and all requested fields in a separate tab');
+      };
+      const issue = await verify().catch(() => 'read_failed' as const);
+      signal?.throwIfAborted();
+      assertHandoff();
+      on.lastCheck = { step: n, status: issue ? 'failed' : 'passed' };
+      if (issue) {
+        action.submission = { ...submission, status: 'unverified', reason: 'saved_state_unverified', issue };
+        return stop(n, 'could not verify the saved record');
+      }
+      action.submission = { ...submission, reason: 'saved_state_observed', ...receipt };
+      continue;
+    }
+
     // Slice X — reads that follow one another, each on its tab, side by side; two on one tab, in turn.
     // Slice AD — and asks, each reading its tab's text and putting the question to a model, so three
     // tabs' questions take the time of one.
@@ -4780,7 +5040,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
             group.push({ n: position, step: addressed, on, addressIndex });
           }
           if (!addresses.length) {
-            const line = 'the complete retained result selected no addresses';
+            const line = details ? 'no pending detail visits' : 'the complete retained result selected no addresses';
             if (current) did(position, current, placeOf(current.url), line);
             else { done.push(line); doneSteps.push(position); }
           }
@@ -4791,6 +5051,10 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       }
       const turns = new Map<string, Promise<unknown>>();
       const answers = await Promise.all(group.map(({ n: k, step: read, on, addressIndex }) => {
+        // Keep the exact response behind this text read private to this
+        // visit. A readiness reread replaces it, even on the same URL.
+        let snapshot: unknown;
+        const capture = details?.checked ? (value: unknown) => { snapshot = value; } : undefined;
         const turn = (turns.get(on.tab) ?? Promise.resolve())
           .then(async () => {
             if (read.do === 'read' && read.ref !== undefined && on.movedAt !== undefined) {
@@ -4798,10 +5062,25 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
                 'DOM_SELECTOR_NOT_FOUND');
             }
             if (read.do === 'read' && read.ready_seconds !== undefined) await readyOn(on.page, read.ready_seconds, pause);
-            return read.do === 'ask' ? askPage(on.page, read, k) : readPage(on.page, read, k, false,
-              on.lastAction?.status === 'acknowledged' && on.lastAction.boundary, addressIndex);
+            if (read.do === 'ask') return askPage(on.page, read, k);
+            const answer = await readPage(on.page, read, k, false,
+              on.lastAction?.status === 'acknowledged' && on.lastAction.boundary, addressIndex, capture);
+            // A newly opened detail can still be loading after HTTP 200.
+            // Never reopen it. Poll only that document, then take one
+            // fresh text capture under a separate observation key.
+            const state = answer.read_state;
+            if (details && addressIndex !== undefined && answer.page === on.page
+              && answer.url === details.addresses[addressIndex - 1] && isBrowserReadState(state)
+              && state.source === 'bridge_read' && state.document_response_status === 200 && !state.truncated
+              && (state.loading === true || state.loading === false && state.settled === false)) {
+              const ready = state.loading === false || await readyOn(on.page, 4, pause) !== undefined;
+              signal?.throwIfAborted();
+              assertHandoff();
+              if (ready) return readPage(on.page, read, k, true, false, addressIndex, capture);
+            }
+            return answer;
           })
-          .then((answer) => ({ answer }), (error: unknown) => ({ error }));
+          .then((answer) => ({ answer, snapshot }), (error: unknown) => ({ error }));
         turns.set(on.tab, turn);
         return turn;
       }));
@@ -4822,6 +5101,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
           failed(k, outcome.error);
         }
         const { page, url, title, table_data, ...rawContent } = (outcome as { answer: Record<string, unknown> }).answer;
+        if (details && addressIndex !== undefined && 'snapshot' in outcome) {
+          details.observe(addressIndex, on.page, { page, url, ...rawContent }, outcome.snapshot);
+        }
         if (read.do === 'read') {
           latestData = typeof rawContent.data_ref === 'string' ? rawContent.data_ref : undefined;
           if (read.as !== undefined && addressIndex === undefined) recordDataBinding(k, read, rawContent);
@@ -4905,7 +5187,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       }
       // Publish complete whole-document table groups for later comparisons.
       // A standalone reference leaves the batch's implicit current capture intact.
-      if (retainedGroup && (groupName !== undefined || retainedGroup.rows.length >= 2 && retainedGroup.rows.length <= 8
+      if (!details && retainedGroup && (groupName !== undefined || retainedGroup.rows.length >= 2 && retainedGroup.rows.length <= 8
         && retainedGroup.wholeTables)) {
         retainReadGroup(n, groupName, retainedGroup.rows, retainedGroup.sources, retainedGroup.parents);
       }
@@ -5117,22 +5399,30 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       //   of a draft included (2026-11-23, the owner: "make Collects that turn pages read too", then "ditch that ask for
       //   try it"). D-402 slice C asked once here in a trial.
       const positional = browserCollectNeedsStructure(step);
+      let detailUrls: string[] | undefined;
+      let pending: CollectionPrefix | undefined;
       // Every collection is retained. The display budget applies to its
       // receipt, independently of whether a data step already follows.
       const collection = await collectBrowserPages({ spec: step, retainForData: true,
+        prefix: resume?.prefix, pause: prefix => { pending = prefix; },
+        retainDetailLinks: urls => { detailUrls = urls; },
         maxChars: BROWSER_DATA_LIMITS.bytes,
         assertActive: () => { signal?.throwIfAborted(); assertHandoff(); },
         // 2026-11-21 (D-402, task I, live) — a page read while it loads, with no Next link: ready first, then read again.
         ready: async (ms) => (await readyOn(on.page, ms / 1000, pause)) !== undefined,
-        read: async (iteration, remainingMs, again = false) => {
-          const out = await send(n, 0, 'reread', { page: on.page, ...PAGE_OUTLINE_READ, ...(positional ? { preserve_structure: true } : {}) }, 'the page to collect',
-            Math.min(BRIDGE_COMMAND_MAX_TIMEOUT_MS, remainingMs), on, undefined, `collect${n}.page${iteration}${again ? '.ready' : ''}`);
+        read: async (iteration, remainingMs, again = false, waitChangeMs) => {
+          const out = await send(n, 0, 'reread', { page: on.page, ...PAGE_OUTLINE_READ, ...(positional ? { preserve_structure: true } : {}),
+            ...(waitChangeMs ? { wait_change_ms: waitChangeMs } : {}) }, 'the page to collect',
+            Math.min(BRIDGE_COMMAND_MAX_TIMEOUT_MS, remainingMs), on, undefined, `collect${n}.page${iteration}${waitChangeMs ? '.filter' : again ? '.ready' : ''}`);
           if (typeof out.page !== 'string' || typeof out.url !== 'string' || typeof out.html !== 'string'
             || typeof out.truncated !== 'boolean') {
             throw new IngredientError('DOM_CHECK_FAILED', 'The Browser Bridge did not return a complete page read', { slug });
           }
           return { page: out.page, url: out.url, title: typeof out.title === 'string' ? out.title : '', html: out.html,
             truncated: out.truncated, ...(typeof out.loading === 'boolean' ? { loading: out.loading } : {}),
+            ...(typeof out.settled === 'boolean' ? { settled: out.settled } : {}),
+            ...(typeof out.changed === 'boolean' ? { changed: out.changed } : {}),
+            ...(typeof out.document_response_status === 'number' ? { document_response_status: out.document_response_status } : {}),
             ...(typeof out.structure_complete === 'boolean' ? { structure_complete: out.structure_complete } : {}),
             ...(typeof out.structure_scoped === 'boolean' ? { structure_scoped: out.structure_scoped } : {}),
             ...(typeof out.structure_root === 'string' ? { structure_root: out.structure_root } : {}) };
@@ -5147,6 +5437,36 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         },
       }).catch((error: unknown) => failed(n, error));
       on.collected = true;
+      const owner = batchBridge ?? browserPageOwner(on.page)?.bridge_id;
+      if (pending) {
+        if (!owner) return stop(n, 'Could not identify the browser for this checkpoint', 'DOM_CHECK_FAILED');
+        let checkpoint: string;
+        try {
+          authorizeReadAddresses([pending.next_url]);
+          checkpoint = saveCollectionCheckpoint(dataStore, dataScope, step, owner, pending);
+        } catch (error) { return failed(n, error); }
+        // This standalone step publishes progress only. No partial data_ref,
+        // count, implicit pipeline input or inline records can leave the server.
+        const receipt = { complete: false, stop_reason: collection.stop_reason, checkpoint, next_url: pending.next_url,
+          scanned: collection.scanned, coverage: collection.coverage,
+          note: 'No count yet. Repeat this collect with resume_from set to checkpoint and url set to next_url.' };
+        on.reads.push({ step: n, collection: receipt });
+        readChars += JSON.stringify(receipt).length;
+        did(n, on, placed(), `saved progress after ${pending.pages.length} pages`);
+        continue;
+      }
+      if (collection.search_failure) {
+        const failure = collection.search_failure;
+        if (step.verify_top?.range) return stop(n, rangeStop(failure).slice(0, -1),
+          'DOM_CHECK_FAILED', { search_failure: { step: n, ...failure } });
+        if (step.verify_rows) return stop(n, rowsStop(failure).slice(0, -1),
+          'DOM_CHECK_FAILED', { search_failure: { step: n, ...failure } });
+        if (step.verify_routes) return stop(n, routeStop(failure).slice(0, -1),
+          'DOM_CHECK_FAILED', { search_failure: { step: n, ...failure } });
+        if (step.verify_numbers) return stop(n, numericStop(step.verify_numbers, failure).slice(0, -1),
+          'DOM_CHECK_FAILED', { search_failure: { step: n, ...failure } });
+        return stop(n, searchStop(failure).slice(0, -1), 'DOM_CHECK_FAILED', { search_failure: { step: n, ...failure } });
+      }
       // Processing can be complete within the caller's page limit while the
       // listing still has a continuation. Keep both facts in retained data.
       const pagination = step.next === undefined ? undefined : {
@@ -5157,11 +5477,17 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       const source: BrowserDataSource = { kind: 'collection', page: on.page, url: on.url ?? '', title: on.title ?? '',
         complete: collection.complete || collection.coverage.complete, truncated: collection.stop_reason === 'page_truncated',
         loading: collection.coverage.loading_pages > 0, coverage: { ...collection.coverage, pages: collection.pages,
+          ...(collection.top ? { top: collection.top } : {}),
+          ...(collection.search ? { search: collection.search } : {}),
+          ...(collection.verified_numbers ? { verified_numbers: collection.verified_numbers } : {}),
+          ...(collection.verified_routes ? { verified_routes: collection.verified_routes } : {}),
+          ...(collection.verified_rows ? { verified_rows: collection.verified_rows } : {}),
           ...(pagination ? { pagination } : {}) } };
       const issues = browserCollectionIssue(collection);
       if (issues) source.issues = issues;
       let saved;
-      try { saved = dataStore.keep(dataScope, collection.records.map(record => record.values), [source]); }
+      try { saved = dataStore.keep(dataScope, collection.records.map(record => record.values), [source], [], undefined, undefined,
+        detailUrls && owner ? { details: { kind: 'listing', bridge_id: owner, urls: detailUrls } } : undefined); }
       catch (error) { return failed(n, error); }
       latestData = saved.descriptor.data_ref;
       if (step.as !== undefined) recordDataBinding(n, step, { data_ref: latestData });
@@ -5176,11 +5502,18 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       let emitted: Record<string, unknown> = fits(fullSummary) ? fullSummary : {
         ...retained, complete: collection.complete, count: collection.count, scanned: collection.scanned,
         stop_reason: collection.stop_reason, coverage: collection.coverage, records_omitted: true, pages_omitted: true,
+        ...(collection.top ? { top: collection.top } : {}),
+        ...(collection.search ? { search: collection.search } : {}),
+        ...(collection.verified_numbers ? { verified_numbers: collection.verified_numbers } : {}),
+        ...(collection.verified_routes ? { verified_routes: collection.verified_routes } : {}),
+        ...(collection.verified_rows ? { verified_rows: collection.verified_rows } : {}),
+        ...(collection.search_field ? { search_field: collection.search_field } : {}),
         ...(nextUrl !== undefined ? { next_url: nextUrl } : {}),
       };
       const stoppedOnNextPage = on.movedAt === n && collection.stop_reason === 'items_not_found' && collection.coverage.pages_processed > 0;
       let continuation: Record<string, unknown> | undefined;
-      if (limit - JSON.stringify(emitted).length >= 384 && (nextUrl !== undefined || stoppedOnNextPage)) {
+      // A later window alone cannot verify order or identity across the join.
+      if (!collection.top && limit - JSON.stringify(emitted).length >= 384 && (nextUrl !== undefined || stoppedOnNextPage)) {
         const { page: _page, url: _url, asked: _asked, ...capture } = step;
         const append = { do: 'data', pipeline: [
           { transform: 'flatten', array: [{ data_ref: latestData }, '$input'], depth: 1 },
@@ -5887,6 +6220,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const action: BridgeAction = picks ? 'pick' : sends ? 'submit' : step.do === 'click' ? 'click' : step.do === 'press' ? 'press' : 'fill';
     const downloadWait = step.do === 'click' ? step.download_wait : undefined;
     const clickCount = step.do === 'click' ? step.count : undefined;
+    const requiredTarget = step.do === 'click' ? step.require_target : undefined;
     const success = step.success_when;
     const fail = action === 'fill' || action === 'pick' ? undefined : failOnPage(step.fail_when);
     // How long a click or a sent form watches for the page to move on, when its checks need it;
@@ -5912,6 +6246,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(point !== undefined ? { click_point: point } : {}),
       ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
       ...(step.do === 'type' && sends ? { submits: true as const } : {}) }, seen);
+    if (draft) await checkDraft(n, on);
     if (secretKind !== undefined && seen !== undefined) {
       secret = await secretFor({ page: on.page, ...(element.ref !== undefined ? { ref: element.ref } : {}), kind: secretKind,
         url: typeof seen.url === 'string' ? seen.url : '', label: typeof seen.label === 'string' ? seen.label : '', n })
@@ -5929,6 +6264,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const sendTo = (target: typeof element) => send(n, 0, action, {
       page: on.page,
       ...target,
+      ...(requiredTarget ? { require_target: requiredTarget } : {}),
       ...(rowTexts !== undefined ? { within: [...rowTexts], ...(rowCard !== undefined ? { within_card: rowCard } : {}) } : {}),
       ...(step.do === 'type' ? { value: secret !== undefined ? secret.value : normalizedFill ?? step.value } : {}),
       ...(pastes ? { delivery: 'paste' } : {}),
@@ -5981,6 +6317,18 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         }
       }
     }
+    if (clickAttempt && action === 'click' && !declaredNewTab && !controlled && button === undefined
+      && clickCount === undefined && point === undefined && modifiers === undefined && downloadWait === undefined) {
+      const page = on.page;
+      const reason = await clickAttempt.before(page, settledIdentity(page),
+        [element.ref, element.selector, rowTexts, rowCard, element.navigation_guard], async () => {
+          const fresh = await readPage(page, { do: 'read', form: 'outline', chars: 500 }, n, 'before_action').catch(() => undefined);
+          signal?.throwIfAborted();
+          assertHandoff();
+          return clickView(page, fresh);
+        });
+      if (reason) stop(n, trimmed(reason));
+    }
     let followed: string | undefined;
     let out = await sendTo(element).catch(async (error: unknown) => {
       // 2026-11-22 (the owner: "do 2 & 4") — a click on a link of a page its tab has since left. On the long-turn
@@ -5991,7 +6339,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       // asks nothing more than the click's own ask):
       // the link's address from the read the model was shown of that page, on the same site. Only a link; only a
       // tab the browser shows exactly once; never in a run reviewed before it starts.
-      const address = action === 'click' && !controlled && button === undefined && clickCount === undefined && point === undefined && modifiers === undefined
+      const address = action === 'click' && !requiredTarget && !controlled && button === undefined && clickCount === undefined && point === undefined && modifiers === undefined
         && downloadWait === undefined && element.ref !== undefined
         ? goneLink(on, element.ref, error) : undefined;
       if (address !== undefined) {
@@ -6170,9 +6518,15 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const formAction = on.lastAction?.step === n ? on.lastAction : undefined;
     const confirmSubmission = (frameConfirmed: boolean) => {
       const submission = formAction?.submission;
-      if (formAction && submission && check?.until === 'shown'
+      if (formAction && submission?.status === 'unverified' && check?.until === 'shown'
         && (frameConfirmed || submission.observation?.check_was_unmet || moved && on.page !== before)) {
         formAction.submission = { ...submission, status: 'confirmed', reason: 'confirmation_observed' };
+      } else if (success?.fresh) {
+        if (formAction && submission?.status === 'unverified') {
+          formAction.submission = { ...submission, reason: 'confirmation_not_fresh' };
+        }
+        stop(n, submission ? 'the confirmation matched but could not be verified as new for this submission'
+          : 'the confirmation matched but the form submission was not observed. Do not resubmit automatically');
       }
     };
     if (!check || out.frame_ready === true) {
@@ -6201,10 +6555,23 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       stop(n, check.selector === 'body' ? `within ${seconds} seconds the text “${check.text!}” did not show` : waitedFor(check, seconds));
     }
     confirmSubmission(frame !== undefined && checked.frame_ready === true);
+    // Bind the assigned URL to both the submitting click and its fresh
+    // confirmation. send() updates on.page even for a wait, so the latest
+    // tab state alone cannot establish which document the click opened.
+    const following = steps[n];
+    if (following?.do === 'read' && following.verify_saved?.from_navigation && following.url
+      && step.do === 'click' && step.require_target?.url && formAction && sent && out.clicked === true
+      && out.moved === true && !newTabs.length && !destination && checked.frame_ready !== true
+      && typeof out.page === 'string' && out.page !== before && tabIdOf(out.page) === tabIdOf(before)
+      && out.page === checked.page && typeof out.url === 'string' && out.url === checked.url
+      && matchesCreatedRecord(following.url, following.verify_saved.from_navigation, step.require_target.url, out.url)) {
+      formAction.createdRecord = { page: out.page, url: out.url };
+    }
     await readAfter(n, on, step.then_read, step.then_read_form, controlled);
   }
   // A page still loading at the end has no handle yet: the model lists the tabs for it.
-  const reportedReadGroups = readGroupResults.length ? { read_groups: readGroupResults } : {};
+  const reportedReadGroups = details ? { detail_progress: details.finish() }
+    : readGroupResults.length ? { read_groups: readGroupResults } : {};
   if (!current) return { done: done.length, of: steps.length, steps: done, tabs: [], ...reportedReadGroups,
     ...(unattachedData.length ? { data: unattachedData } : {}) };
   const last = current;
@@ -6232,7 +6599,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     ...(savedFiles.length > 1 ? ['Each item is a separate stored download. For a website upload, pass the selected exact file_ref values in one upload files array.'] : []),
   ].join(' ');
   const answer: Record<string, unknown> = { done: done.length, of: steps.length, steps: done,
+    ...(recordState ? { record_state: recordState } : {}),
     ...reportedReadGroups,
+    ...(draft ? { draft: draft.receipt } : {}),
     ...(jsonInput?.binding.page === last.page && last.closed === undefined ? { [jsonInput.kind]: jsonInput.binding } : {}),
     ...(frames.length ? { video_frames: frames } : {}),
     ...(selections.length ? { selections } : {}),
@@ -6258,7 +6627,9 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(last.pdfs && last.pdfs.length > 1 ? { pdfs: last.pdfs.slice(0, -1).map(pdf => ({ pdf })) } : {}) };
   }
   answer.tabs = await Promise.all(tabs.map(async (tab) => {
-    const changes = tab.wrote && !tab.collected && tab.finalSnapshot !== tab.page && tab.closed === undefined && !tab.unanswered
+    // A checked edit already has a fresh record receipt. A second, possibly
+    // optimistic view of the editor can contradict it and repeat the thread.
+    const changes = !beforeRecord && tab.wrote && !tab.collected && tab.finalSnapshot !== tab.page && tab.closed === undefined && !tab.unanswered
       ? await changesOn(tab.first, tab.page, tab.lastRead === tab.page).catch(() => undefined) : undefined;
     const observation = changes ? limitPageObservation(changes.page_observation, BATCH_READS_MAX_CHARS - readChars) : undefined;
     if (observation) readChars += JSON.stringify(observation).length;
@@ -6299,6 +6670,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     const failure = readBrowserFailure(error);
     if (!(error instanceof IngredientError) || !failure?.details.batch_progress || !current || signal?.aborted
       || failure.details.json_rows_recovery?.stage === 'before_fill' || failure.details.json_row_mismatch) throw error;
+    if (failure.details.draft_failure) throw error;
     if (!current.lastAction) {
       const progress = failure.details.batch_progress;
       const tableAddress = current.failedAddressTable === progress.failed_step ? current.url : undefined;
@@ -6662,6 +7034,13 @@ export const heldBatchTabs = (
       const known = listed?.find((tab) => tab.page === step.page);
       on = known ?? { page: step.page };
     } else if (step.url !== undefined) {
+      if (step.do === 'read' && (step.check_record || step.capture_before || step.verify_saved || step.draft_source)) {
+        // The original record may also be the editor for a reply.
+        const shape = step.verify_saved?.from_navigation;
+        on = { opens: step.url + (shape === 'id' ? '{id}' : shape === 'id/slug' ? '{id}/{slug}' : '') };
+        tabs.push(on);
+        continue;
+      }
       if (listed === undefined) return undefined;
       const address = step.url;
       const matches = matchingBrowserTabs(listed, address);
@@ -6773,6 +7152,18 @@ const describeHeldBrowserSteps = async (options: {
     if (step.do === 'table' && step.choices) return withOn({ role: 'table comparison', protected: false,
       label: `Change and verify native choices (${step.choices.map(choice => choice.ref ?? choice.selector).join(', ')}) and read the results table`
         + (step.choose ? `, then select the combination with the ${step.choose.order === 'max' ? 'largest' : 'smallest'} ${step.choose.column}` : '') });
+    if (step.do === 'read' && step.draft_source) return withOn({ role: 'draft source', protected: false,
+      label: step.draft_source.copy ? 'Copy a displayed identifier from one matching item into the draft for review'
+        : 'Open a separate tab and verify the record before filling the draft' });
+    if (step.do === 'read' && step.verify_draft) return withOn({ role: 'draft review', protected: false,
+      label: 'Check the completed fields and stop without requesting submission' });
+    if (step.do === 'read' && step.check_record) return withOn({ role: 'record check', protected: false,
+      label: 'Open a separate tab to check the current record and its displayed fields' });
+    if (step.do === 'read' && step.capture_before) return withOn({ role: 'original record', protected: false,
+      label: 'Open a separate tab and check the original record before editing' });
+    if (step.do === 'read' && step.verify_saved) return withOn({ role: 'saved record', protected: false,
+      label: 'Open a separate tab and check the record identity and ' + step.verify_saved.fields.length
+        + (step.verify_saved.form ? ' saved form control(s)' : ' saved field(s)') });
     if (step.do === 'collect') return withOn({ role: 'page collection', protected: false,
       label: `Read up to ${step.max_pages} pages and ${step.max_items} items in ${step.max_seconds} seconds; fields: ${Object.keys(step.fields).join(', ')}; `
         + (step.next === undefined ? 'this page only' : `follow same-site links matching ${'text' in step.next ? step.next.text : step.next.selector}`) });
@@ -7369,6 +7760,8 @@ export const translateDispatchOutcome = (
         bridge_client_token_id: outcome.bridge_client_token_id,
         selector: entry.selector,
         bridge_error_code: code,
+        ...(action === 'click' && code === 'value_not_applied' && isBrowserTargetMismatch(result.error?.target_mismatch)
+          ? { target_mismatch: result.error.target_mismatch } : {}),
         // Confirmed refusals need a fresh observation of the obstacle/controls,
         // just like a stale ref. Never replay the refused write.
         ...(code === 'value_not_applied' || ambiguous ? { rescout: true } : {}),

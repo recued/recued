@@ -11,6 +11,8 @@ export interface ApprovalTriageFixture {
   expectedWrites: Array<{ method: string; args: Record<string, unknown> }>;
   held: string[];
   failing: string[];
+  /** The rows of an approval once the owner asks what it hides, by its id. */
+  open: Record<string, ServerPendingAsk['details']>;
   afterReply?: (method: string) => void;
   pending(method: string): number;
   release(method: string, outcome: 'success' | 'error'): void;
@@ -47,7 +49,7 @@ export const openTriage = async (page: Page, options: { width?: number; empty?: 
         created_at: now - 100, timeout_at: now + 3600000, initiator_instance: 'office' }],
       plans: options.empty ? [] : [{ plan: { plan_id: 'plan-a', session_id: 'session-a', turn_id: 'turn-a', tool: 'mail.send',
         tier: 2, classification: 'write', args: { subject: 'Welcome pack' }, args_hash: 'fixture-hash', status: 'proposed', created_at: now - 50 }, payload_available: true }],
-      calls: [], expectedWrites: [], held: options.held ?? [], failing: options.failing ?? [],
+      calls: [], expectedWrites: [], held: options.held ?? [], failing: options.failing ?? [], open: {},
       pending: method => (waiting.get(method) ?? []).filter(item => !item.released).length,
       release(method, outcome) {
         const items = (waiting.get(method) ?? []).filter(item => !item.released);
@@ -71,6 +73,7 @@ export const openTriage = async (page: Page, options: { width?: number; empty?: 
       if (method === 'recipe.list') return { result: { recipes: [{ recipe_id: 'customer-followup', name: 'Customer follow-up' }] } };
       if (method === 'pair.list') return { result: { devices: [{ instance_id: 'office', display_name: 'Office desktop' }] } };
       if (method === 'notification.giveSecret') return { result: { given: true } };
+      if (method === 'notification.askHiddenValues') return { result: { details: fixture.open[String(args.ask_id)] ?? null } };
       if (method === 'notification.submitAnswer') fixture.asks = fixture.asks.filter(ask => ask.ask_id !== args.ask_id);
       if (method === 'approval.resolve') fixture.gates = fixture.gates.filter(gate => gate.approval_id !== args.approval_id);
       if (method === 'chat.plan.approve' || method === 'chat.plan.cancel') fixture.plans = fixture.plans.filter(plan => plan.plan.plan_id !== args.plan_id);
@@ -79,7 +82,7 @@ export const openTriage = async (page: Page, options: { width?: number; empty?: 
     Object.assign(window, { __approvalTriage: fixture,
       __connectionsFixture: async (method: string, args: Record<string, unknown>): Promise<Reply | undefined> => {
         if (!['approval.list', 'approval.subscribe', 'notification.pending_asks', 'chat.plans.pending.list', 'recipe.list', 'pair.list',
-          'notification.submitAnswer', 'notification.giveSecret', 'approval.resolve', 'chat.plan.approve', 'chat.plan.cancel'].includes(method)) return undefined;
+          'notification.submitAnswer', 'notification.giveSecret', 'notification.askHiddenValues', 'approval.resolve', 'chat.plan.approve', 'chat.plan.cancel'].includes(method)) return undefined;
         fixture.calls.push({ method, args });
         if (fixture.held.includes(method)) return new Promise(resolve => {
           const items = waiting.get(method) ?? [];

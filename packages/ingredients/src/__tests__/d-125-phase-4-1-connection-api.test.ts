@@ -1199,6 +1199,16 @@ describe('connection.api handler — the reason an app gives for refusing', () =
     [[{ message: 'Required fields are missing: [Name]', errorCode: 'REQUIRED_FIELD_MISSING', fields: ['Name'] }], 'Required fields are missing: [Name]'],
     [{ errors: [{ message: 'Due date is in the past' }] }, 'Due date is in the past'],
     [{ errors: ['Email is taken'] }, 'Email is taken'],
+    // Apollo drops the outer error on 16 February 2027. Its context can repeat private input.
+    [{ error_details: { code: 'AUTH.AUTHENTICATION.API_KEY_INVALID', message: 'This API key is not valid.',
+      suggestions: [{ header: 'X-Api-Key', label: 'Send a valid key' }], context: { key: { value: 'private input' } } } },
+      'This API key is not valid.'],
+    // Help Scout names the field or the missing permission in its first error.
+    [{ message: 'Bad request', _embedded: { errors: [
+      { path: 'createdSince', message: 'must be a date', rejectedValue: 'private input' }, { message: 'Another problem' },
+    ] } }, 'Bad request: createdSince: must be a date'],
+    [{ message: 'Access denied', _embedded: { errors: [{ message: 'Missing permission to access the directory' }] } },
+      'Access denied: Missing permission to access the directory'],
     // Shopify names the field, and Telegram calls it a description.
     [{ errors: { title: ["can't be blank"], price: ['is not a number'] } }, "title: can't be blank"],
     [{ errors: 'Not allowed here' }, 'Not allowed here'],
@@ -1212,6 +1222,7 @@ describe('connection.api handler — the reason an app gives for refusing', () =
     [{ Fault: { Error: [{ Message: 'Duplicate Name Exists Error', Detail: 'The name supplied already exists. : null', code: '6240', element: '' }], type: 'ValidationFault' }, time: '2026-12-24T09:00:00.000-08:00' },
       'The name supplied already exists.'],
     [{ Fault: { Error: [{ Message: 'Object Not Found', code: '610' }], type: 'ValidationFault' } }, 'Object Not Found'],
+    [{ error: [{ message: 'graphql api is disabled' }] }, 'graphql api is disabled'],
     // Xero: one list for each record that was sent, as in its OpenAPI file; and what it says of a sign-in.
     [{ ErrorNumber: 10, Type: 'ValidationException', Message: 'A validation exception occurred', Elements: [{ Code: '123456', ValidationErrors: [{ Message: 'Please enter a unique Name.' }] }] },
       'Please enter a unique Name.'],

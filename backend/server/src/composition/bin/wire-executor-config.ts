@@ -2,6 +2,7 @@ import { assertKernelReadScope } from '../../situations/read-scope.js';
 import { dispatchMailWithReplyWatch } from '../../mail-follow-up-send-service.js';
 import { draftForChange } from '../../mail-draft-service.js';
 import { createResourceReviewHooks } from '../../resource-review.js';
+import { calendarEventOfRecordId } from '../../held-calendar-labels.js';
 import { isCustomerAccountPaymentReminderReference, type ExecutionSource } from '@recued/contracts';
 /** Round 5 / executorConfig surgical extraction — boot composer for
  *  the `ServerExecutorConfig` object literal.
@@ -35,6 +36,7 @@ import {
   isContractActive,
   isMailSendClaimSettled,
   mailSentReconciliationQueryFor,
+  recipeGrantEntry,
   toPublicSellerTier,
   type ConnectionHealth,
   deriveExchangeStatus,
@@ -66,6 +68,7 @@ import { createRunKnownValues } from '../../run-known-values.js';
 import { createServerTimeZoneStore } from '../../storage/server-timezone-store.js';
 import type { ConnectionStoreSqlite } from '../../storage/connection-store.js';
 import { persistNativeOAuthRenewal, decodeCurrentNativeOAuth, withCurrentConnectionRenewal } from '../../native-oauth-renewal.js';
+import { vendorWaits } from '../../vendor-waits.js';
 import type { SharedStore } from '../../storage/shared-store.js';
 import type { BlobStore } from '../../storage/blob-store.js';
 import type { EnrichmentStore } from '../../storage/enrichment-store.js';
@@ -106,6 +109,7 @@ import type { ReceptionSealedVisitorEmailResolver } from '../../ports/reception/
 import type { ChatInboundTokenStore } from '../../storage/chat-inbound-token-store.js';
 import type { ContractStore } from '../../storage/contract-store.js';
 import { createContractDefinitionStore } from '../../storage/contract-definition-store.js';
+import { createContractGrantEntryStore } from '../../storage/contract-grant-entry-store.js';
 import type { SellerClaimStore } from '../../storage/seller-claim-store.js';
 import { type SellerStore } from '../../storage/seller-store.js';
 import type { SellerOrderStore } from '../../storage/seller-order-store.js';
@@ -534,16 +538,8 @@ const foldersOfFiles = async (
 /** D-417 slice 2 — waits for a connected folder's file that is still being written, before its bytes are taken. */
 const folderFileSettler = async (
   deps: ComposeExecutorConfigDeps,
-): Promise<(file_id: string) => Promise<import('../../collections/file/folder-file-settle.js').FolderFileSettled>> => {
-  const { settleFolderFile } = await import('../../collections/file/folder-file-settle.js');
-  const { isMutationCapable } = await import('../../collections/file/adapter-registry.js');
-  return (file_id) => settleFolderFile({
-    stat: async (slug, path) => {
-      const adapter = deps.fileStack?.getLiveAdapter(slug);
-      return adapter && isMutationCapable(adapter) ? adapter.statRecord(path) : undefined;
-    },
-  }, file_id);
-};
+): Promise<(file_id: string) => Promise<import('../../collections/file/folder-file-settle.js').FolderFileSettled>> =>
+  (await import('../../collections/file/folder-file-settle.js')).folderFileSettler(deps.fileStack);
 
 /** Compose the executor config. Async because the
  *  `connection.api` / `connection.mcp` IIFEs `await import(...)` the
@@ -625,6 +621,25 @@ export const composeExecutorConfig = async (
   // recipe's bound contract (the per-dispatch `origin_contract_id`); absent / a grant
   // id ⇒ the author-default checker (registry defaults).
   const readGrantResolver = deps.readGrantResolver;
+  // The pack's staff recipes are a separate app surface. A general recipe.run
+  // permission cannot stand in for either explicit grant. Check again here
+  // after a pending decision resumes, immediately before opening a campaign.
+  const deskGrants=deps.contractStore && createContractGrantEntryStore(deps.contractStore);
+  const sharedCampaign=(authority:{contract_id:string;recipe_id:string},write:boolean)=>{
+    const id=authority.contract_id;
+    const granted=(recipe:string,op:string)=>deskGrants?.get(id,recipeGrantEntry('recued-core',recipe))===true
+      && deskGrants.get(id,op)===true;
+    const growth=deps.getExecuteDeps?.()?.automationRequests?.growth;
+    const company=authority.recipe_id===(write?'decide-audience-company':'read-audience-companies');
+    const read=company?'read-audience-companies':'read-audience-review';
+    const decide=company?'decide-audience-company':'decide-audience-find';
+    if (!growth || authority.recipe_id!==(write?decide:read)
+      || !granted(read,'core.work-entity.campaign.review')
+      || (write && !granted(decide,'core.work-entity.campaign.decide')))
+      throw new RpcError('forbidden','Check the Marketing Desk recipe and operation permissions.',403);
+    return company ? {read:growth.companyRead,decide:growth.companyDecide}
+      : {read:growth.deskReview,decide:growth.deskDecide};
+  };
   const kernelReadGrants = (input: { origin_contract_id?: string; origin_execution_source?: ExecutionSource;
     contract_dispatch_reservation?: object }) =>
     input.origin_execution_source && readGrantResolver?.resolveForDispatch
@@ -691,9 +706,6 @@ export const composeExecutorConfig = async (
       import('../../seller/customer-access-lifecycle.js'),
       import('../../seller/customer-claim-delivery.js'),
     ]);
-    const { createContractGrantEntryStore } = await import(
-      '../../storage/contract-grant-entry-store.js'
-    );
     const claimSupport = createSellerCustomerClaimSupport({
       ...(deps.getSellerPublicBaseUrl
         ? { getPublicBaseUrl: deps.getSellerPublicBaseUrl }
@@ -706,6 +718,7 @@ export const composeExecutorConfig = async (
       grantEntryStore: createContractGrantEntryStore(deps.contractStore),
       inboundTokenStore: deps.inboundTokenStore,
       ...(deps.sellerClaimStore ? { sellerClaimStore: deps.sellerClaimStore } : {}),
+      ...(deps.sellerOrderStore ? { orderStore: deps.sellerOrderStore } : {}),
       buildClaimPayload: claimSupport.buildClaimPayload,
       requireClaimOnTokenIssue: true,
       mintedBy: `kernel:${deps.serverInstanceId}:customer-access`,
@@ -733,7 +746,8 @@ export const composeExecutorConfig = async (
       deps.calendarStack!.prepareLocalUpdate(input as Parameters<typeof deps.calendarStack.prepareLocalUpdate>[0]) } : {}),
     resourceReview: createResourceReviewHooks({
       manifest: slug => deps.manifests.get(slug) ?? undefined,
-      ...(deps.calendarStack ? { calendar: deps.calendarStack.reviewMutation } : {}),
+      ...(deps.calendarStack ? { calendar: deps.calendarStack.reviewMutation,
+        calendarEventOf: (id: string) => calendarEventOfRecordId(() => deps.collectionRegistry, id) } : {}),
       ...(deps.recordsStore ? { records: deps.recordsStore } : {}),
     }),
     vault: deps.baseVault,
@@ -823,6 +837,7 @@ export const composeExecutorConfig = async (
               decodeAuth: row => decodeCurrentNativeOAuth({ store: deps.connectionStore!, decode: decodeAuthFromStorage, key: keyProvider }, row),
               observeAccess: createConnectionAccessObserver({ store: deps.connectionStore!,
                 decode: row => decodeAuthFromStorage(row.auth_ciphertext, row, keyProvider) }),
+              ...(deps.db ? { onCallsLeft: vendorWaits(deps.db).noteCalls } : {}),
               withAuthRenewal: (row, run) => withCurrentConnectionRenewal(deps.connectionStore!, row, run),
               // Shared with connection.mcp via `makeRefreshPersistAuth` (the
               // `subresource_path` carry-forward invariant lives there).
@@ -1277,6 +1292,10 @@ export const composeExecutorConfig = async (
           scanned_candidates: result.scanned_candidates,
         };
       },
+      campaignReview:async ({campaign},authority)=>
+        sharedCampaign(authority,false).read(authority.contract_id,campaign),
+      campaignDecide:async (input,authority)=>
+        sharedCampaign(authority,true).decide(authority.contract_id,input),
       ...(deps.webhookEventReader
         ? {
             webhookConversationTrack: async ({event_ref,project}, {recipe_id,run_id}) => {

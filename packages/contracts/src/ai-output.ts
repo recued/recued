@@ -30,6 +30,10 @@ export interface ToolCall {
    *  arg validation lives in the recipe / primitive validators that
    *  consume tool calls. */
   readonly args: Readonly<Record<string, unknown>>;
+  /** D-433 §4 — a change's short name, and the name of another one it must wait for (`chat-change-order.ts`). As the AI wrote
+   *  them: asked for in the owner's own chat only, and read nowhere else. */
+  readonly name?: unknown;
+  readonly after?: unknown;
 }
 
 // ── PB6.8 — AIOutput (closed shape, § B.7.1) ─────────────────────────
@@ -267,6 +271,13 @@ const looksLikeToolResultEcho = (c: Record<string, unknown>): boolean =>
   TOOL_RESULT_ECHO_KEYS.some((key) => key in c);
 
 const normalizeToolCall = (call: unknown): unknown => {
+  const read = readToolCall(call);
+  // D-433 §4 — ⛔ A mark lost here would put a change beside the one it must wait for.
+  const after = (call as { readonly after?: unknown } | null)?.after;
+  return read === call || after === undefined ? read : { ...(read as object), after };
+};
+
+const readToolCall = (call: unknown): unknown => {
   if (call === null || typeof call !== 'object' || Array.isArray(call)) return call;
   const c = call as Record<string, unknown>;
   if ('tool' in c) return c;

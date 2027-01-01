@@ -1246,6 +1246,28 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     mount.dispose();
   });
 
+  it('names the recipe to install when the one that closes orders is missing', async () => {
+    const host = makeFakeElement('div');
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'orders',
+      initialItemId: 'ord:plan:waiting',
+      runGetOverview: vi.fn(async () => overview()),
+      runListOrders: vi.fn(async () =>
+        ordersResponse([makeOrder({ order_key: 'ord:plan:waiting', phase: 'needs_owner', customer_id: 'sc_1' })])),
+      runRecipe: vi.fn(async () => { throw new RpcError('recipe_not_found', "Recipe 'x' not found", 404); }) as never,
+    });
+    await mount.whenLoaded();
+    findByAttr(host, SELLER_ORDER_CLOSE_ACTION_ATTR, 'ord:plan:waiting')!.click();
+    findByAttr(host, SELLER_MESSAGE_MODAL_CONFIRM_ATTR)!.click();
+    await flushAsync();
+    expect(textOf(findByAttr(host, SELLER_ORDERS_STATUS_ATTR)!)).toContain('Close a resolved access order');
+    // Nothing was in doubt, so they can press it again once it is installed.
+    expect(findByAttr(host, SELLER_ORDER_CLOSE_ACTION_ATTR, 'ord:plan:waiting')).not.toBeNull();
+    mount.dispose();
+  });
+
   it('keeps a successful close through failed verification and checks only the same order on retry', async () => {
     const host = makeFakeElement('div');
     const order = makeOrder({
@@ -3034,6 +3056,82 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     mount.dispose();
   });
 
+  describe('D-443 — someone who had access before', () => {
+    const closed = (over: Partial<SellerCustomer> = {}): SellerCustomer => ({
+      ...overview().customers[0]!, customer_id: 'customer-closed', source_customer_id: 'back', access_state: 'closed', ...over,
+    });
+    const form = async (over: Partial<SellerOverview>, issue: SellerManualCustomerIssueCaller = vi.fn()) => {
+      const host = makeFakeElement('div');
+      const mount = mountSellerPage({
+        host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document,
+        initialAddress: { kind: 'create', subpage: 'customers', variant: 'manual' },
+        runGetOverview: async () => overview(over), runIssueManualCustomer: issue,
+      });
+      await mount.whenLoaded();
+      const field = (name: string) => findByAttr(host, SELLER_CUSTOMER_FORM_FIELD_ATTR, name)!;
+      const type = (name: string, value: string) => {
+        field(name).value = value;
+        for (const event of ['input', 'change']) for (const fn of field(name).listeners.get(event) ?? []) fn({});
+      };
+      return { host, mount, field, type, submit: findByAttr(host, SELLER_CUSTOMER_FORM_SUBMIT_ATTR)! };
+    };
+
+    it('gets a new access: the page says the old one stays closed, and offers the link by email', async () => {
+      const issue = vi.fn();
+      const { host, mount, field, type, submit } = await form({ customers: [closed()] }, issue);
+      type('source_customer_id', 'back');
+      expect(textOf(host)).toContain('Their earlier access is closed and stays closed. They get a new one, with a new link.');
+      expect(submit.textContent).toBe('Give someone access');
+      expect(submit.disabled).toBe(false);
+      expect(field('send_claim_email').disabled).toBe(false);
+      field('send_claim_email').checked = false;
+      submit.click();
+      await flushAsync();
+      expect(issue).toHaveBeenCalledWith({ source_customer_id: 'back', door_id: 'door-mcp', entitlement_key: 'consulting-basic' });
+      mount.dispose();
+    });
+
+    it('a server from before says to update it, not that something cannot be extended', async () => {
+      const refusal = new Error('server.seller.issueManualCustomer: seller_customer_access_invalid: '
+        + "extend cannot modify closed customer 'customer-closed'");
+      const { host, mount, field, type, submit } = await form({ customers: [closed()] }, vi.fn().mockRejectedValue(refusal));
+      type('source_customer_id', 'back');
+      field('send_claim_email').checked = false;
+      submit.click();
+      await flushAsync();
+      expect(textOf(findByAttr(host, SELLER_CUSTOMER_FORM_STATUS_ATTR)!))
+        .toBe('This server can’t give a former customer new access yet. Update the server, then try again.');
+      expect(submit.disabled).toBe(false);
+      mount.dispose();
+    });
+
+    it('goes on with an open access: the one to the chosen package before any other', async () => {
+      const basic = overview().tiers[0]!;
+      const tiers = [basic, { ...basic, tier_id: 'tier-2', entitlement_key: 'consulting-pro', display_name: 'Consulting Pro' }];
+      const { host, mount, field, type, submit } = await form({
+        tiers,
+        customers: [
+          closed(),
+          closed({ customer_id: 'customer-pro', tier_id: 'tier-2', access_state: 'active' }),
+          closed({ customer_id: 'customer-basic', access_state: 'grace' }),
+        ],
+      });
+      type('source_customer_id', 'back');
+      type('tier', 'tier-1');
+      expect(textOf(host)).toContain('This updates existing access. No new link or email will be sent.');
+      expect([submit.textContent, submit.disabled, field('send_claim_email').disabled]).toEqual(['Update access', false, true]);
+      mount.dispose();
+
+      // Only another package is open: they are moved, not given a second one by hand.
+      const other = await form({ tiers, customers: [closed(), closed({ customer_id: 'customer-pro', tier_id: 'tier-2', access_state: 'active' })] });
+      other.type('source_customer_id', 'back');
+      other.type('tier', 'tier-1');
+      expect(textOf(other.host)).toContain('This ID already has another package. Open the customer to move them.');
+      expect(other.submit.disabled).toBe(true);
+      other.mount.dispose();
+    });
+  });
+
   it('reports post-commit claim email failure without hiding the manual claim link', async () => {
     const host = makeFakeElement('div');
     const base = overview();
@@ -3320,6 +3418,7 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     const modal = findByAttr(host, SELLER_MESSAGE_MODAL_ATTR);
     expect(modal).not.toBeNull();
     expect(textOf(modal!)).toContain('buyer@example.com');
+    expect(textOf(modal!)).toContain('the token they use now stops working');
     expect(runReissueManualCustomerToken).not.toHaveBeenCalled();
 
     // Confirm → reissue with send_claim_email; the recipient is the STORED email.
@@ -3331,6 +3430,56 @@ describe('D-196 S2 - Settings -> Seller page', () => {
     });
     expect(textOf(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!))
       .toContain('Access link emailed to buyer@example.com.');
+    mount.dispose();
+  });
+
+  it('a plan customer gets the two ways to a new link, and nothing the provider decides', async () => {
+    const planCustomer: SellerCustomer = {
+      ...overview().customers[0]!, lifecycle_source: 'stripe', source_customer_id: 'cus_1', external_subscription_id: 'sub_1', email: null,
+    };
+    const runReissueManualCustomerToken = vi.fn();
+    const host = makeFakeElement('div');
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      initialSubpage: 'customers',
+      initialItemId: 'customer-1',
+      runGetOverview: async () => overview({ customers: [planCustomer] }),
+      runExtendManualCustomer: vi.fn(),
+      runSwapManualCustomerTier: vi.fn(),
+      runCloseManualCustomer: vi.fn(),
+      runReapplyManualTier: vi.fn(),
+      runReissueManualCustomerToken: runReissueManualCustomerToken as never,
+    });
+    await mount.whenLoaded();
+    const submit = (action: string) => findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_SUBMIT_ATTR, action);
+    expect(['reissue', 'message', 'extend', 'swap', 'close', 'reapply'].filter((action) => submit(action) !== null))
+      .toEqual(['reissue', 'message']);
+    expect(textOf(host)).toContain('Access link emailedNot by Recued');
+
+    // Nobody's address is known, so the way that needs none is named.
+    submit('message')!.click();
+    await flushAsync();
+    expect(findByAttr(host, SELLER_MESSAGE_MODAL_ATTR)).toBeNull();
+    expect(textOf(findByAttr(host, SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR)!)).toContain('Reissue token');
+    submit('reissue')!.click();
+    await flushAsync();
+    expect(runReissueManualCustomerToken).toHaveBeenCalledWith({ customer_id: 'customer-1' });
+    mount.dispose();
+  });
+
+  it('D-443 — two accesses of one buyer say which subscription each is for', async () => {
+    const plan = (customer_id: string, external_subscription_id: string): SellerCustomer => ({
+      ...overview().customers[0]!, customer_id, lifecycle_source: 'paddle', source_customer_id: 'ctm_1', external_subscription_id,
+    });
+    const host = makeFakeElement('div');
+    const mount = mountSellerPage({
+      host: host as unknown as HTMLElement, document: makeFakeDocument() as unknown as Document, initialSubpage: 'customers',
+      runGetOverview: async () => overview({ customers: [plan('customer-new', 'sub_new'), plan('customer-old', 'sub_old')] }),
+    });
+    await mount.whenLoaded();
+    expect(textOf(findByAttr(host, SELLER_CUSTOMER_ROW_ATTR, 'customer-new')!)).toContain('Subscriptionsub_new');
+    expect(textOf(findByAttr(host, SELLER_CUSTOMER_ROW_ATTR, 'customer-old')!)).toContain('Subscriptionsub_old');
     mount.dispose();
   });
 

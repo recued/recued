@@ -48,6 +48,7 @@ import {
   humanizeAskField, isResolvedRecordColumnsDescriptor, tableColumnInputType,
 } from '@recued/contracts';
 import { copyRecipeRunSummary, renderRecipeRunSummary, RUN_SUMMARY_COPY_ATTR } from './recipe-run-summary.js';
+import { holdsSecret, SECRET_IN_RESULT_LINE } from './secret-in-result.js';
 import type { RunReviewWorkspace } from '../shell/route.js';
 import { renderRunNeedsOffer } from '../shell/run-needs-offer.js';
 import { RUN_REVIEW_LABEL, RUN_REVIEW_LINK_ATTR, runReviewHref } from '../logs/run-review.js';
@@ -3108,7 +3109,8 @@ export const renderRecipeResultPanel = (
     id?: string; foreach?: { items: number; failed: number };
   }>).filter((step) => step.foreach !== undefined && step.foreach.failed > 0);
   const missed = deliveryNote(result?.steps, sections);
-  const delivery = missed ? `<p class="recipes-result-refused" role="alert">${e(missed)}</p>` : '';
+  const delivery = (missed ? `<p class="recipes-result-refused" role="alert">${e(missed)}</p>` : '')
+    + (sections.length > 0 && holdsSecret(result?.output) ? `<p class="recipes-detail-note">${e(SECRET_IN_RESULT_LINE)}</p>` : '');
   const refusedNote = refused.length === 0
     ? ''
     : `<p class="recipes-result-refused" role="alert"

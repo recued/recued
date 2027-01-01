@@ -48,11 +48,13 @@ import { createCustomerPaymentReceiptService,type CustomerPaymentReceiptService 
  *  state). Both the tick + onStop bodies swallow errors per the
  *  pre-extraction pattern. */
 
+import type { RuntimeConfigStore } from '@recued/config';
 import type { AuditLogStore } from '@recued/storage';
 import type { NotificationBlock } from '@recued/notification';
 import type { TrustFooterDeploymentMode } from '@recued/contracts';
 import { createDocumentArrivalNotice } from '../../reception-document-arrivals.js';
 import { createReceptionTurnedAwayNotice } from '../../reception-turned-away-notice.js';
+import { trustsWhoeverConnects, visitorOfSettings } from '../../network/visitor.js';
 import type { EventBus } from '../../events/bus.js';
 import type { KeyManager } from '../../key-manager.js';
 import type {
@@ -185,6 +187,8 @@ export interface ComposeReceptionSubstrateDeps {
 
   // Always-present caller-supplied infra
   readonly eventBus: EventBus;
+  /** The owner's settings, read at each visit: which proxies are believed about who visits. */
+  readonly runtimeConfig?: Pick<RuntimeConfigStore, 'get'>;
   readonly dbPath: string;
   readonly backgroundServices: BackgroundServiceRegistry;
   readonly executeRecuedRequestPersist: import('@recued/middleware/orchestrator/index.js').ExecuteRecuedRequestContext['persist'] | undefined;
@@ -452,11 +456,6 @@ export const composeReceptionSubstrate = async (
       return 'byo_ddns';
     }
   })();
-
-  // Codex P1 #4 fold (pre-extraction) — default false. Direct LAN /
-  // public listeners MUST NOT trust caller-supplied XFF.
-  const trustProxyEnv = process.env.RECUED_RECEPTION_TRUST_PROXY?.trim();
-  const trustForwardedFor = trustProxyEnv === 'true' || trustProxyEnv === '1';
 
   const broadcastReceptionEvent = (event: ReceptionBroadcastEvent): void => {
     eventBus.emit(event);
@@ -1423,7 +1422,8 @@ export const composeReceptionSubstrate = async (
     getRateLimiter: () => rateLimiter,
     getPepper: getReceptionPepper,
     now: () => Date.now(),
-    trustForwardedFor,
+    visitorOf: visitorOfSettings(deps.runtimeConfig),
+    trustForwardedProto: trustsWhoeverConnects(),
     ...(deps.schedulingFormNonceStore
       ? { getSchedulingFormNonceStore: () => deps.schedulingFormNonceStore! }
       : {}),

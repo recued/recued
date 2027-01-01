@@ -116,7 +116,7 @@ export const shownPassPermits = (grant: Pick<SessionGrantView, 'grant_mode' | 'p
     : grant.permits.connection_names !== undefined ? { connection_names: grant.permits.connection_names } : {};
 
 /** The actions an "Active passes" row says a pass lets through: its operations, else its
- *  ingredients, by the names the server gave them ("Send mail"), where the lists printed the ids
+ *  ingredients, by the names the server gave them ("Send an email"), where the lists printed the ids
  *  ("send-email"). A view from an older server, or one whose names do not line up with what it
  *  shows, keeps the ids. Empty for a kind pass (`shownPassPermits`) or one that names no action. */
 export const passActionNames = (

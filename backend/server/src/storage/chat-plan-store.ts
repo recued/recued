@@ -22,6 +22,7 @@ import {
   isChatDispatchReason,
   isChatPlanStatus,
   isChatPlanWithdrawal,
+  planGroupField,
   type ApprovalValueLabels,
   type ChatPlanExecutionReceipt,
   type ChatPlanMade,
@@ -270,7 +271,7 @@ const planShellFromRow = (
               ? { always_allow: row.hold_always_allow } : {}),
             ...(typeof row.hold_always_allow_note === 'string' && row.hold_always_allow_note !== ''
               ? { always_allow_note: row.hold_always_allow_note } : {}),
-            ...(typeof row.hold_group === 'string' && row.hold_group !== '' ? { group: row.hold_group } : {}),
+            ...(typeof row.hold_group === 'string' && row.hold_group !== '' ? planGroupField(row.hold_group) : {}),
           },
           // D-336 slice E — what the owner may change on its card while approving it.
           ...(heldPlanEditableArgs(row.tool) !== undefined ? { editable_args: heldPlanEditableArgs(row.tool) } : {}),
@@ -583,6 +584,11 @@ export const createSqliteChatPlanStore = (
            hold_group = NULL
      WHERE plan_id = @plan_id AND hold_run_id = @run_id
   `);
+  const listCardRows = db.prepare<{ session_id: string; card: string }>(`
+    SELECT * FROM chat_plans
+     WHERE session_id = @session_id AND hold_group = @card
+     ORDER BY created_at ASC, rowid ASC
+  `);
   const setHoldGroupRun = db.prepare(`
     UPDATE chat_plans
        SET hold_group = @group
@@ -794,7 +800,7 @@ export const createSqliteChatPlanStore = (
       hold_run_id: plan.hold?.run_id ?? null,
       hold_always_allow: plan.hold?.always_allow ?? null,
       hold_always_allow_note: plan.hold?.always_allow_note ?? null,
-      hold_group: plan.hold?.group ?? null,
+      hold_group: plan.hold?.card ?? plan.hold?.group ?? null,
       value_labels_encrypted: plan.value_labels
         ? await encodePayload(plan.value_labels, 'value_labels', plan, getKey) : null,
       memory_conflicts_encrypted: plan.memory_conflicts !== undefined && plan.memory_conflicts.length > 0
@@ -821,6 +827,13 @@ export const createSqliteChatPlanStore = (
     const row = rowFor(plan_id);
     return row === undefined ? undefined : decodePlan(row, getKey);
   };
+
+  /** D-433 — the lines of a card. One whose payload cannot be read is still a line: whether it was answered must not
+   *  depend on its words. */
+  const listCard = async (session_id: string, card: string): Promise<ReadonlyArray<ChatPlanProposal>> =>
+    (await Promise.all((listCardRows.all({ session_id, card }) as ChatPlanRow[]).map(async (row) =>
+      await decodePlan(row, getKey).catch(() => undefined) ?? planShellFromRow(row, null))))
+      .filter((plan): plan is ChatPlanProposal => plan !== undefined);
 
   /** D-336 slice E — the owner's change to a held proposal, made while approving it. Its
    *  reviewed payloads are sealed to its args hash, so each is sealed again to the new one;
@@ -1289,6 +1302,7 @@ export const createSqliteChatPlanStore = (
     recordExecution,
     unlinkHold,
     setHoldGroup,
+    listCard,
     editHeld,
     addMemoryConflict,
     findByHoldRun,

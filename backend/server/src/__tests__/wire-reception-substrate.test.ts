@@ -1,3 +1,4 @@
+import { createRuntimeConfigStore } from '@recued/config';
 import { dirname, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcError, type EndpointSummary } from '@recued/contracts';
@@ -516,7 +517,7 @@ describe('composeReceptionSubstrate env-driven constants', () => {
     ['1', true],
     ['false', false],
     ['yes', false],
-  ])('derives trustForwardedFor from %s', async (envValue, expected) => {
+  ])('holds forms to the scheme a proxy names only when RECUED_RECEPTION_TRUST_PROXY is %s', async (envValue, expected) => {
     if (envValue === undefined) {
       delete process.env.RECUED_RECEPTION_TRUST_PROXY;
     } else {
@@ -525,7 +526,16 @@ describe('composeReceptionSubstrate env-driven constants', () => {
 
     const { bundle } = await composeDefined();
 
-    expect(bundle.receptionPortDeps.trustForwardedFor).toBe(expected);
+    expect(bundle.receptionPortDeps.trustForwardedProto).toBe(expected);
+  });
+
+  it('believes the proxies in the settings about who visits, from the next visit on', async () => {
+    const runtimeConfig = createRuntimeConfigStore({});
+    const { bundle } = await composeDefined({ runtimeConfig });
+    const visitor = () => bundle.receptionPortDeps.visitorOf!({ headers: { 'x-forwarded-for': '203.0.113.9' }, socket: { remoteAddress: '127.0.0.1' } } as never).address;
+    expect(visitor()).toBe('203.0.113.9');
+    runtimeConfig.set('network.trusted_proxies', 'none');
+    expect(visitor()).toBe('127.0.0.1');
   });
 });
 

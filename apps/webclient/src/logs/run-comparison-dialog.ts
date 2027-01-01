@@ -4,7 +4,7 @@ import type {
 } from '@recued/contracts';
 import { escapeHtml as e, formatExactDateTime } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
-import { canCompareRun, compareGatewayOperations, compareRunWork, isEarlierSuccessfulRun, matchesComparisonBaseline } from './run-comparison.js';
+import { canCompareRun, compareGatewayOperations, compareRunWork, gatewayCallId, isEarlierSuccessfulRun, matchesComparisonBaseline } from './run-comparison.js';
 import { runReviewHref } from './run-review.js';
 
 interface Labels {
@@ -46,7 +46,8 @@ const renderComparison = (earlier: RunDetail, later: RunDetail, currentHref: str
     : `<ul>${counts.map(({ count, decision, verdict }) =>
       `<li>${count} ${e(decision)} · ${e(labels.status[verdict] ?? verdict)}</li>`).join('')}</ul>`;
   const operationRows = operations.map(operation => `<tr>
-    <th scope="row">${e(operation.ingredient)} / ${e(operation.tool)}<small>${e(operation.kind)}</small></th>
+    <th scope="row">${e(operation.does ?? gatewayCallId(operation))}<small>${
+      operation.does === undefined ? '' : `${e(gatewayCallId(operation))} · `}${e(operation.kind)}</small></th>
     <td>${outcomeList(operation.earlier)}</td><td>${outcomeList(operation.later)}</td>
   </tr>`).join('');
   const factRows = (group: 'changed' | 'matched' | 'incomplete'): string => facts.filter(fact => {

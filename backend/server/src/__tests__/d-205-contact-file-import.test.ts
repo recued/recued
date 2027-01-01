@@ -31,7 +31,8 @@ import { createProactiveHistoryStore } from '../storage/proactive-history-store.
 import { createProactiveProposalStore } from '../storage/proactive-proposal-store.js';
 import { declaredOccasions } from '../situations/declared-occasions.js';
 import { occasionNextDate } from '@recued/contracts';
-import { createWarehouseEventBus } from '@recued/warehouse-events';
+import { createWarehouseEventBus, type WarehouseEvent } from '@recued/warehouse-events';
+import { triggerSourceReady } from '../triggers/backfill-state.js';
 
 let dir: string;
 let db: Database.Database;
@@ -639,6 +640,25 @@ describe('VCF identifiers and selected Occasions', () => {
       expect(events.length).toBeGreaterThan(0); expect(events.every(event => !event.inTransaction && event.persisted)).toBe(true);
       expect(notifications.length).toBeGreaterThan(0); expect(notifications.every(event => !event.inTransaction && event.hasDate)).toBe(true);
     }
+  });
+
+  it('a file starts no automation, whether it adds, changes or promotes a contact; one saved by hand does (D-437 ruling 3)', () => {
+    const events: WarehouseEvent[] = [];
+    const bus = createWarehouseEventBus();
+    bus.subscribe('**', event => { events.push(event); });
+    store = createContactStore(db, { bus });
+    const starts = () => events.splice(0).map(event => `${event.event_kind} ${triggerSourceReady(event)}`);
+
+    applyContactFileImport(deps(), [card('FN:Alex', 'EMAIL:alex@example.test'), card('FN:Phone only', 'TEL:+15550112')].join('\n'), false);
+    expect(starts()).toEqual(['created false', 'created false']);
+    applyContactFileImport(deps(), [
+      card('FN:Alexandra', 'EMAIL:alex@example.test'), card('FN:Phone only', 'EMAIL:promoted@example.test', 'TEL:+15550112'),
+    ].join('\n'), true);
+    expect(new Set(starts())).toEqual(new Set(['updated false']));
+    expect(store.get('promoted@example.test')?.name).toBe('Phone only');
+
+    store.upsertManual({ email: 'by-hand@example.test', name: 'By hand' }, 9000);
+    expect(starts()).toEqual(['created true']);
   });
 
   it('rejects forged or unusable date choices before writing contacts', () => {

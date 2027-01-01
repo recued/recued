@@ -1,3 +1,4 @@
+import { namesCompany } from './named-company.js';
 import type { TransformFn } from './types.js';
 
 const str = (v: unknown): string => (v == null ? '' : String(v));
@@ -114,6 +115,7 @@ export const split: TransformFn = (p) => str(p.input).split(str(p.delimiter));
 export const contains_any: TransformFn = (p) => {
   const terms = p.terms as unknown[];
   if (!Array.isArray(terms)) return false;
+  if (p.company_names === true) return terms.some((term) => namesCompany(str(p.input), str(term)));
   const caseSensitive = p.case_sensitive === true;
   const haystack = caseSensitive ? str(p.input) : str(p.input).toLowerCase();
   return terms.some((term) => {

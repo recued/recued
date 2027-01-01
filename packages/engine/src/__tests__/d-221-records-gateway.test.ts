@@ -100,6 +100,13 @@ describe('D-221 Records catalog gateway', () => {
     expect(ctx.ingredientExecutor).not.toHaveBeenCalled();
   });
 
+  it('hands on the signal that the run was stopped, for a file import that is still going (D-437)', async () => {
+    const { signal } = new AbortController();
+    const ctx = context({ runAbortSignal: signal });
+    await runCatalogOperation(ctx, manifest, manifest.slug, { operation: 'job.get', args: { id: 'job-1' } }, '', undefined, undefined, undefined);
+    expect(ctx.recordsOperationExecutor).toHaveBeenCalledWith(expect.objectContaining({ signal }));
+  });
+
   it('fails closed without the Records reachability grant or local executor', async () => {
     await expect(runCatalogOperation(
       context({ recordsReachabilityResolver: () => false }),

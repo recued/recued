@@ -3,7 +3,7 @@
  *  `../../__tests__/d-419-goals-composed.test.ts` read it from where the server keeps it. */
 import { describe, expect, it } from 'vitest';
 
-import type { GoalWaitNow } from '../goal-facts.js';
+import { goalOwnKey, type GoalWaitNow } from '../goal-facts.js';
 import { DRAFT, OWN, YES_NO, at, refusal, wait, world } from './goal-world.js';
 
 describe('D-419 — a number that leaves something out', () => {
@@ -77,7 +77,7 @@ describe('D-419 — setting and starting a goal', () => {
     const own = world();
     await own.set(OWN);
     expect(await refusal(own.service.start('goal_00001', 1))).toContain('Say what the number is today');
-    await own.service.start('goal_00001', 1, 4);
+    await own.service.start('goal_00001', 1, { value: 4 });
     expect((await own.service.page('goal_00001')).standing).toMatchObject({ now: { value: 4 }, kind: 'early' });
     expect(own.state.reads).toEqual([]);
     const yes = world();
@@ -349,6 +349,20 @@ describe('D-419 §5.11 — what waits for the owner in it', () => {
     expect(service.servedBy('dish:dsh_mail', 'support')).toEqual([]);
     await service.end('goal_00001', goal.revision);
     expect(service.servedBy('dish:dsh_remind', undefined)).toEqual([]);
+  });
+
+  it('⛔ an approval names no goal that counts all of an automation that reads what comes in: nothing says which question is the goal\'s', async () => {
+    const { started, service, state } = world(); const mail = { ref: { kind: 'dish', dish_id: 'dsh_mail' } } as const;
+    state.automations['dish:dsh_mail'] = { name: 'Mail', on: true, stuck: [], waiting: [] };
+    const goal = await started({ ...DRAFT, automations: [...DRAFT.automations, { ...mail, counts: { kind: 'all' } }] });
+    const serves = [{ goal_id: 'goal_00001', words: DRAFT.words }];
+    // Its page still lists the question, and its answer still counts.
+    expect([service.servedBy('dish:dsh_mail', 'support'), service.namedOn('dish:dsh_mail', 'support')]).toEqual([serves, []]);
+    // A plain automation's step, and one the goal asked itself.
+    expect([service.namedOn('dish:dsh_remind', undefined), service.namedOn(goalOwnKey('goal_00001'), undefined)]).toEqual([serves, serves]);
+    // Of one kind of case that the goal counts, that kind is the goal's.
+    await service.save({ goal_id: 'goal_00001', revision: goal.revision, draft: { ...DRAFT, automations: [{ ...mail, counts: { kind: 'cases', playbook: 'getting_paid' } }] } });
+    expect([service.namedOn('dish:dsh_mail', 'getting_paid'), service.namedOn('dish:dsh_mail', 'support')]).toEqual([serves, []]);
   });
 });
 

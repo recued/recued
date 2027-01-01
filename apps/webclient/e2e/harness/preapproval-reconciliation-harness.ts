@@ -22,6 +22,10 @@ const inspect = (): PreapprovalInspection => {
     ? { slug: 'google', calendar_id: 'primary', event: { summary: label } }
     : { sender_mail_instance: 'work', to: ['recipient@example.com'], subject: 'Reviewed message', body: 'The reviewed content.' } };
   delete reviewed.members[0].resource_review;
+  if (scenario === 'left-off') {
+    result.automation_left_off = true;
+    reviewed.activation = { kind: 'next_schedule', schedule_id: 'sch_weekly', expected_revision: 1 };
+  }
   return result;
 };
 const call: Conn<ServerRpcRegistry> = async (method: keyof ServerRpcRegistry, args?: unknown) => {

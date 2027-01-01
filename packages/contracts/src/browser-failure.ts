@@ -1,13 +1,14 @@
 import type { BrowserCollectViolation } from './browser-collect.js';
+import { isBrowserDocumentResponseStatus } from './browser-read-state.js';
 import { BRIDGE_TABLE_NAVIGATION_LIMITS, isBridgeTableNavigationLinks, type BridgeTableNavigationLink } from './bridge.js';
-import { BROWSER_COLLECT_MAX_VIOLATIONS } from './browser-collect.js';
+import { BROWSER_COLLECTION_LIMITS, BROWSER_COLLECT_MAX_VIOLATIONS } from './browser-collect.js';
 import { isBrowserControlEvidence, type BrowserControlEvidence } from './browser-controls.js';
 import { isBrowserComparisonIssues, isBrowserDataFailure, type BrowserComparisonIssue, type BrowserDataFailure } from './browser-data-failure.js';
 import { BROWSER_DATA_REF, isBrowserDataSchemaStep, type BrowserDataSchemaStep } from './browser-data.js';
 import { browserItemReferences } from './browser-item-path.js';
 import { isBrowserExtractionTargets, type BrowserExtractionTargets } from './browser-extraction.js';
 import { BROWSER_COMPLETED_DATA_CHARS, isBrowserCompletedData, type BrowserCompletedData } from './browser-retained-data.js';
-import { isBrowserPostActionState, isBrowserConditionFailure, isBrowserReadinessFailure, isBrowserFailureObservation, type BrowserReadinessFailure, type BrowserConditionFailure, type BrowserFailureObservation, type BrowserPostActionState } from './browser-post-action.js';
+import { BROWSER_RECORD_FAILURES, isBrowserPostActionState, isBrowserConditionFailure, isBrowserReadinessFailure, isBrowserFailureObservation, type BrowserReadinessFailure, type BrowserConditionFailure, type BrowserFailureObservation, type BrowserPostActionState } from './browser-post-action.js';
 import { isBrowserFieldEvidence, type BrowserFieldEvidence } from './browser-field-evidence.js';
 import { isBrowserJsonColumnOrder, isBrowserJsonRowKey } from './browser-interactions.js';
 import { BROWSER_COMPLETED_FILES_CHARS, isBrowserCompletedFile, type BrowserCompletedFile } from './browser-file-receipts.js';
@@ -19,6 +20,8 @@ export interface BrowserPageObservation {
   state: 'changed' | 'unchanged' | 'snapshot' | 'unavailable';
   comparison?: 'outline'; page?: string; requested_page?: string; url?: string; title?: string;
   loading?: boolean; source_truncated?: boolean; reason?: 'read_failed' | 'missing_html';
+  /** When the action opened a document, facts from its own fresh snapshot. */
+  document_response_status?: number; settled?: boolean;
   changes?: { added: ChangedLine[]; removed: ChangedLine[]; added_total: number; removed_total: number; complete: boolean; next_line?: number };
   range?: { from: number; to: number; total: number; next?: number };
   field_evidence?: BrowserFieldEvidence; control_evidence?: BrowserControlEvidence; truncated?: true; omitted?: string[];
@@ -127,7 +130,33 @@ export interface BrowserJsonRowMismatch {
   nested_groups?: BrowserJsonNestedRowGroup[];
   retained_groups?: Array<{ key: string; data_ref: string; columns?: string[] }>;
 }
+export const BROWSER_SEARCH_FAILURE_REASONS = [
+  'http_error', 'access_notice', 'response_unconfirmed', 'page_loading', 'readiness_unknown', 'not_settled', 'page_busy',
+  'page_truncated', 'scope_unverified', 'search_not_applied', 'empty_unconfirmed', 'empty_filter_unverified', 'conflicting_results', 'inventory_mismatch',
+  'number_format_mismatch', 'number_out_of_range', 'number_count_mismatch', 'ineligible_row',
+  'capacity_unverified', 'capacity_insufficient', 'selection_unverified',
+  'route_not_applied', 'route_endpoints_unverified', 'route_mode_unverified', 'route_measure_unverified', 'route_count_mismatch',
+  'row_count_mismatch', 'row_identity_mismatch', 'row_value_mismatch',
+  'top_range_unverified', 'top_range_gap', 'top_range_overlap', 'top_range_total_changed', 'top_range_size_mismatch', 'top_range_next_mismatch',
+  'top_scope_unverified', 'top_sort_unverified', 'top_filter_unverified', 'top_filter_mismatch', 'top_column_mismatch',
+  'top_number_unverified', 'top_unit_mismatch', 'top_order_mismatch', 'top_cutoff_tied', 'top_too_few_records',
+  'row_filter_mismatch', 'repeated_item', 'max_pages', 'max_items', 'max_seconds', 'output_limit', 'unexpected_page', 'repeated_page',
+  'different_site', 'next_not_a_link', 'invalid_next_address', 'ambiguous_next', 'field_unverified', 'incomplete_collection',
+] as const;
+export interface BrowserSearchFailure {
+  step: number;
+  status: 'blocked' | 'unverified';
+  reason: typeof BROWSER_SEARCH_FAILURE_REASONS[number];
+  page: number;
+  scanned: number;
+  http_status?: number;
+  rechecked_page?: number;
+  automatic_retry: false;
+}
+const draftFailures = ['source_unverified', 'source_mismatch', 'identifier_unverified', 'message_mismatch', 'form_unverified', 'field_mismatch', 'document_changed'] as const;
+export type BrowserDraftFailure = typeof draftFailures[number];
 export interface BrowserFailureDetails {
+  draft_failure?: BrowserDraftFailure;
   executed?: false;
   violations?: readonly BrowserCollectViolation[];
   violations_truncated?: true;
@@ -136,6 +165,9 @@ export interface BrowserFailureDetails {
   post_action?: BrowserPostActionState;
   check_failure?: BrowserConditionFailure;
   ready_failure?: BrowserReadinessFailure;
+  before_change?: 'already_present' | 'baseline_unverified';
+  record_failure?: typeof BROWSER_RECORD_FAILURES[number];
+  search_failure?: BrowserSearchFailure;
   failure_observation?: BrowserFailureObservation;
   binding_mismatch?: BrowserDocumentBindingMismatch;
   navigation_boundary?: BrowserFormNavigationBoundary;
@@ -149,6 +181,7 @@ export interface BrowserFailureDetails {
   control_blocked?: BrowserControlBlocked;
   control_lookup?: BrowserControlLookup;
   click_obstruction?: BrowserClickObstruction;
+  target_mismatch?: BrowserTargetMismatch;
   data_failure?: BrowserDataFailure;
   data_schema_step?: BrowserDataSchemaStep;
   linked_read_recovery?: {
@@ -177,6 +210,25 @@ export interface BrowserFormNavigationBoundary {
   after_step: number;
   pending_step: number;
 }
+/** Closed reasons from the pre-press check. Keep URLs, selectors and
+ *  page-supplied identifiers out of the refusal shown directly in Chat. */
+export const BROWSER_TARGET_MISMATCH = {
+  url: 'The current page URL does not match the required target.',
+  frame: 'The required target must be on the top page.',
+  changed: 'The page or control changed before the click.',
+  container: 'The control is outside the required record.',
+  identifier: 'The record needs one visible identifier.',
+  record: 'The record identifier does not match the required target.',
+  submitter: 'The Save control is not a verified submit button for the required form.',
+  form_control: 'A required form field is missing, ambiguous, protected or unavailable. Review the form before submitting.',
+  form_value: 'A required form value differs from the intended value. Review the form before submitting.',
+  selector: 'The record selector could not be checked.',
+  hidden: 'The required target has no visible box.',
+} as const;
+export type BrowserTargetMismatch = keyof typeof BROWSER_TARGET_MISMATCH;
+export const isBrowserTargetMismatch = (value: unknown): value is BrowserTargetMismatch =>
+  typeof value === 'string' && Object.hasOwn(BROWSER_TARGET_MISMATCH, value);
+
 /** Evidence about one refused click, not a claim that its batch had no effects.
  * Labels are observed page text, not an inferred advertisement classification. */
 export interface BrowserClickObstruction {
@@ -227,6 +279,29 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 const optional = (value: unknown, check: (value: unknown) => boolean) => value === undefined || check(value);
 const oneOf = <T extends string>(value: unknown, allowed: readonly T[]): value is T => typeof value === 'string' && allowed.some(item => item === value);
 const strings = (value: unknown, max: number, allowed: readonly string[]) => Array.isArray(value) && value.length <= max && value.every(item => oneOf(item, allowed));
+export const isBrowserSearchFailure = (value: unknown): value is BrowserSearchFailure => {
+  if (!record(value) || !keys(value, ['step', 'status', 'reason', 'page', 'scanned', 'http_status', 'rechecked_page', 'automatic_retry'])
+    || !count(value.step) || value.step < 1 || value.step > 20 || !count(value.page) || value.page < 1 || value.page > BROWSER_COLLECTION_LIMITS.pages
+    || !count(value.scanned) || value.scanned > BROWSER_COLLECTION_LIMITS.items || value.automatic_retry !== false
+    || !oneOf(value.reason, BROWSER_SEARCH_FAILURE_REASONS)) return false;
+  if (value.rechecked_page !== undefined && (!count(value.rechecked_page) || value.rechecked_page < 1 || value.rechecked_page > value.page)) return false;
+  if (['number_format_mismatch', 'number_out_of_range', 'number_count_mismatch', 'ineligible_row',
+    'capacity_unverified', 'capacity_insufficient', 'selection_unverified'].includes(value.reason)
+    && (value.http_status !== 200 || value.scanned === 0 && value.reason !== 'number_count_mismatch')) return false;
+  if (value.reason === 'row_filter_mismatch' && (value.http_status !== 200 || !value.rechecked_page)) return false;
+  if (['row_count_mismatch', 'row_identity_mismatch', 'row_value_mismatch'].includes(value.reason)
+    && (value.http_status !== 200 || value.page !== 1 || value.scanned === 0 && value.reason !== 'row_count_mismatch')) return false;
+  if (value.reason === 'empty_filter_unverified' && (value.http_status !== 200 || value.page !== 1
+    || value.rechecked_page !== 1 || value.scanned !== 0)) return false;
+  if (value.reason.startsWith('top_') && (value.http_status !== 200 || value.rechecked_page !== undefined)) return false;
+  if (value.reason.startsWith('route_') && (value.http_status !== 200 || value.page !== 1 || value.rechecked_page !== undefined
+    || value.scanned === 0 && value.reason !== 'route_count_mismatch')) return false;
+  const status = value.http_status;
+  if (status !== undefined && (!count(status) || status < 100 || status > 599)) return false;
+  if (value.reason === 'http_error') return value.status === 'blocked' && status !== undefined && status >= 400;
+  if (value.reason === 'access_notice') return value.status === 'blocked' && status === 200;
+  return value.status === 'unverified' && (status === undefined || status < 400);
+};
 export const isBrowserJsonRowsRecovery = (value: unknown): value is BrowserJsonRowsRecovery => {
   if (!record(value) || !keys(value, ['page', 'ref', 'fill_step', 'source', 'source_kind', 'groups', 'ordered_data_ref', 'literal_sha256', 'comparison_issues', 'stage'])
     || !text(value.page, 512) || value.page.length === 0 || /^https?:/i.test(value.page)
@@ -467,7 +542,9 @@ const lines = (value: unknown): boolean => Array.isArray(value) && value.length 
  * error seam. Unknown fields are refused rather than spreading adapter details. */
 export const isBrowserPageObservation = (value: unknown): value is BrowserPageObservation => {
   if (!record(value) || !keys(value, ['state', 'comparison', 'page', 'requested_page', 'url', 'title', 'loading', 'source_truncated',
-    'reason', 'changes', 'range', 'field_evidence', 'control_evidence', 'extraction_targets', 'truncated', 'omitted'])) return false;
+    'document_response_status', 'settled', 'reason', 'changes', 'range', 'field_evidence', 'control_evidence', 'extraction_targets', 'truncated', 'omitted'])) return false;
+  if ((value.settled !== undefined || value.document_response_status !== undefined)
+    && (value.state !== 'snapshot' || !optional(value.settled, bool) || !optional(value.document_response_status, isBrowserDocumentResponseStatus))) return false;
   if (!oneOf(value.state, ['changed', 'unchanged', 'snapshot', 'unavailable'])
     || !optional(value.page, value => text(value, 512)) || !optional(value.requested_page, value => text(value, 512))
     || !optional(value.url, value => text(value, 2_048)) || !optional(value.title, value => text(value, 200))
@@ -521,7 +598,7 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
   const value = error.browser_failure;
   if (!record(value) || !keys(value, ['slug', 'details']) || !oneOf(value.slug, ['dom-act', 'dom-write', 'dom-click', 'dom-wait', 'dom-scroll'])) return undefined;
   const details = value.details;
-  if (!record(details) || !keys(details, ['executed', 'violations', 'violations_truncated', 'page_observation', 'batch_progress', 'post_action', 'check_failure', 'ready_failure', 'failure_observation', 'binding_mismatch', 'navigation_boundary', 'completed_reads', 'completed_reads_truncated', 'completed_data', 'completed_data_truncated', 'completed_files', 'completed_files_truncated', 'control_correction', 'control_blocked', 'control_lookup', 'click_obstruction', 'data_failure', 'data_schema_step', 'linked_read_recovery', 'prepared_text_recovery', 'json_rows_recovery', 'json_row_mismatch'])
+  if (!record(details) || !keys(details, ['executed', 'violations', 'violations_truncated', 'page_observation', 'batch_progress', 'post_action', 'check_failure', 'ready_failure', 'before_change', 'record_failure', 'draft_failure', 'search_failure', 'failure_observation', 'binding_mismatch', 'navigation_boundary', 'completed_reads', 'completed_reads_truncated', 'completed_data', 'completed_data_truncated', 'completed_files', 'completed_files_truncated', 'control_correction', 'control_blocked', 'control_lookup', 'click_obstruction', 'target_mismatch', 'data_failure', 'data_schema_step', 'linked_read_recovery', 'prepared_text_recovery', 'json_rows_recovery', 'json_row_mismatch'])
     || !optional(details.executed, value => value === false)
     || !optional(details.violations_truncated, flag) || !optional(details.violations, violations)
     || !optional(details.page_observation, isBrowserPageObservation) || !optional(details.batch_progress, progress)
@@ -537,6 +614,20 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     || !optional(details.json_row_mismatch, isBrowserJsonRowMismatch)) return undefined;
   if (details.check_failure !== undefined && (!isBrowserConditionFailure(details.check_failure) || value.slug !== 'dom-act'
     || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.check_failure.step !== details.batch_progress.failed_step)) return undefined;
+  if (details.draft_failure !== undefined && (!oneOf(details.draft_failure, draftFailures) || value.slug !== 'dom-act'
+    || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.post_action !== undefined
+    || details.batch_progress.effects.some(e => e.attempted !== e.acknowledged))) return undefined;
+  if (details.record_failure !== undefined && (!oneOf(details.record_failure, BROWSER_RECORD_FAILURES)
+    || value.slug !== 'dom-act' || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress)
+    || details.batch_progress.total_steps !== 1 || details.batch_progress.failed_step !== 1 || details.batch_progress.completed_steps.length
+    || details.post_action !== undefined || details.batch_progress.effects.some(effect => effect.step !== 1 || effect.attempted !== 1))) return undefined;
+  if (details.before_change !== undefined && (details.before_change !== 'already_present' && details.before_change !== 'baseline_unverified'
+    || value.slug !== 'dom-act' || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress)
+    || details.batch_progress.failed_step !== 1 || details.batch_progress.total_steps < 3 || details.batch_progress.completed_steps.length
+    || details.post_action !== undefined || details.batch_progress.effects.some(effect => effect.step !== 1 || effect.attempted !== 1))) return undefined;
+  if (details.search_failure !== undefined && (!isBrowserSearchFailure(details.search_failure) || value.slug !== 'dom-act'
+    || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.search_failure.step !== details.batch_progress.failed_step
+    || details.check_failure !== undefined || details.ready_failure !== undefined || details.binding_mismatch !== undefined || details.navigation_boundary !== undefined)) return undefined;
   if (details.ready_failure !== undefined && (!isBrowserReadinessFailure(details.ready_failure) || value.slug !== 'dom-act'
     || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.ready_failure.step !== details.batch_progress.failed_step
     || details.check_failure !== undefined || details.binding_mismatch !== undefined || details.navigation_boundary !== undefined)) return undefined;
@@ -607,6 +698,10 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     const effect = details.batch_progress.effects.find(effect => effect.step === post.after_step);
     if (!effect || post.action_status === 'acknowledged' && effect.attempted !== effect.acknowledged
       || post.action_status !== 'acknowledged' && effect.attempted === effect.acknowledged) return undefined;
+    if (post.submission?.reason === 'saved_state_observed') return undefined;
+    if (post.submission?.reason === 'saved_state_unverified' && (error.code !== 'DOM_CHECK_FAILED'
+      || post.after_step + 1 !== details.batch_progress.failed_step || details.batch_progress.failed_step !== details.batch_progress.total_steps
+      || !details.batch_progress.completed_steps.includes(post.after_step) || effect.attempted !== 1)) return undefined;
     if (post.reason === 'document_unavailable'
       && (error.code !== 'DOM_SELECTOR_NOT_FOUND' || post.after_step !== details.batch_progress.failed_step)) return undefined;
     if (isBrowserJsonRowsRecovery(rows) && (post.action_status !== 'acknowledged' || post.view_status !== 'fresh'
@@ -618,6 +713,13 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     && ['ACTION_DELIVERY_UNCERTAIN', 'DOM_PAGE_NOT_MATCHING'].includes(String(error.code))) return undefined;
   if (details.click_obstruction !== undefined && (error.code !== 'DOM_WRITE_FAILED'
     || !oneOf(value.slug, ['dom-click', 'dom-act']))) return undefined;
+  if (details.target_mismatch !== undefined) {
+    const batch = details.batch_progress;
+    if (!isBrowserTargetMismatch(details.target_mismatch) || value.slug !== 'dom-act' || error.code !== 'DOM_WRITE_FAILED'
+      || !progress(batch) || !batch.effects.some(e => e.step === batch.failed_step && e.attempted === 1 && e.acknowledged === 0)
+      || details.click_obstruction !== undefined || details.post_action !== undefined && (!isBrowserPostActionState(details.post_action)
+        || details.post_action.after_step !== batch.failed_step || details.post_action.action_status !== 'refused')) return undefined;
+  }
   if (details.control_lookup !== undefined && error.code !== 'DOM_SELECTOR_NOT_FOUND') return undefined;
   if (details.control_correction !== undefined && error.code !== 'DOM_WRITE_FAILED') return undefined;
   if (details.completed_reads !== undefined) {
@@ -658,6 +760,10 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     ...(isBrowserPostActionState(details.post_action) ? { post_action: details.post_action } : {}),
     ...(isBrowserConditionFailure(details.check_failure) ? { check_failure: details.check_failure } : {}),
     ...(isBrowserReadinessFailure(details.ready_failure) ? { ready_failure: details.ready_failure } : {}),
+    ...(oneOf(details.draft_failure, draftFailures) ? { draft_failure: details.draft_failure } : {}),
+    ...(oneOf(details.record_failure, BROWSER_RECORD_FAILURES) ? { record_failure: details.record_failure } : {}),
+    ...(details.before_change === 'already_present' || details.before_change === 'baseline_unverified' ? { before_change: details.before_change } : {}),
+    ...(isBrowserSearchFailure(details.search_failure) ? { search_failure: details.search_failure } : {}),
     ...(isBrowserFailureObservation(details.failure_observation) ? { failure_observation: details.failure_observation } : {}),
     ...(isBrowserDocumentBindingMismatch(details.binding_mismatch) ? { binding_mismatch: details.binding_mismatch } : {}),
     ...(isBrowserFormNavigationBoundary(details.navigation_boundary) ? { navigation_boundary: details.navigation_boundary } : {}),
@@ -671,6 +777,7 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
     ...(isBrowserControlBlocked(details.control_blocked) ? { control_blocked: details.control_blocked } : {}),
     ...(isBrowserControlLookup(details.control_lookup) ? { control_lookup: details.control_lookup } : {}),
     ...(isBrowserClickObstruction(details.click_obstruction) ? { click_obstruction: details.click_obstruction } : {}),
+    ...(isBrowserTargetMismatch(details.target_mismatch) ? { target_mismatch: details.target_mismatch } : {}),
     ...(isBrowserDataFailure(details.data_failure) ? { data_failure: details.data_failure } : {}),
     ...(isBrowserDataSchemaStep(details.data_schema_step) ? { data_schema_step: details.data_schema_step } : {}),
     ...(linkedReadRecovery(linkedRead) ? { linked_read_recovery: linkedRead } : {}),

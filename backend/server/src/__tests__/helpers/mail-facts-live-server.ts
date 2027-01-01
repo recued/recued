@@ -39,7 +39,7 @@ import { createDish, dishDefaults, mainDishFor, setDishAuto, setDishPriceSource,
 import { createContactStopListStore } from '../../storage/contact-stop-list-store.js';
 import { makeMailFactRpcHandlers } from '../../mail-facts/mail-fact-rpc-handler.js';
 import { wireRecipeMailTemplates } from '../../mail-facts/recipe-templates-wiring.js';
-import { linkMailFactRuns, mailFactScreensRpcDeps } from '../../mail-facts/screens-wiring.js';
+import { linkMailFactRuns, mailFactScreensRpcDeps, wireMailFactOwnerAsks } from '../../mail-facts/screens-wiring.js';
 import { installRecipeBySlug, packInstallWrites, recipeInstallBySlugRow } from '../../pack-install-handler.js';
 import { createOAuthAppConfigStore } from '../../oauth-app-config-store.js';
 import { materializeMailBody } from '../../mail-body-read-handler.js';
@@ -62,6 +62,7 @@ import { createWorkEntityResolver } from '../../work-entity-resolver.js';
 import { aiAutomationAskDeps } from '../../history-handler.js';
 import { composeAskKindLine } from '../../ai-automation/ask-kind-line.js';
 import { createTaskUpdates, type TaskUpdates } from '../../work-entity-task-updates.js';
+import { folderFileStat } from '../../collections/file/folder-file-settle.js';
 import type { MailCollection } from '../../collections/mail/mail-collection.js';
 import { recipeDefinitionMakesOf, recipeMakesOf } from '../../ai-automation/record-starts.js';
 import { askAlwaysAllowsRulesOf, previewShorthand } from '../../ai-automation/record-starts-preview.js';
@@ -283,6 +284,7 @@ export const bootMailFactsServer = async (
     warehouseBus: app.warehouseBus,
     contactStore: app.contactStoreRef,
     mailFactStore: storage.mailFactStoreRef,
+    ...(app.mailFactsRef ? { mailFactsRef: app.mailFactsRef } : {}),
     gateRegistry: storage.gateRegistry,
     accountStore: storage.accountStore,
     eventBus: storage.eventBus,
@@ -316,7 +318,7 @@ export const bootMailFactsServer = async (
     app.chatDeps.answerHeldPlanAsk = createChatCardAnswerer(execution.notificationBlock, {
       ...(execution.executeDeps.checkpointStore !== undefined ? { checkpointStore: execution.executeDeps.checkpointStore } : {}),
       ...(execution.executeDeps.gatedActionStore !== undefined ? { gatedActionStore: execution.executeDeps.gatedActionStore } : {}),
-    }, () => automation?.service);
+    }, () => automation?.service, app.onChatRunSettled);
     if (execution.executeDeps.checkpointStore !== undefined && app.chatDeps.planApprovalStore !== undefined) {
       app.chatDeps.editHeldPlan = createHeldPlanEditor({
         checkpointStore: execution.executeDeps.checkpointStore, plans: app.chatDeps.planApprovalStore,
@@ -338,6 +340,14 @@ export const bootMailFactsServer = async (
     aiSettled: collection.mailFactAiSettled,
     ...(app.privateAiCall ? { privateAiCall: app.privateAiCall } : {}),
   }))!.handlers;
+  // D-444 §10.2 — and the questions about emails with no clear answer.
+  const ownerAsks = wireMailFactOwnerAsks({
+    store: facts,
+    writer: collection.mailFactWriter!,
+    notifier: execution.notificationBlock!,
+    mail: { registry: collection.collectionRegistry, blobs: app.cacheBlobs! },
+    eventBus: storage.eventBus,
+  });
   const client = { instance_id: 'webclient', client_kind: 'webclient' } as never;
 
   // The owner connected a Gmail account (the app's credentials, the grant).
@@ -385,6 +395,7 @@ export const bootMailFactsServer = async (
     eventBus: storage.eventBus,
     localManifestStore: undefined,
     onFired: linkMailFactRuns(facts),
+    folderFiles: { stat: folderFileStat(storage.fileStack) },
     mailFactTypes: () => facts.listCustomTypes(),
   })!;
   const dishDeps: DishHandlerDeps = {
@@ -775,13 +786,14 @@ export const bootMailFactsServer = async (
   /** The owner answers each held run of `recipe_id` as the approval card
    *  does — `approve` resumes the run from its checkpoint; `allow_trigger`
    *  ("Always allow for this trigger") too, and later runs of its trigger act
-   *  without asking; `deny` ends it — and this returns once each has settled. */
+   *  without asking; `deny` ends it — and this returns once each has settled, or asks again. */
   const answerHeld = async (recipe_id: string, option: 'approve' | 'allow_trigger' | 'deny'): Promise<number> => {
     const held = await heldRuns(recipe_id);
     for (const run of held) {
       await execution.notificationBlock!.submitAnswer({ ask_id: run.ask_id!, option, via: 'ui' });
       await vi.waitFor(async () => {
-        expect((await storage.auditLog!.get(run.run_id))?.commit_status).not.toBe('awaiting_approval');
+        const now = await storage.auditLog!.get(run.run_id);
+        expect(now?.commit_status === 'awaiting_approval' && now.ask_id === run.ask_id).toBe(false);
       });
     }
     return held.length;
@@ -795,6 +807,7 @@ export const bootMailFactsServer = async (
     await automation?.dispose();
     triggers.dispatcher.dispose();
     await mailStack.disposeAll();
+    await ownerAsks.dispose();
     storage.db?.close();
     // ⛔ The vendor-alias resolver this boot installed process-wide (`compose-app-context.ts`) reads the database just
     // closed. `shared-worker-reset.ts` puts it back after each FILE; a second boot in the same file validated its
@@ -804,7 +817,7 @@ export const bootMailFactsServer = async (
     rmSync(tmp, { recursive: true, force: true });
   };
   return {
-    storage, app, collection, execution, facts, screens, client, triggers, triggerPreapprovals, dishDeps, mailStack, rows,
+    storage, app, collection, execution, facts, screens, ownerAsks, client, triggers, triggerPreapprovals, dishDeps, mailStack, rows,
     work, automation, taskUpdates, arrivalOffers, rehearsal, arrivalSuggestions, automationNotices,
     firstSync, receive, fired, heldRuns, approveHeld, allowHeldForTrigger, denyHeld, close,
   };

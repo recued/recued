@@ -13,6 +13,7 @@ import type { CarriedHintKeys } from '../next-steps/carried-hints.js';
 
 import type { MarketplaceCatalogue } from './catalogue.js';
 import { installedHoldsRequest, matchInstallOffers, type InstalledMatchText } from './match.js';
+import { offersNamed, packsThatDo } from './pack-list.js';
 
 /** How long the first search waits for the first download. A copy held is used
  *  at once, so this only covers a new server's first request: the moment the
@@ -63,10 +64,13 @@ export const createInstallOfferSource = (deps: InstallOfferSourceDeps): InstallO
     const carried = ctx === undefined || deps.carried === undefined
       ? undefined
       : await deps.carried(ctx).catch(() => undefined);
-    return matchInstallOffers(catalogue, query, {
-      packSlugs: deps.installedPackSlugs(),
-      hasRecipe: deps.hasRecipe,
-    }).filter((offer) => {
+    const state = { packSlugs: deps.installedPackSlugs(), hasRecipe: deps.hasRecipe };
+    const matched = matchInstallOffers(catalogue, query, state);
+    // D-419 §5.14 — found by none of their words: the turn's model reads what each pack does.
+    const offers = matched.length > 0 ? matched
+      : offersNamed(catalogue, await packsThatDo(ctx?.turn_state, { about: query, has: installed.map(({ name, description }) => ({ name, ...(description !== undefined ? { does: description } : {}) })) }) ?? [], state)
+        .map(({ offer }) => offer);
+    return offers.filter((offer) => {
       const key = chatHintKeyOfOffer(offer);
       return deps.hidden?.(key) !== true && carried?.has(key) !== true;
     });

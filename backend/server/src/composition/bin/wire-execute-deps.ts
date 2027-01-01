@@ -1076,6 +1076,9 @@ export const composeExecuteDeps = (
     ...(deps.db ? { timeZone: ownerTimeZoneOf(deps.db) } : {}),
   };
   const executeDeps: ExecuteHandlerDeps = {
+    waitedRunEnded: {},
+    imports: {},
+    runShown: {},
     // D-410 slice 1a — Pause AI (D-132) holds an AI automation's every action (§5, §15.3): read live, and only for a
     // run inside one, when it starts and at each gate. The server pause stays a refusal of its own.
     ...(deps.db ? {

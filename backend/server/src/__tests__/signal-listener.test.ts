@@ -55,6 +55,7 @@ const newHarness = (overrides: Partial<SignalListenerDeps> = {}): Harness => {
     onReload: 'onReload' in overrides ? overrides.onReload : h.onReload,
     onDumpSnapshot: 'onDumpSnapshot' in overrides ? overrides.onDumpSnapshot : h.onDumpSnapshot,
     ...(overrides.onRestart !== undefined ? { onRestart: overrides.onRestart } : {}),
+    windowClosed: 'windowClosed' in overrides ? overrides.windowClosed : async () => false,
     onUncaughtException: 'onUncaughtException' in overrides
       ? overrides.onUncaughtException!
       : h.onUncaughtException,
@@ -134,6 +135,30 @@ describe('SIGTERM / SIGINT → shutdown', () => {
   });
 });
 
+describe('SIGHUP from a closed window → shutdown', () => {
+  it('drains and reads no settings again', async () => {
+    const h = newHarness({ windowClosed: async () => true });
+    h.listener.install();
+    h.proc.emitSignal('SIGHUP');
+    await new Promise((r) => setImmediate(r));
+    expect(h.events).toEqual(['shutdown:SIGHUP']);
+  });
+});
+
+describe('SIGHUP, asking the process itself', () => {
+  it.each([
+    ['win32', 'shutdown:SIGHUP'],
+    ['linux', 'reload:SIGHUP'],
+  ])('on %s with no terminal: %s', async (platform, event) => {
+    const h = newHarness({ windowClosed: undefined });
+    Object.assign(h.proc, { platform });
+    h.listener.install();
+    h.proc.emitSignal('SIGHUP');
+    await new Promise((r) => setImmediate(r));
+    expect(h.events).toEqual([event]);
+  });
+});
+
 describe('SIGHUP → reload', () => {
   let h: Harness;
 
@@ -200,6 +225,22 @@ describe('uncaughtException / unhandledRejection → fatal', () => {
     h.proc.emitSignal('unhandledRejection', new Error('real error'));
     await new Promise((r) => setImmediate(r));
     expect(h.events).toEqual(['fatal:unhandledRejection:real error']);
+    expect(h.exits).toEqual([1]);
+  });
+
+  it('what fails while it goes down starts nothing new, so the exit gets its turn', async () => {
+    h = newHarness({
+      onUncaughtException: async (err) => {
+        h.events.push(err.message);
+        if (h.events.length > 3) return;
+        h.proc.emitSignal('uncaughtException', new Error('the log line about it'), 'uncaughtException');
+        h.proc.emitSignal('unhandledRejection', new Error('and the next one'));
+      },
+    });
+    h.listener.install();
+    h.proc.emitSignal('uncaughtException', new Error('boom'), 'uncaughtException');
+    await new Promise((r) => setImmediate(r));
+    expect(h.events).toEqual(['boom']);
     expect(h.exits).toEqual([1]);
   });
 

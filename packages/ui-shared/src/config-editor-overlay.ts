@@ -203,12 +203,15 @@ const CONFIG_EDITOR_STYLES = `
 .config-editor-panel .var-row input[type="password"],
 .config-editor-panel .var-row input[type="date"],
 .config-editor-panel .var-row input[type="datetime-local"],
-.config-editor-panel .var-row select {
+.config-editor-panel .var-row select,
+.config-editor-panel .var-row > textarea {
   box-sizing: border-box; width: 100%; min-height: 36px; border: 1px solid var(--border);
   border-radius: 6px; padding: 7px 9px; background: var(--surface); color: var(--fg); font: inherit;
 }
+.config-editor-panel .var-row > textarea { resize: vertical; }
 .config-editor-panel .var-row input:focus,
-.config-editor-panel .var-row select:focus { outline: none; border-color: var(--accent); }
+.config-editor-panel .var-row select:focus,
+.config-editor-panel .var-row > textarea:focus { outline: none; border-color: var(--accent); }
 .config-editor-panel .var-multi-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px;
 }
@@ -405,14 +408,15 @@ const injectStyles = (doc: Document): void => {
  *  connection, a mail template), or one declared with no value (`null`). A
  *  plain default — `''`, `0` — is the recipe's own value and never blocks. A
  *  value not in the form's config is its declared default, as a run would
- *  take it. */
+ *  take it. `filesLater`: a file may be left out (`ConfigEditorOverlayOptions`). */
 export const requiredSettingProblem = (
   variables: Record<string, VariableDefault>,
   config: Record<string, unknown>,
+  filesLater = false,
 ): string | null => {
   for (const [key, def] of Object.entries(variables)) {
     const asked = def === null || (isValidValueHint(def) && def.optional !== true);
-    if (!asked) continue;
+    if (!asked || (filesLater && def !== null && (def as { type?: unknown }).type === 'file_ref')) continue;
     const shape = toWidgetShape(key, def ?? { label: key, type: 'text' } as VariableDefault, config[key]);
     const value = Object.prototype.hasOwnProperty.call(config, key)
       ? config[key]
@@ -511,6 +515,9 @@ export interface ConfigEditorOverlayOptions {
   /** D-319 — refuse to confirm while a required setting is empty (a
    *  connection, a mail template) — the dish would run without it. */
   requireSettings?: boolean;
+  /** D-427 §3.5 — but a file may be left out, with no schedule chosen here: it is picked at each run, or arrives with what
+   *  starts it. */
+  filesLater?: boolean;
   /** D-320 §4 — the Connection lines (`connectionLines`): a choice per slot that
    *  offers one, and the settings the slots stand in for, which the form leaves
    *  out and never asks for (the pack holds the connection). Absent ⇒ no lines,
@@ -879,7 +886,9 @@ export const wireConfigEditorOverlay = (
     const emptyProblem = unansweredSetting(asked, config, overlay)?.text;
     const tableProblem = tables.problem();
     // D-319 — a dish without a required setting would run without it.
-    const settingProblem = opts.requireSettings === true ? requiredSettingProblem(asked, config) : null;
+    const cron = queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_SCHEDULE_ATTR}]`)?.value ?? '';
+    const settingProblem = opts.requireSettings === true
+      ? requiredSettingProblem(asked, config, opts.filesLater === true && cron === '') : null;
     const nameBox = queryOverlay<HTMLInputElement>(`[${CONFIG_EDITOR_NAME_ATTR}]`);
     const name = nameBox?.value.trim() ?? opts.name?.value.trim() ?? '';
     const nameProblem = opts.name?.required === true && name === '' ? 'Give it a name to tell it apart.' : null;
@@ -928,7 +937,6 @@ export const wireConfigEditorOverlay = (
       showError(problem);
       return;
     }
-    const cron = queryOverlay<HTMLSelectElement>(`[${CONFIG_EDITOR_SCHEDULE_ATTR}]`)?.value ?? '';
     let outcome: void | Promise<void>;
     try {
       // D-320 — each line's selection; a host with no DOM to read keeps its start.

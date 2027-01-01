@@ -41,6 +41,7 @@ import {
   type CertChainHolder,
   type HostnameSniBindingLookup,
   type NamedPrograms,
+  type ProgramVisitor,
   type ReceptionPrograms,
   type StaffPrograms,
   type PathListenerSet,
@@ -87,6 +88,8 @@ export interface ProductionPathListenerCoordinatorOptions {
   named_programs?: NamedPrograms;
   /** D-426 — enabled paths under Reception, on the public listener only. */
   reception_programs?: ReceptionPrograms;
+  /** Who visits either kind, when a proxy in front of Recued says so. */
+  program_visitor?: ProgramVisitor;
   staff_programs?: StaffPrograms;
   /** LAN listener port. Defaults to standard port 80 per spec § A.6.
    *  Tests / dev override to 0 (OS-picked). */
@@ -131,6 +134,7 @@ export const createProductionPathListenerCoordinator = (
     tls_domain_prepare,
     named_programs,
     reception_programs,
+    program_visitor,
     staff_programs,
     lan_port,
     public_port,
@@ -200,6 +204,7 @@ export const createProductionPathListenerCoordinator = (
       ...(tls_domain_prepare ? { tls_domain_prepare } : {}),
       ...(named_programs ? { named_programs } : {}),
       ...(reception_programs ? { reception_programs } : {}),
+      ...(program_visitor ? { program_visitor } : {}),
       ...(staff_programs ? { staff_programs } : {}),
       ...(lanPort !== undefined ? { lan_port: lanPort } : {}),
       lan_bind_address: bind_addresses.lan,

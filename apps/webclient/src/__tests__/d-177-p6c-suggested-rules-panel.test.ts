@@ -522,6 +522,16 @@ describe('D-177 P6c Suggested rules panel', () => {
     mount.dispose();
   });
 
+  it('asks in words what may happen without asking, and keeps the action’s id among the facets', async () => {
+    const operation_id = 'acme/shop-orders.order.void';
+    const { host, mount } = mountSuggestedFor({ suggestions: [suggestionRow('key_words', { snapshot: { operation_id } })] });
+    await mount.whenLoaded();
+    const card = suggestionCardFor(host, 'key_words')!;
+    expect(collectByClass(card, 'sr-card-heading')[0]?.textContent).toBe('Let it happen without asking: Void order · Shop Orders');
+    expect(collectByClass(card, 'sr-facet').map((c) => c.textContent)).toContain(`operation: ${operation_id}`);
+    mount.dispose();
+  });
+
   it('N.14 — a door suggestion renders its door facet, form-evidence copy, and the riding disclosure', async () => {
     const row = suggestionRow('key_door', {
       snapshot: {

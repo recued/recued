@@ -8,6 +8,7 @@ import { FeedError } from '../http-toolkit/public-feed.js';
 import { reports } from './growth-results.js';
 import { capacity, excluded, relevant } from './growth-daily.js';
 import { evaluateCriteria } from './growth-criteria.js';
+import { discoveryReport, type DiscoveryReport } from './growth-discovery.js';
 import { nextCheck } from './resolve-request.js';
 import { discoveryFeeds, discussion, GrowthReadError, issueComments, opportunities, rankOpportunity, type GrowthFetch } from './growth-sources.js';
 import { firstChannel, templateDraft } from './growth-drafts.js';
@@ -15,6 +16,10 @@ import { GROWTH_SORT_BATCH } from './growth-sorting.js';
 
 const day = 86_400_000;
 export interface GrowthBook {
+  /** D-438. Never spread this into daily review, AI inputs, or the staff view. */
+  shares?: import('@recued/contracts').GrowthDeskGrant[];
+  companyShares?: import('@recued/contracts').GrowthDeskGrant[];
+  companies?: import('@recued/contracts').GrowthCompanySearch;
   revision: number;
   desk?: GrowthDesk;
   binding?: number;
@@ -123,7 +128,7 @@ interface CheckContext {
 /** Ask the owner's AI which finds are worth their time. New ones first, then open cases no one has sorted yet.
  * What it sets aside leaves the queue, keeps its reason and never comes back by itself. */
 async function sortFinds(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx: CheckContext, fresh: GrowthOpportunity[],
-  from: Map<string,Set<string>>) {
+  from: Map<string,Set<string>>, report:DiscoveryReport) {
   const desk = book.desk!;
   const daily = p.criteria?.maxDaily;
   const remaining = daily === undefined ? GROWTH_SORT_BATCH : Math.max(0,daily - (book.usage.evaluated ?? 0));
@@ -146,7 +151,11 @@ async function sortFinds(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx
       const search = (desk.searches ??= {})[label] ??= { useful: 0, aside: 0 };
       search[sorted!.pile === 'none' ? 'aside' : 'useful']++;
     }
-    if (sorted?.pile === 'none') aside.push({ ...newCase(book,item,ctx.now), sorted });
+    if (sorted?.pile === 'none') {
+      const entry={ ...newCase(book,item,ctx.now), sorted };
+      aside.push(entry);
+      report.saved.set(item,entry);
+    }
     else useful.set(item,sorted);
   }
   for (const [i,c] of open.entries()) {
@@ -188,23 +197,30 @@ function issueQuery(p:GrowthProfile, name:string, now:number) {
 const bestFirst = (a:GrowthOpportunity,b:GrowthOpportunity) =>
   (b.preference??0)-(a.preference??0) || b.score-a.score || (b.published??0)-(a.published??0) || a.url.localeCompare(b.url);
 
-async function filterFinds(fresh:Map<string,GrowthOpportunity>,book:GrowthBook,p:GrowthProfile,run:GrowthRun,ctx:CheckContext) {
+async function filterFinds(fresh:Map<string,GrowthOpportunity>,book:GrowthBook,p:GrowthProfile,run:GrowthRun,ctx:CheckContext,report:DiscoveryReport) {
   const rules=p.criteria!;
   const inspect=growthNeedsDiscussion(rules);
   const result:GrowthOpportunity[]=[];
   const pending:GrowthOpportunity[]=[];
   let rejected=0;
   function finish(item:GrowthOpportunity) {
-    const verdict=evaluateCriteria(item,rules,ctx.now);
-    if (!verdict.accepted) { rejected++; return; }
+    const checks:string[]=[];
+    const verdict=evaluateCriteria(item,rules,ctx.now,false,checks);
+    if (!verdict.accepted) { report.filtered(item,checks); rejected++; return; }
+    report.traces.set(item,checks);
     if (verdict.bonus) item.preference=verdict.bonus;
     item.reasons.push(...verdict.reasons);
     result.push(item);
   }
   for (const item of fresh.values()) {
     if (inspect && item.source==='github' && item.issue) {
-      if (!evaluateCriteria(item,rules,ctx.now,true).accepted) { rejected++; continue; }
-      if (item.issue.comments!==0) { pending.push(item); continue; }
+      const checks:string[]=[];
+      if (!evaluateCriteria(item,rules,ctx.now,true,checks).accepted) { report.filtered(item,checks); rejected++; continue; }
+      if (item.issue.comments!==0) {
+        report.traces.set(item,checks);
+        pending.push(item);
+        continue;
+      }
       item.issue.discussion={text:'',maintainer:false,contacted:false,solved:false};
     }
     finish(item);
@@ -251,6 +267,7 @@ async function discover(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx:
   });
   if (!requests.length) run.notes.push('Add a link for review or choose a public source in Setup.');
   const candidates: GrowthOpportunity[] = [];
+  const report=discoveryReport(feeds);
   const from = new Map<string,Set<string>>();
   const failed = new Set<string>();
   for (let i = 0; i < requests.length; i += 3) {
@@ -258,12 +275,14 @@ async function discover(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx:
     const results = await Promise.all(requests.slice(i,i + 3).map(async ({ source, term, name },at,batch) => {
       // A public Discourse forum answers two searches a second from one visitor and refuses the third.
       if (source === 'forum') await setTimeout(700 * batch.slice(0,at).filter(r => r.source === 'forum').length);
+      const count=report.request(source,term);
       try {
         const items = opportunities(source, await ctx.fetch(source,term),p,ctx.now,term);
         const label = source === 'feed' ? new URL(name).host + new URL(name).pathname : growthSources[source] + ' · ' + name;
         for (const item of items) from.set(caseKey(item),(from.get(caseKey(item)) ?? new Set()).add(label));
         return items;
       } catch(error) {
+        count.failed++;
         if(source==='feed') run.issues.push((feeds.get(term) ?? new URL(term).hostname)+' · '+(error instanceof FeedError?error.message:'Feed unavailable.'));
         else failed.add(error instanceof GrowthReadError ? error.message : growthSources[source] + ' could not answer some searches. Results may be incomplete.');
         return [];
@@ -279,20 +298,34 @@ async function discover(book: GrowthBook, p: GrowthProfile, run: GrowthRun, ctx:
   }
   const fresh = new Map<string,GrowthOpportunity>();
   for (const item of candidates.sort((a,b) => b.score - a.score || (b.published ?? 0) - (a.published ?? 0) || (p.review ? a.url.localeCompare(b.url) : 0))) {
-    if (item.score < 15 || (!p.criteria && item.source !== 'podcasts' && item.published && item.published < ctx.now - 30 * day)) continue;
-    if (!fresh.has(caseKey(item)) && !known(book,item)) fresh.set(caseKey(item),item);
+    const key=caseKey(item);
+    if (fresh.has(key)) continue;
+    if (item.score < 15) {
+      report.observe(key,item,'filtered',p.review?'No matching topic, comparison or audience question':'Low relevance');
+    } else if (!p.criteria && item.source !== 'podcasts' && item.published && item.published < ctx.now - 30 * day) {
+      report.observe(key,item,'filtered','Older than 30 days');
+    } else if (known(book,item)) {
+      report.observe(key,item,'seen');
+    } else {
+      report.observe(key,item,'pending');
+      fresh.set(key,item);
+    }
   }
-  const eligible=p.criteria ? await filterFinds(fresh,book,p,run,ctx) : [...fresh.values()];
-  const useful = p.sort && book.desk ? await sortFinds(book,p,run,ctx,eligible,from) : undefined;
+  const eligible=p.criteria ? await filterFinds(fresh,book,p,run,ctx,report) : [...fresh.values()];
+  const useful = p.sort && book.desk ? await sortFinds(book,p,run,ctx,eligible,from,report) : undefined;
   const added: GrowthCase[] = [];
   for (const item of useful?.keys() ?? eligible) {
     const entry = addCase(book,item,ctx.now);
-    if (entry) added.push(entry);
+    if (entry) {
+      report.saved.set(item,entry);
+      added.push(entry);
+    }
     const sorted = useful?.get(item);
     if (entry && sorted) entry.sorted = sorted;
     if (added.length === 5) break;
   }
   run.added = added.length;
+  if(requests.length) run.discovery=report.finish(book,eligible);
   if (!added.length && useful?.size !== 0 && book.cases.length >= 60 && !book.cases.some(c => c.dismissed))
     run.issues.push(p.review?'Your queue is full. Archive a finished case to make room.':'Your queue is full. Dismiss finished cases to make room.');
   // The sorting has already said what it did.

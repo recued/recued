@@ -83,6 +83,8 @@ export interface StoreOrderRead {
   readonly paid_at?: number;
   /** Every item of it sent. */
   readonly fulfilled: boolean;
+  /** The store says there are no items left to send, for example after removing the last one. */
+  readonly nothing_to_send?: true;
   /** Delivered, as the store says from its tracking. */
   readonly delivered: boolean;
   readonly cancelled: boolean;

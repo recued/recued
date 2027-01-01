@@ -107,6 +107,8 @@ export const dishNextRun = (
   opts: {
     readonly recipe?: TimeWindowSource;
     readonly timeZone?: string;
+    /** Its newest run: a recipe that runs once a day has run today. */
+    readonly last?: DishLastRun;
   } = {},
 ): number | null => {
   if (!dish.enabled) return null;
@@ -115,7 +117,7 @@ export const dishNextRun = (
       .filter((schedule) => schedule.enabled)
       .map((schedule) => schedule.next_run_at),
     rows.timer !== undefined && rows.timer.enabled && !rows.timer.auto_disabled
-      ? timerNextRun(rows.timer, opts.recipe, dish.config_overlay, opts.timeZone)
+      ? timerNextRun(rows.timer, opts.recipe, dish.config_overlay, opts.timeZone, opts.last)
       : null,
   ].filter((at): at is number => typeof at === 'number');
   return times.length === 0 ? null : Math.min(...times);

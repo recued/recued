@@ -113,6 +113,14 @@
 # one. "127.0.0.1" serves only this machine.
 # "network.lan_bind_address" = "127.0.0.1"
 
+# The proxies Recued goes by when it counts how often each visitor
+# comes. "own network", the default: one on this computer, in a
+# container beside it, or in your network. A proxy elsewhere: add its
+# address or its range. Cloudflare in front: add "cloudflare".
+# Stricter: "this computer", or "none", which makes everybody behind
+# your proxy one visitor. A reload applies it; no restart needed.
+# "network.trusted_proxies" = "own network, 203.0.113.7"
+
 # How many calls a minute a program may make over MCP with one key.
 # One that asks more often is told to wait. 600 is the default.
 # "mcp.calls_per_minute" = 600

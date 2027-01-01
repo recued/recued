@@ -34,6 +34,22 @@ const parseTraceLines = (lines: string[]): BootTraceEvent[] =>
   lines.map((line) => JSON.parse(line.slice('[recued boot] '.length)) as BootTraceEvent);
 
 describe('composeStorageContext', () => {
+  it('says on the bus that a run approved in advance changed, with its id only', async () => {
+    const context = await composeStorageContext({ dbPath: join(makeTmp(), 'server.db'), runtimeConfig: createRuntimeConfigStore({}),
+      bootTrace: createBootTrace({ entrypoint: 'serve-entry', profile: 'serve', command: 'serve', env: {} }),
+      vaultQuotas: { perPublisherBytes: 1_234_000, totalBytes: 5_678_000 } });
+    try {
+      const heard: unknown[] = [];
+      context.eventBus.subscribe({}, { kinds: ['reviewed_run_changed'] }, event => { heard.push(event); });
+      context.db.prepare(`INSERT INTO preapproval_executions(future_ref, proposal_id, origin_key, target_kind, target_key, target_incarnation,
+        target_revision, selector_sequence, snapshot_hash, snapshot_ciphertext, state, revision, lineage, not_before, dispatch_deadline, created_at, updated_at)
+        VALUES('run', 'its-page', 'owner', 'one_shot', 'key', 'one', 1, 0, 'hash', '', 'active', 1, 'lineage', 0, 1, 0, 0)`).run();
+      context.preapprovalStorage.repository.announce('run');
+      context.preapprovalStorage.repository.announce('no such run');
+      expect(heard).toEqual([{ kind: 'reviewed_run_changed', proposal_id: 'its-page', cursor: expect.any(Number) }]);
+    } finally { context.db.close(); }
+  });
+
   it('opens SQLite, applies pragmas, and composes core DB stores after tracing DB open', async () => {
     const dir = makeTmp();
     const dbPath = join(dir, 'server.db');

@@ -51,9 +51,10 @@ describe('kernelWriteStaysInRecued', () => {
     expect(kernelWriteStaysInRecued('webhook-event-get', [])).toBe(false);
   });
 
-  it('a booking or a commitment is local whatever its args — no pack may back one outside', () => {
+  it('bookings, commitments and campaign decisions stay local whatever their arguments', () => {
     for (const id of [
       'booking-create', 'core.work-entity.booking.update', 'commitment-create',
+      'campaign-decide', 'core.work-entity.campaign.decide',
       'core.work-entity.commitment.fulfill', 'commitment-cancel', 'commitment-propose',
     ]) {
       expect(kernelWriteStaysInRecued(id, []), id).toBe(true);

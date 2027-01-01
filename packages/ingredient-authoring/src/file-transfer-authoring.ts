@@ -45,6 +45,7 @@ const upload: Record<keyof HttpOneShotUploadSpec, Field> = {
   kind: string('Choose how the stored file is sent. Changing kind leaves fields, bounds, risk and approval for explicit review.', true, choices(uploadKinds)),
   arg: string('Name one declared operation argument of type file_ref. The runtime resolves stored bytes from that reference; filenames, filesystem paths and file_ref arrays are not upload sources. F12 opens its declaration.', true),
   field: string('Provider multipart form-field name. Required for multipart; forbidden for binary. The editor does not infer this wire name.', true),
+  tus: { type: 'object', required: false, description: 'Send the file by the open tus protocol (tus.io 1.0.0), whole, with the request that opens the upload. The runtime writes the length and the file name; metadata maps each further name that the target wants to a declared string argument. Binary only. Needs Recued 26.12.29 or newer.' },
   max_bytes: { type: 'number', required: false, description: 'Optional positive byte ceiling for a one-shot upload. It may only lower the shared handler limit of ' + HTTP_UPLOAD_MAX_BYTES_CEILING + ' bytes. Omission uses that limit; the editor chooses no value.' },
 };
 /** Only declaration-owned metadata; provider bodies and chunked phase programs remain opaque. */
@@ -56,6 +57,6 @@ export const restFileTransferFields = (section: 'binding' | 'capture' | 'filenam
   };
   else if (section === 'capture') fields = mode === undefined || restCaptureKindAllowed(mode) ? capture : { kind: capture.kind };
   else if (section === 'filename') fields = restFilenameKindAllowed(mode) ? filenames[mode] : { kind: filenameKind };
-  else fields = mode === 'multipart' ? upload : mode === 'binary' ? { kind: upload.kind, arg: upload.arg, max_bytes: upload.max_bytes } : { kind: upload.kind };
+  else fields = mode === 'multipart' ? { kind: upload.kind, arg: upload.arg, field: upload.field, max_bytes: upload.max_bytes } : mode === 'binary' ? { kind: upload.kind, arg: upload.arg, max_bytes: upload.max_bytes, tus: upload.tus } : { kind: upload.kind };
   return Object.entries(fields).map(([key, value]) => ({ key, ...value }));
 };

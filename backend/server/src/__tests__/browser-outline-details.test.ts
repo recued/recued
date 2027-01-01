@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { isBrowserExtractionTargets, isBrowserRecordBlock, type BrowserReadState, type ChatPriorToolCall } from '@recued/contracts';
+import { isBrowserExtractionTargets, isBrowserInteractionTargets, isBrowserRecordBlock, type BrowserReadState, type ChatPriorToolCall } from '@recued/contracts';
 import { projectBrowserObservationOrder } from '../browser-read-context.js';
 import { observedRowChange } from '../browser-row-change.js';
 import { outlinePage } from '../bridges/page-outline.js';
@@ -9,6 +9,43 @@ import { browserExtractionTargets } from '../bridges/browser-extraction-targets.
 import { browserPostActionState } from '../bridges/browser-post-action.js';
 
 const page = 'bridge:owner:7:LIST', url = 'https://example.org/list';
+const filters = '<table data-recued-table-layout="1"><thead><tr><th></th><th><a>City</a></th><th>Region</th></tr></thead>'
+  + '<tbody><tr><td></td><td><input ref="e1" aria-label="Filter"></td><td><input ref="e2"></td></tr></tbody></table>';
+
+it('identifies adjacent filter fields by observed column without renaming either field', () => {
+  const out = browserInteractionTargets(filters, { whole: true, truncated: false });
+  expect(out.items).toMatchObject([
+    { ref: 'e1', label: 'Filter', table_column: { index: 2, header: 'City' } },
+    { ref: 'e2', label: '', table_column: { index: 3, header: 'Region' } },
+  ]);
+  expect(isBrowserInteractionTargets(out)).toBe(true);
+  const scoped = browserInteractionTargets(filters, { whole: false, truncated: false });
+  expect(scoped.scope).toBe('region');
+  expect(scoped.items.map(item => item.table_column)).toEqual(out.items.map(item => item.table_column));
+  expect(isBrowserInteractionTargets(scoped)).toBe(true);
+  for (const invalid of [{ index: 0, header: 'City' }, { index: 2, header: ' ' }, { index: 2, header: 'City', value: 'private' }]) {
+    expect(isBrowserInteractionTargets({ ...out, items: [{ ...out.items[0], table_column: invalid }] })).toBe(false);
+  }
+});
+
+it('withholds column hints on incomplete reads, ambiguous headers and unsupported layouts', () => {
+  const check = (html: string, options = {}) => {
+    const out = browserInteractionTargets(html, { whole: true, truncated: false, ...options });
+    expect(out.items).toHaveLength(2);
+    expect(out.items.every(item => item.table_column === undefined)).toBe(true);
+  };
+  for (const change of [{ truncated: true }, { loading: true }]) check(filters, change);
+  check(filters, { whole: false, truncated: true });
+  check('<section>' + filters + '</section>', { whole: false });
+  check(filters + '<input disabled>', { whole: false });
+  check(filters.slice(filters.indexOf('<tbody>')), { whole: false });
+  for (const html of [filters.replace('layout="1"', 'layout="0"'), filters.replace('Region', 'City'),
+    filters.replace('<th>', '<th colspan="2">'), filters.replace('<td></td>', ''),
+    filters.replace('<tbody>', '<tbody><tr><td rowspan="2"></td></tr>'),
+    filters.replace('<tr>', '<tr data-recued-display-order="columns:left-to-right:3">'),
+    filters.replace('<td>', '<td aria-colindex="2">'), filters.replace('<table ', '<table aria-owns="rows" '),
+    filters.replace('<th>Region', '<th scope="row">Region')]) check(html);
+});
 const card = (n: number) => '<div class="card"><div class="header"><a href="#" ref="e' + (n + 10) + '">Options</a></div>'
   + '<div class="card-title"><a ref="e' + n + '" href="/item/' + n + '">Report number ' + n + '</a></div></div>';
 const board = (items: string) => '<table><tr><td><div>' + items + '</div></td></tr></table>';

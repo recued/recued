@@ -1,9 +1,11 @@
 /** D-323 — the offer source `tools.search` calls: the owner's switch, the
  *  catalogue copy and what is installed, put together per search. */
 
+import type { ChatDispatchContext } from '@recued/contracts';
 import { describe, expect, it } from 'vitest';
 
 import type { MarketplaceCatalogue, MarketplaceCatalogueSnapshot } from '../catalogue.js';
+import { PACK_LIST, letSearchesReadPacks } from '../pack-list.js';
 import { createInstallOfferSource } from '../source.js';
 
 const SNAPSHOT: MarketplaceCatalogueSnapshot = {
@@ -121,5 +123,59 @@ describe('the offer source', () => {
       hasRecipe: () => false,
     });
     expect(await source('receipt', [])).toEqual([]);
+  });
+});
+
+describe('when no pack is found by the words of a search (D-419 §5.14)', () => {
+  const [ONE, TWO] = PACK_LIST as [typeof PACK_LIST[number], typeof PACK_LIST[number]];
+  const COPY: MarketplaceCatalogueSnapshot = {
+    packs: [ONE, TWO, { slug: 'sched-uler', name: 'Visits - Sched-Uler' }].map(({ slug, name }) => ({ slug, name, tags: [], publisher_id: 'recued-core', publisher_certified: true })),
+    recipes: [
+      { recipe_id: 'zzz-first', name: 'The first of them', tags: [], publisher_id: 'recued-core', publisher_certified: true, recipe_bundle: `recued-core/${ONE.slug}` },
+      { recipe_id: 'zzz-here', name: 'One that is here', tags: [], publisher_id: 'recued-core', publisher_certified: true, recipe_bundle: `recued-core/${ONE.slug}` },
+    ],
+    fetched_at: 0,
+  };
+  const ASKED = 'zzyzx quux'; const HAS = [{ name: 'recued/other', description: 'Does something else', tags: [] }];
+  /** A search in a turn whose model names `packs`; what it was asked is kept. */
+  const searching = async (packs: readonly string[], over: Partial<Parameters<typeof createInstallOfferSource>[0]> = {}, query = ASKED) => {
+    const asked: string[] = []; const turn_state = new Map<string, unknown>();
+    letSearchesReadPacks(turn_state, async (_instruction, words) => { asked.push(words); return { packs }; }, 'Remind me before it is too late');
+    const source = createInstallOfferSource({ catalogue: catalogue(COPY), enabled: () => true, installedPackSlugs: () => new Set(), hasRecipe: (id) => id === 'zzz-here', ...over });
+    return { offers: await source(query, HAS, { channel: 'internal_function_call', turn_state } as unknown as ChatDispatchContext), asked };
+  };
+
+  it('⛔ the ones the turn\'s model names from the list are offered, as the marketplace has them', async () => {
+    const { offers, asked } = await searching([ONE.name, TWO.name]);
+    expect(offers).toEqual([{ kind: 'pack', slug: ONE.slug, name: ONE.name, publisher: 'recued-core', recipes: ['The first of them'] }, { kind: 'pack', slug: TWO.slug, name: TWO.name, publisher: 'recued-core', recipes: [] }]);
+    expect(asked).toEqual([['What they want: Remind me before it is too late', `What was looked for: ${ASKED}`, 'What they have already:', '- recued/other: Does something else'].join('\n')]);
+  });
+
+  it('⛔ an app they named, by the pack that connects it', async () => {
+    expect((await searching(['Sched-Uler'], {}, `${ASKED} sched uler`)).offers).toEqual([{ kind: 'pack', slug: 'sched-uler', name: 'Visits - Sched-Uler', publisher: 'recued-core', recipes: [] }]);
+    expect((await searching(['Sched-Uler'])).offers).toEqual([]);
+  });
+
+  it('⛔ not one they have, one the marketplace no longer lists or one of a publisher nobody checked, nor one they said "Not now" to or were offered before', async () => {
+    expect((await searching([ONE.name, TWO.name], { installedPackSlugs: () => new Set([ONE.slug]) })).offers.map((offer) => offer.slug)).toEqual([TWO.slug]);
+    const [first, second] = COPY.packs as [typeof COPY.packs[number], typeof COPY.packs[number]];
+    expect((await searching([ONE.name, TWO.name], { catalogue: catalogue({ ...COPY, packs: [second] }) })).offers.map((offer) => offer.slug)).toEqual([TWO.slug]);
+    expect((await searching([ONE.name, TWO.name], { catalogue: catalogue({ ...COPY, packs: [{ ...first, publisher_certified: false }, second] }) })).offers.map((offer) => offer.slug)).toEqual([TWO.slug]);
+    expect((await searching([ONE.name, TWO.name], { hidden: (key) => key === `offer:pack:${ONE.slug}` })).offers.map((offer) => offer.slug)).toEqual([TWO.slug]);
+    expect((await searching([ONE.name, TWO.name], { carried: async () => new Set([`offer:pack:${TWO.slug}`]) })).offers.map((offer) => offer.slug)).toEqual([ONE.slug]);
+    expect((await searching([])).offers).toEqual([]);
+  });
+
+  it('⛔ the list is not read when the words found one, when something installed does it, when they want no offers, or outside a turn', async () => {
+    const byWords = await searching([TWO.name], {}, ONE.name); expect(byWords.offers.map((offer) => offer.slug)).toContain(ONE.slug); expect(byWords.asked).toEqual([]);
+    expect((await searching([ONE.name], { enabled: () => false })).asked).toEqual([]);
+    expect((await searching([ONE.name], { catalogue: catalogue(null) })).asked).toEqual([]);
+    const source = createInstallOfferSource({ catalogue: catalogue(COPY), enabled: () => true, installedPackSlugs: () => new Set(), hasRecipe: () => false });
+    expect(await source(ASKED, HAS)).toEqual([]);
+    expect(await source(ASKED, HAS, { channel: 'internal_function_call' } as unknown as ChatDispatchContext)).toEqual([]);
+    let read = 0; const turn_state = new Map<string, unknown>(); letSearchesReadPacks(turn_state, async () => { read += 1; return { packs: [] }; }, ASKED);
+    const ctx = { channel: 'internal_function_call', turn_state } as unknown as ChatDispatchContext;
+    await source(ASKED, [{ name: 'recued/quux', description: `Does the ${ASKED}`, tags: [] }], ctx); expect(read).toBe(0);
+    await source(ASKED, HAS, ctx); expect(read).toBe(1);
   });
 });

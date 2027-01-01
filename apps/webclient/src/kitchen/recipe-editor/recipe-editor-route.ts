@@ -101,6 +101,7 @@ import {
 import {
   FORM_RESPONSE_EVENT_RECORD_ID_REF,
   FORM_RESPONSE_READER_OP,
+  formResponseReaderArgs,
 } from './form-response-automation-seed.js';
 import { humanizeRpcError } from '../../shell/rpc-error-copy.js';
 // D-201 Slice 10AX — the owner's closing in the words the webhook's card uses too.
@@ -5878,24 +5879,14 @@ export const bootstrapRecipeEditorRoute = (
     for (const listKey of ['prefetch_steps', 'steps'] as const) {
       for (const [index, step] of state.recipe[listKey].entries()) {
         if (step === null || typeof step !== 'object') continue;
-        const candidate = step as unknown as {
-          id?: unknown;
-          op?: unknown;
-          args?: unknown;
-        };
-        if (candidate.op !== FORM_RESPONSE_READER_OP || typeof candidate.id !== 'string') {
-          continue;
-        }
-        const args = candidate.args !== null
-          && typeof candidate.args === 'object'
-          && !Array.isArray(candidate.args)
-          ? candidate.args as Record<string, unknown>
-          : undefined;
+        const { id } = step as { id?: unknown };
+        const args = formResponseReaderArgs(step);
+        if (args === null || typeof id !== 'string') continue;
         matches.push({
           listKey,
           index,
-          id: candidate.id,
-          boundToEvent: args?.submission_id === FORM_RESPONSE_EVENT_RECORD_ID_REF,
+          id,
+          boundToEvent: args.submission_id === FORM_RESPONSE_EVENT_RECORD_ID_REF,
         });
       }
     }
@@ -5905,16 +5896,10 @@ export const bootstrapRecipeEditorRoute = (
   const bindFormResponseReader = (match: FormResponseReaderMatch): void => {
     const nextList = state.recipe[match.listKey].map((step, index) => {
       if (index !== match.index || step === null || typeof step !== 'object') return step;
-      const current = step as unknown as Record<string, unknown>;
-      const currentArgs = current.args !== null
-        && typeof current.args === 'object'
-        && !Array.isArray(current.args)
-        ? current.args as Record<string, unknown>
-        : {};
       return {
-        ...current,
-        args: {
-          ...currentArgs,
+        ...step,
+        ['op' in step ? 'args' : 'input']: {
+          ...formResponseReaderArgs(step),
           submission_id: FORM_RESPONSE_EVENT_RECORD_ID_REF,
         },
       };

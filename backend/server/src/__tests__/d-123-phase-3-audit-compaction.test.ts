@@ -60,6 +60,7 @@ const insertAudit = (
   recipe_hash: string,
   started_at: number,
   succeeded = true,
+  more: { dish_id?: string; trigger_source?: string | null } = {},
 ): void => {
   const data = {
     run_id,
@@ -77,6 +78,7 @@ const insertAudit = (
     trigger_url: null,
     trigger_source: 'auto_run',
     instance_id: 'srv-test',
+    ...more,
   };
   db.prepare(`INSERT INTO audit_entries (key, data) VALUES (?, ?)`).run(
     run_id,
@@ -198,6 +200,30 @@ describe('auditCompactionTask.step — dedup behaviour', () => {
     await stepWith(auditCompactionTask, { kind: 'complete' });
 
     expect(countRows()).toBe(3);
+  });
+
+  it('⛔ two dishes of one recipe repeat nothing, and neither do a timer and the owner', async () => {
+    // A daily recipe asks this history whether its dish ran today: the second dish's run was deleted, and its message came again.
+    for (const [minute, dish_id, trigger_source] of [
+      [0, 'mine', 'auto_run'], [1, 'hers', 'auto_run'], [2, 'mine', 'manual'],
+      [5, 'mine', 'auto_run'], [6, 'hers', 'auto_run'], [11, 'hers', 'auto_run'], [12, 'mine', 'auto_run'],
+    ] as const) insertAudit(`${dish_id}-${minute}`, 'digest', 'h1', now + minute * 60_000, true, { dish_id, trigger_source });
+    await auditCompactionTask.step(stubCtx(), { kind: 'time', last_seen_at: 0 }, 1_000);
+    expect(db.prepare('SELECT key FROM audit_entries').pluck().all().sort()).toEqual(['hers-1', 'mine-0', 'mine-12', 'mine-2']);
+  });
+
+  it('⛔ only a clock repeats a run: what an event, a person or an AI started all stays', async () => {
+    // Of three orders paid within five minutes, only the first one's run stayed on record.
+    const starts = ['auto_run', 'schedule', 'housekeeping', 'event_trigger', 'reactive', 'webhook', 'reception', 'backfill', 'manual', 'extension_ws', 'chat', 'mcp', null];
+    const left = [];
+    for (const trigger_source of starts) {
+      db.exec('DELETE FROM audit_entries');
+      for (const minute of [0, 2, 4]) insertAudit(`order-${minute}`, 'issue-pass', 'h1', now + minute * 60_000, true, { dish_id: 'mine', trigger_source });
+      const { cursor } = await auditCompactionTask.step(stubCtx(), { kind: 'time', last_seen_at: 0 }, 1_000);
+      left.push([trigger_source, countRows()]);
+      expect(cursor).toEqual({ kind: 'time', last_seen_at: now + 4 * 60_000 }); // the next idle moment does not read them again
+    }
+    expect(left).toEqual(starts.map((start, i) => [start, i < 3 ? 1 : 3]));
   });
 
   it('skips commit_status=failed rows entirely (operators need every failure)', async () => {

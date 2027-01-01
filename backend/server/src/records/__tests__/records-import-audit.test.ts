@@ -91,13 +91,13 @@ describe('the import emits its exact outcome', () => {
   const importCsv = (store: ReturnType<typeof createRecordsStore>, csv = CSV) =>
     store.execute({
       binding: bind('import', 'line'), principal: 'owner', args: { csv, spec: SPEC },
-    }) as RecordsImportResult;
+    }) as Promise<RecordsImportResult>;
 
   afterEach(() => { db?.close(); });
 
-  it('emits ONCE per import, with the identity of what was written', () => {
+  it('emits ONCE per import, with the identity of what was written', async () => {
     const store = makeStore();
-    importCsv(store);
+    await importCsv(store);
     expect(seen).toHaveLength(1);
     expect(seen[0]!.owner).toEqual(OWNER);
     expect(seen[0]!.entity).toBe('line');
@@ -105,7 +105,7 @@ describe('the import emits its exact outcome', () => {
     expect(seen[0]!.result.written).toBe(2);
   });
 
-  it('⛔⛔ ONE ROW PER IMPORT, NOT ONE PER ROW', () => {
+  it('⛔⛔ ONE ROW PER IMPORT, NOT ONE PER ROW', async () => {
     /** The per-row writes re-enter `execute` BELOW this emit. If that ever
      *  inverts, a 1000-row bank export costs 1000 reserve-class audit rows —
      *  and reserve rows never evict, so it would grow the audit table without
@@ -113,22 +113,22 @@ describe('the import emits its exact outcome', () => {
      *  it belongs in an assertion. */
     const store = makeStore();
     const many = Array.from({ length: 250 }, (_, i) => `0${i}-Jan,row${i},1.00`);
-    importCsv(store, ['Day,Note,Amt', ...many].join('\n'));
+    await importCsv(store, ['Day,Note,Amt', ...many].join('\n'));
     expect(seen).toHaveLength(1);
     expect(seen[0]!.result.written).toBe(250);
   });
 
-  it('⛔⛔⛔ AN IMPORT THAT WROTE NOTHING IS RECORDED AS HAVING WRITTEN NOTHING', () => {
+  it('⛔⛔⛔ AN IMPORT THAT WROTE NOTHING IS RECORDED AS HAVING WRITTEN NOTHING', async () => {
     /** THE WHOLE REASON THE ROW EXISTS. The gateway audits this same call as
      *  `outcome: 'success'`, because the import returned rather than threw. Here
      *  the counts are the record, so a bulk write that landed nothing cannot
      *  read as a clean import. */
     const store = makeStore();
-    importCsv(store);
+    await importCsv(store);
     db.prepare('UPDATE core_records SET s2=?').run('edited-by-owner');
     seen.length = 0;
 
-    const result = importCsv(store);
+    const result = await importCsv(store);
     expect(result.written).toBe(0);
     expect(result.failed).toBe(2);
 
@@ -138,20 +138,20 @@ describe('the import emits its exact outcome', () => {
     expect(detail.partial, 'a refused import is not a clean one').toBe(true);
   });
 
-  it('⚠ and a genuinely clean import is NOT marked partial', () => {
+  it('⚠ and a genuinely clean import is NOT marked partial', async () => {
     // The over-correction: `partial: true` on everything says nothing at all.
     const store = makeStore();
-    importCsv(store);
+    await importCsv(store);
     expect(recordsImportAuditDetail(seen[0]!).partial).toBe(false);
   });
 
-  it('a re-import of the same file is clean, not partial — replays are not failures', () => {
+  it('a re-import of the same file is clean, not partial — replays are not failures', async () => {
     /** Overlapping exports are the normal case. If a no-op re-import read as
      *  partial, the signal would fire on the most ordinary run there is. */
     const store = makeStore();
-    importCsv(store);
+    await importCsv(store);
     seen.length = 0;
-    const again = importCsv(store);
+    const again = await importCsv(store);
     expect(again.replayed).toBe(2);
     const detail = recordsImportAuditDetail(seen[0]!);
     expect(detail.replayed).toBe(2);
@@ -159,20 +159,20 @@ describe('the import emits its exact outcome', () => {
     expect(detail.partial, 'already-held rows are a success').toBe(false);
   });
 
-  it('⛔ the detail accounts for every line of the file', () => {
+  it('⛔ the detail accounts for every line of the file', async () => {
     /** The arithmetic invariant travels INTO the record, so a reader months
      *  later can prove the row describes the whole file rather than a slice of
      *  it. A count that does not add up is the shape of a partial import
      *  reporting clean. */
     const store = makeStore();
-    importCsv(store);
+    await importCsv(store);
     const d: RecordsImportAuditDetail = recordsImportAuditDetail(seen[0]!);
     expect(d.written + d.replayed + d.failed + d.not_attempted).toBe(d.rows_read);
     expect(d.source).toBe('records.import');
     expect(recordsImportAuditTarget(seen[0]!)).toBe('recued-core/statements:line');
   });
 
-  it('⛔ an audit sink that THROWS cannot fail an import that already wrote rows', () => {
+  it('⛔ an audit sink that THROWS cannot fail an import that already wrote rows', async () => {
     /** The rows are committed before the emit. A sink allowed to throw would
      *  turn a successful bulk write into a failed step, and the owner would
      *  re-run an import that had in fact already landed. */
@@ -186,7 +186,7 @@ describe('the import emits its exact outcome', () => {
       owner: OWNER, version: 1, storage_schema_hash: SH, declaration_hash: DH,
       artifact_digest: 'x', schema, bindings: { imp: bind('import', 'line') },
     });
-    expect(() => importCsv(store)).not.toThrow();
+    await expect(importCsv(store)).resolves.toBeDefined();
     expect((db.prepare('SELECT count(*) AS n FROM core_records').get() as { n: number }).n)
       .toBe(2);
   });
@@ -231,7 +231,7 @@ describe('⛔⛔ the boot composer actually wires the sink', () => {
       owner: OWNER, version: 1, storage_schema_hash: SH, declaration_hash: DH,
       artifact_digest: 'x', schema, bindings: { imp: bind('import', 'line') },
     });
-    ctx.recordsStore.execute({
+    await ctx.recordsStore.execute({
       binding: bind('import', 'line'), principal: 'owner', args: { csv: CSV, spec: SPEC },
     });
     // The emitter is fire-and-forget (`void ... .catch()`), so let its promise settle.

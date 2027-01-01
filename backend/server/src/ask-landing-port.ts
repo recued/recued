@@ -54,6 +54,7 @@ import {
   type InboundReply,
   type PendingAsk,
 } from '@recued/notification';
+import type { VisitorOf } from './network/visitor.js';
 import { verifyReceptionSameOrigin } from './ports/reception/handlers/same-origin.js';
 import type { AskLandingNonceStore } from './ask-landing-nonce-store.js';
 import type { ReceptionRateLimiter } from './ports/reception/rate-limiter.js';
@@ -74,8 +75,8 @@ export interface AskLandingAbuseDeps {
   readonly getPepper: () => Buffer;
   readonly getStore: () => Pick<PublicEndpointRegistryStore, 'appendAccessLog'>;
   readonly getIpBlockStore: () => ReceptionIpBlockStore;
-  /** Trust caller-supplied XFF only behind the configured trusted proxy. */
-  readonly trustForwardedFor?: boolean;
+  /** Whom a visit is counted for, behind a proxy too (`network/visitor.ts`). */
+  readonly visitorOf: VisitorOf;
 }
 
 export interface AskLandingPortHandlerDeps {
@@ -402,17 +403,6 @@ const respondWithAskPage = async (
   return 'ok';
 };
 
-const askClientIp = (req: IncomingMessage, trustForwardedFor: boolean): string => {
-  if (trustForwardedFor) {
-    const forwarded = req.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string' && forwarded.length > 0) {
-      const first = forwarded.split(',', 1)[0]?.trim();
-      if (first) return first;
-    }
-  }
-  return req.socket.remoteAddress ?? '0.0.0.0';
-};
-
 const appendAskAccessLog = (
   deps: AskLandingAbuseDeps,
   input: {
@@ -472,7 +462,7 @@ export const createAskLandingPortHandler = (
         logMetadata = { rejection_reason: 'pepper_unavailable' };
         return;
       }
-      const ip = askClientIp(req, deps.abuse.trustForwardedFor === true);
+      const { address: ip, many } = deps.abuse.visitorOf(req);
       const rateKey = hashSourceIpServerWide(ip, pepper);
       sourceIpHash = hashSourceIpEndpointScoped(ip, ASK_LANDING_ENDPOINT_ID, pepper);
 
@@ -501,6 +491,7 @@ export const createAskLandingPortHandler = (
       try {
         rate = deps.abuse.getRateLimiter().consumePreVerify({
           source_ip_hash: rateKey,
+          many,
           endpoint_kind: 'reception_page',
           now: requestNow,
         });

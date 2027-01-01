@@ -38,6 +38,7 @@ import {
   BRIDGE_GENERATED_DOWNLOADS_KEY,
   BRIDGE_FRAME_WAIT_KEY,
   BRIDGE_FORM_OBSERVATION_KEY,
+  isBridgeFormGuard,
   isBridgeFormObservation,
   isBridgeFrameWait,
   type BridgeFrameWait,
@@ -51,6 +52,7 @@ import {
   isBridgeVideoFrame,
   readBridgeLandingOrigin,
   isBrowserClickRefusal,
+  isBrowserTargetMismatch,
   isBrowserElementRef,
   parseBridgeKey,
   readBrowserClickPoint,
@@ -83,7 +85,7 @@ import { capturePage, measured, measurePageArea, PAGE_SCREEN_STEP,
   type ElementScrollPhase, type PageCaptureChrome } from './page-capture.js';
 import { captureVideoFrame } from './page-video-frame.js';
 import { PAGE_SCROLL_FIRST_MS, PAGE_SCROLL_QUIET_MS, PAGE_SCROLL_SETTLE_MS, scrollTarget, waitForQuiet } from './page-scroll.js';
-import { clickPageElement, fillPageField, readNavigationGuard, readPageField, submitPageForm } from './page-fields.js';
+import { clickPageElement, fillPageField, readNavigationGuard, readPageField, requiredClickTarget, submitPageForm, targetRefusal } from './page-fields.js';
 import { pageChallenge } from './page-challenge.js';
 import { pressPageKey } from './page-keys.js';
 import { seekPageMedia } from './page-media.js';
@@ -289,9 +291,10 @@ const fieldOutcome = (
   const write = action !== 'read_dom';
   const unproven = write ? uncertain() : errorOutcome('unknown', `bridge: no readable answer for ${selector}`, selector);
   if (!answer || typeof answer !== 'object' || Array.isArray(answer) || Object.keys(answer).length !== 1) return unproven;
-  const reply = answer as { blocked?: unknown; missing?: unknown; stale?: unknown; protected?: unknown;
+  const reply = answer as { blocked?: unknown; missing?: unknown; stale?: unknown; protected?: unknown; target_mismatch?: unknown;
     not_applied?: unknown; uncertain?: unknown; outputs?: unknown; several?: unknown; row_changed?: unknown; partial_clicks?: unknown };
   if (reply.blocked === true) return blocked;
+  if (action === 'click' && isBrowserTargetMismatch(reply.target_mismatch)) return targetRefusal(reply.target_mismatch);
   if (reply.missing === true) return selectorMissing(selector);
   // D-402 slice G (§4 rule 4) — a selector that names several elements: which one is not said, so none
   // was written to.
@@ -702,6 +705,10 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
   ): Promise<ActionExecutorOutcome> => {
     if (cancel.signalled) return cancelled();
     const started = Date.now();
+    const requiredTarget = requiredClickTarget(action, command.args);
+    if (requiredTarget === null || requiredTarget && !command.reviewed_document && !parsePageHandle(command.args.page)) {
+      return errorOutcome('value_not_applied', 'Invalid click target check. A single primary click on a named page is required.');
+    }
     const navigationGuard = readNavigationGuard(command.args.navigation_guard);
     if (navigationGuard === null || navigationGuard && (action !== 'click'
       || !parsePageHandle(command.args.page) || typeof command.args.ref !== 'string')) {
@@ -1250,7 +1257,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       // New scope evidence is opt-in at the command boundary, so this
       // Bridge can still answer an older server's closed output contract.
       if (inspects && outcome.status === 'ok' && outcome.outputs) {
-        for (const key of ['selector_matches', 'selected_index', 'control_name', 'form_controls']) {
+        for (const key of ['selector_matches', 'selected_index', 'control_name', 'form_controls', 'only_hidden_inputs_omitted']) {
           if (!command.expects_output_keys.includes(key)) delete outcome.outputs[key];
         }
         if (settled !== undefined && command.expects_output_keys.includes('settled')) outcome.outputs.settled = settled;
@@ -1311,6 +1318,14 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (inlineCheck === null) return errorOutcome('unknown', 'bridge: inline_check needs selector, until and optional text');
       const formGesture = action === 'click' || action === 'press';
       const formAction = formGesture || action === 'submit';
+      const guard = formAction && !command.reviewed_document ? command.args.form_guard : undefined;
+      if (guard !== undefined && !isBridgeFormGuard(guard)) {
+        return errorOutcome('value_not_applied', 'The form submission guard was invalid. No action was sent.');
+      }
+      // These injected functions also serve calls without Chat metadata.
+      // Carry the guard only on this activation, never on a subsequent call.
+      const guarded = (args: unknown[], index: number) => guard
+        ? [...args, ...Array(index - args.length).fill(null), guard] : args;
       const asksForPage = command.expects_output_keys.includes('page');
       const asksForTabs = command.expects_output_keys.includes('opened_tabs');
       const asksForDestinationTab = command.expects_output_keys.includes('destination_tab')
@@ -1356,7 +1371,9 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       const observedUrl = inlineFrameUrl ?? url;
       const dispatchUrl = focusSource ?? url;
       const checkedChild = checkRef && focusSource !== undefined && !inlineFrameUrl;
+      if (requiredTarget && (inlineFrameUrl || checkedChild)) return targetRefusal('frame');
       const fieldAddress = (inlineFrameUrl || checkedChild) && interactionToken ? { url: dispatchUrl, frame_token: interactionToken } : url;
+      const clickAddress = requiredTarget ? { url, require_target: requiredTarget } : fieldAddress;
       // Slice R — a handle can name a frame, whose site is its own: nothing is typed or clicked in a
       // document on a listed site.
       const listedHere = siteRefusal(dispatchUrl, blocked) ?? siteRefusal(url, blocked);
@@ -1535,7 +1552,7 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         if (topFormNavigation) topFormStartedAt = performance.timeOrigin + performance.now();
         beginObserving?.();
         const ran = await byRef(api, document, navigationGuard || clickPoint || clickModifiers || clickButton ? undefined : request.scope.ref, true, cancel, () => action === 'click'
-          ? runInDocument(api, document, clickPageElement, [selector, fieldAddress, request.scope.ref ?? null, clickWait,
+          ? runInDocument(api, document, clickPageElement, guarded([selector, clickAddress, request.scope.ref ?? null, clickWait,
             ...(clickButton ? [null, rowTexts, rowCard, null, null, null, null, clickPoint ?? null, null, null, clickButton]
               : clickCount !== undefined || clickPoint || clickModifiers ? [null, rowTexts, rowCard, capturesDownload ? BRIDGE_FILE_MAX_BYTES : null,
               downloadWait ?? null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null, clickCount ?? null,
@@ -1544,23 +1561,23 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
               ...(downloadWait !== undefined || capturesDownloadSet ? [downloadWait ?? null] : []),
               ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])]
               : [...(navigationGuard ? [navigationGuard.after_url] : rowTexts !== null ? [null] : []),
-                ...(rowTexts !== null ? [rowTexts, rowCard] : [])])])
+                ...(rowTexts !== null ? [rowTexts, rowCard] : [])])], 15))
           : action === 'press'
-            ? runInDocument(api, document, pressPageKey, [selector, dispatchUrl, request.scope.ref ?? null, press,
+            ? runInDocument(api, document, pressPageKey, guarded([selector, dispatchUrl, request.scope.ref ?? null, press,
               ...(reportSelection || reportFocus || focusedFrame
                 ? [capturesDownload ? BRIDGE_FILE_MAX_BYTES : null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null,
                   reportSelection ? BRIDGE_INSPECT_MAX_VALUE_CHARS : null,
                   ...(focusedFrame ? [reportFocus, interactionToken] : reportFocus ? [true] : [])]
-                : capturesDownload ? [BRIDGE_FILE_MAX_BYTES, ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])] : [])])
+                : capturesDownload ? [BRIDGE_FILE_MAX_BYTES, ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])] : [])], 9))
           : action === 'submit' && !typesFirst
-            ? runInDocument(api, document, submitPageForm, [selector, fieldAddress, request.scope.ref ?? null])
+            ? runInDocument(api, document, submitPageForm, guarded([selector, fieldAddress, request.scope.ref ?? null], 3))
             // Typing, and typing then sending in the same script (slice J).
             : runInDocument(api, document, fillPageField,
               // Slice Z — the owner's secret (`args.secret`, its kind) is marked in the page as it is typed.
-              command.args.secret !== undefined ? [selector, value, typesFirst ? fieldAddress : url, request.scope.ref ?? null, typesFirst, rowTexts, rowCard, null, command.args.secret === 'sign-in code' ? 'code' : 'other']
+              guarded(command.args.secret !== undefined ? [selector, value, typesFirst ? fieldAddress : url, request.scope.ref ?? null, typesFirst, rowTexts, rowCard, null, command.args.secret === 'sign-in code' ? 'code' : 'other']
                 : pastes ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard, 'paste']
                 : typesFirst ? [selector, value, fieldAddress, request.scope.ref ?? null, true, ...(rowTexts !== null ? [rowTexts, rowCard] : [])]
-                : rowTexts !== null ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard] : [selector, value, url, ...ref]));
+                : rowTexts !== null ? [selector, value, url, request.scope.ref ?? null, null, rowTexts, rowCard] : [selector, value, url, ...ref], 9)));
         if (!ran || ran.document_id !== document.document_id) return uncertain();
         let answer = ran.result;
         if (answer && typeof answer === 'object' && Object.hasOwn(answer, 'auxiliary_link')) {

@@ -28,14 +28,14 @@
   "inventory": {
     "paths": 60,
     "operations": 75,
-    "selected_operations": 73,
-    "excluded_operations": 2,
+    "selected_operations": 65,
+    "excluded_operations": 10,
     "leaf_packs": 5,
     "workflows": 5,
     "by_pack": {
       "qdrant-collections": 14,
       "qdrant-points": 14,
-      "qdrant-search": 13,
+      "qdrant-search": 5,
       "qdrant-snapshots": 15,
       "qdrant-cluster-service": 17
     },
@@ -60,20 +60,28 @@
     "selected_by_risk": {
       "admin": 10,
       "destructive": 16,
-      "read": 42,
+      "read": 34,
       "write": 5
     },
     "selected_by_approval": {
       "always": 31,
-      "never": 42
+      "never": 34
     },
-    "raw_json_request_bodies": 36,
+    "raw_json_request_bodies": 28,
     "captured_downloads": 4,
     "pagination_transport_gaps": 1,
-    "json_responses_with_exact_integer_mode": 65,
-    "non_get_read_operations": 17
+    "json_responses_with_exact_integer_mode": 57,
+    "non_get_read_operations": 9
   },
   "exclusions": {
+    "POST /collections/{collection_name}/points/discover": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/discover/batch": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/recommend": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/recommend/batch": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/recommend/groups": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/search": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/search/batch": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+    "POST /collections/{collection_name}/points/search/groups": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
     "POST /collections/{collection_name}/shards/{shard_id}/snapshots/upload": "The official operation requires multipart/form-data file upload; the current REST composition cannot construct that multipart binary payload.",
     "POST /collections/{collection_name}/snapshots/upload": "The official operation requires multipart/form-data file upload; the current REST composition cannot construct that multipart binary payload."
   },
@@ -2041,88 +2049,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.discover_points",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "726ff291db68e1dd33dacc0765c629c69094acb8c44fc559ffd76ce21b9ebc34"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/discover/batch",
@@ -2137,88 +2086,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.discover_batch_points",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "abd5411aeb5b2c95dbaaa8344d87a572d73a71726b3ea9651ffdba30c38e99ab"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/payload",
@@ -2977,88 +2867,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.recommend_points",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "726ff291db68e1dd33dacc0765c629c69094acb8c44fc559ffd76ce21b9ebc34"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/recommend/batch",
@@ -3073,88 +2904,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.recommend_batch_points",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "abd5411aeb5b2c95dbaaa8344d87a572d73a71726b3ea9651ffdba30c38e99ab"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/recommend/groups",
@@ -3169,88 +2941,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.recommend_point_groups",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "86347aa0fd50866e055d400fc39962a0e61030fce986d3c169a9a124892e54be"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/scroll",
@@ -3361,88 +3074,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.search_points",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "726ff291db68e1dd33dacc0765c629c69094acb8c44fc559ffd76ce21b9ebc34"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/search/batch",
@@ -3457,88 +3111,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.search_batch_points",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "abd5411aeb5b2c95dbaaa8344d87a572d73a71726b3ea9651ffdba30c38e99ab"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/search/groups",
@@ -3553,88 +3148,29 @@
       "selected_request_media": "application/json",
       "request_body_required": false,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "collection_name",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "collection_name",
-          "omitted_reason": null
-        },
-        {
-          "name": "consistency",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.consistency",
-          "omitted_reason": null
-        },
-        {
-          "name": "timeout",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.timeout",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "qdrant-search",
-      "op": "search.search_point_groups",
-      "emitted_args": [
-        {
-          "key": "collection_name",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.consistency",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.timeout",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "result",
+      "selected": false,
+      "exclusion_reason": "Removed in Qdrant 1.19. Use the matching universal query with a new request body.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "result_path": null,
       "pagination_transport_gap": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "40772ee403bd93b4e6261c2cdb2b84ec294af049c781d0bdf31c44fa4cf29deb",
-      "response_schema_sha256": "86347aa0fd50866e055d400fc39962a0e61030fce986d3c169a9a124892e54be"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /collections/{collection_name}/points/search/matrix/offsets",
@@ -6294,8 +5830,8 @@
     },
     {
       "slug": "qdrant-search",
-      "operations": 13,
-      "composition_bytes": 25672
+      "operations": 5,
+      "composition_bytes": 10207
     },
     {
       "slug": "qdrant-snapshots",

@@ -616,6 +616,7 @@ describe('D-338 §10 — through the funnel, a streamed contact keeps the birthd
         refreshMetaForTarget: (_scope: string, _id: string, meta: Record<string, unknown>) => { refreshed.push(meta); return 1; },
       } as unknown as EnrichmentStore,
       crmRecordMirror: {
+        list: () => (snapshot === null ? [] : [{ meta: snapshot }]),
         upsert: (row: { meta: Record<string, unknown> }) => { mirrored.push(row.meta); },
         deleteForSource: () => undefined,
       } as never,

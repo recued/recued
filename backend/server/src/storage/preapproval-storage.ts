@@ -33,7 +33,7 @@ export interface PreapprovalStorage {
 export const createPreapprovalStorage = (
   db: Database.Database, clock: SqliteGatedActionChangeClock,
   getKey: () => Uint8Array | null,
-  options: { now?: () => number; limits?: Partial<PreapprovalRequestLimits> } = {},
+  options: { now?: () => number; limits?: Partial<PreapprovalRequestLimits>; onChanged?: (proposalId: string) => void } = {},
 ): PreapprovalStorage => {
   let runtime: PreapprovalHostRuntime | undefined;
   let recovered = false;
@@ -55,6 +55,7 @@ export const createPreapprovalStorage = (
     codec, workers,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.onChanged ? { onChanged: options.onChanged } : {}),
     hooks: {
       ...participants,
       validateLive: (plan, stage, member) => requireRuntime().validateLive(plan, stage, member),

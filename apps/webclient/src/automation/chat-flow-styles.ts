@@ -1,3 +1,14 @@
+/** The message box under a conversation while it is folded: one line to write in, and the button that opens the rest. */
+export const foldedMessageBox = (thread: string): string => `
+  ${thread} .chat-composer[data-flow-quiet=true] {padding:7px;margin-block:6px;gap:5px}
+  ${thread} [data-flow-quiet=true] .chat-composer-footer {display:none}
+  ${thread} [data-flow-quiet=true] .chat-flow-write {
+    display:block;align-self:center;color:var(--fg);background:var(--surface);
+    border:1px solid var(--border);border-radius:8px;min-height:44px;padding:6px 10px;flex-shrink:0
+  }
+  ${thread} [data-flow-quiet=true] textarea[data-recued-chat-route-input] {min-height:44px;height:44px;resize:none}
+`;
+
 // The message row can be much narrower than the window on a paired phone.
 export const chatFlowStyles = `
 .private-checks .chat-flow,.private-review.chat-flow-editor {
@@ -43,16 +54,6 @@ export const chatFlowStyles = `
   .private-checks .chat-flow {gap:9px;padding:11px}
   .chat-flow .flow-line strong {display:inline;margin-inline-end:5px}
   .chat-flow .flow-sequence>li.flow-line:not(:last-child) {padding-bottom:8px}
-  [data-recued-chat-route-thread]:has(.chat-thread-messages [data-current-chat-flow]:not([hidden])) .chat-composer[data-flow-quiet=true] {
-    padding:7px;margin-block:6px;gap:5px
-  }
-  [data-recued-chat-route-thread]:has([data-current-chat-flow]:not([hidden])) [data-flow-quiet=true] .chat-composer-footer {display:none}
-  [data-recued-chat-route-thread]:has([data-current-chat-flow]:not([hidden])) [data-flow-quiet=true] .chat-flow-write {
-    display:block;align-self:center;color:var(--fg);background:var(--surface);
-    border:1px solid var(--border);border-radius:8px;min-height:42px;padding:6px 10px;flex-shrink:0
-  }
-  [data-recued-chat-route-thread]:has([data-current-chat-flow]:not([hidden])) [data-flow-quiet=true] textarea[data-recued-chat-route-input] {
-    min-height:42px;height:42px
-  }
+  ${foldedMessageBox('[data-recued-chat-route-thread]:has(.chat-thread-messages [data-current-chat-flow]:not([hidden]))')}
 }
 `;

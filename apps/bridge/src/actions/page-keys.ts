@@ -33,7 +33,7 @@
  *
  *  ⛔ INJECTED, SO SELF-CONTAINED: only types are imported. */
 
-import type { BridgeKeyPress } from '@recued/contracts';
+import type { BridgeFormGuard, BridgeKeyPress } from '@recued/contracts';
 import type { PageFieldAnswer } from './page-fields.js';
 import type { EmbeddedFrameOwner, PageDatePointFocus, PageFormReceipt, PageInteractionWorld, PageScrollButton,
   PageScrollMarkerTarget } from './page-inspect.js';
@@ -81,7 +81,8 @@ type SegmentCursor = {
 
 export const pressPageKey = (selector: string, expectedUrl?: string | null, ref?: string | null,
   press?: BridgeKeyPress | null, downloadMaxBytes?: number | null, downloadMaxFiles?: number | null,
-  selectionMaxChars?: number | null, reportFocus?: boolean | null, focusToken?: string | null): PageFieldAnswer | Promise<PageFieldAnswer> => {
+  selectionMaxChars?: number | null, reportFocus?: boolean | null, focusToken?: string | null,
+  guard?: BridgeFormGuard): PageFieldAnswer | Promise<PageFieldAnswer> => {
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && location.href !== expectedUrl)) return { blocked: true };
@@ -271,6 +272,9 @@ export const pressPageKey = (selector: string, expectedUrl?: string | null, ref?
   const active = selector === ':focus' && ref == null ? found : deepFocus(doc);
   const activePicker = active instanceof win.HTMLOptionElement ? active.closest('select') : null;
   const element = (found === activePicker && basePicker(activePicker) && activePicker.matches(':open') ? active : found) as HTMLElement;
+  const activation = press.key === 'Enter' || press.key === ' ';
+  const blocked = activation && world.recuedFormRefusal?.(element, guard);
+  if (blocked) return { not_applied: blocked };
   if (element.matches(':disabled') || found.matches(':disabled')) return { not_applied: 'It is disabled, so no key was pressed in it.' };
   if (inertOf(element) || inertOf(found)) return { not_applied: 'It is in an inactive (inert) part of the page, so no key was pressed in it.' };
   let modal = enclosingModal(active);
@@ -350,7 +354,7 @@ export const pressPageKey = (selector: string, expectedUrl?: string | null, ref?
       const name = field.getAttribute('aria-label') || field.getAttribute('name') || field.id || 'a field';
       problem = `The form was not sent: ${name.slice(0, 100)}: ${(field.validationMessage || 'is not valid').slice(0, 200)}`;
     };
-    const finish = world.recuedObserveFormSubmission?.(form, 'sent');
+    const finish = world.recuedObserveFormSubmission?.(form, 'sent', guard);
     root.addEventListener('invalid', invalid, true);
     return () => {
       root.removeEventListener('invalid', invalid, true);
@@ -550,7 +554,7 @@ export const pressPageKey = (selector: string, expectedUrl?: string | null, ref?
       if (target.matches('button, input')) applyFormDefault(click, target as HTMLButtonElement | HTMLInputElement);
       else click();
     };
-    const activateAccessKey = (): boolean => {
+    const activateAccessKey = (): boolean | string => {
       if (press.key.length !== 1 || !press.altKey || press.metaKey || press.ctrlKey !== mac) return false;
       const key = press.key.toLowerCase();
       const matches = () => [...doc.querySelectorAll<HTMLElement>('[accesskey]')]
@@ -568,6 +572,8 @@ export const pressPageKey = (selector: string, expectedUrl?: string | null, ref?
         && control.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
       if (!target || !available(binding) || !available(target)) return false;
       if (target.matches(':disabled')) return true;
+      const refusal = world.recuedFormRefusal?.(target, guard);
+      if (refusal) return refusal;
       focusControl(target, true);
       const current = matches();
       if (current.length === 1 && current[0] === binding && recipient() === target
@@ -613,7 +619,10 @@ export const pressPageKey = (selector: string, expectedUrl?: string | null, ref?
       tabPositions.push({ node, position });
       node = (node.getRootNode() as ShadowRoot).host ?? null;
     }
+    const refusal = activation && world.recuedFormRefusal?.(element, guard);
+    if (refusal) return { not_applied: refusal };
     const accessKeyActivated = activateAccessKey();
+    if (typeof accessKeyActivated === 'string') return { not_applied: accessKeyActivated };
     const down = new win.KeyboardEvent('keydown', init);
     if (accessKeyActivated) down.preventDefault();
     const keyReceiver = marker?.owner ?? element;

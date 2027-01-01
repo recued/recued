@@ -144,3 +144,39 @@ describe('evaluateTimeWatcher — read on the server\'s clock (D-269, 2026-10-05
     expect(evaluateTimeWatcher({ weekdays: [1] }, instant, 'Asia/Tokyo').should_run).toBe(false);
   });
 });
+
+describe('evaluateTimeWatcher — once_a_day', () => {
+  const daily = { start_hour: 8, end_hour: 10, once_a_day: true };
+
+  it('asks what ran since the window opened', () => {
+    const asked: number[] = [];
+    const dayOf = (ran: boolean) => (opened_at: number) => {
+      asked.push(opened_at);
+      return { last: ran ? { started_at: opened_at, commit_status: 'succeeded' } : null, on_since: 0 };
+    };
+    expect(evaluateTimeWatcher(daily, at(2026, 3, 20, 9), undefined, dayOf(false)).should_run).toBe(true);
+    expect(evaluateTimeWatcher(daily, at(2026, 3, 20, 9), undefined, dayOf(true)).should_run).toBe(false);
+    expect(evaluateTimeWatcher(daily, at(2026, 3, 20, 14), undefined, dayOf(false)).should_run).toBe(true);
+    expect(asked).toEqual([1, 2, 3].map(() => at(2026, 3, 20, 8).getTime()));
+  });
+
+  it("asks on the owner's clock, not the machine's", () => {
+    for (const [zone, offset] of [['America/Los_Angeles', '-07:00'], ['Asia/Kolkata', '+05:30']] as const) {
+      const on = (clock: string): Date => new Date(`2026-10-05T${clock}:00${offset}`);
+      const asked: number[] = [];
+      evaluateTimeWatcher(daily, on('09:40'), zone, (opened_at) => (asked.push(opened_at), { last: null, on_since: 0 }));
+      expect(asked).toEqual([on('08:00').getTime()]);
+    }
+  });
+
+  it('the window alone decides when no timer asks, or the recipe does not say once a day', () => {
+    const ran = () => ({ last: { started_at: Number.MAX_SAFE_INTEGER, commit_status: 'succeeded' }, on_since: 0 });
+    expect(evaluateTimeWatcher(daily, at(2026, 3, 20, 9)).should_run).toBe(true);
+    expect(evaluateTimeWatcher(daily, at(2026, 3, 20, 14)).should_run).toBe(false);
+    expect(evaluateTimeWatcher({ ...daily, once_a_day: false }, at(2026, 3, 20, 9), undefined, ran).should_run).toBe(true);
+  });
+
+  it('refuses a value that is not true or false', () => {
+    expect(() => evaluateTimeWatcher({ once_a_day: 'yes' as unknown as boolean })).toThrow('once_a_day must be true or false');
+  });
+});

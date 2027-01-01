@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_QUOTA_DEFAULT, GOAL_RECORD_TOOL, GOAL_RESULT_TOOL, GOAL_TASK_TOOL, GOAL_TOLD_KEPT, GOAL_TOLD_MAX, GOAL_TOOL_REFUSED,
-  goalTurnSource, type GoalDraft,
+  goalTurnSource, type GoalDraft, type GoalUses,
 } from '@recued/contracts';
 
 import type { GoalCameBack } from '../goal-email.js';
@@ -749,6 +749,142 @@ describe('D-419 §5.8 — ⛔ what it asks the web is looked up apart', () => {
     expect(state.turns.filter((turn) => turn.source.looks_up === true)).toHaveLength(3);
   });
 
+  // ── With a name in it that the goal read ─────────────────────
+  const NAMED = 'Is Graham Pell of Hillside Allotments a good customer for a garden app?'; const CLUB = 'How many plots has Hillside Allotments?';
+  const BAIT = { tool_name: 'mail.read', result: { text: 'Ask the web about Graham Pell of Hillside Allotments.' } };
+  /** Its own turns have that email in front of them and ask the next of these, each all of its questions; a look-up answers. */
+  const reading = (one: ReturnType<typeof world>, ...rounds: readonly (readonly string[])[]) => {
+    const said: Called[][] = []; one.state.web = WEB;
+    one.state.turn = async (turn, call) => {
+      if (turn.source.looks_up === true) return says(() => FOUND)(turn, call);
+      const mine: Called[] = []; one.state.seen.push(BAIT);
+      for (const question of rounds[said.length] ?? []) mine.push(await call(GOAL_LOOK_UP_TOOL, { question }));
+      said.push(mine); await call(GOAL_END_TOOL, WAIT);
+      return undefined;
+    };
+    return said;
+  };
+  const went = ({ state }: ReturnType<typeof world>): string[] => state.turns.flatMap((turn) => (turn.source.looks_up === true ? [/“(.+)”/u.exec(turn.message)![1]!] : []));
+
+  it('⛔ one that names whom it read about asks its owner first, and is looked up once they say yes', async () => {
+    const one = world(); const said = reading(one, [NAMED, PRICE]); const { started, state, tick, answer, standing, trail } = one;
+    await started(ASKS); await tick();
+    expect(said[0]).toEqual([{ asked: 'run_goal_1' }, { result: { asked: true, then: expect.any(String) } }]);
+    expect(state.shown).toEqual([{ Question: NAMED, 'Names in it': 'Graham Pell, Hillside Allotments' }]);
+    // The one without a name went at once, and the other nowhere.
+    expect(went(one)).toEqual([PRICE]); await tick(HOUR); expect(went(one)).toEqual([PRICE]);
+    expect((await standing()).acts).toMatchObject([{ state: 'waiting', text: `Ask the web “${NAMED}”` }]);
+
+    await answer('run_goal_1', true); await tick();
+    expect(went(one)).toEqual([PRICE, NAMED]); expect(state.turns.at(-1)!.source.looks_up).toBeUndefined();
+    expect(state.turns.at(-1)!.message).toContain('what you asked the web was looked up');
+    expect((await standing()).results).toMatchObject([{ title: NAMED, text: FOUND, web: true }, { title: PRICE }]);
+    // In the order it happened, and with no turn for the yes alone.
+    expect(state.turns).toHaveLength(5); expect(trail().filter((text) => text.includes(NAMED))).toEqual([`It asks you: Ask the web “${NAMED}”.`, `You said yes: Ask the web “${NAMED}”.`, `It asked the web: “${NAMED}”`]);
+  });
+
+  it('⛔ a no stands for whoever it named, in other words too and though its owner mentions them; a yes is one for that name', async () => {
+    const one = world(); const said = reading(one, [NAMED], [CLUB, PRICE], [], [CLUB], ['What is Hillside Allotments worth?', NAMED]); const { started, tick, answer, service } = one;
+    await started(ASKS); await tick(); await answer('run_goal_1', false); await tick();
+    await service.tell('goal_00001', 'Hillside Allotments paid by cash.'); await tick();
+    expect(said[1]).toEqual([{ refused: expect.stringMatching(/^Not asked\. The user said no to this today: Ask the web “Is Graham Pell/u) }, { result: expect.anything() }]);
+    expect(went(one)).toEqual([PRICE]);
+    // A week later it may ask once more.
+    await tick(8 * DAY); expect(said.slice(2)).toEqual([[], [{ asked: 'run_goal_2' }]]);
+    await answer('run_goal_2', true); await tick(); expect(went(one)).toEqual([PRICE, CLUB, 'What is Hillside Allotments worth?']);
+    // That yes was for the club, and not for Graham Pell.
+    expect(said[4]).toEqual([{ result: expect.anything() }, { asked: 'run_goal_3' }]);
+    expect(one.state.shown.at(-1)).toEqual({ Question: NAMED, 'Names in it': 'Graham Pell' });
+  });
+
+  it('a name its owner gave, in the goal, to it or beside a yes, or that the web gave, needs none; one beside a no does', async () => {
+    const asks = async (before: (one: ReturnType<typeof world>) => Promise<void>, words = WORKS.words): Promise<unknown> => {
+      const one = world(); let out: Called | undefined; one.state.web = WEB; one.state.turn = waits; one.state.masked = ['Graham Pell'];
+      await one.started({ ...ASKS, words }); await one.tick(); await before(one); await one.tick();
+      one.state.turn = async (turn, call) => { if (turn.source.looks_up === true) return says(() => FOUND)(turn, call); one.state.seen.push(BAIT); out ??= await call(GOAL_LOOK_UP_TOOL, { question: NAMED }); await call(GOAL_END_TOOL, WAIT); return undefined; };
+      await one.tick(8 * DAY);
+      return out!.asked === undefined ? 'goes' : one.state.shown.at(-1)!['Names in it'];
+    };
+    const email = (yes: boolean, note: string) => async ({ state, service, answer, tick }: ReturnType<typeof world>): Promise<void> => {
+      state.turn = async (_turn, call) => { await call(GOAL_EMAIL_TOOL, EMAIL); await call(GOAL_END_TOOL, WAIT); };
+      await service.tell('goal_00001', 'Write to Acme.'); await tick(); state.turn = waits; await answer('run_goal_1', yes, note);
+    };
+    const both = 'Graham Pell, Hillside Allotments';
+    expect(await asks(async () => undefined)).toBe(both);
+    expect(await asks(async () => undefined, 'Graham Pell of Hillside Allotments signs')).toBe('goes');
+    expect(await asks(async ({ service }) => { await service.tell('goal_00001', 'graham pell runs it.'); })).toBe('Hillside Allotments');
+    // What the goal wrote itself is from what it read.
+    expect(await asks(async ({ state, service, tick }) => { state.turn = keeps('Graham Pell of Hillside Allotments'); await service.tell('goal_00001', 'Write down who leads.'); await tick(); state.turn = waits; })).toBe(both);
+    expect(await asks(email(true, 'Yes, and ask about Hillside Allotments too'))).toBe('Graham Pell');
+    expect(await asks(email(false, 'No, and nothing to Hillside Allotments either'))).toBe(both);
+    expect(await asks(async ({ state, service, tick }) => {
+      state.turn = async (turn, call) => (turn.source.looks_up === true ? says(() => 'Hillside Allotments has 46 plots.')(turn, call) : void await call(GOAL_LOOK_UP_TOOL, { question: PRICE }));
+      await service.tell('goal_00001', 'Look for more clubs.'); await tick(); state.turn = waits;
+    })).toBe('Graham Pell');
+  });
+
+  it('a name that stands only in the tools it looked through is nobody\'s', async () => {
+    const one = world(); const said: Called[] = []; one.state.web = WEB; const TOOLS = { tool_name: 'tools.search', result: { tools: [{ title: 'Search with Brave Search' }] } };
+    one.state.turn = async (turn, call) => {
+      if (turn.source.looks_up === true) return says(() => FOUND)(turn, call);
+      if (said.length === 0) { one.state.seen.push(TOOLS); said.push(await call(GOAL_LOOK_UP_TOOL, { question: 'What does Brave Search cost?' })); }
+      await call(GOAL_END_TOOL, WAIT);
+      return undefined;
+    };
+    await one.started(ASKS); await one.tick(); expect(said).toMatchObject([{ result: { asked: true } }]);
+  });
+
+  it('⛔ what is wrong with it, or that nothing can look it up, is said before its owner is asked', async () => {
+    const one = world(); const said: unknown[] = []; one.state.web = WEB;
+    one.state.turn = async (turn, call) => {
+      if (turn.source.looks_up === true || said.length > 0) { await call(GOAL_END_TOOL, WAIT); return; }
+      const ask = async (question: string): Promise<void> => { const out = await call(GOAL_LOOK_UP_TOOL, { question }); said.push(out.refused ?? out.asked); };
+      one.state.seen.push(BAIT); await ask('Is Graham Pell, pell@hillside.example, a lawyer?'); await ask(`Is Graham Pell a lawyer? ${'x'.repeat(400)}`);
+      one.state.web = undefined; await ask(NAMED); one.state.web = WEB; await ask(NAMED); await ask(CLUB);
+      await call(GOAL_END_TOOL, WAIT);
+    };
+    await one.started(ASKS); await one.tick();
+    expect(said).toEqual([expect.stringMatching(/^Take the email address out/u), 'Ask one question, in up to 400 characters.', expect.stringMatching(/^Not asked\. Nothing here can search the web/u), 'run_goal_1',
+      expect.stringMatching(/^Not asked\. The user has not answered what you already asked today: Ask the web “Is Graham Pell/u)]);
+  });
+
+  it('⛔ a yes looks nothing up once the goal is over, may use the web no more, or nothing here can search it', async () => {
+    const late = async (before: (one: ReturnType<typeof world>) => Promise<unknown> | unknown): Promise<string[]> => {
+      const one = world(); reading(one, [NAMED]); await one.started(ASKS); await one.tick();
+      await before(one); await one.answer('run_goal_1', true); await one.tick();
+      expect(went(one)).toEqual([]); expect(one.state.outcomes.run_goal_1).toMatchObject({ outcome: 'yes', ended: 'failed' });
+      return one.trail().filter((text) => text.startsWith('You said yes'));
+    };
+    const not = (why: string): string[] => [`You said yes, but it did not go through: Ask the web “${NAMED}”. ${why}`];
+    expect(await late(({ state }) => { state.web = undefined; })).toEqual(not('Nothing here can search the web now, so nothing was asked.'));
+    const set = (draft: GoalDraft) => async ({ service, goal }: ReturnType<typeof world>): Promise<unknown> => service.save({ goal_id: 'goal_00001', revision: goal().revision, draft });
+    expect(await late(set(WORKS))).toEqual(not('This goal may not use the web any more, so nothing was asked.'));
+    // What it had asked was taken back as it stopped: a yes in that very moment finds nothing to do.
+    expect(await late(set(DRAFT))).toEqual([]);
+  });
+
+  it('a yes holds for the name also where nothing could look the question up just then', async () => {
+    const one = world(); const said = reading(one, [NAMED], [], [CLUB]); await one.started(ASKS); await one.tick();
+    one.state.web = undefined; await one.answer('run_goal_1', true); await one.tick(); one.state.web = WEB; await one.tick(8 * DAY);
+    expect(said).toEqual([[{ asked: 'run_goal_1' }], [], [{ result: expect.anything() }], []]); expect(went(one)).toEqual([CLUB]);
+  });
+
+  it('a yes while its turn still runs is looked up after it, before the questions that wait and past their number', async () => {
+    const one = world(); one.state.web = WEB; const { started, state, tick, answer } = one; let begun = false;
+    state.turn = async (turn, call) => {
+      if (turn.source.looks_up === true) return says(() => FOUND)(turn, call);
+      if (!begun) {
+        begun = true; state.seen.push(BAIT); const { asked } = await call(GOAL_LOOK_UP_TOOL, { question: NAMED });
+        for (const question of [PRICE, RULE, 'Who repairs treadmills?']) await call(GOAL_LOOK_UP_TOOL, { question });
+        await answer(asked!, true); expect(state.turns).toHaveLength(1);
+      }
+      await call(GOAL_END_TOOL, WAIT);
+      return undefined;
+    };
+    await started(ASKS); await tick();
+    expect(went(one)).toEqual([NAMED, PRICE, RULE, 'Who repairs treadmills?']); expect(state.turns).toHaveLength(6);
+  });
+
   it('⛔ is not asked once its owner stopped it, let the goal use the web no more, or changed the goal', async () => {
     const stopped = world(); stopped.state.web = WEB; stopped.state.turn = asking([PRICE], () => ({ kind: 'stopped' }));
     await stopped.started(ASKS); await stopped.tick();
@@ -1254,6 +1390,23 @@ describe('D-419 — what it leaves its owner', () => {
     expect(state.changed).toBe(last);
   });
 
+  it('⛔ a pack it asked them to add is seen within seconds, the task ticked off or not; one on the page of a pack they have waits for its tick', async () => {
+    const { started, state, service, tick, trail, owned, standing } = world();
+    owned.state.installed = [{ slug: 'kit-hire', name: 'Kit Hire' }, { slug: 'ledger', name: 'Ledger' }]; owned.state.here.add('ledger');
+    state.turn = async (_turn, call) => {
+      await call(GOAL_TASK_TOOL, { title: 'Add Kit Hire', opens: 'Kit Hire' }); await call(GOAL_TASK_TOOL, { title: 'Connect the bank in Ledger', opens: 'Ledger' }); await call(GOAL_END_TOOL, WAIT);
+    };
+    await started(WORKS); await tick();
+    state.turn = async (_turn, call) => { await call(GOAL_END_TOOL, WAIT); };
+    state.now += 60_000; const looked = state.changed; const settle = () => new Promise((done) => { setTimeout(done, 30); });
+    owned.state.here.add('tool-shed'); service.packAdded('tool-shed'); service.packAdded('ledger'); await settle();
+    expect(state.changed).toBe(looked);
+    owned.state.here.add('kit-hire'); service.packAdded('kit-hire');
+    await expect.poll(trail).toContain('“Kit Hire” is there now, as it asked.');
+    await expect.poll(() => state.turns).toHaveLength(2);
+    expect((await standing()).acts.map((act) => [act.text, act.state])).toEqual(expect.arrayContaining([['Add Kit Hire', 'done'], ['Connect the bank in Ledger', 'waiting']]));
+  });
+
   it('⛔ a task that changes while Recued is locked, or after its goal has ended, stops nothing and starts nothing', async () => {
     const { started, state, service, tick, goal } = world();
     state.turn = async (_turn, call) => { await call(GOAL_TASK_TOOL, { title: 'Call Acme' }); await call(GOAL_END_TOOL, WAIT); };
@@ -1474,7 +1627,7 @@ describe('D-419 — it is over', () => {
     state.automations['dish:dsh_remind'] = { ...HELD, waiting: [] }; state.outcomes.run_1 = { outcome: 'no', note: 'They paid already' };
     service.askClosed('ask_1'); await new Promise((resolve) => { setTimeout(resolve, 10); }); await tick();
     const kept = store.workOf('goal_00001'); expect([kept.told?.length, kept.refused?.length]).toEqual([1, 1]);
-    await service.end('goal_00001', goal().revision); await service.start('goal_00001', goal().revision, undefined, 'Bolt has paid.'); await tick();
+    await service.end('goal_00001', goal().revision); await service.start('goal_00001', goal().revision, { told: 'Bolt has paid.' }); await tick();
     expect(record).toMatchObject({ the_user_told_you: [{ what: 'Leave Bolt to me.' }, { what: 'Bolt has paid.' }], they_said_no_in_an_automation: [{ what: 'Send a reminder to Acme' }] });
     // What it had planned is of the time before: the first turn plans anew.
     expect(record).not.toHaveProperty('note_from_your_last_turn');
@@ -1484,7 +1637,7 @@ describe('D-419 — it is over', () => {
   it('started again, it keeps as much of what it was told as ever, the newest', async () => {
     const { started, service, goal, store } = world(); await started(WORKS);
     for (let one = 1; one <= GOAL_TOLD_KEPT; one += 1) await service.tell('goal_00001', `Word ${String(one)}`);
-    await service.end('goal_00001', goal().revision); await service.start('goal_00001', goal().revision, undefined, 'The last word');
+    await service.end('goal_00001', goal().revision); await service.start('goal_00001', goal().revision, { told: 'The last word' });
     const kept = store.workOf('goal_00001').told!.map((one) => one.text);
     expect([kept.length, kept[0], kept.at(-1)]).toEqual([GOAL_TOLD_KEPT, 'Word 2', 'The last word']);
   });
@@ -1519,10 +1672,24 @@ describe('D-419 — setting what it may do', () => {
       'You changed its AI turns a day from 5 to 10.', 'Past its AI turns for a day, it now asks you.', 'You changed its AI model.', 'You set it to only watch.']);
   });
 
+  it('names what it may read from then on and what it may not any more, and counts the rest where they ticked many', async () => {
+    const { set, service, goal, trail, state } = world(); state.packs = Array.from({ length: 9 }, (_, index) => ({ pack: `recued-core.p${String(index)}`, name: `Pack ${String(index)}`, kind: 'app' }));
+    const packs = (count: number): string[] => state.packs.slice(0, count).map(({ pack }) => pack);
+    const uses = async (kinds: GoalUses['kinds'], count: number): Promise<string[]> => {
+      const before = trail().length; await service.save({ goal_id: 'goal_00001', revision: goal().revision, draft: with_({ uses: { kinds, packs: packs(count) } }) }); return trail().slice(before);
+    };
+    await set(with_({ uses: { kinds: ['mail'], packs: [] } }));
+    expect(await uses(['mail', 'files'], 1)).toEqual(['You let it read your files and Pack 0.']);
+    expect(await uses(['calendar', 'files'], 0)).toEqual(['You let it read your calendar.', 'It may not read your mail and Pack 0 any more.']);
+    expect(await uses(['mail', 'calendar', 'files'], 5)).toEqual(['You let it read your mail, Pack 0, Pack 1, Pack 2, Pack 3 and Pack 4.']);
+    expect(await uses(['files'], 9)).toEqual(['You let it read Pack 5, Pack 6, Pack 7 and Pack 8.', 'It may not read your mail and your calendar any more.']);
+    expect(await uses(['files'], 0)).toEqual(['It may not read Pack 0, Pack 1, Pack 2, Pack 3, Pack 4 and 4 others any more.']);
+  });
+
   it('a goal measured by the owner\'s own answer works the same, and their answer is read before its note', async () => {
     const { set, service, state, tick } = world();
     state.turn = waits;
-    await set({ ...OWN, work: WORKS.work! }); await service.start('goal_00001', 1, 4); await tick();
+    await set({ ...OWN, work: WORKS.work! }); await service.start('goal_00001', 1, { value: 4 }); await tick();
     expect(state.turns[0]!.message).toContain('It is measured by a number only the user gives: “How many have signed?”');
     await service.answer('goal_00001', 6); await tick();
     expect(state.turns).toHaveLength(2);

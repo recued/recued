@@ -639,8 +639,9 @@ export type OwnerPackLevel = InstallAccessTier | 'none';
 /** D-247 D15.1 — what decided one of the owner's own recipe switches (`grant_entry`
  *  `decided_by`): the owner, one switch at a time (`hand`), or the installs of the packs
  *  that include the recipe, each at the level picked for it, by the name its recipes are
- *  saved under. Absent where neither has: its author's word, written when the server
- *  first saw the recipe. Absent too on a row from before 2026-12-23. */
+ *  saved under (none of a pack nobody picked one for). Absent where neither has: its
+ *  author's word, written when the server first saw the recipe. Absent too on a row from
+ *  before 2026-12-23. */
 export type RecipeSwitchDecision = 'hand' | Readonly<Record<string, OwnerPackLevel>>;
 
 const isOwnerPackLevel = (v: unknown): v is OwnerPackLevel =>
@@ -1289,8 +1290,8 @@ export interface PackListEntry {
    *  quietly took a "Read + write" pack's writes away. Present only for an
    *  update where it can be told: the installed catalogs declare grouped
    *  operations and at least their read groups are granted (D-293), or, for a pack
-   *  with no such groups, the owner's own switches for its recipes tell (D-247
-   *  D15.1, `currentPackRecipeAccess`). */
+   *  with no such groups, the level its last install picked (D-247 D15.1,
+   *  `packRecipeAccess`). */
   current_access?: InstallAccessTier;
   /** Who may use the pack NOW, read back from its install fan-out rows — where
    *  an update's "Who may use it" choice STARTS (D-294). An update replaces the
@@ -1302,8 +1303,11 @@ export interface PackListEntry {
   /** The account the pack is bound to NOW — where an update's Connect choice
    *  STARTS (D-294). The dialog proposed the first matching account by name, so
    *  an owner with two accounts of one vendor was silently re-bound to the
-   *  other. Present only for an offered update of a pack bound to exactly one. */
+   *  other. Present for an offered update with one account or a default. */
   current_connection?: string;
+  /** An offered update with no default, including no usable account. Keep these
+   *  accounts by omitting chosen_connection unless the owner picks one. */
+  current_connections?: readonly string[];
   /** D-221 — exact live Records transition rendered before an update. */
   records_review?: import('./records.js').RecordsPackUpdateReview;
   /** Review anchor for a bundled update. For Records this binds the manifest,
@@ -1528,6 +1532,8 @@ export interface PacksResolveResult {
   current_audience?: InstallAudienceSelection;
   /** Same as `PackListEntry.current_connection`. */
   current_connection?: string;
+  /** Same as `PackListEntry.current_connections`. */
+  current_connections?: readonly string[];
   /** D-221 — live Records transition facts bound into manifest_review_hash. */
   records_review?: import('./records.js').RecordsPackUpdateReview;
   /** Present iff `manifest` is null.

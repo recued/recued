@@ -68,6 +68,14 @@ it('refuses partial loops and missing external state instead of claiming a compl
   const observed = await run(); observed.result.steps[1]!.result = 99;
   await expect(buildRecipeRunCaptureDraft('missing',observed.input,observed.result)).rejects.toThrow('cannot be reproduced');
 });
+// D-443 (2026-12-31) — a saved test kept the signing secret of a new webhook: only names of one list were taken out.
+it('leaves out what an approval hides, and no words of the recipe itself', () => {
+  const recipe = { variables: { webhook_secret: { type: 'string',label: 'Secret' } },steps: [{ id: 'make',signing_secret: '{{config.webhook_secret}}' }] };
+  const { value,redactions } = redactRecipeCapture({ recipe,mocks: { make: { result: { id: 'we_1',signing_secret: 'made-up',bearerToken: 'made-up' } } } });
+  expect(value.recipe).toEqual(recipe);
+  expect(value.mocks.make.result).toEqual({ id: 'we_1',signing_secret: '[redacted]',bearerToken: '[redacted]' });
+  expect(redactions).toEqual(['/mocks/make/result/signing_secret','/mocks/make/result/bearerToken']);
+});
 it('redacts common credential fields and reports a changed replay after redaction',async () => {
   const definition = recipe(); definition.variables = { password: 'credential-value' };
   definition.steps = [{ id: 'copy',transform: 'coalesce',values: ['{{config.password}}'] }];

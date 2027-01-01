@@ -19,7 +19,6 @@
  *  Spec: D-130 § A.3. */
 
 import {
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_OPPORTUNITY_FIELDS,
   asCurrencyCode,
@@ -101,10 +100,8 @@ export class SalesforceOpportunityReconciler implements VendorReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceOpportunitySlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildOpportunitySoql(cursor, pageLimit);
+    const soql = buildOpportunitySoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -143,7 +140,7 @@ export class SalesforceOpportunityReconciler implements VendorReconciler {
  *  The `ORDER BY LastModifiedDate ASC` sort matches the cursor-advance
  *  invariant — the harness records `max(modified_at)` seen so the next
  *  run picks up where this one left off. */
-export const buildOpportunitySoql = (cursor: number, limit: number): string => {
+export const buildOpportunitySoql = (cursor: number): string => {
   // Keep PushTopic's fixed query intact. Only the poll can retry without
   // this column when the org does not allow it.
   const fields = [...SALESFORCE_OPPORTUNITY_FIELDS, 'CurrencyIsoCode'].join(', ');
@@ -155,7 +152,6 @@ export const buildOpportunitySoql = (cursor: number, limit: number): string => {
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

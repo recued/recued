@@ -1560,8 +1560,7 @@ const MODEL_UNAVAILABLE_FAILURE: CompletionFailure = {
   message: 'The AI model this service uses is not available from its provider.',
 };
 
-/** The model spent its whole output allowance before it wrote an answer (a thinking model can, on
- *  thinking alone). The owner's setting fixes it, not a retry, so no wait is promised. */
+/** An output limit gives us no time at which another request would succeed. */
 const OUTPUT_LIMIT_FAILURE: CompletionFailure = {
   status: 502, code: 'llm_gateway_model_output_limit', type: 'server_error',
   message: 'The AI model used its whole output allowance before it answered.',

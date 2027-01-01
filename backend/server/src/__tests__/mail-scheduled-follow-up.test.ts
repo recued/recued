@@ -322,3 +322,60 @@ describe('scheduled follow-up task continuation', () => {
     expect(f.deliveries).toHaveLength(1);
   });
 });
+
+/** 2026-12-31: as of any run approved in advance (`d-261-service.test.ts`). A message that leaves Recued names neither who an email is for nor its
+ *  subject (D-336), and no answer of a mail server, which may. */
+describe('what the owner hears of a planned email that did not go out', () => {
+  const heard = (f: Awaited<ReturnType<typeof fixture>>) => {
+    const notify = vi.spyOn(f.notifications, 'notify');
+    return () => notify.mock.calls.map(([message]) => message);
+  };
+  const { follow_up: _watch, ...message } = content();
+
+  it.each([
+    ['its recipient is paused', 'Your scheduled email was not sent', 'Automated email is paused for a recipient in Contacts.'],
+    ['its time passed', 'Your scheduled email was not sent', 'Recued could not start it in time, for example because the computer was asleep.'],
+    ['the mail server refused it', 'Your scheduled email was not sent', 'Open it to see why.'],
+    ['no answer came', 'Your scheduled email needs checking', 'Recued cannot tell whether it was sent.'],
+  ] as const)('tells them: %s', async (what, title, text) => {
+    const f = await fixture(), told = heard(f), at = f.now() + 86_400_000, { prepared } = await f.prepare(message, at);
+    await f.decide(prepared.proposal_id);
+    if (what === 'its recipient is paused') f.beforeProvider(() => { createContactMailAutomationStore(f.db).change('alex@example.test', true, 0); });
+    if (what === 'the mail server refused it') f.behavior.refuse = true;
+    if (what === 'no answer came') f.behavior.uncertain = true;
+    f.time(what === 'its time passed' ? at + 900_001 : at); await f.tick(); await f.tick();
+    expect(told()).toEqual([{ title, text, link_url: `#approvals/preapproval/${prepared.proposal_id}` }]);
+    for (const row of createScheduleStore(f.db).list()) expect(row.last_error ?? '').not.toContain('example.test');
+  });
+
+  it('tells them of one they sent themself, in the words of that, and says nothing of one they undid or that went out', async () => {
+    const f = await fixture(), told = heard(f);
+    const send = async () => {
+      const draft = await f.handlers['mail.drafts.create']({ idempotency_key: randomUUID(), content: message }, f.client);
+      const { proposal_id } = await f.handlers['preapproval.prepare']({ ...f.request(draft), activation: { kind: 'mail_undo_send' } }, f.client);
+      await f.decide(proposal_id);
+      return proposal_id;
+    };
+    await send(); f.time(f.now() + MAIL_UNDO_SEND_MS); await f.tick();
+    expect(f.deliveries).toHaveLength(1);
+    await f.handlers['preapproval.undo_mail']({ proposal_id: await send() }, f.client); await f.tick();
+    expect(told()).toEqual([]);
+    f.behavior.refuse = true;
+    const refused = await send(); f.time(f.now() + MAIL_UNDO_SEND_MS); await f.tick();
+    expect(told()).toEqual([{ title: 'Your email was not sent', text: 'Open it to see why.', link_url: `#approvals/preapproval/${refused}` }]);
+  });
+
+  it('says nothing of one that had gone out when Recued crashed', async () => {
+    const f = await fixture(), told = heard(f), at = f.now() + 86_400_000, { prepared } = await f.prepare(message, at);
+    await f.decide(prepared.proposal_id);
+    f.time(at);
+    const { target } = await f.storage.repository.loadExecution(prepared.future_execution_ref);
+    await f.composed.runtime.claim({ future_execution_ref: prepared.future_execution_ref, occurrence_key: `due:${at}`, occurrence_sequence: target.qualifying_sequence + 1 });
+    f.db.prepare("UPDATE preapproval_members SET state='succeeded'").run();
+    vi.spyOn(f.storage.workers, 'status').mockReturnValue('gone');
+    await f.storage.repository.recoverInterruptedRuns(f.storage.workers.worker_id);
+    await f.tick();
+    expect((await f.storage.repository.inspect(prepared.proposal_id)).execution_status, 'not finished by the book').toBe('partial');
+    expect(told()).toEqual([]);
+  });
+});

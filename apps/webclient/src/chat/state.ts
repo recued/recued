@@ -209,6 +209,9 @@ export interface PlanApprovalCard {
    *  (`ChatPlanProposal.hold.group`): the cards of one group render as one card, and answering it
    *  answers each of them. */
   group?: string;
+  /** D-433 — the reply's card this change is a line of (`ChatPlanProposal.hold.card`): answered on its own line, or with all
+   *  that still wait. Never beside `group`. */
+  card?: string;
   /** D-410 slice 10 — its AI automation held it for its time (Notify first) and nobody stopped it, so it went
    *  (`hold.unstopped_at`): approved because it ran, but by no one, so the card never says the owner said yes. */
   unstopped?: true;
@@ -442,6 +445,7 @@ export const hydrateThreadFromSnapshot = (
       ...(record.plan.hold?.always_allow !== undefined ? { always_allow: record.plan.hold.always_allow } : {}),
       ...(record.plan.hold?.always_allow_note !== undefined ? { always_allow_note: record.plan.hold.always_allow_note } : {}),
       ...(record.plan.hold?.group !== undefined ? { group: record.plan.hold.group } : {}),
+      ...(record.plan.hold?.card !== undefined ? { card: record.plan.hold.card } : {}),
       recovered: true,
       payload_available: record.payload_available,
     })),
@@ -847,6 +851,7 @@ export const reduceChatThreadEvent = (
           ...(event.held === true && event.always_allow !== undefined ? { always_allow: event.always_allow } : {}),
           ...(event.held === true && event.always_allow_note !== undefined ? { always_allow_note: event.always_allow_note } : {}),
           ...(event.held === true && event.group !== undefined ? { group: event.group } : {}),
+          ...(event.held === true && event.card !== undefined ? { card: event.card } : {}),
           recovered: false,
           payload_available: true,
         },
@@ -1029,8 +1034,7 @@ const projectFailureNotice = (
     turn_id,
     kind,
     text,
-    // Each is fixed in Settings → AI / Models: no model chosen, one its provider does not have, or
-    // one whose thinking used up its whole output allowance (its Thinking setting is there).
+    // The owner can choose a model in Settings if none is available or the current one runs out of room.
     settings_link:
       kind === 'engine.decoder_unavailable' &&
       ['no_source', 'model_unavailable', 'output_limit'].includes(String((payload as { reason?: unknown }).reason)),
@@ -1088,6 +1092,7 @@ export const applyPlanResolution = (
           ...(plan.value_labels !== undefined ? { value_labels: plan.value_labels } : {}),
           ...(plan.memory_conflicts !== undefined ? { memory_conflicts: plan.memory_conflicts } : {}),
           ...(plan.hold?.group !== undefined ? { group: plan.hold.group } : {}),
+          ...(plan.hold?.card !== undefined ? { card: plan.hold.card } : {}),
         },
       ],
     };

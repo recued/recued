@@ -45,6 +45,24 @@ describe('OpenAI transcription adapter', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('https://api.groq.com/openai/v1/audio/transcriptions');
   });
 
+  it.each([
+    // OpenAI's page on speech to text, read 2026-12-30: `languages` replaces `language`, never both.
+    { model: 'gpt-transcribe', sent: { language: null, languages: 'fr' }, answer: { languages: [{ code: 'fr' }] }, heard: 'fr' },
+    { model: 'gpt-transcribe', sent: { language: null, languages: 'fr' }, answer: { languages: [{ code: 'fr' }, { code: 'en' }] }, heard: undefined },
+    { model: 'gpt-transcribe', sent: { language: null, languages: 'fr' }, answer: { languages: [] }, heard: undefined },
+    { model: 'whisper-1', sent: { language: 'fr', languages: null }, answer: { language: 'french' }, heard: 'french' },
+    { model: 'whisper-large-v3', sent: { language: 'fr', languages: null }, answer: {}, heard: undefined },
+  ])('sends the language $model takes and reads the one it answers with ($answer)', async ({ model, sent, answer, heard }) => {
+    const fetchMock = okFetch({ text: 'bonjour', ...answer });
+    const adapter = createOpenAITranscriptionAdapter('openai', fetchMock as unknown as typeof fetch);
+    const result = await adapter.transcribe(
+      { provider: 'openai', model, api_key: 'sk' }, { audio, mime_type: 'audio/wav', language: 'fr' }, { model, timeout_ms: null },
+    );
+    const form = (fetchMock.mock.calls[0]![1] as RequestInit).body as FormData;
+    expect({ language: form.get('language'), languages: form.get('languages[]') }).toEqual(sent);
+    expect(result.language).toBe(heard);
+  });
+
   it('throws AI_RESPONSE_PARSE_FAILED when the response lacks text', async () => {
     const adapter = createOpenAITranscriptionAdapter('openai', okFetch({ nope: true }) as unknown as typeof fetch);
     const slot: LLMSlot = { provider: 'openai', model: 'gpt', api_key: 'sk' };

@@ -180,7 +180,7 @@ const fakeRes = () => {
   return res;
 };
 
-const buildHandler = (env: ReturnType<typeof buildEnv>, audit?: AuditLogStore, trustForwardedFor?: boolean,
+const buildHandler = (env: ReturnType<typeof buildEnv>, audit?: AuditLogStore, trustForwardedProto?: boolean,
   runtime: { now?: () => number } = {}) =>
   createReceptionPortHandler({
     getStore: () => env.store,
@@ -188,7 +188,7 @@ const buildHandler = (env: ReturnType<typeof buildEnv>, audit?: AuditLogStore, t
     getRateLimiter: () => env.limiter,
     getPepper: () => PEPPER,
     now: runtime.now ?? (() => NOW),
-    ...(trustForwardedFor === undefined ? {} : { trustForwardedFor }),
+    ...(trustForwardedProto === undefined ? {} : { trustForwardedProto }),
     getApprovalIntentStore: () => env.intentStore,
     getApprovalLinkNonceStore: () => env.nonce,
     getApprovalIntentPiiKey: () => deriveApprovalIntentPiiKeyFromSubDek(SUB_DEK),
@@ -497,11 +497,11 @@ describe('D-149 P8 § A.5.5 — POST /reception/approve/<id>', () => {
     } finally { env.db.close(); }
   });
 
-  it.each([undefined, false])('ignores forged proxy scheme on a direct listener (trust=%s)', async (trustForwardedFor) => {
+  it.each([undefined, false])('ignores forged proxy scheme on a direct listener (trust=%s)', async (trustForwardedProto) => {
     const env = buildEnv();
     try {
       insertEndpoint(env, 'goodbearer');
-      const handler = buildHandler(env, undefined, trustForwardedFor);
+      const handler = buildHandler(env, undefined, trustForwardedProto);
       const body = formUrlencode({ form_nonce: issueNonce(env), visitor_name: 'Bob',
         visitor_email: 'bob@example.com', option_id: 'opt_a' });
       const res = fakeRes();

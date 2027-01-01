@@ -289,7 +289,7 @@ describe('slice 2: unpaired facts and the standards switch', () => {
       const indexes = (old.prepare(`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='mail_fact' AND name NOT LIKE 'sqlite_autoindex%'`).all() as {
         name: string;
       }[]).map((i) => i.name).sort();
-      expect(indexes).toEqual(['idx_mail_fact_email', 'idx_mail_fact_thing', 'idx_mail_fact_type_at']);
+      expect(indexes).toEqual(['idx_mail_fact_email', 'idx_mail_fact_owner', 'idx_mail_fact_thing', 'idx_mail_fact_type_at']);
       rebuilt.insertFact(fact({ fact_id: 'mfact_unpaired', thing_id: null }));
       expect(rebuilt.getFact('mfact_unpaired')?.thing_id).toBeNull();
       // A second open finds nothing to rebuild.

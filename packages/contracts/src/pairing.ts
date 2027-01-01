@@ -57,6 +57,10 @@ export const DEFAULT_SUBSCRIPTIONS: BroadcastEventKind[] = [
   'approval',
   // D-419 — a goal changed; a client showing goals reads them again.
   'goals_changed',
+  // D-437 — a long import moved on; a client showing it reads it again.
+  'import_changed',
+  // D-261 — a run approved in advance changed; a client showing it reads it again.
+  'reviewed_run_changed',
   // Reactive-substrate slice 1 — automation rule mutations (trigger
   // CRUD / auto-run toggle / dispatcher auto-disable). Paired clients
   // subscribe by default so the Automation governance surface stays

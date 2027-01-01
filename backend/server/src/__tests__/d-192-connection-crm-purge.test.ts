@@ -20,7 +20,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   composeConnectionTargetIdPrefix,
   composePlatformRecordTargetId,
+  composeVendorEntityScope,
   type EnrichmentMeta,
+  type EntitySchemaIngredientInput,
 } from '@recued/contracts';
 
 import {
@@ -33,7 +35,10 @@ import {
   type EnrichmentStore,
 } from '../storage/enrichment-store.js';
 import { createEnrichmentCascade } from '../storage/enrichment-cascade.js';
-import { purgeConnectionData } from '../source-mirror/connection-purge.js';
+import { liveVendorRegistry } from '../connection-convention-families.js';
+import { previewConnectionPurgeCount, purgeConnectionData } from '../source-mirror/connection-purge.js';
+import { reconciliationTaskId } from '../housekeeping/reconciliation/vendor-reconciler.js';
+import { createHousekeepingStateStore } from '../housekeeping/state-store.js';
 
 const DEAL_SCOPE = 'connection.api.hubspot.deal' as const;
 const now = 1_700_000_000_000;
@@ -235,6 +240,19 @@ describe('purgeConnectionData — CRM leg', () => {
     ).toHaveLength(1);
   });
 
+  it('forgets how far the removed records had been read; the engagements, which stay, and a sibling keep their place', () => {
+    const readingState = createHousekeepingStateStore(db);
+    const place = (entity: string, name: string): string => {
+      const task_id = reconciliationTaskId('hubspot', entity, name);
+      readingState.set({ task_id, cursor: { kind: 'time', last_seen_at: now }, last_status: 'complete' });
+      return task_id;
+    };
+    for (const entity of ['deal', 'contact', 'company']) place(entity, 'acme');
+    const kept = [place('call', 'acme'), place('deal', 'acme2')];
+    purgeConnectionData({ connection_name: 'acme', vendor: 'hubspot' }, { ...deps(), readingState });
+    expect(readingState.list().map((row) => row.task_id).sort()).toEqual(kept.sort());
+  });
+
   it('skips the CRM leg for a connection with no vendor', () => {
     const summary = purgeConnectionData({ connection_name: 'acme' }, deps());
     expect(summary.crm_records_deleted).toBe(0);
@@ -271,5 +289,67 @@ describe('purgeConnectionData — CRM leg', () => {
     // sibling acme2 contact + acme2 deal survive
     expect(mirror.countForConnection(CONTACT_SCOPE, composeConnectionTargetIdPrefix('hubspot', 'contact', 'acme2'))).toBe(1);
     expect(mirror.list(DEAL_SCOPE)).toHaveLength(1); // acme2's deal
+  });
+});
+
+// ── a CRM that a pack brings ────────────────────────────────────
+
+describe('a CRM from a pack goes with its connection too (D-437)', () => {
+  // Two packs of one vendor, which both declare the contact.
+  const declares = (...kinds: Array<'contact' | 'deal'>): EntitySchemaIngredientInput[] => kinds.map((kind) => ({
+    ingredient_id: 'acme-crm', wraps_vendor: 'acme_crm', entity_id: kind, scope: composeVendorEntityScope('acme_crm', kind),
+    projection_mode: 'platform_reference', schema_mode: 'static', crm_alias: kind,
+    target_id: { fields: ['id'], template: `${kind}_{id}` }, meta_fields: [{ key: 'id', type: 'string', source_path: 'id' }],
+    source_operations: {},
+  }));
+  let installed: Map<string, EntitySchemaIngredientInput[]>;
+  const resolveVendorRegistry = () => liveVendorRegistry({
+    listManifests: () => [...installed.keys()].map((slug) => ({ slug }) as never),
+    getEntitySchemas: (slug) => installed.get(slug) ?? [],
+  });
+  let mirror: CrmRecordMirrorStore;
+  let facts: EnrichmentStore;
+  let deps: Parameters<typeof purgeConnectionData>[1] & { readingState: ReturnType<typeof createHousekeepingStateStore> };
+  const removed = { connection_name: 'acme', vendor: 'acme_crm' };
+
+  beforeEach(() => {
+    installed = new Map([['acme-sales', declares('contact', 'deal')], ['acme-support', declares('contact')]]);
+    ensureCrmRecordMirrorSchema(db);
+    mirror = createCrmRecordMirrorStore(db);
+    facts = createEnrichmentStore(db, { resolveVendorRegistry });
+    const readingState = createHousekeepingStateStore(db);
+    for (const [kind, name, id] of [['contact', 'acme', '1'], ['contact', 'acme', '2'], ['deal', 'acme', '1'], ['contact', 'acme2', '9']] as const) {
+      mirror.upsert({
+        scope: composeVendorEntityScope('acme_crm', kind), target_id: composePlatformRecordTargetId('acme_crm', kind, name, id),
+        meta: { snapshot_at: now, snapshot_hash: id }, now,
+      });
+      readingState.set({ task_id: reconciliationTaskId('acme_crm', kind, name), cursor: { kind: 'time', last_seen_at: now }, last_status: 'complete' });
+    }
+    facts.upsert({
+      topic: 'deal_health_score', scope: composeVendorEntityScope('acme_crm', 'deal'),
+      target_id: composePlatformRecordTargetId('acme_crm', 'deal', 'acme', '1'),
+      value: { score: 50, confidence: 0.5, reasoning: 'seed', signals: [] },
+      authored_by: 'system.housekeeping.deal_health_score', meta: { snapshot_at: now, snapshot_hash: '1' },
+    });
+    deps = {
+      db, workEntityStore: { listSources: () => [], countRecordsForSource: () => 0 }, fileMetaStore: { countForScope: () => 0 },
+      enrichmentStore: facts, crmRecordMirror: mirror, readingState, resolveVendorRegistry,
+    } as never;
+  });
+
+  it.each([['its packs installed', false], ['its packs uninstalled first', true]])(
+    '%s: the dialog counts each record once, and none is left, with what was worked out and how far it was read',
+    (_name, uninstalled) => {
+      if (uninstalled) installed.clear();
+      expect(previewConnectionPurgeCount(removed, deps as never)).toBe(3);
+      expect(purgeConnectionData(removed, deps)).toMatchObject({ crm_records_deleted: 3, crm_enrichments_deleted: 1 });
+      expect(previewConnectionPurgeCount(removed, deps as never)).toBe(0);
+      expect(deps.readingState.list().map((row) => row.task_id)).toEqual([reconciliationTaskId('acme_crm', 'contact', 'acme2')]);
+      expect(mirror.list(composeVendorEntityScope('acme_crm', 'contact')).map((row) => row.target_id)).toEqual(['acme_crm_contact_acme2_9']);
+    },
+  );
+
+  it('removed without its data, what was worked out about its records counts as out of date', () => {
+    expect(createEnrichmentCascade(facts, { resolveVendorRegistry }).cascadeForConnectionDelete('api', 'acme', 'acme_crm').rows_tombstoned).toBe(1);
   });
 });

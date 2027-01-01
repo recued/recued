@@ -336,7 +336,7 @@ const writeManageForm = (
     credential_id: string;
     target: ResolvedManageTarget;
     slots: ReadonlyArray<SchedulingSlot>;
-    status: 200 | 409;
+    status: 200 | 403 | 409;
     notice?: string;
   },
 ): void => {
@@ -479,16 +479,11 @@ export const createReceptionManageHandler = (
       ? { action_taken: 'expired', outcome: 'expired' }
       : { action_taken: 'invalid_token', outcome: 'invalid_token' };
   }
-  if (!deps.getFormNonceStore().consume(
+  const fresh = deps.getFormNonceStore().consume(
     receptionManageNonceScope(preflight.credential_id),
     parsed.form_nonce,
     now,
-  )) {
-    res.statusCode = 403;
-    res.setHeader('cache-control', 'no-store');
-    res.end('forbidden');
-    return { action_taken: 'reject', outcome: 'rejected' };
-  }
+  );
   const target = resolveTarget(deps, preflight.scope);
   if (target === null) {
     writeHtml(res, UNAVAILABLE(), 404);
@@ -497,6 +492,14 @@ export const createReceptionManageHandler = (
   const candidates = enumerateManageSlots(deps, target);
   if (candidates === null) {
     writeAvailabilityUnavailable(res, target.config);
+    return { action_taken: 'reject', outcome: 'rejected' };
+  }
+  // The page had been open for too long. The link is still good, so they choose again.
+  if (!fresh) {
+    writeManageForm(deps, res, { secret, credential_id: preflight.credential_id, target,
+      slots: candidates, status: 403,
+      notice: 'This page was out of date. Please choose your new time again.',
+    });
     return { action_taken: 'reject', outcome: 'rejected' };
   }
   const picked = parsePickedSlot(parsed.slot, candidates);

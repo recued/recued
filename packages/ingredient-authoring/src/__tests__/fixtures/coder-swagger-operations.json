@@ -30,17 +30,17 @@
   "inventory": {
     "paths": 292,
     "operations": 371,
-    "selected_operations": 330,
-    "excluded_operations": 41,
+    "selected_operations": 316,
+    "excluded_operations": 55,
     "leaf_packs": 8,
-    "workflows": 8,
+    "workflows": 7,
     "by_pack": {
       "coder-workspaces-builds": 35,
       "coder-templates": 35,
       "coder-agents-runtime": 28,
-      "coder-users-organizations": 68,
+      "coder-users-organizations": 67,
       "coder-notifications-observability": 45,
-      "coder-ai-chats-tasks": 38,
+      "coder-ai-chats-tasks": 25,
       "coder-enterprise": 76,
       "coder-scim": 5
     },
@@ -88,30 +88,30 @@
     },
     "selected_by_risk": {
       "admin": 70,
-      "destructive": 35,
-      "read": 181,
-      "write": 44
+      "destructive": 34,
+      "read": 175,
+      "write": 37
     },
     "selected_by_approval": {
-      "always": 149,
-      "never": 181
+      "always": 141,
+      "never": 175
     },
     "selected_by_connection": {
-      "coder": 325,
+      "coder": 311,
       "coder_scim": 5
     },
-    "raw_json_request_bodies": 102,
-    "raw_json_object_bodies": 102,
+    "raw_json_request_bodies": 98,
+    "raw_json_object_bodies": 98,
     "raw_json_array_bodies": 0,
     "exact_decimal_parameters": 44,
     "csv_query_parameters": 5,
     "json_object_query_parameters": 2,
     "fixed_static_parameters": 11,
     "binary_get_captures": 4,
-    "json_responses_with_exact_integer_mode": 271,
+    "json_responses_with_exact_integer_mode": 261,
     "vendor_json_text_responses": 4,
     "non_get_read_operations": 3,
-    "task_sources": 1
+    "task_sources": 0
   },
   "exclusion_categories": {
     "protocol_upgrade_or_stream": [
@@ -164,17 +164,36 @@
       "GET /api/v2/workspaceagents/{workspaceagent}/startup-logs",
       "GET /api/v2/workspacebuilds/{workspacebuild}/resources"
     ],
+    "retired": [
+      "GET /api/v2/aibridge/interceptions",
+      "GET /api/v2/tasks",
+      "POST /api/v2/tasks/{user}",
+      "GET /api/v2/tasks/{user}/{task}",
+      "DELETE /api/v2/tasks/{user}/{task}",
+      "PATCH /api/v2/tasks/{user}/{task}/input",
+      "GET /api/v2/tasks/{user}/{task}/logs",
+      "POST /api/v2/tasks/{user}/{task}/pause",
+      "POST /api/v2/tasks/{user}/{task}/resume",
+      "POST /api/v2/tasks/{user}/{task}/send",
+      "POST /api/v2/workspaceagents/me/tasks/{task}/log-snapshot",
+      "GET /api/experimental/chats/insights/pull-requests",
+      "POST /api/experimental/chats/{chat}/title/regenerate",
+      "GET /api/v2/users/{user}/autofill-parameters"
+    ],
     "no_success_response": [
       "GET /scim/v2/Users/{id}"
     ]
   },
   "exclusions": {
     "POST /api/experimental/chats/files": "The operation requires a binary or form request, or returns binary bytes from a non-GET method. The current REST composition cannot represent that transport faithfully.",
+    "GET /api/experimental/chats/insights/pull-requests": "Coder v2.39.9 has no PR insights route in its Swagger after the v2.38 compatibility removal.",
     "GET /api/experimental/chats/watch": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/experimental/chats/{chat}/stream": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/experimental/chats/{chat}/stream/desktop": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/experimental/chats/{chat}/stream/git": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
+    "POST /api/experimental/chats/{chat}/title/regenerate": "Coder removed the title regeneration endpoint in v2.37 (#28306). A proposed title is not a saved change.",
     "GET /api/experimental/watch-all-workspacebuilds": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
+    "GET /api/v2/aibridge/interceptions": "Coder removed the interceptions list (coder.com/changelog/coder-2-35-1). The v2.39.9 enterprise router keeps the other four AI Bridge routes.",
     "GET /api/v2/applications/auth-redirect": "The operation is an interactive browser authorization, callback, or credential-bearing redirect. Server-side fetch would follow redirects and cannot preserve the browser session contract safely.",
     "POST /api/v2/debug/profile": "The operation requires a binary or form request, or returns binary bytes from a non-GET method. The current REST composition cannot represent that transport faithfully.",
     "GET /api/v2/debug/ws": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
@@ -184,13 +203,24 @@
     "GET /api/v2/organizations/{organization}/provisionerdaemons/serve": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/v2/provisionerkeys/{provisionerkey}": "The pinned Swagger does not provide a buildable secure credential channel for this operation. A secret is path-carried or the RFC registration access token is absent from the operation contract.",
     "GET /api/v2/tailnet": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
+    "GET /api/v2/tasks": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "POST /api/v2/tasks/{user}": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "GET /api/v2/tasks/{user}/{task}": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "DELETE /api/v2/tasks/{user}/{task}": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "PATCH /api/v2/tasks/{user}/{task}/input": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "GET /api/v2/tasks/{user}/{task}/logs": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "POST /api/v2/tasks/{user}/{task}/pause": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "POST /api/v2/tasks/{user}/{task}/resume": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+    "POST /api/v2/tasks/{user}/{task}/send": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
     "GET /api/v2/templateversions/{templateversion}/dynamic-parameters": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/v2/templateversions/{templateversion}/parameters": "The official operation is explicitly named Removed and does not represent a live feature to expose.",
     "GET /api/v2/templateversions/{templateversion}/schema": "The official operation is explicitly named Removed and does not represent a live feature to expose.",
     "GET /api/v2/users/oauth2/github/callback": "The operation is an interactive browser authorization, callback, or credential-bearing redirect. Server-side fetch would follow redirects and cannot preserve the browser session contract safely.",
     "GET /api/v2/users/oidc/callback": "The operation is an interactive browser authorization, callback, or credential-bearing redirect. Server-side fetch would follow redirects and cannot preserve the browser session contract safely.",
+    "GET /api/v2/users/{user}/autofill-parameters": "Coder removed this handler between v2.38.0 and v2.39.0. The v2.39.9 router and Swagger still list the other user reads.",
     "GET /api/v2/workspaceagents/me/gitauth": "The official operation is explicitly named Removed and does not represent a live feature to expose.",
     "GET /api/v2/workspaceagents/me/rpc": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
+    "POST /api/v2/workspaceagents/me/tasks/{task}/log-snapshot": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
     "GET /api/v2/workspaceagents/{workspaceagent}/containers/watch": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/v2/workspaceagents/{workspaceagent}/coordinate": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
     "GET /api/v2/workspaceagents/{workspaceagent}/pty": "The operation is a WebSocket, SSE, RPC, PTY, coordination, or other long-lived protocol channel rather than a finite REST response. Use a protocol-aware client.",
@@ -225,15 +255,14 @@
     "binary_downloads": "Four finite binary GET operations isolate bytes into data.file references; their bytes never enter ordinary step values.",
     "pagination": "The suite exposes documented finite page selectors but deliberately declares no automatic paginator; it never claims to traverse an undocumented or endpoint-specific cursor contract.",
     "dynamic_origin": "Coder deployment origins vary. Both per-org connections use an HTTPS placeholder solely as an enrollment example.",
-    "task_source": "Coder AI tasks have explicit list/read operations and stable Task field paths. The Source is owner-filtered, read-only, metadata-depth, absence does not imply deletion, and no write operation is declared.",
     "credentials": "Mutations that issue tokens, app secrets, SSH keys, or private credentials always require approval; the two reads whose responses can materialize agent external-auth or Git SSH key material are marked sensitive-read. Neither appears in a bundled workflow."
   },
   "source_eligibility": [
     {
       "kind": "task",
-      "eligible": true,
-      "declared": true,
-      "evidence": "The pinned Coder contract defines codersdk.Task plus list-ai-tasks and get-ai-task-by-id-or-name with stable identity, version, title, state, preview, and hint paths."
+      "eligible": false,
+      "declared": false,
+      "evidence": "Coder removed Tasks in 2.38. The Coder AI task inventory and task Source depended on the retired list and read operations."
     },
     {
       "kind": "project",
@@ -245,39 +274,9 @@
       "kind": "note",
       "eligible": false,
       "declared": false,
-      "evidence": "Chat messages and task logs do not establish a canonical note list/read/version contract in the admitted finite surface."
+      "evidence": "Chat messages do not establish a canonical note list/read/version contract in the admitted finite surface."
     }
   ],
-  "source_field_proof": {
-    "definition": "codersdk.Task",
-    "list_definition": "codersdk.TasksListResponse",
-    "list_result_path": "tasks",
-    "identity": "id",
-    "version": "updated_at",
-    "title_coalesce": [
-      "display_name",
-      "name"
-    ],
-    "state": "status",
-    "preview": "initial_prompt",
-    "extension": [
-      "owner_name",
-      "workspace_name",
-      "template_name"
-    ],
-    "nested_state": [
-      "current_state.state",
-      "current_state.timestamp"
-    ],
-    "static_list_query": {
-      "query.q": "owner:me"
-    },
-    "static_read_scope": {
-      "user": "me"
-    },
-    "tombstones": "none",
-    "list_scope": "filtered"
-  },
   "operations": [
     {
       "key": "GET /.well-known/oauth-authorization-server",
@@ -379,7 +378,7 @@
       "key": "GET /api/experimental/chats",
       "method": "GET",
       "swagger_path": "/api/experimental/chats",
-      "wire_path": "/api/experimental/chats",
+      "wire_path": "/api/v2/chats",
       "document_operation_id": "list-chats",
       "operation_id": "list-chats",
       "tags": [
@@ -417,6 +416,39 @@
           "serialization": "scalar",
           "emitted_key": "query.label",
           "omitted_reason": null
+        },
+        {
+          "name": "after_id",
+          "in": "query",
+          "required": false,
+          "schema_type": "string",
+          "schema_format": "uuid",
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "query.after_id",
+          "omitted_reason": null
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema_type": "integer",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "decimal_string",
+          "emitted_key": "query.limit",
+          "omitted_reason": null
+        },
+        {
+          "name": "offset",
+          "in": "query",
+          "required": false,
+          "schema_type": "integer",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "decimal_string",
+          "emitted_key": "query.offset",
+          "omitted_reason": null
         }
       ],
       "response_media": [
@@ -442,6 +474,21 @@
           "key": "query.label",
           "type": "string",
           "required": false
+        },
+        {
+          "key": "query.after_id",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "query.limit",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "query.offset",
+          "type": "string",
+          "required": false
         }
       ],
       "risk": "read",
@@ -456,14 +503,14 @@
       },
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "94f97ca6668e909f0907a1d42f35025d868b1770edca41f7675d2b6c03cdbad9",
-      "response_schema_sha256": "a73212080e010dca9dd14fc4b2933138e87a833ecf8f1af89dbd0b206860f4b7"
+      "request_schema_sha256": "edfa2e72da14cd45292672f1b52247b0d3fb455a1207c06c2e8d62a23508978c",
+      "response_schema_sha256": "cd4d00bcf159f2255b3f45789e44a5580c53ee400850dc9e6bcb3a138180fedd"
     },
     {
       "key": "POST /api/experimental/chats",
       "method": "POST",
       "swagger_path": "/api/experimental/chats",
-      "wire_path": "/api/experimental/chats",
+      "wire_path": "/api/v2/chats",
       "document_operation_id": "create-chat",
       "operation_id": "create-chat",
       "tags": [
@@ -517,13 +564,13 @@
       "response_capture": null,
       "result_path": null,
       "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "2621dd8b61d468ee27637276aa228d6264977dfebcca8107db3cb8e7bad573bc"
+      "response_schema_sha256": "4948a5600f9cafeafad536157697b659761a8d7936954db881db0f225a26646d"
     },
     {
       "key": "GET /api/experimental/chats/config/retention-days",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/config/retention-days",
-      "wire_path": "/api/experimental/chats/config/retention-days",
+      "wire_path": "/api/v2/chats/config/retention-days",
       "document_operation_id": "get-chat-retention-days",
       "operation_id": "get-chat-retention-days",
       "tags": [
@@ -573,7 +620,7 @@
       "key": "PUT /api/experimental/chats/config/retention-days",
       "method": "PUT",
       "swagger_path": "/api/experimental/chats/config/retention-days",
-      "wire_path": "/api/experimental/chats/config/retention-days",
+      "wire_path": "/api/v2/chats/config/retention-days",
       "document_operation_id": "update-chat-retention-days",
       "operation_id": "update-chat-retention-days",
       "tags": [
@@ -685,7 +732,7 @@
       "key": "GET /api/experimental/chats/files/{file}",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/files/{file}",
-      "wire_path": "/api/experimental/chats/files/{file}",
+      "wire_path": "/api/v2/chats/files/{file}",
       "document_operation_id": "get-chat-file",
       "operation_id": "get-chat-file",
       "tags": [
@@ -783,30 +830,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "start_date",
-          "in": "query",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.start_date",
-          "omitted_reason": null
-        },
-        {
-          "name": "end_date",
-          "in": "query",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.end_date",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -814,44 +838,29 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "chats.get_pr_insights",
-      "emitted_args": [
-        {
-          "key": "query.start_date",
-          "type": "string",
-          "required": true
-        },
-        {
-          "key": "query.end_date",
-          "type": "string",
-          "required": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Coder v2.39.9 has no PR insights route in its Swagger after the v2.38 compatibility removal.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "fb2554ef47a50c37c34fce81df00ed2dde4f1bd74a97bb4ee1d705866d61a8a1",
-      "response_schema_sha256": "5566ba6762928ec89714d04cfdfca093f0de1b40fb741efba27f580cf17c7f61"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "GET /api/experimental/chats/models",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/models",
-      "wire_path": "/api/experimental/chats/models",
+      "wire_path": "/api/v2/organizations/{organization}/chats/models",
       "document_operation_id": "list-chat-models",
       "operation_id": "list-chat-models",
       "tags": [
@@ -867,7 +876,19 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "organization",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "organization",
+          "omitted_reason": null
+        }
+      ],
       "response_media": [
         "application/json"
       ],
@@ -881,7 +902,14 @@
       "pack": "coder-ai-chats-tasks",
       "connection": "coder",
       "op": "chats.list_chat_models",
-      "emitted_args": [],
+      "emitted_args": [
+        {
+          "key": "organization",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        }
+      ],
       "risk": "read",
       "approval": "never",
       "idempotency": "safe",
@@ -894,8 +922,8 @@
       },
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": null,
-      "response_schema_sha256": "6c1240dcae51e89ebad18d8886785121404500287ef95267212f90e989f135de"
+      "request_schema_sha256": "14879f1a12201a9445cf0f1557e61e5abb8cf623827cb66ff55ccbe75af1d8f0",
+      "response_schema_sha256": "c3b466b52d923be3af9d8d75befc9e5a71b799ba6e19eee8f2395d57dd4600ed"
     },
     {
       "key": "GET /api/experimental/chats/watch",
@@ -947,7 +975,7 @@
       "key": "GET /api/experimental/chats/{chat}",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/{chat}",
-      "wire_path": "/api/experimental/chats/{chat}",
+      "wire_path": "/api/v2/chats/{chat}",
       "document_operation_id": "get-chat-by-id",
       "operation_id": "get-chat-by-id",
       "tags": [
@@ -1010,13 +1038,13 @@
       "response_capture": null,
       "result_path": null,
       "request_schema_sha256": "9fd6d677bedcdf30572f899a8ced712533dceb8ea6bad9c6ee3d53f88f000e4b",
-      "response_schema_sha256": "2621dd8b61d468ee27637276aa228d6264977dfebcca8107db3cb8e7bad573bc"
+      "response_schema_sha256": "4948a5600f9cafeafad536157697b659761a8d7936954db881db0f225a26646d"
     },
     {
       "key": "PATCH /api/experimental/chats/{chat}",
       "method": "PATCH",
       "swagger_path": "/api/experimental/chats/{chat}",
-      "wire_path": "/api/experimental/chats/{chat}",
+      "wire_path": "/api/v2/chats/{chat}",
       "document_operation_id": "update-chat",
       "operation_id": "update-chat",
       "tags": [
@@ -1090,7 +1118,7 @@
       "key": "GET /api/experimental/chats/{chat}/acl",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/{chat}/acl",
-      "wire_path": "/api/experimental/chats/{chat}/acl",
+      "wire_path": "/api/v2/chats/{chat}/acl",
       "document_operation_id": "get-chat-acls",
       "operation_id": "get-chat-acls",
       "tags": [
@@ -1159,7 +1187,7 @@
       "key": "PATCH /api/experimental/chats/{chat}/acl",
       "method": "PATCH",
       "swagger_path": "/api/experimental/chats/{chat}/acl",
-      "wire_path": "/api/experimental/chats/{chat}/acl",
+      "wire_path": "/api/v2/chats/{chat}/acl",
       "document_operation_id": "update-chat-acl",
       "operation_id": "update-chat-acl",
       "tags": [
@@ -1233,7 +1261,7 @@
       "key": "GET /api/experimental/chats/{chat}/diff",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/{chat}/diff",
-      "wire_path": "/api/experimental/chats/{chat}/diff",
+      "wire_path": "/api/v2/chats/{chat}/diff",
       "document_operation_id": "get-chat-diff-contents",
       "operation_id": "get-chat-diff-contents",
       "tags": [
@@ -1302,7 +1330,7 @@
       "key": "POST /api/experimental/chats/{chat}/interrupt",
       "method": "POST",
       "swagger_path": "/api/experimental/chats/{chat}/interrupt",
-      "wire_path": "/api/experimental/chats/{chat}/interrupt",
+      "wire_path": "/api/v2/chats/{chat}/interrupt",
       "document_operation_id": "interrupt-chat",
       "operation_id": "interrupt-chat",
       "tags": [
@@ -1365,13 +1393,13 @@
       "response_capture": null,
       "result_path": null,
       "request_schema_sha256": "9fd6d677bedcdf30572f899a8ced712533dceb8ea6bad9c6ee3d53f88f000e4b",
-      "response_schema_sha256": "2621dd8b61d468ee27637276aa228d6264977dfebcca8107db3cb8e7bad573bc"
+      "response_schema_sha256": "4948a5600f9cafeafad536157697b659761a8d7936954db881db0f225a26646d"
     },
     {
       "key": "GET /api/experimental/chats/{chat}/messages",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/{chat}/messages",
-      "wire_path": "/api/experimental/chats/{chat}/messages",
+      "wire_path": "/api/v2/chats/{chat}/messages",
       "document_operation_id": "list-chat-messages",
       "operation_id": "list-chat-messages",
       "tags": [
@@ -1488,7 +1516,7 @@
       "key": "POST /api/experimental/chats/{chat}/messages",
       "method": "POST",
       "swagger_path": "/api/experimental/chats/{chat}/messages",
-      "wire_path": "/api/experimental/chats/{chat}/messages",
+      "wire_path": "/api/v2/chats/{chat}/messages",
       "document_operation_id": "send-chat-message",
       "operation_id": "send-chat-message",
       "tags": [
@@ -1566,7 +1594,7 @@
       "key": "PATCH /api/experimental/chats/{chat}/messages/{message}",
       "method": "PATCH",
       "swagger_path": "/api/experimental/chats/{chat}/messages/{message}",
-      "wire_path": "/api/experimental/chats/{chat}/messages/{message}",
+      "wire_path": "/api/v2/chats/{chat}/messages/{message}",
       "document_operation_id": "edit-chat-message",
       "operation_id": "edit-chat-message",
       "tags": [
@@ -1661,7 +1689,7 @@
       "key": "GET /api/experimental/chats/{chat}/prompts",
       "method": "GET",
       "swagger_path": "/api/experimental/chats/{chat}/prompts",
-      "wire_path": "/api/experimental/chats/{chat}/prompts",
+      "wire_path": "/api/v2/chats/{chat}/prompts",
       "document_operation_id": "list-chat-user-prompts",
       "operation_id": "list-chat-user-prompts",
       "tags": [
@@ -1898,19 +1926,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "chat",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": "uuid",
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "chat",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -1918,34 +1934,23 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "chats.regenerate_chat_title",
-      "emitted_args": [
-        {
-          "key": "chat",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder removed the title regeneration endpoint in v2.37 (#28306). A proposed title is not a saved change.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "9fd6d677bedcdf30572f899a8ced712533dceb8ea6bad9c6ee3d53f88f000e4b",
-      "response_schema_sha256": "2621dd8b61d468ee27637276aa228d6264977dfebcca8107db3cb8e7bad573bc"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "GET /api/experimental/users/{user}/skills",
@@ -2841,52 +2846,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "q",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.q",
-          "omitted_reason": null
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "schema_type": "integer",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "decimal_string",
-          "emitted_key": "query.limit",
-          "omitted_reason": null
-        },
-        {
-          "name": "after_id",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.after_id",
-          "omitted_reason": null
-        },
-        {
-          "name": "offset",
-          "in": "query",
-          "required": false,
-          "schema_type": "integer",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "decimal_string",
-          "emitted_key": "query.offset",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -2894,48 +2854,23 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "ai_bridge.list_ai_bridge_interceptions",
-      "emitted_args": [
-        {
-          "key": "query.q",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.limit",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.after_id",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.offset",
-          "type": "string",
-          "required": false
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Coder removed the interceptions list (coder.com/changelog/coder-2-35-1). The v2.39.9 enterprise router keeps the other four AI Bridge routes.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "3a1e570fabba63aac883d3477f0a036a3fd62454ac90b873ab1c214901ce73ba",
-      "response_schema_sha256": "831b0693e2e4524566f34b571de8cd91101da88ed5ba8d44f6394e7d51fef659"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "GET /api/v2/aibridge/models",
@@ -13069,19 +13004,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "q",
-          "in": "query",
-          "required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.q",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -13089,33 +13012,23 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.list_ai_tasks",
-      "emitted_args": [
-        {
-          "key": "query.q",
-          "type": "string",
-          "required": false
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
-      "result_path": "tasks",
-      "request_schema_sha256": "d44a648d8e92408791fd89dbadfc13976baf7c30649a4b51fc89271be0a844bd",
-      "response_schema_sha256": "3731062ba1f1945fec7f385ba18b5be25eab0aeddb670dbf2fd06f7c3e98a84d"
+      "result_path": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /api/v2/tasks/{user}",
@@ -13138,20 +13051,8 @@
       "request_media_override": null,
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -13159,41 +13060,23 @@
       "response_media_override": null,
       "success_status": "201",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.create_a_new_ai_task",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "8d2f46ddc85f604e15577e3e4b9cb75e0c84ab9de1a298ee3af98d2a94a5a738",
-      "response_schema_sha256": "735351c5dab2902b58f76ca13f91ee8d6f4f31252fba36ded9b9210c61379dfd"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "GET /api/v2/tasks/{user}/{task}",
@@ -13215,30 +13098,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -13246,40 +13106,23 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.get_ai_task_by_id_or_name",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "6556ea7691a68f754821739b9c315bc07b844e8c06e68bc8555308ecd57271c8",
-      "response_schema_sha256": "735351c5dab2902b58f76ca13f91ee8d6f4f31252fba36ded9b9210c61379dfd"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "DELETE /api/v2/tasks/{user}/{task}",
@@ -13301,66 +13144,28 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "response_media_override": null,
       "success_status": "202",
       "response_schema_type": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.delete_ai_task",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "6556ea7691a68f754821739b9c315bc07b844e8c06e68bc8555308ecd57271c8",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -13384,74 +13189,29 @@
       "request_media_override": null,
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "response_media_override": null,
       "success_status": "204",
       "response_schema_type": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.update_ai_task_input",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "05f36ef2652cf5c7d87845ab037f57154d9ae59d1ed659b4512f626fc410a518",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -13474,30 +13234,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -13505,40 +13242,23 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.get_ai_task_logs",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "6556ea7691a68f754821739b9c315bc07b844e8c06e68bc8555308ecd57271c8",
-      "response_schema_sha256": "f788b1f0ed60bc2cb9cc33f4dcfc085faa05bcf71373a08c8230e7425f40e9f7"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /api/v2/tasks/{user}/{task}/pause",
@@ -13560,30 +13280,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": "uuid",
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -13591,40 +13288,23 @@
       "response_media_override": null,
       "success_status": "202",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.pause_task",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "3c9bd524a2537b4af2453e42f0886541e87b8fc78980b0ef83cbfefc8ec80481",
-      "response_schema_sha256": "2a250e14e74aec2b21ba1b0fedd5560174f45458d5b3f68f88957d28cf64841d"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /api/v2/tasks/{user}/{task}/resume",
@@ -13646,30 +13326,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": "uuid",
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -13677,40 +13334,23 @@
       "response_media_override": null,
       "success_status": "202",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.resume_task",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "3c9bd524a2537b4af2453e42f0886541e87b8fc78980b0ef83cbfefc8ec80481",
-      "response_schema_sha256": "2a250e14e74aec2b21ba1b0fedd5560174f45458d5b3f68f88957d28cf64841d"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /api/v2/tasks/{user}/{task}/send",
@@ -13733,74 +13373,29 @@
       "request_media_override": null,
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "response_media_override": null,
       "success_status": "204",
       "response_schema_type": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.send_input_to_ai_task",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "05f36ef2652cf5c7d87845ab037f57154d9ae59d1ed659b4512f626fc410a518",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -17647,30 +17242,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "user",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "user",
-          "omitted_reason": null
-        },
-        {
-          "name": "template_id",
-          "in": "query",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.template_id",
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -17678,39 +17250,23 @@
       "response_media_override": null,
       "success_status": "200",
       "response_schema_type": "array",
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-users-organizations",
-      "connection": "coder",
-      "op": "users.get_autofill_build_parameters_for_user",
-      "emitted_args": [
-        {
-          "key": "user",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.template_id",
-          "type": "string",
-          "required": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Coder removed this handler between v2.38.0 and v2.39.0. The v2.39.9 router and Swagger still list the other user reads.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "70e5b937c3c665765253ea2f939fad18e21eed3020409d1c653993480f7c9086",
-      "response_schema_sha256": "7e20f7ae95fbe5ed51b9b937d1788de6d7ae7225987581de0eb799475eda7d09"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /api/v2/users/{user}/convert-login",
@@ -21374,74 +20930,29 @@
       "request_media_override": null,
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "task",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": "uuid",
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "task",
-          "omitted_reason": null
-        },
-        {
-          "name": "format",
-          "in": "query",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "query.format",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "response_media_override": null,
       "success_status": "204",
       "response_schema_type": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "op": "tasks.upload_task_log_snapshot",
-      "emitted_args": [
-        {
-          "key": "task",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.format",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "selected": false,
+      "exclusion_reason": "Coder disabled Tasks by default in v2.37 and removed them in v2.38. Chats have different records and actions. See coder.com/docs/coder-agents/tasks-to-chats-migration.",
+      "exclusion_category": "retired",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "static_query": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "462221dccefdfee6acde1e1c27489bcfde7e096d0e679b7cfe7d71868813710c",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -26278,18 +25789,6 @@
       "approval": "never"
     },
     {
-      "recipe_id": "task-inventory-coder",
-      "pack": "coder-ai-chats-tasks",
-      "connection": "coder",
-      "operation_id": "list-ai-tasks",
-      "method": "GET",
-      "path": "/api/v2/tasks",
-      "op": "tasks.list_ai_tasks",
-      "required_args": [],
-      "supplied_args": [],
-      "approval": "never"
-    },
-    {
       "recipe_id": "entitlements-coder",
       "pack": "coder-enterprise",
       "connection": "coder",
@@ -26332,8 +25831,8 @@
     },
     {
       "slug": "coder-users-organizations",
-      "operations": 68,
-      "composition_bytes": 85568
+      "operations": 67,
+      "composition_bytes": 84499
     },
     {
       "slug": "coder-notifications-observability",
@@ -26342,8 +25841,8 @@
     },
     {
       "slug": "coder-ai-chats-tasks",
-      "operations": 38,
-      "composition_bytes": 59157
+      "operations": 25,
+      "composition_bytes": 37112
     },
     {
       "slug": "coder-enterprise",

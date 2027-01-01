@@ -25,9 +25,9 @@ describe('what the install page calls what a pack brings', () => {
     expect(operationInWords('acme.deal.update')).toBe('Update deal');
   });
 
-  it('⛔ an id that holds no words stays as it is, rather than a wrong guess', () => {
-    expect(operationInWords('indices.indices_stats_1')).toBe('indices.indices_stats_1');
-    expect(operationNamed('acme/crm.indices.stats')).toBe('acme/crm.indices.stats');
+  it('⛔ an action whose name holds no sure verb keeps the order of its words, rather than a wrong guess', () => {
+    expect(operationInWords('indices.indices_stats_1')).toBe('Indices stats');
+    expect(operationNamed('acme/crm.indices.stats')).toBe('Indices stats (acme/crm.indices.stats)');
   });
 
   // Two ids can read the same, and an owner's rule stays with the id.
@@ -43,7 +43,7 @@ describe('what the install page calls what a pack brings', () => {
     ['get_status_page_service', 'Get status page service'],
     ['opencode.status', 'Opencode status'],
     ['certificates.activate_project_certificates', 'Activate project certificates'],
-    ['indices.indices_stats_1', 'Indices stats 1'],
+    ['indices.indices_stats_1', 'Indices stats'],
     ['transcribe', 'Transcribe'],
     ['', ''],
   ])('an action of a list, %s, is “%s”', (key, words) => {

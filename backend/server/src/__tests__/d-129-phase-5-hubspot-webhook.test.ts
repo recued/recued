@@ -89,7 +89,8 @@ const rawContact = (
   properties: {
     email: 'bob@example.com',
     firstname: 'Bob',
-    hs_lastmodifieddate: '1730294400000',
+    hs_lastmodifieddate: null,
+    lastmodifieddate: '2024-10-30T13:20:00.000Z',
     ...overrides,
   },
 });

@@ -192,6 +192,7 @@ describe('OP_STEP_PASSTHROUGH_KNOBS — total knob carry (round-12 T2 Q1)', () =
       'on_timeout',
       'prompt',
       'pages',
+      'from',
     ]);
   });
 
@@ -212,6 +213,7 @@ describe('OP_STEP_PASSTHROUGH_KNOBS — total knob carry (round-12 T2 Q1)', () =
       on_timeout: 'reject',
       prompt: 'Send this notification?',
       pages: 'all',
+      from: '{{context.import.position}}',
     };
     const out = resolveKernelClosedKindOpStep(step);
     expect(out).toMatchObject({
@@ -228,6 +230,7 @@ describe('OP_STEP_PASSTHROUGH_KNOBS — total knob carry (round-12 T2 Q1)', () =
       on_timeout: 'reject',
       prompt: 'Send this notification?',
       pages: 'all',
+      from: '{{context.import.position}}',
     });
     for (const knob of OP_STEP_PASSTHROUGH_KNOBS) {
       expect(out, `knob '${knob}' must survive the kernel lowering`).toHaveProperty(knob);

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { D165_CONTRACT_SCHEMA, type BulkPackManifest, type PackUpdateStage } from '@recued/contracts';
+import { D165_CONTRACT_SCHEMA, type BulkPackManifest, type PackUpdateStage, type RecipeDefinition } from '@recued/contracts';
 import { runRecipeRegression } from '@recued/engine';
 import { createRecipeStore } from '../recipe-store.js';
 import { createContractStore } from '../storage/contract-store.js';
@@ -13,10 +13,11 @@ import { recordsManifestReviewHash } from '../records/index.js';
 import { recipeReleaseDigest as digest } from '../storage/recipe-release-authority.js';
 import { regressionFixture, regressionRecipe, regressionSuite } from './recipe-regression-fixture.js';
 
-export const packUpdateFixture = async () => {
+/** `more`: what each recipe says further, installed as in the update. */
+export const packUpdateFixture = async (more: Partial<RecipeDefinition> = {}) => {
   const f = regressionFixture(), dir = mkdtempSync(join(tmpdir(),'recued-pack-update-'));
   const recipes = createRecipeStore('/no-community',f.db), contracts = createContractStore(f.db); contracts.seedSchema(D165_CONTRACT_SCHEMA);
-  const active = ['update-first','update-second'].map(recipe_id => ({ ...regressionRecipe(),recipe_id }));
+  const active = ['update-first','update-second'].map(recipe_id => ({ ...regressionRecipe(),recipe_id,...more }));
   const candidates = active.map(recipe => ({ ...structuredClone(recipe),version: 2,ttl: 10 }));
   const manifest: BulkPackManifest = { manifest_version: 1,slug: 'reviewed-pack',publisher: 'recued-core',name: 'Reviewed fixture pack',
     description: 'Use fixture recipes to check an update.',version: 2,requires: ['install_bulk_pack'],recipes: candidates.map(recipe => ({ slug: recipe.recipe_id,version: 2 })),tags: [] };

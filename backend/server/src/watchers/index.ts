@@ -25,6 +25,7 @@ import {
 } from '@recued/ingredients';
 import type Database from 'better-sqlite3';
 
+import type { TimerDay } from '@recued/contracts';
 import type { CollectionRegistry } from '../collections/registry.js';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import { handleHttpWatcher } from './http-watcher-memory.js';
@@ -48,6 +49,9 @@ export interface WatcherDispatcherDeps {
    *  `core.watch.time` window and a cron schedule mean the same 8:00. Absent ⇒
    *  this process's own zone (a harness with no zone store). */
   serverTimeZone?: () => string | undefined;
+  /** What a `once_a_day` window asks of the dish whose timer checks it (`timer-day.ts`).
+   *  Absent ⇒ the window alone decides. */
+  timerDay?: (dish_id: string, opened_at: number) => TimerDay;
   /** D-122 Phase 4.5 — db handle for the time-relative-watcher state
    *  table, and the page watcher's memory (`once_per_change`). Absent ⇒
    *  `time-relative-watcher` and `once_per_change` throw SERVER_NOT_REACHABLE. */
@@ -96,12 +100,17 @@ export const createWatcherDispatcher = (
   return async ({ slug, args: given }) => {
     const args = withoutNulls(given);
     switch (slug satisfies KernelWatcherSlug) {
-      case 'time-watcher':
+      case 'time-watcher': {
+        // The dish is the adapter's to name, from the run's source (kernel.ts).
+        const { dish_id, ...window } = args;
+        const { timerDay } = deps;
         return evaluateTimeWatcher(
-          args as TimeWatcherArgs,
+          window as TimeWatcherArgs,
           new Date(deps.now?.() ?? Date.now()),
           deps.serverTimeZone?.(),
+          timerDay !== undefined && typeof dish_id === 'string' ? (opened_at) => timerDay(dish_id, opened_at) : undefined,
         );
+      }
       case 'http-watcher':
         // `once_per_change` keeps the page in `deps.db` (http-watcher-memory.ts).
         return handleHttpWatcher(

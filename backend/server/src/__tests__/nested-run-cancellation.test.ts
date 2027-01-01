@@ -26,7 +26,7 @@ const recipe = (recipe_id: string, steps: RecipeDefinition['steps'], budget_ms?:
 const routes = ['nested', 'exchange', 'grandchild'] as const;
 type Route = typeof routes[number];
 const fixture = (mode: 'http' | 'cli', route: Route, budget: boolean,
-  options: { registered?: boolean; leafBudget?: number; followup?: boolean; parallel?: boolean; audited?: boolean } = {}) => {
+  options: { registered?: boolean; leafBudget?: number; followup?: boolean; parallel?: boolean; audited?: boolean; place?: 'loop' | 'prefetch' } = {}) => {
   const registered = options.registered !== false;
   const semaphore = new LaneSemaphore({ external_io_n: 1, local_heavy_n: 1 });
   const registry = new InFlightRegistry(semaphore);
@@ -53,9 +53,13 @@ const fixture = (mode: 'http' | 'cli', route: Route, budget: boolean,
         shape: 'text', exit_code_handling: 'zero_is_success' } },
     } } });
   const invoke = { id: 'invoke', ingredient: 'fixture-invoke', input: { operation: 'invoke', args: {} } };
-  recipes.register(recipe('leaf', [{ id: 'work', ingredient: mode === 'http' ? base.slug : 'fixture-cli',
-    input: mode === 'http' ? {} : { operation: 'work', args: {} } },
-    ...(options.followup ? [{ id: 'must_not_run', ingredient: 'fixture-after', input: {} }] : [])], options.leafBudget));
+  const work = { id: 'work', ingredient: mode === 'http' ? base.slug : 'fixture-cli',
+    input: mode === 'http' ? {} : { operation: 'work', args: {} }, ...(options.place === 'loop' ? { foreach: '{{step.rows}}' } : {}) };
+  recipes.register({ ...recipe('leaf', [
+    ...(options.place === 'loop' ? [{ id: 'rows', transform: 'default' as const, value: ['one', 'two'] }] : []),
+    ...(options.place === 'prefetch' ? [] : [work]),
+    ...(options.followup || options.place === 'prefetch' ? [{ id: 'must_not_run', ingredient: 'fixture-after', input: {} }] : [])], options.leafBudget),
+    prefetch_steps: options.place === 'prefetch' ? [work] : [] });
   recipes.register(recipe('independent', [{ id: 'read', ingredient: base.slug, input: {} }]));
   recipes.register(recipe('middle', [invoke]));
   const parent = recipe('parent', route === 'exchange' ? [] : [route === 'grandchild'
@@ -263,6 +267,25 @@ describe('nested run cancellation', () => {
       expect(f.fetch).toHaveBeenCalledOnce();
     } finally { release(); await vi.advanceTimersByTimeAsync(1_000); await execution; }
   });
+
+  // Stopped there, the engine throws where it hands back a result elsewhere. Until 2026-12-29 the called recipe's run had no record.
+  it.each((['loop', 'prefetch'] as const).flatMap(place => (['owner', 'budget'] as const).map(stop => ({ place, stop }))))(
+    'records a called run that the parent\'s $stop ends in a $place', async ({ place, stop }) => {
+      vi.useFakeTimers(); const f = fixture('http', 'nested', stop === 'budget', { place, audited: true });
+      let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+      f.fetch.mockImplementationOnce(async () => { await gate; return new Response('{"ok":true}'); });
+      const execution = f.run();
+      try {
+        await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledOnce());
+        if (stop === 'owner') f.stop();
+        await vi.advanceTimersByTimeAsync(stop === 'owner' ? 1 : 1_000);
+        release(); await execution;
+        await vi.waitFor(() => expect(f.registry.activeRunCount()).toBe(0));
+        expect(f.audit.filter(row => row.recipe_id === 'leaf')).toMatchObject([stop === 'owner' ? { commit_status: 'killed' }
+          : { commit_status: 'failed', errors: [{ code: 'RECIPE_BUDGET_EXCEEDED' }] }]);
+        expect(f.fetch).toHaveBeenCalledOnce();
+      } finally { release(); await vi.advanceTimersByTimeAsync(1_000); await execution; }
+    });
 
   it('runs both distinct external steps when the parent remains active', async () => {
     const f = fixture('http', 'grandchild', false, { followup: true });

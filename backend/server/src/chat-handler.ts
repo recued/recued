@@ -1957,6 +1957,39 @@ const resolveHeldPlanRpc = async (
   return { plan: resolved };
 };
 
+/** D-433 — "Yes to all" and "No to all" on a card: each line named and still open gets its own answer, in the card's order.
+ *  ⛔ Only a line named, which is one the app had drawn. One that cannot be answered stops no other. */
+const resolveCardRpc = async (
+  deps: ChatRpcDeps,
+  method: 'chat.plan.approve' | 'chat.plan.cancel',
+  next_status: 'approved' | 'cancelled',
+  plan_id: string,
+  named: unknown,
+  alwaysAllow: boolean,
+): Promise<{ plan: ChatPlanProposal }> => {
+  const store = deps.planApprovalStore!;
+  const plan = await store.get(plan_id);
+  if (!Array.isArray(named) || plan?.hold?.card === undefined) {
+    throw new RpcError('bad_request', `${method}: card_plan_ids names the lines of a card, and plan_id '${plan_id}' is on none`, 400);
+  }
+  let failed: unknown;
+  // "Allow in this chat" goes with the first line still open, as on the shared approval. ⛔ Not given: no yes for the others.
+  let always = alwaysAllow;
+  for (const line of await store.listCard?.(plan.session_id, plan.hold.card) ?? []) {
+    if (!named.includes(line.plan_id)) continue;
+    try {
+      const held = await heldPlan(deps, line.plan_id, next_status);
+      if (held !== undefined) await resolveHeldPlanRpc(deps, method, next_status, held, undefined, always);
+      if (held !== undefined) always = false;
+    } catch (error) {
+      if (always) throw error;
+      failed ??= error;
+    }
+  }
+  if (failed !== undefined) throw failed;
+  return { plan: await store.get(plan_id) ?? plan };
+};
+
 /** D-341 — `chat.plan.approve`'s `always_allow`: absent or `false` is a plain yes. */
 const readAlwaysAllow = (method: string, value: unknown): boolean => {
   if (value === undefined || value === false) return false;
@@ -1984,14 +2017,15 @@ const resolvePlanRpc = async (
   }
   const safe = ensureRecordArgs(method, args);
   const plan_id = ensureNonEmptyString(method, 'plan_id', safe.plan_id);
+  // D-341 — a yes with the standing pre-approval its ask offers. A plan whose ask offers none
+  // refuses it rather than approve once, which the owner did not choose.
+  const alwaysAllow = next_status === 'approved' && readAlwaysAllow(method, safe.always_allow);
+  if (safe.card_plan_ids !== undefined) return resolveCardRpc(deps, method, next_status, plan_id, safe.card_plan_ids, alwaysAllow);
   // D-329 — a held write's card answers its hold's ask; the settlement does the rest.
   const held = await heldPlan(deps, plan_id, next_status);
   // D-336 slice E — the owner's change, made while approving: checked before anything is
   // answered. A plan that takes none refuses one rather than run what it first showed.
   const edited = next_status === 'approved' ? safe.edited_args : undefined;
-  // D-341 — a yes with the standing pre-approval its ask offers. A plan whose ask offers none
-  // refuses it rather than approve once, which the owner did not choose.
-  const alwaysAllow = next_status === 'approved' && readAlwaysAllow(method, safe.always_allow);
   if (held !== undefined) {
     if (alwaysAllow && held.hold!.always_allow === undefined) {
       throw new RpcError('bad_request', `${method}: plan_id '${plan_id}' offers no standing pre-approval`, 400);

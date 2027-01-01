@@ -48,12 +48,12 @@ import {
   type RecipeDefinition,
   type RunNeed,
 } from '@recued/contracts';
+import { recipeTimeWindow } from '@recued/ui-shared/time-window';
 import type { RecipeStore } from './recipe-store.js';
 import type { DishStore } from './dish-store.js';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import { handleExecute } from './execute-handler.js';
 import { executeResponseAuditRunId, type ExecuteRequest, type ExecuteResponse } from './types.js';
-import type { NotificationMessage } from '@recued/notification';
 import {
   CIRCUIT_BREAKER_THRESHOLD,
   deriveRunYield,
@@ -67,7 +67,10 @@ import {
   automationNameOf,
   describeFilesUnsavedNotice,
   filesUnsavedOf,
+  runWasStopped,
+  settleWaitedRun,
   type AutomationUnitRef,
+  type TellOwnerOfAutomation,
 } from './automation-failure-reporter.js';
 import {
   assertPreapprovalLegacyEnable, initializePreapprovalLifecycle, mutatePreapprovalResource,
@@ -345,7 +348,7 @@ export interface ServerAutoRunConfig {
    *
    *  ⚠ Synchronous and fire-and-forget: an owner channel must never be able to
    *  delay a fire's finalization, which runs inside the shutdown gate. */
-  onAutomationFailure?: (notice: NotificationMessage, unit: AutomationUnitRef) => void;
+  onAutomationFailure?: TellOwnerOfAutomation;
   /** Clock override for tests. */
   now?: () => number;
   mintProcessId?: () => string;
@@ -386,6 +389,9 @@ export interface ServerAutoRunHandle {
   /** User-initiated rearm after circuit-breaker auto-disable, by roster
    *  key — the dish's id (D-319). */
   resetCircuit(key: string): void;
+  /** D-268 amendment 4 — how a run a dish's timer started ended that had waited for the owner's yes or for a peer: on that
+   *  timer's breaker as its fire's own end would have been. When it runs next stands. */
+  waitedRunEnded?(dish_id: string, result: ExecuteResponse): void;
   /** Read-only roster view, keyed by dish — used by status CLI + tests. */
   readonly roster: ReadonlyMap<string, AutoRunEntry>;
   /** True while scheduler-owned work is running, including a fire executing
@@ -412,6 +418,15 @@ class SkippedFire extends Error {}
  *  on the wall clock. The cap also keeps a wait under setTimeout's 2^31-1 ms
  *  limit, past which Node fires at once. */
 export const AUTO_RUN_TIMER_RECHECK_MS = 60_000;
+
+/** How long a daily run (`once_a_day`) waits after Recued was off, asleep or locked.
+ *
+ *  ⛔ THE FIRST CHECK COMES WITHIN A MINUTE, BEFORE THE NETWORK AND THE NIGHT'S MAIL.
+ *  Any other timer puts that right at its next check; a daily one has none that day. On
+ *  a laptop opened at 7:40 the morning brief would lack the night's mail (fetched every
+ *  30 seconds) and calendar changes (every 5 minutes), and a run after the hours that
+ *  finds no Wi-Fi yet fails and is not tried again. */
+export const AUTO_RUN_SETTLE_MS = 6 * 60_000;
 
 export const createServerAutoRunScheduler = (
   config: ServerAutoRunConfig,
@@ -443,6 +458,14 @@ export const createServerAutoRunScheduler = (
   });
 
   const timers = new Map<string, unknown>();
+  /** When a tick last looked at the clock, and until when daily runs wait. */
+  let lookedAt = now();
+  let settledAt = lookedAt;
+  const runsOnceADay = ({ recipe_id, dish_id }: AutoRunEntry): boolean => {
+    const recipe = config.recipeStore.get(recipe_id);
+    const gate = recipe && recipeTimeWindow(recipe, dishes?.get(dish_id ?? '')?.config_overlay);
+    return gate?.kind === 'window' && gate.window.once_a_day === true;
+  };
   let running = false;
   let inflightCount = 0;
   const backgroundTasks = new Set<Promise<void>>();
@@ -460,11 +483,6 @@ export const createServerAutoRunScheduler = (
    *  late where the lifecycle exists). A run started now would only be refused
    *  or killed, so none is attempted. */
   const draining = (): boolean => config.executeDeps?.isDraining?.() === true;
-  /** A run the restart stopped is the server going away, not the recipe
-   *  failing: it moves no breaker and sends no notice. An owner's own kill
-   *  outside a stop is still booked as before. */
-  const stoppedByRestart = (code: unknown, terminated?: string): boolean =>
-    (terminated === 'killed' || code === 'run_killed') && (stopped || draining());
 
   const reportBackgroundError = (message: string, error: unknown): void => {
     try {
@@ -575,6 +593,42 @@ export const createServerAutoRunScheduler = (
     });
   };
 
+  /** D-268 — a timer as its notices name it: as the app names its automation (`automationNameOf`). */
+  const unitOf = (key: string, recipe_id: string, dish_id: string | undefined): AutomationUnitRef => {
+    const name = automationNameOf(() => ({
+      recipe: config.recipeStore.get(recipe_id),
+      dish: dish_id !== undefined ? dishes?.get(dish_id) : undefined,
+    }));
+    return { kind: 'auto_run', id: key, recipe_id, ...(name !== undefined ? { name } : {}) };
+  };
+
+  const { onAutomationFailure } = config;
+  /** Of a run approved in advance, the approvals' queue then says nothing more (`preapproval-ends.ts`). */
+  const tellOwner: TellOwnerOfAutomation | undefined = onAutomationFailure && ((notice, unit, run_id) => {
+    onAutomationFailure(notice, unit);
+    config.executeDeps?.preapprovalEnds?.told(run_id);
+  });
+
+  /** One approved in advance that nobody can tell the end of: the approvals tell the owner, and have switched its timer off, with
+   *  the reason (`preapproval-activations.ts`, `retire`). */
+  const leftToApprovals = (result: ExecuteResponse): boolean =>
+    config.executeDeps?.preapprovalEnds?.unclear(executeResponseAuditRunId(result)) === true;
+
+  const waitedRunEnded = (dish_id: string, result: ExecuteResponse): void => {
+    const recipe_id = dishes?.get(dish_id)?.recipe_id;
+    if (recipe_id === undefined || runWasStopped(result) || leftToApprovals(result)) return;
+    // A timer the owner switched off is not on the roster; one that stopped itself is, disabled.
+    const entry = scheduler.roster.get(dish_id);
+    const already_off = entry === undefined ? 'otherwise' as const : entry.auto_disabled ? 'over_failures' as const : undefined;
+    const ended = settleWaitedRun(result, { unit: unitOf(dish_id, recipe_id, dish_id), already_off, tell: tellOwner,
+      prior_consecutive_failures: entry?.consecutive_failures ?? 0, threshold: CIRCUIT_BREAKER_THRESHOLD });
+    if (ended === undefined || entry === undefined || already_off !== undefined) return;
+    entry.consecutive_failures = ended.consecutive_failures;
+    entry.auto_disabled = ended.disarm;
+    persistCircuitState(dish_id, now(), ended.error);
+    config.onFired?.(recipe_id);
+  };
+
   /** Run one fired entry, kept in `inflightFires` until its finalization has
    *  landed. */
   const executeFired = (
@@ -598,14 +652,7 @@ export const createServerAutoRunScheduler = (
     if (!fired) return;
     const { recipe_id } = fired;
     const dish_id = fired.dish_id;
-    /** D-268 — this timer as its notices name it: as the app names its automation (`automationNameOf`). */
-    const unitOfTimer = (): AutomationUnitRef => {
-      const name = automationNameOf(() => ({
-        recipe: config.recipeStore.get(recipe_id),
-        dish: dish_id !== undefined ? dishes?.get(dish_id) : undefined,
-      }));
-      return { kind: 'auto_run', id: key, recipe_id, ...(name !== undefined ? { name } : {}) };
-    };
+    const unitOfTimer = (): AutomationUnitRef => unitOf(key, recipe_id, dish_id);
     scheduler.markStarting(key, process_id, firedAt);
     inflightCount++;
     let outcome: AutoRunOutcome = 'failed';
@@ -625,7 +672,7 @@ export const createServerAutoRunScheduler = (
      *  ran: no circuit write, no fire broadcast, and the timer's next tick (in
      *  the next process) takes it. */
     let notRun = false;
-    let terminated: string | undefined;
+    let runStopped = false;
     const visibleFailure = (failure: unknown): string => {
       const presented = presentAutomationFailure(failure);
       if (presented.redacted) {
@@ -707,7 +754,7 @@ export const createServerAutoRunScheduler = (
           outcome = 'skipped';
         } else if (heldForAnswer) {
           outcome = 'held';
-        } else if (automatedMailSkipReason(result) !== undefined) {
+        } else if (leftToApprovals(result) || automatedMailSkipReason(result) !== undefined) {
           outcome = 'skipped';
           notAFailure = true;
         } else if (result.success) {
@@ -722,16 +769,16 @@ export const createServerAutoRunScheduler = (
             outcome = 'failed';
             totalRefusal = true;
             failureReason = 'This run attempted items and every one was refused.';
+            failureRunId = executeResponseAuditRunId(result);
           } else {
             outcome = 'success';
             // D-348 §8.7 (ruled 2026-12-20) — it completed, but some files it was to save were not: the owner hears
             // of it once for this run, and nothing moves toward stopping it.
             const unsaved = filesUnsavedOf(result);
             if (unsaved > 0) {
-              const unit = unitOfTimer();
+              const unit = unitOfTimer(), run_id = executeResponseAuditRunId(result);
               try {
-                config.onAutomationFailure?.(
-                  describeFilesUnsavedNotice({ unit, unsaved, run_id: executeResponseAuditRunId(result) }), unit);
+                tellOwner?.(describeFilesUnsavedNotice({ unit, unsaved, run_id }), unit, run_id);
               } catch {
                 // Telling the owner is best-effort; a broken consumer must not turn a run into a failed fire.
               }
@@ -745,7 +792,7 @@ export const createServerAutoRunScheduler = (
           // D-346 follow-up — what the run needed, so the notice says how to fix it.
           failureNeeds = (result as { run_needs?: readonly RunNeed[] }).run_needs;
           failureRunId = executeResponseAuditRunId(result);
-          terminated = result.run_terminated;
+          runStopped = runWasStopped(result);
         }
       } catch (e) {
         if (e instanceof SkippedFire) {
@@ -758,18 +805,21 @@ export const createServerAutoRunScheduler = (
           outcome = 'failed';
           const code = (e as { code?: unknown } | null)?.code;
           failureCode = typeof code === 'string' ? code : undefined;
+          runStopped = code === 'run_killed';
           failureReason = visibleFailure(e);
           const run_id = (e as { run_id?: unknown } | null)?.run_id;
           failureRunId = typeof run_id === 'string' ? run_id : undefined;
         }
       }
-      if (outcome === 'failed' && stoppedByRestart(failureCode, terminated)) {
-        // Killed by the restart drain: not evidence about the recipe, so the
-        // breaker and the owner hear nothing of it (see `stoppedByRestart`).
+      if (runStopped) {
+        // By the owner or by a restart: not evidence about the recipe, so the
+        // breaker and the owner hear nothing of it.
         outcome = 'skipped';
         notAFailure = true;
       }
       if (notRun) notAFailure = true;
+      // D-268 amendment 4 — off by now, over a run that had waited: the owner knows, and the row keeps saying why.
+      if (scheduler.roster.get(key)?.auto_disabled === true) { outcome = 'skipped'; notAFailure = true; }
 
       // Finalization is part of the in-flight unit. In particular, keep the
       // shutdown gate raised through the SQLite circuit write; releasing it
@@ -813,7 +863,7 @@ export const createServerAutoRunScheduler = (
           disarmNow = report.disarm && report.consecutive_failures < CIRCUIT_BREAKER_THRESHOLD;
           if (report.notice) {
             try {
-              config.onAutomationFailure?.(report.notice, unit);
+              tellOwner?.(report.notice, unit, failureRunId);
             } catch {
               // Telling the owner is best-effort; a broken consumer must not
               // turn a recorded failure into a failed fire.
@@ -869,6 +919,8 @@ export const createServerAutoRunScheduler = (
       now: now(),
       mintProcessId: config.mintProcessId,
     });
+    // No timer looked at the clock until now: a gap says nothing.
+    if (scheduler.roster.size === 0) lookedAt = now();
     scheduler.setRoster(next);
     hydrateFromCircuitStore();
     clearAllTimers();
@@ -893,6 +945,14 @@ export const createServerAutoRunScheduler = (
     }
     const epoch = stopEpoch;
     const t = now();
+    // Each timer looks once a minute, so a longer gap was a sleep or a locked vault.
+    if (t - lookedAt > 3 * AUTO_RUN_TIMER_RECHECK_MS) settledAt = t + AUTO_RUN_SETTLE_MS;
+    lookedAt = t;
+    if (t < settledAt) {
+      for (const entry of scheduler.roster.values()) {
+        if (entry.next_run_at <= t && runsOnceADay(entry)) entry.next_run_at = settledAt;
+      }
+    }
     const report = scheduler.tick(t);
     // Dispatch each fired entry sequentially — a server is a
     // constrained resource and we don't want 200 reactive recipes
@@ -920,6 +980,7 @@ export const createServerAutoRunScheduler = (
       if (running) return;
       running = true;
       stopped = false;
+      settledAt = now() + AUTO_RUN_SETTLE_MS;
       try {
         await refreshRoster();
       } catch (error) {
@@ -952,6 +1013,7 @@ export const createServerAutoRunScheduler = (
     },
     tick,
     refreshRoster,
+    waitedRunEnded,
     resetCircuit(key) {
       scheduler.resetCircuit(key, now());
       config.circuitStore.clear(key);

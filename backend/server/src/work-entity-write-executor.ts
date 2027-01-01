@@ -934,7 +934,7 @@ export const composeVerifiedTaskUpsert = (
   const declared = new Set(Object.keys(declaration.projection.canonical));
   const write: TaskWriteInput & { source_record_id: string } = { ...projected.write };
   if (cur.body !== undefined) write.body = cur.body;
-  if (!declared.has('done')) write.done = cur.done;
+  if (!declared.has('done')) write.done = projected.write.done ?? cur.done;
   if (!declared.has('completed_at') && cur.completed_at !== undefined) write.completed_at = cur.completed_at;
   if (!declared.has('state') && cur.state !== undefined) write.state = cur.state;
   if (!declared.has('progress') && cur.progress !== undefined) write.progress = cur.progress;
@@ -1042,6 +1042,10 @@ export type WorkEntityTargetedReadOutcome =
       reason: string;
       error_code?: 'API_NOT_FOUND';
       recipe_code?: RecipeErrorCode;
+      /** How long the app asked to wait, where it said so. */
+      wait_ms?: number;
+      /** It is about this very record: asked again, the app would answer the same. */
+      stuck?: true;
     };
 
 /** What the app said, in the word a recipe step has for it: an ended sign-in, a rate limit. Without it every failure here
@@ -1108,6 +1112,10 @@ export const runWorkEntitySourceTargetedRead = async (
     };
   }
   const run = deps.runOperation ?? runGatedCatalogOperation;
+  // An ID is kept as text. A pack that declares it as a number (Azure DevOps, Bitbucket) has the text refused.
+  const schema = prepared.manifest.operations?.[readOp.opKey]?.request_schema as { properties?: Record<string, { type?: unknown }> } | undefined;
+  const numeric = schema?.properties?.[readOp.binding.id_arg]?.type === 'number' && String(Number(source_record_id)) === source_record_id;
+  const id = numeric ? Number(source_record_id) : source_record_id;
   const invoked = await run(deps.fetchDeps, {
     connection_name: prepared.connection_name,
     manifest: prepared.manifest,
@@ -1116,7 +1124,7 @@ export const runWorkEntitySourceTargetedRead = async (
     // op_arg_bindings.read scoping args (e.g. Google Tasks `tasklist`) ride flat
     // next to the id_arg; the id_arg wins any key overlap (a scoping arg must
     // never shadow the record id — a distinct arg key by construction).
-    args: { ...(readOp.configArgs ?? {}), [readOp.binding.id_arg]: source_record_id },
+    args: { ...(readOp.configArgs ?? {}), [readOp.binding.id_arg]: id },
     auditRecipe: input.auditRecipe ?? SOURCE_WRITE_RECIPE,
     stepId: input.stepId ?? 'write_preflight',
     ...(input.execution_source !== undefined
@@ -1135,6 +1143,7 @@ export const runWorkEntitySourceTargetedRead = async (
     return {
       ok: false,
       kind: 'error',
+      stuck: true,
       reason:
         `'${readOp.opKey}' returned no record object at `
         + `'result${readOp.resultPath !== undefined ? `.${readOp.resultPath}` : ''}'`,

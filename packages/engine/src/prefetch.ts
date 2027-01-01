@@ -19,6 +19,7 @@ import { evaluateCondition } from './condition.js';
 import { fireProgress } from './execute.js';
 import {
   adapterErrorCode,
+  adapterWait,
   connectionForRecord,
   loadNamedRecords,
   mergeArgOverrides,
@@ -311,7 +312,7 @@ const makeErrorLog = (
     id: ps.id, type: 'prefetch', skipped: false, result: null, duration_ms: 0,
     error: { error_id: '', code, message: String(reason), severity: ERR[code],
       source: { recipe_id: requireRecipe(ctx).recipe_id, step_id: ps.id, ingredient_slug: browserFailure?.slug ?? null },
-      details: { ...browserFailure?.details, ...(slotCancelled ? { slot_cancelled: true } : {}) },
+      details: { ...browserFailure?.details, ...(slotCancelled ? { slot_cancelled: true } : {}), ...adapterWait(reason) },
       timestamp: new Date().toISOString(), retryable: false },
   };
 };

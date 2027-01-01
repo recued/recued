@@ -3,7 +3,9 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { MailFact, MailFactRow, MailFactRowsPage, MailFactRowsQuery, MailFactThing } from '@recued/contracts';
+import {
+  MAIL_FACT_NOT_ASKED_REASONS, type MailFact, type MailFactRow, type MailFactRowsPage, type MailFactRowsQuery, type MailFactThing,
+} from '@recued/contracts';
 
 import {
   createMailFactsSurface,
@@ -184,6 +186,29 @@ describe('a fact’s reader (§6.4)', () => {
     expect(unavailable).toContain('The AI did not read it: no model was available in its pool. It went on with what the rules read.');
     expect(unavailable).toMatch(/Merchant<\/dt>\s*<dd><span class="mail-facts-pass" data-pass="refused">Refused<\/span> alias not restored/);
     expect(showFact(surface, 'r')).toMatch(/Carrier<\/dt>\s*<dd><span class="mail-facts-value-text">UPS<\/span> <span class="mail-facts-pass" data-pass="ai" title="Filled in by AI">AI/);
+  });
+
+  it('D-444 §10.2 — says of an email with no clear answer whether the owner is asked, and why not', async () => {
+    const states: [string, MailFact['owner']][] = [
+      ['w', { state: 'waiting', at: 1 }], ['a', { state: 'asked', at: 1, ask_id: 'ask-1' }], ['n', { state: 'none', at: 1 }],
+      ['c', { state: 'chosen', at: 1 }],
+      ...MAIL_FACT_NOT_ASKED_REASONS.map((reason): [string, MailFact['owner']] => [reason, { state: 'not_asked', at: 1, reason }]),
+    ];
+    const { surface } = harness([{ rows: states.map(([id, owner]) => row(id, {
+      fact: fact(id, { owner, ...(id === 'c' ? { passes: { carrier: 'owner' } } : {}) }),
+    })) }]);
+    await surface.refresh();
+    expect(surface.render().match(/Waiting for you/g)).toHaveLength(2); // its label and its title: the one that is asked
+    const said = (id: string) => /<p class="mail-facts-ai" data-owner-ask="[^>]*>(.*?)<\/p>/u.exec(showFact(surface, id))?.[1];
+    expect(said('w')).toBe('No clear answer. Recued is about to ask you which one it is.');
+    expect(said('a')).toContain('nothing starts until you choose. <a href="#approvals">Open Approvals</a>');
+    expect(said('n')).toBe('No clear answer. You said it is none of them.');
+    // What they chose is the value itself, marked as theirs.
+    expect(said('c')).toBeUndefined();
+    expect(showFact(surface, 'c')).toMatch(/Carrier<\/dt>\s*<dd><span class="mail-facts-value-text">UPS<\/span> <span class="mail-facts-pass" data-pass="owner"[^>]*>You</);
+    const reasons = MAIL_FACT_NOT_ASKED_REASONS.map(said);
+    expect(new Set(reasons).size).toBe(MAIL_FACT_NOT_ASKED_REASONS.length);
+    for (const reason of reasons) expect(reason).toMatch(/^No clear answer\. Recued did not ask you: .+\.$/u);
   });
 
   it('escapes what the mail says', async () => {

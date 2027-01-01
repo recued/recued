@@ -24,10 +24,10 @@ export const words = (s:string) => new Set((s.toLowerCase().match(/[\p{L}\p{N}]{
 const tokens = (s:string) => (s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
 const contains = (s:string, term:string) => !!tokens(term) && (' '+s+' ').includes(' '+tokens(term)+' ');
 const overlap = (a:Set<string>, b:Set<string>) => [...a].filter(w=>b.has(w));
-const corpus = (c:GrowthOpportunity) => tokens(c.title+' '+c.excerpt);
+const corpus = (c:Pick<GrowthOpportunity,'title'|'excerpt'>) => tokens(c.title+' '+c.excerpt);
 const comparison = /\b(vs|versus|instead|replacing|replace|alternatives?|compare|comparison|switching|migrate)\b/;
 const problem = /\b(how|why|where|help|need|solv\w*|recommend\w*|trouble|trying|avoid|prevent|stuck|looking|struggl\w*)\b/;
-export function excluded(c:GrowthOpportunity,d:GrowthDesk) {
+export function excluded(c:Pick<GrowthOpportunity,'title'|'excerpt'|'url'>,d:GrowthDesk) {
   return growthContactBlocked(d,growthSite(c.url)) || d.muted.some(t=>contains(corpus(c),t));
 }
 
@@ -319,6 +319,11 @@ export function repeatedProblems(d:GrowthDesk & {groups:GrowthGroup[]},p:GrowthP
 
 export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:GrowthDecision) {
   const d=b.desk!;
+  // Activity events change which items are eligible. Review history must not affect that choice.
+  const log=(c:GrowthCase,label:string)=>{ c.choices=[{at:now,label},...c.choices??[]].slice(0,20); };
+  const logGroup=(ids:string[],label:string)=>{
+    for(const c of b.cases) if(ids.includes(c.id)) log(c,label);
+  };
   if(!x || typeof x.kind!=='string') return invalid('Choose a review action.');
   if(x.kind==='release') {
     fields(x,['kind','work']);
@@ -326,6 +331,7 @@ export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:G
     if(index<0) return invalid('Choose a kept item.');
     if(d.results?.some(e=>e.work===x.work)) return invalid('Keep the contribution with its recorded results.');
     if(d.work[index]!.closed) return invalid('Closed contributions stay in history.');
+    logGroup(d.work[index]!.cases,'Released');
     d.work.splice(index,1);
     return;
   }
@@ -348,6 +354,7 @@ export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:G
     if(b.cases.length>=60) return invalid('Your queue is full. Archive a finished case to make room.');
     d.aside=d.aside!.filter(c=>c!==back);
     b.cases.unshift(back);
+    log(back,'Brought back');
     return;
   }
   fields(x,x.kind==='keep'?['kind','id','idea']:x.kind==='covered'?['kind','id','article']:
@@ -357,6 +364,7 @@ export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:G
   if(x.kind==='archive') {
     if((c.conversation && c.conversation.state!=='resolved')||c.watching||c.follow_up||c.updates.length||d.work.some(w=>!w.closed&&w.cases.includes(c.id)))
       return invalid('Close linked work, stop watching and clear reminders before archiving.');
+    log(c,'Archived');
     (d.archive??=[]).unshift(c);
     b.cases=b.cases.filter(other=>other!==c);
     delete b.baseline[c.id];
@@ -369,6 +377,7 @@ export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:G
     const domain=growthSite(c.url);
     if(!d.blocked.includes(domain)) d.blocked.push(domain);
   } else if(x.kind==='undo') {
+    if(c.feedback) log(c,'Undid feedback');
     // Undoing a reason must leave an earlier decision to split a group or link publishers intact.
     // The old one-click action also undid grouping.
     if(c.feedback?.reason) {
@@ -385,6 +394,7 @@ export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:G
       if(typeof x.reason!=='string'||!Object.hasOwn(growthRejections,x.reason)) return invalid('Choose a reason for passing on this find.');
       c.feedback={kind:'wrong',reason:x.reason};
     } else c.feedback={kind:x.kind,...(x.kind==='covered' && x.article!==undefined && {article:link(x.article)})};
+    log(c,c.feedback.kind==='covered'?'Already covered':growthRejections[c.feedback.reason??'audience']);
   } else if(x.kind==='keep') {
     const daily=dailyReview(b,p,now,reads);
     const group=daily.groups.find(g=>g.cases.includes(c.id));
@@ -398,11 +408,13 @@ export function choose(b:GrowthBook,p:GrowthProfile,now:number,reads:boolean,x:G
       if(kept) {
         if(kept.cases.length || kept.route || kept.closed) return invalid('Open the existing contribution for this idea.');
         // The owner is adding evidence to a choice that already occupies a place.
+        logGroup(cases,'Kept');
         kept.cases=cases;
         return;
       }
     }
     if(daily.used>=p.review!.capacity) return invalid('This week is full. Release another choice first.');
+    logGroup(cases,'Kept');
     d.work.unshift({id:randomUUID(),kept:now,cases,...(x.idea&&{idea:x.idea})});
   } else invalid('Choose a review action.');
 }

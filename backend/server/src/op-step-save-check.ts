@@ -169,6 +169,8 @@ export const checkInlineOpSteps = (recipe: RecipeDefinition): OpStepSaveCheck =>
   for (const s of recipe.trigger_steps ?? []) {
     if (isCanonicalOpStep(s as RecipeStep)) classify((s as { op: string }).op);
   }
+  // D-437 — what an import saves with. `validateImport` says whether it is a pack's.
+  if (typeof recipe.output?.import?.save === 'string') allOps.push(recipe.output.import.save);
 
   // depends_on coverage (Tier-P) — advisory only: `depends_on` is the
   // authoring-time declared-dependency-cover invariant, NOT a runtime gate (at

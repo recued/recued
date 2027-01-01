@@ -421,7 +421,7 @@ describe('a refused cli op says in words what happened, and reads as a refusal',
   it('says so when the pack has no such action', async () => {
     const { ctx } = makeCtx({ reachability: () => true, actor: 'user_self' });
     const err = await refusal(ctx, 'nope');
-    expect(err.message).toBe("Its pack has no action named 'nope', so nothing ran. (operation_not_declared)");
+    expect(err.message).toBe("Its pack has no action named 'nope', so nothing ran. The service may have withdrawn it. (operation_not_declared)");
     expect(err.code).toBe('NOT_AUTHORIZED');
   });
 

@@ -23,10 +23,11 @@
 
 import type { ExecutionSource } from './commits.js';
 import { AUTO_RUN_TICK_EVENT_KIND, executionSourceHasContract } from './commits.js';
+import { fileSettingsOf } from './file-start.js';
 import { goalWakeOf } from './goal-source.js';
 import { MAIL_FACT_EVENT_PLATFORM } from './mail-facts.js';
 import type { RecordsEventPointer } from './records.js';
-import { namesAllOf, namesLoopEntry } from './resolve.js';
+import { namesAllOf, namesLoopEntry, refsIn } from './resolve.js';
 import type { RiskTier } from './ingredient.js';
 import type { TrustCeiling } from './ingredient-catalog.js';
 import {
@@ -59,9 +60,9 @@ export const raiseTrustCeiling = (a: TrustCeiling, b: TrustCeiling): TrustCeilin
 
 /** The arguments that say which record or person an action is on: the grounding check's identifying names
  *  (`IDENTIFIER_FIELDS`, `backend/server/src/tool-argument-grounding.ts`), plus `key` and `path`, which pick a
- *  stored record or a file. */
+ *  stored record or a file, and an order's two names. */
 export const IDENTIFYING_ARGUMENT =
-  /^(email|address|to|cc|bcc|from|sender|recipient|reply_to|.*_id|id|entity_id|contact_id|deal_id|slug|handle|username|phone|key|path)$/i;
+  /^(email|address|to|cc|bcc|from|sender|recipient|reply_to|.*_id|id|entity_id|contact_id|deal_id|slug|handle|username|phone|key|path|order_key|order_handle)$/i;
 
 /** A step's fields that decide whether it runs, not what it does. */
 const CONDITION_FIELDS: ReadonlySet<string> = new Set(['skip_when', 'fail_on', 'stop_when']);
@@ -69,6 +70,7 @@ const STEP_REF = /\bstep\.([A-Za-z0-9_-]+)/g;
 
 type Step = Readonly<Record<string, unknown>>;
 interface StepsOf {
+  readonly variables?: unknown;
   readonly trigger_steps?: readonly unknown[];
   readonly prefetch_steps?: readonly unknown[];
   readonly steps?: readonly unknown[];
@@ -265,7 +267,7 @@ export const ownerOnlyWriteSteps = (
   options?: CarryOptions,
 ): Set<string> => {
   // D-416 §4 — what a step read from what arrived carries as an AI step's output does.
-  const seeds = options?.event !== undefined ? new Set([...aiSteps, ...eventReadSteps(recipe, writeOf)]) : aiSteps;
+  const seeds = options?.event !== undefined ? new Set([...aiSteps, ...eventReadSteps(recipe, writeOf, options.event)]) : aiSteps;
   const carrying = aiCarryingSteps(recipe, seeds, options);
   const free = new Set<string>();
   for (const step of stepsOf(recipe)) {
@@ -440,8 +442,15 @@ export const eventWordsRefIn = (text: string, event: string): boolean => {
   return namesAllOf(text, 'context');
 };
 
-/** Whether a text refers to the event at all, any path of it. */
-const namesEvent = (text: string): boolean => /\bcontext\.event\b/.test(text) || namesAllOf(text, 'context');
+/** D-427 §3.5 — the settings that may hold the file whose arrival started the run (`EventTrigger.fills`): each file
+ *  setting of a run a file's event may have started. The walk is not told which one the start fills in, so all count. */
+const arrivedFileSettings = (recipe: StepsOf, event: string | undefined): ReadonlySet<string> =>
+  new Set(event !== undefined && ['file', 'other'].includes(eventFamilyOf(event)) ? fileSettingsOf(recipe).map(({ key }) => key) : []);
+
+/** Whether a text refers to the event at all, any path of it, or to a setting that may hold what arrived (`files`). */
+const namesEvent = (text: string, files: ReadonlySet<string>): boolean => /\bcontext\.event\b/.test(text) || namesAllOf(text, 'context')
+  || (files.size > 0 && (/\bconfig\.\s*\{\{/.test(text)
+    || refsIn(text).some(({ ns, path }) => ns === 'config' && (path === '' || files.has(path.split('.')[0]!)))));
 
 /** §4 — the steps that take in what arrived, in a run an event started: an action (`writeOf` names one) that refers
  *  to the event, any path of it, Recued's own included, directly or through steps that do. The email, invite or file
@@ -455,8 +464,10 @@ const namesEvent = (text: string): boolean => /\bcontext\.event\b/.test(text) ||
 export const eventReadSteps = (
   recipe: StepsOf,
   writeOf: (step: Step) => StepWrite | undefined,
+  event?: string,
 ): Set<string> => {
   const steps = stepsOf(recipe);
+  const files = arrivedFileSettings(recipe, event);
   const touching = new Set<string>();
   for (let changed = true; changed;) {
     changed = false;
@@ -464,7 +475,7 @@ export const eventReadSteps = (
       const id = step.id as string;
       if (touching.has(id)) continue;
       const refers = Object.entries(step).some(([key, value]) => key !== 'id' && !CONDITION_FIELDS.has(key)
-        && stringsIn(value).some((text) => namesEvent(text) || refersToOneOf(text, touching)));
+        && stringsIn(value).some((text) => namesEvent(text, files) || refersToOneOf(text, touching)));
       if (refers) {
         touching.add(id);
         changed = true;
@@ -489,7 +500,7 @@ export const eventPickedArgsOfStep = (
   const step = stepsOf(recipe).find((candidate) => candidate.id === stepId);
   if (step === undefined) return { keys: [], all: false };
   const options: CarryOptions = { event };
-  const carrying = aiCarryingSteps(recipe, eventReadSteps(recipe, writeOf), options);
+  const carrying = aiCarryingSteps(recipe, eventReadSteps(recipe, writeOf, event), options);
   const carries = (text: string): boolean => textCarries(text, carrying, options);
   const loopCarries = typeof step.foreach === 'string' && carries(step.foreach);
   const reaches = (text: string): boolean => carries(text) || (loopCarries && namesLoopEntry(text));

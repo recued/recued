@@ -115,8 +115,8 @@ export interface HistoryDeps {
    *  ⚠ Returns null per ask for everything it cannot honestly resolve; the
    *  handler never distinguishes those nulls, because the owner ruling is that
    *  an unresolvable case is just an ordinary card. */
-  resolveAskDetails?: (ask: PendingAsk) => Promise<readonly ServerPendingAskDetail[] | null>;
-  /** The held action's name as the owner knows it ("Send mail"), or null
+  resolveAskDetails?: (ask: PendingAsk, shown?: boolean) => Promise<readonly ServerPendingAskDetail[] | null>;
+  /** The held action's name as the owner knows it ("Send an email"), or null
    *  (`ask-card-action-name.ts`). Absent ⇒ no ask carries `action_name`. */
   nameAskAction?: (ask: PendingAsk) => string | null;
   /** D-336 slice N — the card in Chat of a held chat write's ask, or null
@@ -841,12 +841,21 @@ export const handleGiveSecret = async (
   return { given: await deps.giveSecret(args.ask_id, args.value, args.remember === true).catch(() => false) };
 };
 
+/** "Show hidden values" on a card: the rows of an approval that still waits, without covers, for this answer alone. */
+export const handleAskHiddenValues = async (
+  deps: Pick<HistoryDeps, 'listOpenAsks' | 'resolveAskDetails'>, args: { ask_id: string },
+): Promise<{ details: readonly ServerPendingAskDetail[] | null }> => {
+  const ask = (await deps.listOpenAsks?.())?.find(({ ask_id }) => ask_id === args?.ask_id);
+  return { details: ask === undefined ? null : await deps.resolveAskDetails?.(ask, true).catch(() => null) ?? null };
+};
+
 type HistoryMethods =
   | 'execution.recent'
   | 'notification.recent'
   | 'notification.pending_asks'
   | 'notification.submitAnswer'
-  | 'notification.giveSecret';
+  | 'notification.giveSecret'
+  | 'notification.askHiddenValues';
 
 /** Compose the historical-view handler slice. Returns `undefined` when no
  *  deps are wired (the caller drops the slice); each handler self-gates
@@ -862,6 +871,7 @@ export const makeHistoryHandlers = (
       'notification.pending_asks',
       'notification.submitAnswer',
       'notification.giveSecret',
+      'notification.askHiddenValues',
     ],
     handlers: {
       'execution.recent': async (req) => handleExecutionRecent(deps, req),
@@ -869,6 +879,7 @@ export const makeHistoryHandlers = (
       'notification.pending_asks': async (_req, client) => handlePendingAsks(deps, client),
       'notification.submitAnswer': async (req) => handleSubmitAnswer(deps, req),
       'notification.giveSecret': async (req) => handleGiveSecret(deps, req),
+      'notification.askHiddenValues': async (req) => handleAskHiddenValues(deps, req),
     },
   };
 };

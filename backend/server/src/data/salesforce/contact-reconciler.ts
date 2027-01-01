@@ -39,7 +39,6 @@ import {
   canonicalizeMailingAddress,
   canonicalizePhone,
   isContactAnnualDate,
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_CONTACT_FIELDS,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   composePlatformRecordTargetId,
@@ -117,14 +116,12 @@ export class SalesforceContactReconciler implements VendorReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceContactSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
     const hiddenAt = this.birthdateHidden.get(connection.name);
     const birthdate = hiddenAt === undefined || this.now() - hiddenAt >= BIRTHDATE_RECHECK_MS;
     let yielded = false;
     try {
-      for await (const record of this.walk(connection, buildContactSoql(cursor, pageLimit, { birthdate }))) {
+      for await (const record of this.walk(connection, buildContactSoql(cursor, { birthdate }))) {
         yielded = true;
         yield record;
       }
@@ -137,7 +134,7 @@ export class SalesforceContactReconciler implements VendorReconciler {
       // first, which names `Birthdate` whenever it was asked for.
       if (!birthdate || yielded || !(error instanceof SalesforceSearchError) || error.status !== 400) throw error;
       let answered = false;
-      for await (const record of this.walk(connection, buildContactSoql(cursor, pageLimit, { birthdate: false }))) {
+      for await (const record of this.walk(connection, buildContactSoql(cursor, { birthdate: false }))) {
         if (!answered) this.birthdateHidden.set(connection.name, this.now());
         answered = true;
         yield record;
@@ -204,7 +201,6 @@ export class SalesforceContactReconciler implements VendorReconciler {
  *  run picks up where this one left off. */
 export const buildContactSoql = (
   cursor: number,
-  limit: number,
   options: { readonly birthdate?: boolean } = {},
 ): string => {
   // D-338 §10 — `Birthdate` only where the org shows it (`listUpdatedSince`), so it is not in
@@ -218,7 +214,6 @@ export const buildContactSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

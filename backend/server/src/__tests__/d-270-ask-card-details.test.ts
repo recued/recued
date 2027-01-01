@@ -315,20 +315,48 @@ describe("D-177 §N.15.9 — an approval of several shows every member's rows", 
     }, 'gateway.preflight.gathered'))).toBeNull();
   });
 
+  // 2026-12-28 — a hold writes the rows of an AI's own write down as every channel may show them.
+  it("an AI's own writes: what their written rows hide is read from the calls once the owner asks, for one and for several", async () => {
+    const calls = ['1', '2'].map((n) => {
+      const made = { checkpoint_id: n, run_id: 'run', step_state: {}, raw_op: { tier1_tool: 'work.create', op_args: { kind: 'asset', name: `Safe ${n}`, attributes: { room: 'Hall', pin: `made-up-${n}` } } } };
+      return { ...made, preflight_context: { held_details: heldCheckpointDetails({} as never, 'UTC', made as never) } };
+    });
+    const read = mk({ getAnchor: async () => null, getCheckpoint: async (id: string) => calls.find(({ checkpoint_id }) => checkpoint_id === id) ?? null });
+    for (const [asked, pins] of [[ask({ checkpoint_id: '1', run_id: 'run' }), ['made-up-1']], [gathered('1', '2'), ['made-up-1', 'made-up-2']]] as const) {
+      const covered = (await read(asked))!, open = (await read(asked, true))!;
+      expect(covered.filter(({ value }) => value === HIDDEN_SECRET_VALUE)).toHaveLength(pins.length);
+      expect(open.map(({ label }) => label)).toEqual(covered.map(({ label }) => label));
+      expect(open.filter(({ value }, index) => value !== covered[index]!.value).map(({ value }) => value)).toEqual(pins);
+      expect(await read(asked)).toEqual(covered);
+    }
+    // What its host wrote hides nothing and stays as it is: its call says less.
+    const reply = { ...calls[0]!, raw_op: { tier1_tool: 'case.reply', op_args: {} }, preflight_context: { held_details: [{ label: 'Reply', value: 'See you on Saturday.', ai_written: true }] } };
+    expect(await mk({ getAnchor: async () => null, getCheckpoint: async () => reply })(ask({ checkpoint_id: '1', run_id: 'run' }), true)).toEqual(reply.preflight_context.held_details);
+  });
+
   // 2026-12-23 — "Change 2 tasks" listed the one to tick off by its name alone, and two days' records as the same row.
   it("an AI's own writes: which one is ticked off, and each record's day, beside what each sends", async () => {
     const write = (tool: string, args: Record<string, unknown>, value_labels?: Record<string, Record<string, string>>) =>
       ({ checkpoint_id: 'cp', run_id: 'run', step_state: {}, raw_op: { tier1_tool: tool, op_args: args }, preflight_context: { value_labels } });
-    const page = (...calls: ReturnType<typeof write>[]) => mk({ getAnchor: async () => null, getCheckpoint: async (id: string) => calls[Number(id)] ?? null })(gathered(...calls.map((_, index) => String(index))));
+    // 2026-12-28 — as a hold writes it down, with its own rows beside it, and as an older version did, without them.
+    const page = async (...calls: ReturnType<typeof write>[]) => {
+      const read = (held: readonly unknown[]) => mk({ getAnchor: async () => null, getCheckpoint: async (id: string) => held[Number(id)] ?? null })(gathered(...held.map((_, index) => String(index))));
+      const rows = await read(calls.map((made) => ({ ...made, preflight_context: { ...made.preflight_context, held_details: heldCheckpointDetails({} as never, 'UTC', made as never) } })));
+      expect(await read(calls)).toEqual(rows);
+      return rows;
+    };
     const dentist = write('work.update', { kind: 'task', id: 't1', done: true }, { id: { t1: 'Call the dentist' } });
     const bill = write('work.update', { kind: 'task', id: 't2', due_at: 1 }, { id: { t2: 'Pay the gas bill' }, due_at: { 1: 'Mon 11 Jan → Fri 15 Jan' } });
     expect(await page(dentist, bill)).toEqual([{ label: '1 · Task', value: 'Call the dentist' }, { label: '1 · Done', value: 'Yes' },
       { label: '2 · Task', value: 'Pay the gas bill' }, { label: '2 · Due', value: 'Mon 11 Jan → Fri 15 Jan' }]);
     expect(await page(dentist, { ...dentist, raw_op: { ...dentist.raw_op, op_args: { kind: 'task', id: 't2', done: true } }, preflight_context: bill.preflight_context }))
       .toEqual([{ label: '1 · Task', value: 'Call the dentist' }, { label: '2 · Task', value: 'Pay the gas bill' }]);
-    const ran = (day: string) => write('episode.record', { day, records: [{ title: 'Ran 5 km', outcome: 'done' }] });
+    const ran = (day: string, title = 'Ran 5 km') => write('episode.record', { day, records: [{ title, outcome: 'done' }] });
     expect(await page(ran('2026-12-22'), ran('2026-12-21'))).toEqual([{ label: 'Done', value: 'Ran 5 km' },
       { label: '1 · Day', value: 'Tue 22 Dec 2026' }, { label: '2 · Day', value: 'Mon 21 Dec 2026' }]);
+    // D-433 — a card of different kinds: the day before what was done on it.
+    expect(await page(ran('2026-12-22', 'Swam'), dentist)).toEqual([{ label: '1 · Day', value: 'Tue 22 Dec 2026' }, { label: '1 · Done', value: 'Swam' },
+      { label: '2 · Task', value: 'Call the dentist' }, { label: '2 · Done', value: 'Yes' }]);
     // 2026-12-26 — what a schedule would run the recipe with, its key by name alone.
     const keyed = (city: string) => write('recipe.schedule', { recipe_id: 'me/weekly', mode: 'recurring', cron_expression: '0 8 * * 1',
       config: { city, api_key: `made-up-${city}`, body: `{"to":"${city}","pin":"made-up"}`, name: 'Door password', value: `made-up-${city}` } });

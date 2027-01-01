@@ -26,6 +26,10 @@
  *      refused at the ceiling and never coalesced. Its producers that can
  *      wait (a backfill that runs recipes, an AI answer) wait for `room`
  *      first, which bounds how far the queue grows past the marks.
+ *      Nor is a paid order's (D-196 §4.7): an order is paid once.
+ *    - D-427 §3.5 — nor is a file's arrival, for a start that fills it in.
+ *      Files can come by the thousand at once, so past half the keys one is
+ *      handed back (`onUnstarted`), to be kept until there is room.
  *
  *  Errors raised by `processEvent` are swallowed at the queue layer.
  *  The dispatcher's existing try/catch already handles recipe failures
@@ -41,7 +45,7 @@
  *  what cannot be told again; nothing is waited on but what is already
  *  running. */
 
-import { MAIL_FACT_EVENT_PLATFORM, type EventTrigger } from '@recued/contracts';
+import { MAIL_FACT_EVENT_PLATFORM, PAID_ORDER_EVENT_PLATFORM, type EventTrigger } from '@recued/contracts';
 import type { WarehouseEvent } from '@recued/warehouse-events';
 import type { TraceProgress } from './trace.js';
 
@@ -70,6 +74,11 @@ export const TRIGGER_QUEUE_PRODUCER_KEYS = TRIGGER_QUEUE_MAX_KEYS / 2;
  *  thing, whose recipe is slow, keep pace with it rather than pile up behind
  *  it. A mail fact's events are never coalesced, so a key can be this deep. */
 export const TRIGGER_QUEUE_PRODUCER_DEPTH = 32;
+
+/** An event that nothing tells again, so that it is never let go: a mail fact's, its fact's one announcement (read again,
+ *  the fact never fires again), a paid order's, and a file's arrival for a start that fills it in (D-427 §3.5). */
+export const isToldOnce = (trigger: Pick<EventTrigger, 'fills'>, event: Pick<WarehouseEvent, 'platform'>): boolean =>
+  event.platform === MAIL_FACT_EVENT_PLATFORM || event.platform === PAID_ORDER_EVENT_PLATFORM || trigger.fills !== undefined;
 
 /** One queued event, as `onUnstarted` is handed it. */
 export interface TriggerQueueEntry {
@@ -259,9 +268,13 @@ export const createTriggerDispatchQueue = (
     const key = queueKey(trigger.trigger_id, event.record_id);
     const existing = queues.get(key);
 
-    const mailFact = event.platform === MAIL_FACT_EVENT_PLATFORM;
+    const kept = isToldOnce(trigger, event);
     if (!existing) {
-      if (queues.size >= maxKeys && !mailFact) {
+      if (trigger.fills !== undefined && queues.size >= maxKeys / 2) {
+        handOver([entry]);
+        return false;
+      }
+      if (queues.size >= maxKeys && !kept) {
         droppedEvents += 1;
         try {
           deps.onOverflow?.({
@@ -280,7 +293,7 @@ export const createTriggerDispatchQueue = (
       return true;
     }
 
-    if (mailFact || existing.length < TRIGGER_QUEUE_MAX_DEPTH_PER_KEY) {
+    if (kept || existing.length < TRIGGER_QUEUE_MAX_DEPTH_PER_KEY) {
       existing.push(entry);
       return true;
     }

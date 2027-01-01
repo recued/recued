@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Schedule } from '@recued/scheduler';
-import { PREAPPROVAL_LIMITS, zoneOffsetMsAt } from '@recued/contracts';
+import type { NotificationMessage } from '@recued/notification';
+import { PREAPPROVAL_LIMITS, zoneOffsetMsAt, type PreapprovalMemberOutcome } from '@recued/contracts';
 import { createScheduleStore } from '../schedule-store.js';
 import { createAutoRunSettingsStore, createCircuitBreakerStore } from '../auto-run-scheduler.js';
 import { listAutoRun } from '../auto-run-handler.js';
@@ -17,10 +18,12 @@ import { createDishGroupStore } from '../dish-group-store.js';
 import { createPreapprovalRecipeSources } from '../preapproval-recipe-sources.js';
 import { createScheduler } from '../scheduler.js';
 import type { ExecuteHandlerDeps } from '../execute-handler.js';
+import { createPreapprovalEnds, saidOf } from '../preapproval-ends.js';
+import { stampExecuteResponseAuditRun, type ExecuteResponse } from '../types.js';
 import { preapprovalHash } from '../preapproval-invocations.js';
 import { createPreapprovalActivations } from '../storage/preapproval-activations.js';
 import { registerPreapprovalInvalidator } from '../storage/preapproval-lifecycle.js';
-import { fixtureRecipe, preparedPlan, repositoryFixture, decisionInput, ownerResponder } from './d-261-fixtures.js';
+import { fixtureRecipe, preparedMember, preparedPlan, repositoryFixture, decisionInput, ownerResponder } from './d-261-fixtures.js';
 
 const databases: Database.Database[] = [];
 const dirs: string[] = [];
@@ -53,12 +56,12 @@ const connect = (db = new Database(':memory:'), state = { now: 1_000, locked: fa
   return { db, state, schedules, autoRun, circuits, triggers, recipes, activations, repository, triggerIngress };
 };
 type Fixture = ReturnType<typeof connect>;
-const planFor = (f: Fixture, owner = true) => {
+const planFor = (f: Fixture, owner = true, expected_revision = 1) => {
   const plan = preparedPlan();
   if (owner) plan.origin = { mode: 'owner', owner_id: 'realm', entry: 'owner_ui', credential_id: ownerResponder.key,
     entry_tool_grants: [], recipe_grant_key: null, display_name: 'You', credential_label: null,
     source: { channel: 'user', actor: 'user_self', user_id: 'realm', client_token_id: ownerResponder.key } };
-  plan.request.activation = { kind: 'next_schedule', schedule_id: schedule().schedule_id, expected_revision: 1 };
+  plan.request.activation = { kind: 'next_schedule', schedule_id: schedule().schedule_id, expected_revision };
   plan.request.decision_deadline = 50_000; plan.request.dispatch_deadline = 90_000;
   plan.target = f.activations.prepareTarget(plan.request);
   return plan;
@@ -338,18 +341,175 @@ describe('D-261 activation in actual automation stores', () => {
     expect(first.schedules.get(schedule().schedule_id)!.next_run_at).toBeGreaterThan(60_000);
   });
 
-  it('a dispatching cancelled attempt keeps its rule parked, including after an uncertain outcome', async () => {
-    const f = connect(); f.schedules.set(schedule()); const approved = await approve(f);
+  const unclear = 'Recued cannot tell whether one of its actions went through, so it was stopped there.';
+  it('keeps its rule parked while a call of it is on its way, then leaves it off where nobody can tell what became of that', async () => {
+    const f = connect(), id = schedule().schedule_id; f.schedules.set(schedule()); const approved = await approve(f);
     f.state.now = 60_000;
     const run = await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
       run_id: 'run', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 });
     const claim = await f.repository.claimMember(run, approved.plan.members[0]!);
     f.repository.cancelExecution(approved.future_execution_ref);
     expect(f.activations.retire(approved.future_execution_ref)).toBe(false);
-    await f.repository.settleMember(claim, { status: 'in_doubt', message: 'No response', result: null });
-    await f.repository.finishRun(run, 'failed');
+    // The run is over, and its call is not.
+    expect(await f.repository.finishRun(run, 'failed')).toBe('in_doubt');
     expect(f.activations.retire(approved.future_execution_ref)).toBe(false);
-    expect(f.schedules.get(schedule().schedule_id)?.enabled).toBe(false);
+    expect(() => f.schedules.updateRun(id, { enabled: true })).toThrow(/Cancel it before enabling/);
+    await f.repository.settleMember(claim, { status: 'in_doubt', message: 'No response', result: null });
+    expect(f.activations.retire(approved.future_execution_ref)).toBe(true);
+    expect(f.schedules.get(id)).toMatchObject({ enabled: false, last_run_at: 60_000, last_status: 'error', last_error: unclear, consecutive_failures: 1 });
+  });
+
+  // 2027-01-01, the owner: *"fix it"*. Until then it stayed tied to that run for good.
+  it.each([['which was on', {}, true], ['which was off', { enabled: false }, false],
+    ['which they paused meanwhile', {}, false], ['which is for one time', { mode: 'one_shot', run_at: 60_000 }, false],
+  ] as const)('leaves a schedule %s to its owner after a run that nobody can tell the end of', async (what, more, left_off) => {
+    const f = connect(), id = schedule().schedule_id; f.schedules.set({ ...schedule(), ...more }); const approved = await approve(f);
+    f.state.now = 60_000;
+    const run = await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
+      run_id: 'run', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 });
+    if (what === 'which they paused meanwhile') f.schedules.updateRun(id, { enabled: false });
+    const before = (await f.repository.inspect(approved.proposal_id)).status_reason;
+    await f.repository.finishRun(run, 'in_doubt');
+    expect(f.activations.retire(approved.future_execution_ref)).toBe(true);
+    expect(f.schedules.get(id)).toMatchObject({ enabled: false, last_status: 'error', last_error: unclear, ...(left_off ? { consecutive_failures: 1 } : {}) });
+    expect(f.activations.describeSchedule(id)).toEqual({ enabled: false, lifecycle_revision: expect.any(Number) });
+    f.schedules.updateRun(id, { enabled: true });
+    expect(f.activations.resolveAutomationActivation('next_schedule', id, true)).toEqual({ kind: 'ordinary' });
+    f.schedules.updateRun(id, { enabled: false });
+    if (left_off) {
+      const next = planFor(f, true, f.activations.describeSchedule(id)!.lifecycle_revision);
+      Object.assign(next.request, { decision_deadline: 100_000, dispatch_deadline: 150_000 });
+      await approve(f, next);
+      expect(f.activations.describeSchedule(id)).toMatchObject({ enabled: true, preapproval: { execution_status: 'active' } });
+    }
+    // What its page says of the run is not changed by what they do with the schedule.
+    const page = await f.repository.inspect(approved.proposal_id);
+    expect(page).toMatchObject({ execution_status: 'in_doubt', status_reason: before });
+    expect(page.automation_left_off).toBe(left_off || undefined);
+  });
+
+  // How each end is told: `d-261-service.test.ts`. Here, what stands only in the run's own answer, or in what it threw.
+  const inAdvance = 'You approved this run in advance.';
+  const need = { kind: 'switch', pack_slug: 'billing', label: 'Billing' };
+  it.each<[string, 'failed' | 'succeeded', Partial<ExecuteResponse> | Error, { title: string; text: string; link?: string } | undefined]>([
+    ['what to put right, with its link', 'failed', { errors: [{ code: 'PACK_OP_OFF', message: 'Billing is off.' }], run_needs: [need] } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} Billing is off. Billing runs a program on your server that is switched off for you: turn it on under Self (you) on its Access tab.`,
+        link: '#packs/billing' }],
+    ['that it can go on in Chat', 'failed', { errors: [{ code: 'RECIPE_HAND_OFF', message: 'The form has a new field.' }] } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} The form has a new field. Open it to carry on in Chat.`, link: expect.stringContaining('run-1') as never }],
+    ['what broke off before it could answer', 'failed', new Error('The recipe is not installed.'),
+      { title: 'Reviewed mail failed', text: `${inAdvance} The recipe is not installed.` }],
+    ['that every item was refused', 'succeeded', { steps: [{ foreach: { items: 2, failed: 2 } }] } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} This run attempted items and every one was refused.` }],
+    ['which files it did not save', 'succeeded', { steps: [{ foreach: { items: 3, failed: 1, files_unsaved: 1 } }] } as never,
+      { title: 'Reviewed mail did not save every file', text: 'One file could not be saved. The run says which and why.', link: '#logs/run-1' }],
+    ['nothing when it worked', 'succeeded', { steps: [{ foreach: { items: 3, failed: 1 } }] } as never, undefined],
+    ['nothing of a check of the recipe\'s own, which the recipe can tell', 'failed', { errors: [{ code: 'RECIPE_FAIL_ON_TRIGGERED', message: 'No invoice is open.' }] } as never, undefined],
+    ['that the limit on AI calls was reached, which the recipe can\'t tell', 'failed', { errors: [{ code: 'AI_SCHEDULE_CALL_LIMIT_REACHED', message: 'This schedule\'s AI calls for today are used up.' }] } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} This schedule's AI calls for today are used up.` }],
+    // ⛔ An email it asked for on its way is no action of the plan: only the answer tells of it.
+    ['that an email was refused, without the mail server\'s words', 'failed', { errors: [{ code: 'MAIL_SEND_RECIPIENT_INVALID', message: '550 <alex@example.com>' }] } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} An email could not be sent. The run says which and why.` }],
+    ['that its emails are paused, which is not a refusal', 'succeeded', { steps: [{ foreach: { items: 2, failed: 2, mail_paused: 2 } }] } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} Email skipped. Automated email is paused for the recipients in Contacts.` }],
+    ['that the restart stopped it', 'failed', { errors: [{ code: 'run_killed', message: 'The run was stopped.' }], run_terminated: 'killed' } as never,
+      { title: 'Reviewed mail failed', text: `${inAdvance} The run was stopped before it finished.` }],
+    ['that the restart stopped it before it could answer', 'failed', Object.assign(new Error('The run was stopped.'), { code: 'run_killed' }),
+      { title: 'Reviewed mail failed', text: `${inAdvance} The run was stopped.` }],
+  ])('a run approved in advance tells the owner %s, once and not while the server stops', async (_what, state, answer, message) => {
+    const f = connect(); f.schedules.set(schedule()); const approved = await approve(f);
+    f.state.now = 60_000;
+    const run = await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
+      run_id: 'run-1', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 });
+    const told: NotificationMessage[] = [];
+    let stopping = true;
+    const ends = createPreapprovalEnds({ db: f.db, repository: f.repository, isStopping: () => stopping,
+      notify: async (sent) => { told.push(sent); } });
+    expect(await ends.tell(approved.future_execution_ref), 'it still runs').toBe(true);
+    await f.repository.finishRun(run, state, saidOf(answer instanceof Error ? { thrown: answer }
+      : stampExecuteResponseAuditRun({ success: state === 'succeeded', errors: [], steps: [], ...answer } as unknown as ExecuteResponse, 'run-1'), [], stopping));
+    expect(await ends.tell(approved.future_execution_ref), 'left for the next start').toBe(message === undefined);
+    expect(told).toEqual([]);
+    // Sealed until then: it can quote what a service answered. Looked for by its field names, quotes included: a bare word can turn
+    // up by chance in the random letters or the two times of sealed text, as "550" did on 2027-01-01.
+    const kept = () => f.db.prepare("SELECT payload_json FROM preapproval_outbox WHERE event_id LIKE '%:end'").pluck().get() as string;
+    expect(kept()).not.toMatch(/"(?:reason|no_news)"/u);
+    stopping = false;
+    for (let n = 0; n < 2; n += 1) expect(await ends.tell(approved.future_execution_ref)).toBe(true);
+    expect(kept(), 'and then erased').toBe('{}');
+    expect(told).toEqual(message === undefined ? [] : [{ title: message.title, text: message.text,
+      link_url: message.link ?? `#approvals/preapproval/${approved.proposal_id}` }]);
+  });
+
+  it.each([['one it had asked for was done', 'run-1', 'succeeded', 'was only partly done'], ['one it had asked for waits still', 'run-1', 'awaiting_approval', 'failed'],
+    ['one was done in another run', 'run-2', 'succeeded', 'failed']] as const)('says whether anything was done, of the actions that the yes did not cover: %s', async (_what, run_id, status, how) => {
+    const f = connect(); f.schedules.set(schedule()); const approved = await approve(f), told: NotificationMessage[] = [];
+    f.state.now = 60_000;
+    await f.repository.finishRun(await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
+      run_id: 'run-1', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 }), 'failed');
+    await createPreapprovalEnds({ db: f.db, repository: f.repository, asked: { list: async () => [{ run_id, status }] as never }, isStopping: () => false,
+      notify: async (sent) => { told.push(sent); } }).tell(approved.future_execution_ref);
+    expect(told.map(({ title }) => title)).toEqual([`Reviewed mail ${how}`]);
+  });
+
+  it('leaves a run to its automation once that has told them, unless the server stops meanwhile, when its message can be lost', async () => {
+    for (const stopping of [false, true]) {
+      const f = connect(); f.schedules.set(schedule()); const approved = await approve(f), told: NotificationMessage[] = [];
+      f.state.now = 60_000;
+      const run = await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
+        run_id: 'run-1', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 });
+      await f.repository.finishRun(run, 'failed');
+      let stops = stopping;
+      const ends = createPreapprovalEnds({ db: f.db, repository: f.repository, isStopping: () => stops, notify: async (sent) => { told.push(sent); } });
+      ends.told('another-run'); ends.told(undefined); ends.told('run-1');
+      stops = false;
+      expect(await ends.tell(approved.future_execution_ref)).toBe(true);
+      expect(told).toHaveLength(stopping ? 1 : 0);
+    }
+  });
+
+  it('leaves the message for the next start when the server begins to stop while it is made', async () => {
+    const f = connect(); f.schedules.set(schedule()); const approved = await approve(f), told: NotificationMessage[] = [];
+    f.state.now = 60_000;
+    await f.repository.finishRun(await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
+      run_id: 'run-1', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 }), 'failed');
+    let stops = false;
+    const inspect: typeof f.repository.inspect = async (...args) => { const read = await f.repository.inspect(...args); stops = true; return read; };
+    const ends = createPreapprovalEnds({ db: f.db, repository: Object.assign(Object.create(f.repository) as typeof f.repository, { inspect }),
+      isStopping: () => stops, notify: async (sent) => { told.push(sent); } });
+    expect([await ends.tell(approved.future_execution_ref), told]).toEqual([false, []]);
+    await createPreapprovalEnds({ db: f.db, repository: f.repository, isStopping: () => false, notify: async (sent) => { told.push(sent); } })
+      .tell(approved.future_execution_ref);
+    expect(told).toHaveLength(1);
+  });
+
+  // ⛔ A mail server's answer may name who the email was for.
+  it.each([['an action', 'The invoice is closed.'], ['an email', 'An email could not be sent. The run says which and why.']] as const)(
+    'quotes the approval\'s own record where the run said nothing itself: %s', async (what, why) => {
+    const f = connect(); f.schedules.set(schedule()); const told: NotificationMessage[] = [], plan = planFor(f);
+    plan.members = [preparedMember(what === 'an email' ? {} : { op_id: 'test/crm.invoice.update', ingredient_slug: 'test-crm', family: 'http' })];
+    const approved = await approve(f, plan);
+    f.state.now = 60_000;
+    const run = await f.repository.claimRun({ future_execution_ref: approved.future_execution_ref,
+      run_id: 'run-1', worker_id: 'worker', occurrence_key: 'due:60000', occurrence_sequence: 1 });
+    await f.repository.settleMember(await f.repository.claimMember(run, approved.plan.members[0]!), { status: 'failed', message: 'The invoice is closed.', result: null });
+    await f.repository.finishRun(run, 'failed');
+    await createPreapprovalEnds({ db: f.db, repository: f.repository, isStopping: () => false, notify: async (sent) => { told.push(sent); } })
+      .tell(approved.future_execution_ref);
+    expect(told.map(({ text }) => text)).toEqual([`${inAdvance} ${why}`]);
+  });
+
+  // The list has each action that failed, and a step that called another recipe before what failed there.
+  it.each([
+    ['an email in a recipe that it calls', [['test/recipe.run', "Local recipe 'reminder' failed: 550 <alex@example.com>"], ['core.mail.send', '550 <alex@example.com>']], 'STEP_FAILED',
+      { reason: 'An email could not be sent. The run says which and why.', no_news: false }],
+    ['the first action, though a check of the recipe\'s own stopped the run after it',
+      [['test/crm.invoice.update', 'The invoice is closed.'], ['test/crm.customer.update', 'The customer is gone.']], 'RECIPE_GUARD_TRIGGERED',
+      { reason: 'The invoice is closed.', no_news: false }],
+    ['the check alone, which the recipe can tell', [], 'RECIPE_GUARD_TRIGGERED', { reason: 'No invoice is open.', no_news: true }],
+  ] as const)('of what failed in a run it keeps %s', (_what, failed, code, said) => {
+    expect(saidOf({ success: false, errors: [{ code, message: 'No invoice is open.' }], steps: [] } as unknown as ExecuteResponse,
+      failed.map(([op_id, status_message]) => ({ op_id, status_message, status: 'failed' }) as PreapprovalMemberOutcome), false)).toMatchObject(said);
   });
 
   it('same-run retries retain the exact event payload identity', async () => {

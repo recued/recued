@@ -1,7 +1,7 @@
 /** Build a fixture draft from the actual engine result, with no dispatcher. */
-import { NS, regressionBytes, regressionJson, type NamespaceStores, type RecipeDefinition,
+import { HIDDEN_SECRET_VALUE, NS, regressionBytes, regressionJson, type NamespaceStores, type RecipeDefinition,
   type RecipeSimulationInput, type RecipeRegressionAssertion, type RecipeRunCaptureDraft,
-  RECIPE_REGRESSION_LIMITS, RECIPE_RUN_CAPTURE_LIMITS } from '@recued/contracts';
+  RECIPE_REGRESSION_LIMITS, RECIPE_RUN_CAPTURE_LIMITS, withoutSecrets } from '@recued/contracts';
 import { canonicalJSONStringifyStrict, sha256Hex } from '@recued/crypto';
 import type { ExecutionResult } from './types.js';
 import { simulateRecipe, recipeSimulationNeedsMock } from './recipe-simulation.js';
@@ -32,13 +32,17 @@ export const copyRecipeCaptureJson = <T>(input: T): T => {
 };
 const resultDigest = (value: unknown): string => capturedRecipeDigest(copyRecipeCaptureJson(value ?? null));
 const credential = /^(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|secret|client[-_]?secret|api[-_]?key|access[-_]?token|refresh[-_]?token|token|private[-_]?key)$/i;
+/** …and what an approval hides too (D-443, 2026-12-31): the `signing_secret` of a new webhook. ⛔ Only a value: a recipe's own setting
+ *  of such a name is a group of words, and `{{config.x}}` is where one goes in. */
+const holdsCredential = (key: string, value: unknown): boolean => credential.test(key)
+  || (typeof value === 'string' && !value.includes('{{') && withoutSecrets(key, value) === HIDDEN_SECRET_VALUE);
 export const redactRecipeCapture = <T>(value: T): { value: T; redactions: string[] } => {
   const redactions: string[] = [];
   const visit = (item: unknown,path: string): unknown => {
     if (Array.isArray(item)) return item.map((next,index) => visit(next,`${path}/${index}`));
     if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).map(([key,next]) => {
       const pointer = path + '/' + key.replace(/~/g,'~0').replace(/\//g,'~1');
-      if (credential.test(key)) { if (redactions.length < 200) redactions.push(pointer); return [key,'[redacted]']; }
+      if (holdsCredential(key,next)) { if (redactions.length < 200) redactions.push(pointer); return [key,'[redacted]']; }
       return [key,visit(next,pointer)];
     }));
     return item;

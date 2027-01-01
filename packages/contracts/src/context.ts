@@ -63,6 +63,13 @@ export interface ContextServer {
  *  given too: `{{context.connections.crm}}`. */
 export type ContextConnections = Readonly<Record<string, string>>;
 
+/** D-437 §4.2 — `context.import`: only while Recued reads one part of an import. Host-owned: a caller's own is dropped, so a
+ *  recipe run by hand has none and reads the beginning of its list. */
+export interface ContextImport {
+  /** Where this part begins, as the part before gave it (`next_position`). Absent for the first. */
+  readonly position?: string;
+}
+
 /** `context.caller` — the trusted, minimal recipe-visible projection of
  *  the server-authenticated execution source.
  *

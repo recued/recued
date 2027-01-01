@@ -7,14 +7,16 @@
 
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type {
-  AIOutput,
-  ChatDispatchContext,
-  ChatDispatchResult,
-  ChatModelRoutingLayer,
-  ChatModelSourceId,
-  InternalToolRegistry,
-  RecuedServerSignature,
+import {
+  TIER1_TOOL_DESCRIPTORS,
+  type AIOutput,
+  type ChatDispatchContext,
+  type ChatDispatchResult,
+  type ChatModelRoutingLayer,
+  type ChatModelSourceId,
+  type InternalToolRegistry,
+  type RecuedServerSignature,
+  type ToolEntry,
 } from '@recued/contracts';
 
 import {
@@ -216,6 +218,61 @@ describe('D-191 P6 — chat turn layer-consistent slot pins', () => {
     expect(aiInputs).toHaveLength(1);
     expect(aiInputs[0]!['llm.force_layer']).toBe('byok');
     expect(aiInputs[0]!['llm.pin_slot']).toBe('slot_2');
+  });
+});
+
+describe('D-191 P6 — the running note is written by the model its chat runs on', () => {
+  /** One turn that reads something and answers, in a store that closes such a turn with a note. */
+  const noteOf = async (session: string, model_pref: NonNullable<ChatTurnInput['model_pref']>): Promise<{ note: Record<string, unknown>; answer: Record<string, unknown> }> => {
+    const { readSessionCarry: _read, writeSessionCarry: _write, deleteSessionCarry: _delete, ...store } = createChatStore(makeDb());
+    store.createSession({ id: session, now: 1_000 });
+    store.setRollingBriefEnabled(true);
+    const catalog: ToolEntry[] = [{ ...TIER1_TOOL_DESCRIPTORS['work.read'], tier: 1 }];
+    const notes: Record<string, unknown>[] = [];
+    const answers: Record<string, unknown>[] = [];
+    const orchestrator = createChatOrchestrator({
+      chatStore: store,
+      registry: { ...emptyRegistry(), list: () => catalog, listByTier: () => catalog, getByName: (name) => catalog.find((tool) => tool.name === name) ?? null },
+      selfSignature,
+      executeAiCall: async (_manifest, aiInput) => {
+        if ('tool_results_since' in JSON.parse(String(aiInput['llm.prompt']))) {
+          notes.push(aiInput);
+          return { body: { intent: 'Look at the task', constraints: [], pending: [], findings: ['It is open.'], completed: [] } };
+        }
+        answers.push(aiInput);
+        return { body: { response: answers.length === 1 ? '' : 'It is open.', events: [], tool_calls: answers.length === 1 ? [{ tool: 'work.read', args: { kind: 'task', id: 't1' } }] : [] } };
+      },
+      mintId: mintCounter(session),
+      now: nextClock(),
+    });
+    await orchestrator.runTurn({ session_id: session, message: 'how is the task?', picker_state: { current: 'self' }, model_pref });
+    expect(notes).toHaveLength(1);
+    return { note: notes[0]!, answer: answers[0]! };
+  };
+  const modelOf = (input: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(['llm.model_hint', 'llm.force_layer', 'llm.pin_slot'].filter((key) => hasOwn(input, key)).map((key) => [key, input[key]]));
+
+  // Until 2026-12-29 its call named none of the three: a chat pinned to a model on its owner's own computer had its note
+  // written by the free pool's model, or by the other slot's.
+  it('on a picked slot: by that slot alone', async () => {
+    const { note, answer } = await noteOf('note-slot', { current: 'byok', source_id: 'slot_1' });
+    expect(modelOf(note)).toEqual({ 'llm.model_hint': 'fast', 'llm.force_layer': 'byok', 'llm.pin_slot': 'slot_1' });
+    expect(modelOf(note)).toEqual(modelOf(answer));
+  });
+
+  it('on the free pool, or on their own keys with no slot picked: by what the answer is asked of', async () => {
+    const pool = await noteOf('note-pool', { current: 'free_pool' });
+    expect(modelOf(pool.note)).toEqual({ 'llm.model_hint': 'fast', 'llm.force_layer': 'free' });
+    const keys = await noteOf('note-keys', { current: 'byok', model_hint: 'quality' });
+    expect(modelOf(keys.note)).toEqual({ 'llm.model_hint': 'quality', 'llm.force_layer': 'byok' });
+    expect(modelOf(keys.note)).toEqual(modelOf(keys.answer));
+  });
+
+  // The matcher takes a pinned slot only at a speed it has: asked for another, there is no note at all.
+  it('on a slot that thinks: at that speed', async () => {
+    const { note, answer } = await noteOf('note-thinks', { current: 'byok', source_id: 'slot_2', model_hint: 'thinking' });
+    expect(modelOf(note)).toEqual({ 'llm.model_hint': 'thinking', 'llm.force_layer': 'byok', 'llm.pin_slot': 'slot_2' });
+    expect(modelOf(note)).toEqual(modelOf(answer));
   });
 });
 

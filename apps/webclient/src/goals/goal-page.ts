@@ -11,6 +11,7 @@ import {
 import { approvalsShown, renderAskCard } from '@recued/ui-shared/approval-card';
 
 import { mountAsksPanel } from '../approvals/asks-panel.js';
+import { createHiddenValues } from '../approvals/hidden-values.js';
 import { aiAutomationAskLinks, askEmailLinks, heldAskChatLink, heldBatchCallLinks } from '../approvals/pending-chat-plans-store.js';
 import { renderPreapprovalAsk } from '../approvals/preapproval-route.js';
 import {
@@ -21,7 +22,7 @@ import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { mountGoalForm, type GoalFormMount } from './goal-form.js';
 import {
-  GOAL_ACTION_ATTR, GOAL_AUTOMATION_ATTR, GOAL_RESULT_ATTR, GOAL_STEPS_SLOT_ATTR, renderGoalAsk, renderGoalAutomations, renderGoalFoot, renderGoalHead, renderGoalNumber, renderGoalTrail,
+  GOAL_ACTION_ATTR, GOAL_AUTOMATION_ATTR, GOAL_COUNTED_ATTR, GOAL_RESULT_ATTR, GOAL_STEPS_SLOT_ATTR, renderGoalAsk, renderGoalAutomations, renderGoalFoot, renderGoalHead, renderGoalNumber, renderGoalTrail,
   renderGoalTell, renderGoalWork, type GoalHeadView, type GoalWorkView,
 } from './goal-page-parts.js';
 import { goalDayWords, goalResultCopied, goalWaitWords } from './goal-words.js';
@@ -100,9 +101,11 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
     painted.set(part, html);
     const el = parts[part]; const active = el.contains(doc.activeElement) ? doc.activeElement as HTMLElement : null;
     const typed = el.querySelector<HTMLInputElement>('input[name="value"]')?.value;
-    const open = new Set(Array.from(el.querySelectorAll(`details[open][${GOAL_RESULT_ATTR}]`)).map((one) => one.getAttribute(GOAL_RESULT_ATTR)));
+    // What it prepared, by its id, or the one list of what its number counts.
+    const folds = (): HTMLDetailsElement[] => Array.from(el.querySelectorAll<HTMLDetailsElement>(`details:is([${GOAL_RESULT_ATTR}], [${GOAL_COUNTED_ATTR}])`));
+    const open = new Set(folds().flatMap((one) => (one.open ? [one.getAttribute(GOAL_RESULT_ATTR)] : [])));
     el.innerHTML = html; el.hidden = html === '';
-    for (const one of el.querySelectorAll<HTMLDetailsElement>(`details[${GOAL_RESULT_ATTR}]`)) one.open = open.has(one.getAttribute(GOAL_RESULT_ATTR));
+    for (const one of folds()) one.open = open.has(one.getAttribute(GOAL_RESULT_ATTR));
     const field = el.querySelector<HTMLInputElement>('input[name="value"]');
     if (field !== null && typed !== undefined) field.value = typed;
     if (active === null) return;
@@ -160,6 +163,7 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
   /** The approvals listed here once: one that is not any more was answered, here or elsewhere. */
   const listed = new Set<string>();
   const rows = new Map<string, { of: string; readonly el: HTMLElement; readonly from: HTMLElement; card: HTMLElement }>();
+  const hiddenValues = createHiddenValues((args) => call('notification.askHiddenValues', args), () => { if (!disposed) paintWaits(); });
   const cardOf = (wait: GoalWaiting, previousCard: HTMLElement | undefined): HTMLElement => {
     const ask = asks?.get(wait.ask_id);
     if (ask === undefined) {
@@ -169,18 +173,20 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
       return el;
     }
     // Which goal it serves is said everywhere but on that goal's own page.
-    const { goals: _goals, ...model } = ask;
+    const { goals: _goals, ...model } = ask, hidden = hiddenValues.of(ask);
     return renderPreapprovalAsk(doc, ask) ?? renderAskCard(doc, model, {
+      ...hidden.handlers,
       onAnswer: (option_id, note) => panel.submitAnswer(ask.ask_id, option_id, note),
       onSecret: async (value, remember) => (await call('notification.giveSecret', { ask_id: ask.ask_id, value, remember }, { replay: false })).given,
-    }, { ...(previousCard !== undefined ? { previousCard } : {}), ...heldAskChatLink(ask), ...aiAutomationAskLinks(ask), ...askEmailLinks(ask), ...heldBatchCallLinks(ask),
+    }, { ...hidden.options, ...(previousCard !== undefined ? { previousCard } : {}), ...heldAskChatLink(ask), ...aiAutomationAskLinks(ask), ...askEmailLinks(ask), ...heldBatchCallLinks(ask),
       showSessionGrantTerms: true });
   };
   const waitOf = (wait: GoalWaiting): HTMLElement => {
     const name = wait.automation === undefined ? undefined : page?.automations.find((one) => one.key === wait.automation)?.name;
     const since = goalDayWords(wait.since, now());
     const from = wait.automation === undefined ? `Recued’s own work, since ${since}` : name === undefined ? `Since ${since}` : `“${name}”, since ${since}`;
-    const of = JSON.stringify(asks?.get(wait.ask_id) ?? wait.text); let row = rows.get(wait.ask_id);
+    const ask = asks?.get(wait.ask_id);
+    const of = JSON.stringify(ask === undefined ? wait.text : [ask, hiddenValues.of(ask).options]); let row = rows.get(wait.ask_id);
     if (row === undefined) {
       row = { of, el: doc.createElement('li'), from: doc.createElement('p'), card: cardOf(wait, undefined) };
       row.el.setAttribute(GOAL_WAIT_ATTR, wait.ask_id); row.from.className = 'goal-wait-from'; row.el.append(row.from, row.card);
@@ -357,8 +363,9 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
     const { goal } = page; const field = sent.querySelector<HTMLInputElement>('[name="value"]');
     const said = ((event as SubmitEvent).submitter as HTMLButtonElement | null)?.name === 'say' ? Number(((event as SubmitEvent).submitter as HTMLButtonElement).value)
       : field === null ? undefined : Number(field.value);
+    const from = sent.querySelector<HTMLInputElement>('[name="count_from"]:is([type="hidden"], :checked)')?.value ?? '';
     void act(async () => {
-      if (sent.hasAttribute('data-goal-start')) await call('goals.start', { goal_id, revision: goal.revision, ...(said !== undefined ? { value: said } : {}) }, { replay: false });
+      if (sent.hasAttribute('data-goal-start')) await call('goals.start', { goal_id, revision: goal.revision, ...(said !== undefined ? { value: said } : {}), ...(from !== '' ? { count_from: from } : {}) }, { replay: false });
       else if (said !== undefined) await call('goals.answer', { goal_id, value: said }, { replay: false });
       if (field !== null) field.value = '';
       await read();
@@ -377,7 +384,7 @@ export const mountGoalPage = (doc: Document, goal_id: string, options: GoalPageO
     draft: () => (form?.hasDraft() === true ? 'goal' : (parts.tell.querySelector('textarea')?.value.trim() ?? '') !== '' ? 'told' : undefined),
     pending: () => head.busy || form?.pending() === true || panel.hasInFlightWork() || [...steps.values()].some((one) => one.panels.some((each) => each.pending())),
     dispose: () => {
-      disposed = true; stop?.(); clearTimeout(soon); panel.dispose(); form?.dispose(); approvalsShown('goal', undefined);
+      disposed = true; stop?.(); clearTimeout(soon); panel.dispose(); form?.dispose(); hiddenValues.forget(); approvalsShown('goal', undefined);
       for (const one of steps.values()) for (const each of one.panels) each.dispose();
       host.remove();
     },

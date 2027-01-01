@@ -59,9 +59,11 @@ export const composedServer = async (packs: readonly PackByValue[] = []) => {
     cacheBlobs: app.cacheBlobs, warehouseBus: app.warehouseBus, contactStore: app.contactStoreRef,
     mailFactStore: storage.mailFactStoreRef, gateRegistry: storage.gateRegistry, accountStore: storage.accountStore,
     eventBus: storage.eventBus, keys: app.keys, connectionStore: app.connectionStoreRef,
-    workEntityStore: storage.workEntityStoreRef, enrichmentCascade: app.enrichmentCascadeRef });
+    workEntityStore: storage.workEntityStoreRef, enrichmentCascade: app.enrichmentCascadeRef,
+    ...(app.closingRecordsRef ? { closingRecordsRef: app.closingRecordsRef } : {}) });
   const execution = await composeExecutionContext({ storage, app, collection, baseVault: storage.baseVault,
     lateBound, env: { RECUED_SERVER_NAME: 'Front desk' } });
+  lateBound.publishRunSettledSink(app.chatRunSettledSink); // a chat is told what became of a change it asked for
   const backgroundServices = createBackgroundServiceRegistry(); drains.unshift(() => backgroundServices.stopAll());
   const ingress = await composeIngressRpcContext({ dbPath, storage, app, collection, execution, runtimeConfig,
     backgroundServices, getExposureMachine: () => undefined, getWsHandleForLockout: () => undefined });
@@ -75,6 +77,7 @@ export const composedServer = async (packs: readonly PackByValue[] = []) => {
   type InstallDeps = Parameters<typeof handlePacksInstall>[0];
   const installDeps = { recipeStore: storage.recipeStore, contractStore: app.contractStoreRef!, localManifestStore: createLocalManifestStore(storage.db!),
     registry: execution.executorConfig.manifests as never, recordsStore: storage.recordsStore!, packDir, now: () => Date.now(),
+    ...(execution.reconcileConnectionProfile !== undefined ? { reconcileConnectionProfile: execution.reconcileConnectionProfile } : {}),
     aroundUpdate: approvalAhead.around } as InstallDeps;
   const released = new Map(packs.map(({ manifest }) => [manifest.slug, manifest as unknown as PackFile]));
   const given = new Map(packs.flatMap(({ recipes }) => recipes.map((recipe) => [recipe.recipe_id, recipe] as const)));
@@ -98,7 +101,7 @@ export const composedServer = async (packs: readonly PackByValue[] = []) => {
     return read.manifest;
   };
   /** Installs one of the packs it was given as the owner does. */
-  const install = (slug: string): Promise<void> => installAs(parsed(current(slug)));
+  const install = (slug: string, choices: { chosen_connection?: string } = {}): Promise<void> => installAs(parsed(current(slug)), choices);
 
   /** The next release of an installed pack, installed as the update it is. A release moves the version its recipes name in
    *  every call to its records; `change` edits a recipe besides. */

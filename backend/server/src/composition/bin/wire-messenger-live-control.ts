@@ -267,7 +267,7 @@ const PASS_MODE_LABEL: Record<SessionGrantView['grant_mode'], string> = {
  *  op-scope axis present, by specificity (operations → ingredients →
  *  connections), or `any op` when the pass is unscoped (every axis "any"). */
 const permitsSummary = (grant: SessionGrantView): string => {
-  // By the names the server gave them ("Send mail"), where it printed "send-email" / "3 ops".
+  // By the names the server gave them ("Send an email"), where it printed "send-email" / "3 ops".
   const actions = passActionNames(grant);
   if (actions.length > 0) return actions.length === 1 ? actions[0]! : `${actions.length} actions`;
   const permits = shownPassPermits(grant);

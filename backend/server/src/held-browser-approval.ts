@@ -2,12 +2,13 @@
  *  else on the next page, and the same text may go into two different fields. */
 import {
   heldArgsPreview, summarizeArgsPreview,
-  type ApprovalValueLabels, type HeldBrowserStep, type HeldBrowserTarget, type ListedCall,
+  type ApprovalValueLabels, type HeldBrowserStep, type HeldBrowserTarget, type ListedCall, valuesAreCovered,
 } from '@recued/contracts';
 
 const pageName = ({ title, site }: { title: string; site: string }) => title ? `“${title}” (${site})` : site;
 const elementName = ({ role, label }: { role: string; label: string }) => label ? `${role} “${label}”` : role;
 const hiddenTyping = (read: HeldBrowserTarget | HeldBrowserStep | undefined): string | undefined => {
+  if (!valuesAreCovered()) return undefined;
   if (read && typeof read === 'object' && 'protected' in read && typeof read.protected === 'boolean') {
     return read.protected ? 'Not shown: the field is for a password, a sign-in code or a card' : undefined;
   }

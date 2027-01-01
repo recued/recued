@@ -3,9 +3,9 @@
  *  ⛔ Each check is an Argon2id hash (32 MiB, ~0.4 s of the main thread),
  *  run even for an unknown token so timing never says which tokens exist.
  *  Unbounded, sixteen bogus upgrades at once held `/health` for 37 s. Now a
- *  full queue is turned away without a check, and an address that keeps
+ *  full queue is turned away without a check, and a visitor who keeps
  *  failing is refused without one for a while. Driven over real sockets
- *  against `startServer`.
+ *  against `startServer`, as through a proxy on this computer.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -21,6 +21,7 @@ import {
   STRUCTURED_BEARER_LEN,
   STRUCTURED_BEARER_TOKEN_ID_LEN,
   UPGRADE_FAILURES_BEFORE_COOLDOWN,
+  UPGRADE_FAILURES_THROUGH_ONE_ADDRESS,
   UPGRADE_PAIRING_FAILURES_BEFORE_COOLDOWN,
   UPGRADE_VERIFY_MAX_IN_FLIGHT,
 } from '../ws-server.js';
@@ -42,12 +43,14 @@ let verifyCalls = 0;
 let holdVerify: Promise<void> | null = null;
 const sockets: WebSocket[] = [];
 
-const attempt = (bearer: string): Promise<Attempt> =>
+const VISITOR = '203.0.113.9';
+/** `null`: the proxy names nobody. */
+const attempt = (bearer: string, visitor: string | null = VISITOR): Promise<Attempt> =>
   new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, [
       WS_VERSION_SUBPROTOCOL,
       encodeBearerSubprotocol(bearer),
-    ]);
+    ], visitor === null ? {} : { headers: { 'x-forwarded-for': visitor } });
     sockets.push(ws);
     const closed = new Promise<number>((done) => { ws.once('close', (code: number) => done(code)); });
     let settled = false;
@@ -93,7 +96,7 @@ afterEach(async () => {
 });
 
 describe('the bearer check on an upgrade is bounded', () => {
-  it('an address whose checks keep failing is refused without another check', async () => {
+  it('a visitor whose checks keep failing is refused without another check, and the others behind that proxy get in', async () => {
     for (let i = 0; i < UPGRADE_FAILURES_BEFORE_COOLDOWN; i += 1) {
       const failed = await attempt(sprayed(i));
       expect(await failed.closed).toBe(4401);
@@ -103,6 +106,20 @@ describe('the bearer check on an upgrade is bounded', () => {
     const refused = await attempt(sprayed(UPGRADE_FAILURES_BEFORE_COOLDOWN));
     expect(refused).toMatchObject({ opened: false, status: 429 });
     expect(verifyCalls).toBe(UPGRADE_FAILURES_BEFORE_COOLDOWN);
+
+    const issued = await realTokens.issue({ client_kind: 'webclient' });
+    expect((await attempt(`${issued.token_id}.${issued.bearer}`, '198.51.100.22')).opened).toBe(true);
+  });
+
+  it.each([
+    ['a new name each time', (i: number) => `198.51.100.${i}`],
+    ['a proxy that names nobody', () => null],
+  ])('⛔ what comes through one address has a bound of its own: %s', async (_way, name) => {
+    for (let i = 0; i < UPGRADE_FAILURES_THROUGH_ONE_ADDRESS; i += 1) {
+      expect(await (await attempt(sprayed(i), name(i))).closed, `attempt ${i}`).toBe(4401);
+    }
+    expect(await attempt(sprayed(200), name(200))).toMatchObject({ opened: false, status: 429 });
+    expect(verifyCalls).toBe(UPGRADE_FAILURES_THROUGH_ONE_ADDRESS);
   });
 
   it('a success clears the count, so a device that got it right is not cooled down', async () => {

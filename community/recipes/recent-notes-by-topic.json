@@ -1,7 +1,7 @@
 {
   "recipe_id": "recent-notes-by-topic",
   "chat_exposed": true,
-  "version": 1,
+  "version": 2,
   "ttl": 60,
   "metadata": {
     "name": "Recent notes by topic",
@@ -29,7 +29,8 @@
       "args": {
         "weekdays": [1, 2, 3, 4, 5],
         "start_hour": 8,
-        "end_hour": 9
+        "end_hour": 9,
+        "once_a_day": true
       }
     }
   ],

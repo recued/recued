@@ -17,7 +17,8 @@
  *  Each answers with exactly one key, the reviewed executor's acknowledgement
  *  shape, so a caller can tell a confirmed answer from a malformed one. */
 
-import type { BrowserAuxiliaryButton, BrowserClickModifier, BrowserClickPoint, BrowserClickRefusal } from '@recued/contracts';
+import { BROWSER_TARGET_MISMATCH, readBrowserClickTarget, type BrowserTargetMismatch, type BrowserClickTarget, type BridgeFormGuard, type BrowserAuxiliaryButton,
+  type BrowserClickModifier, type BrowserClickPoint, type BrowserClickRefusal } from '@recued/contracts';
 import type { PageDatePointFocus, PageFormReceipt, PageInteractionWorld } from './page-inspect.js';
 import type { PageActionRefs } from './page-rebind.js';
 
@@ -27,6 +28,7 @@ export type PageFieldAnswer =
   | { blocked: true }
   | { protected: true }
   | { not_applied: string | BrowserClickRefusal }
+  | { target_mismatch: BrowserTargetMismatch }
   | { uncertain: true }
   | { partial_clicks: 1 | 2 }
   | { linked_download: string }
@@ -39,6 +41,18 @@ export type PageFieldAnswer =
   /** D-402 slice G (§4.1) — the row the step named its element by (`within`) no longer shows what it
    *  did, just before the change: nothing was done. */
   | { row_changed: string };
+
+export const targetRefusal = (reason: BrowserTargetMismatch) => ({ status: 'error' as const, error: {
+  code: 'value_not_applied' as const, message: BROWSER_TARGET_MISMATCH[reason] + ' Nothing was clicked.', target_mismatch: reason,
+} });
+
+/** Both executors validate the command before injecting the check into the page. */
+export const requiredClickTarget = (action: string, args: Record<string, unknown>): BrowserClickTarget | undefined | null => {
+  if (args.require_target === undefined) return undefined;
+  if (action !== 'click' || args.navigation_guard !== undefined || args.click_point !== undefined || args.click_modifiers !== undefined
+    || args.click_button !== undefined || args.click_count !== undefined || args.download_wait_ms !== undefined) return null;
+  return readBrowserClickTarget(args.require_target) ?? null;
+};
 
 export interface NavigationGuard { before_url: string; after_url: string }
 export const readNavigationGuard = (value: unknown): NavigationGuard | undefined | null => {
@@ -127,7 +141,7 @@ export type PageActionAddress = string | { url: string; frame_token: string };
  *  A code goes into a row of boxes that take one sign each as typing by hand puts it there: one sign to a box. */
 export const fillPageField = async (selector: string, value = '', address?: PageActionAddress, ref?: string | null,
   submit?: boolean | null, rowTexts?: string[] | null, rowCard?: string | null, delivery?: 'paste' | null,
-  secret?: 'code' | 'other' | null): Promise<PageFieldAnswer> => {
+  secret?: 'code' | 'other' | null, guard?: BridgeFormGuard): Promise<PageFieldAnswer> => {
   const inline = typeof address === 'object' ? address : undefined;
   const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
@@ -150,6 +164,8 @@ export const fillPageField = async (selector: string, value = '', address?: Page
   if (ref != null && !found?.isConnected) return { stale: true };
   const element = found as HTMLElement | null;
   if (!element) return { missing: true };
+  const blocked = submit && (globalThis as PageInteractionWorld).recuedFormRefusal?.(element, guard);
+  if (blocked) return { not_applied: blocked };
   const frameBinding = inline ? (globalThis as PageInteractionWorld).recuedFrameTarget : undefined;
   if (inline && !frameBinding?.claim(inline.frame_token, element)) return { stale: true };
   const inertOf = (globalThis as PageInteractionWorld).recuedInertOf
@@ -197,6 +213,8 @@ export const fillPageField = async (selector: string, value = '', address?: Page
     const owner = (from as HTMLInputElement).form;
     const form = from instanceof HTMLFormElement ? from : owner === undefined ? from.closest('form') : owner;
     if (!form) return { not_applied: 'It is in no form, so there is nothing to send.' };
+    const refusal = (globalThis as PageInteractionWorld).recuedFormRefusal?.(form, guard);
+    if (refusal) return { not_applied: refusal };
     const root = Node.prototype.getRootNode.call(form) as Node & ParentNode;
     const isSubmitter = (element: Element): element is HTMLButtonElement | HTMLInputElement => {
       const control = element as HTMLButtonElement | HTMLInputElement;
@@ -232,7 +250,7 @@ export const fillPageField = async (selector: string, value = '', address?: Page
         return { not_applied: problem ?? 'The form was not sent: a field: is not valid' };
       }
       preflight = false;
-      finish = (globalThis as PageInteractionWorld).recuedObserveFormSubmission?.(form, 'submitted');
+      finish = (globalThis as PageInteractionWorld).recuedObserveFormSubmission?.(form, 'submitted', guard);
       if (button) {
         root.addEventListener('click', observeClick, true);
         button.click();
@@ -746,7 +764,7 @@ export const fillPageField = async (selector: string, value = '', address?: Page
  *  format) is not sent, and the answer names the field. `ref`, when given, names the element
  *  instead of `selector`. Observe the outcome of the trusted submit event after
  *  site handlers have had the opportunity to cancel the browser's default. */
-export const submitPageForm = (selector: string, address?: PageActionAddress, ref?: string | null): PageFieldAnswer => {
+export const submitPageForm = (selector: string, address?: PageActionAddress, ref?: string | null, guard?: BridgeFormGuard): PageFieldAnswer => {
   const inline = typeof address === 'object' ? address : undefined;
   const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
@@ -774,6 +792,8 @@ export const submitPageForm = (selector: string, address?: PageActionAddress, re
   const owner = (found as HTMLInputElement).form;
   const form = found instanceof HTMLFormElement ? found : owner === undefined ? found.closest('form') : owner;
   if (!form) return { not_applied: 'It is in no form, so there is nothing to send.' };
+  const refusal = (globalThis as PageInteractionWorld).recuedFormRefusal?.(form, guard);
+  if (refusal) return { not_applied: refusal };
   const root = Node.prototype.getRootNode.call(form) as Node & ParentNode;
   const isSubmitter = (element: Element): element is HTMLButtonElement | HTMLInputElement => {
     const control = element as HTMLButtonElement | HTMLInputElement;
@@ -810,7 +830,7 @@ export const submitPageForm = (selector: string, address?: PageActionAddress, re
       return { not_applied: problem ?? 'The form was not sent: a field: is not valid' };
     }
     preflight = false;
-    finish = (globalThis as PageInteractionWorld).recuedObserveFormSubmission?.(form, 'submitted');
+    finish = (globalThis as PageInteractionWorld).recuedObserveFormSubmission?.(form, 'submitted', guard);
     if (button) {
       root.addEventListener('click', observeClick, true);
       button.click();
@@ -850,14 +870,18 @@ export const submitPageForm = (selector: string, address?: PageActionAddress, re
  *  as a person waits for the banner they want to come round; then it clicks, or answers what still covers
  *  it. A dialog over it is answered or closed first, so it is refused at once, as before. An element the
  *  page takes away meanwhile is `stale`, for the executor to find again (`page-rebind.ts`). */
-export const clickPageElement = async (selector: string, address?: PageActionAddress, ref?: string | null,
+export const clickPageElement = async (selector: string, address?: PageActionAddress | { url: string; require_target: BrowserClickTarget }, ref?: string | null,
   waitMs?: number | null, expectedHref?: string | null, rowTexts?: string[] | null, rowCard?: string | null,
   downloadMaxBytes?: number | null, downloadWaitMs?: number | null, downloadMaxFiles?: number | null,
   clickCount?: 2 | 3 | null, point?: BrowserClickPoint | null,
-  modifiers?: readonly BrowserClickModifier[] | null, hover?: boolean | null, button?: BrowserAuxiliaryButton | null): Promise<PageFieldAnswer> => {
-  const inline = typeof address === 'object' ? address : undefined;
-  const expectedUrl = inline?.url ?? (typeof address === 'string' ? address : undefined);
+  modifiers?: readonly BrowserClickModifier[] | null, hover?: boolean | null, button?: BrowserAuxiliaryButton | null,
+  guard?: BridgeFormGuard): Promise<PageFieldAnswer> => {
+  const binding = typeof address === 'object' && address ? address : undefined;
+  const inline = binding && 'frame_token' in binding ? binding : undefined;
+  const required = binding && 'require_target' in binding ? binding.require_target : undefined;
+  const expectedUrl = binding?.url ?? (typeof address === 'string' ? address : undefined);
   const initialUrl = location.href;
+  if (required?.url && initialUrl !== required.url) return { target_mismatch: 'url' };
   // Chrome passes arguments as JSON, so an absent one can arrive as null.
   if (document.documentElement.hasAttribute('data-recued-owner-surface')
     || (expectedUrl != null && initialUrl !== expectedUrl)) return { blocked: true };
@@ -889,6 +913,82 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   if (ref != null && !found?.isConnected) return { stale: true };
   if (!found) return { missing: true };
   const target = found as HTMLElement;
+  // A previous inspect can be stale by the time the pointer arrives. Read
+  // native state here, without constructing FormData (which fires page code).
+  let boundForm: HTMLFormElement | undefined;
+  const boundFields = new Map<string, { el: Element; name: string; type: string }>();
+  const formMismatch = (recipient: Element): BrowserTargetMismatch | undefined => {
+    if (!required?.form) return;
+    const owners = document.querySelectorAll(required.form);
+    const form = owners[0];
+    const unavailable = (el: Element) => !!el.closest('[inert],[aria-hidden="true"],[aria-disabled="true"],[aria-busy="true"],[data-recued-owner-surface]')
+      || el.matches(':disabled') || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || !el.getClientRects().length;
+    if (owners.length !== 1 || !(form instanceof HTMLFormElement) || boundForm && boundForm !== form
+      || !(target instanceof HTMLButtonElement || target instanceof HTMLInputElement) || target.type !== 'submit'
+      || target.form !== form || unavailable(target) || target.closest('label,a[href]')
+      || recipient.closest('button,input,label,a[href],select,textarea') !== target) return 'submitter';
+    // Form controls can shadow form.elements and the collection's namedItem.
+    const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')!.get!.call(form) as HTMLFormControlsCollection;
+    for (const field of required.fields) {
+      const matches = document.querySelectorAll(field.selector);
+      const el = matches[0];
+      if (matches.length !== 1 || !(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)
+        || el.form !== form || el.closest('form') !== form || !el.name || unavailable(el)
+        || HTMLFormControlsCollection.prototype.namedItem.call(controls, el.name) !== el
+        || el.closest('datalist,[aria-invalid="true"]') || world.recuedTypedSecrets?.has(el)
+        || /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/i.test(el.getAttribute('autocomplete') ?? '')) return 'form_control';
+      const original = boundFields.get(field.selector);
+      if (boundForm && (!original || original.el !== el || original.name !== el.name || original.type !== el.type)) return 'form_control';
+      if (!boundForm) boundFields.set(field.selector, { el, name: el.name, type: el.type });
+      if ('checked' in field) {
+        if (!(el instanceof HTMLInputElement) || el.type !== 'checkbox' || el.indeterminate
+          || el.hasAttribute('aria-checked') && el.getAttribute('aria-checked') !== String(el.checked)) return 'form_control';
+        if (el.checked !== field.checked) return 'form_value';
+      } else if ('selected' in field) {
+        if (!(el instanceof HTMLSelectElement) || el.multiple !== Array.isArray(field.selected)) return 'form_control';
+        const values = typeof field.selected === 'string' ? [field.selected] : field.selected;
+        if (el.selectedOptions.length !== values.length) return 'form_value';
+        for (const [index, value] of values.entries()) {
+          const option = el.selectedOptions[index];
+          if (!option || option.matches(':disabled') || option.closest('[hidden],[aria-hidden="true"],[aria-disabled="true"]')) return 'form_control';
+          if (option.value !== value) return 'form_value';
+        }
+      } else {
+        if (!(el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement && /^(text|number|email|url|tel|search|date)$/.test(el.type))) return 'form_control';
+        if (el.value !== field.value) return 'form_value';
+      }
+    }
+    boundForm = form;
+  };
+  // Check the identifier inside the control's own record, never a sibling's
+  // or a nested record's. A missing or ambiguous identifier proves nothing.
+  const targetMismatch = (recipient: Element = target): BrowserTargetMismatch | undefined => {
+    if (!required) return;
+    if (window !== window.top || target.ownerDocument !== document) return 'frame';
+    if (location.href !== initialUrl || !target.isConnected) return 'changed';
+    const formIssue = formMismatch(recipient);
+    if (formIssue) return formIssue;
+    const record = required.record;
+    if (!record) return;
+    try {
+      const container = target.parentElement?.closest(record.container);
+      // The actual hit can be in a nested record. A label also forwards
+      // activation to its associated control, potentially in a sibling.
+      const forwarded = recipient.closest('label')?.control;
+      if (!container || recipient.closest(record.container) !== container
+        || forwarded && forwarded.closest(record.container) !== container) return 'container';
+      const identifiers = [...container.querySelectorAll<HTMLElement>(record.selector)].filter(node =>
+        node.closest(record.container) === container && !node.closest('[aria-hidden="true"]')
+        && node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && node.getClientRects().length > 0);
+      if (identifiers.length !== 1) return 'identifier';
+      const normalize = (s: string) => s.replace(/\s+/gu, ' ').trim();
+      if (normalize(identifiers[0]!.innerText ?? '') !== normalize(record.text)) return 'record';
+    } catch { return 'selector'; }
+  };
+  const mismatch = targetMismatch();
+  if (mismatch) return { target_mismatch: mismatch };
+  const blocked = world.recuedFormRefusal?.(target, guard);
+  if (blocked) return { not_applied: blocked };
   const frameBinding = inline ? world.recuedFrameTarget : undefined;
   if (inline && !frameBinding?.claim(inline.frame_token, target)) return { stale: true };
   const liveButtons = (at?: { x: number; y: number }) => scrollButtons?.read(target, at) ?? [];
@@ -1029,7 +1129,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
       const name = field.getAttribute('aria-label') || field.getAttribute('name') || field.id || 'a field';
       formProblem = `The form was not sent: ${name.slice(0, 100)}: ${(field.validationMessage || 'is not valid').slice(0, 200)}`;
     };
-    const finish = world.recuedObserveFormSubmission?.(form, 'sent');
+    const finish = world.recuedObserveFormSubmission?.(form, 'sent', guard);
     if (control?.localName === 'button' || control?.localName === 'input') {
       root.addEventListener('click', observeClick, true);
       root.addEventListener('invalid', invalid, true);
@@ -1122,6 +1222,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
 
   let box = target.getBoundingClientRect();
   if (!svgLink && (box.width <= 0 || box.height <= 0)) {
+    if (required) return { target_mismatch: 'hidden' };
     if (hover) return { not_applied: 'The pointer target has no visible box.' };
     if (auxiliary) return { not_applied: `This target has no visible box for a ${button}-click.` };
     if (point != null) return { not_applied: 'This target has no visible box for a click position.' };
@@ -1142,7 +1243,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   // its own visible content. Require the link and its immediate click owner
   // to declare the same literal same-origin navigation before using the hit.
   const sharedNavigation = (hit: Element | null): string | undefined => {
-    if (!hit || hover || needsHit || multiClick || disclosure || expectedHref != null) return;
+    if (!hit || hover || needsHit || multiClick || disclosure || expectedHref != null || required) return;
     const owner = target.parentElement;
     if (!owner?.contains(hit) || !(target instanceof win.HTMLElement) || !target.matches('[role="link"]:not(a, area, button, input)')
       || target.closest('form, [aria-disabled="true"], [inert]') || inertOf(hit)
@@ -1330,7 +1431,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   };
   let spot = aim();
   while ('cover' in spot) {
-    if (vignetteCovers(spot.cover)) {
+    if (!required && vignetteCovers(spot.cover)) {
       // A vignette can keep covering the target until its own history entry is left.
       const previousPrint = JSON.stringify(marked?.print?.(target));
       const atPredecessor = await leaveVignette(spot.cover);
@@ -1349,6 +1450,8 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
     }
     if (Date.now() >= until || blockingDialog(spot.cover)) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
+    const changed = targetMismatch();
+    if (changed) return { target_mismatch: changed };
     if (!target.isConnected) return { stale: true };
     if (!contextMenu && target.matches(':disabled')) return { not_applied: 'It is disabled, so it was not clicked.' };
     spot = aim();
@@ -1367,11 +1470,15 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
   }
   if (svgLink && !within(target, spot.hit)) return { not_applied: 'No visible part of this SVG link could be clicked.' };
   if (multiClick && !within(target, spot.hit)) return { not_applied: `No visible part of this target could be ${gestureName}ed.` };
+  const { x, y, hit, navigationHref } = spot;
+  const receiver = hit && (within(target, hit) || navigationHref !== undefined) ? hit : target;
+  const changedTarget = targetMismatch(receiver);
+  if (changedTarget) return { target_mismatch: changedTarget };
   if (!guarded() || !sameObservedTarget()) return { stale: true };
   const moved = rowChanged();
   if (moved !== undefined) return { row_changed: moved };
-  const { x, y, hit, navigationHref } = spot;
-  const receiver = hit && (within(target, hit) || navigationHref !== undefined) ? hit : target;
+  const refusal = world.recuedFormRefusal?.(receiver, guard);
+  if (refusal) return { not_applied: refusal };
   const backdropAtPoint = () => {
     if (point == null || hover || multiClick || modifiers != null || !(receiver instanceof win.HTMLDialogElement)
       || !receiver.matches(':modal') || (receiver as HTMLDialogElement & { closedBy?: string }).closedBy !== 'any'
@@ -2066,12 +2173,17 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
     const numberBefore = number?.value;
     const popoversBefore = popoverState();
     const pressed = pointer('pointerdown', 1);
+    // A handler can recycle the record synchronously. Once the press
+    // starts, stop the rest of the gesture and keep delivery uncertain.
+    if (required && !canPress()) return false;
     const mouseDown = pressed && mouse('mousedown', 1, detail);
+    if (required && !canPress()) return false;
     let finishSelection: (() => void) | undefined;
     let finishTextSelection: void | (() => void) = undefined;
     if (mouseDown) {
       if (range && rangeBefore !== undefined) finishSelection = moveRangeAtPoint(range, rangeBefore);
       if (!range || canPress() && guarded() && hitsReceiver() && receiverEnabled()) focusOnPress();
+      if (required && !canPress()) return false;
       finishTextSelection = afterMouseDown?.();
       if (!range) {
         if (number && numberBefore !== undefined) finishSelection = spinNumber(number, numberBefore);
@@ -2096,6 +2208,7 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
       });
     }
     pointer('pointerup', 0);
+    if (required && !canPress()) return false;
     if (pressed && mouse('mouseup', 0, detail)) {
       finishTextSelection?.();
       finishSelection?.();
@@ -2150,9 +2263,10 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
     && !document.documentElement.hasAttribute('data-recued-owner-surface');
   const canPress = () => guarded() && currentDisclosure() && currentPage() && (!scrollButton || sameScrollButton()?.enabled === true)
     && (!scrollMarker || sameMarker())
+    && (!required || !targetMismatch(receiver) && rowChanged() === undefined && hitsReceiver() && canHit())
     && ((!needsHit && !spot.alternate && !disclosure && navigationHref === undefined) || hitsReceiver() && rowChanged() === undefined);
   const pointerDeliveryUncertain = async (): Promise<PageFieldAnswer> => {
-    if (location.hash === vignetteHash) {
+    if (!required && location.hash === vignetteHash) {
       const cover = topAt(doc, x, y);
       if (cover && covering(cover)) await leaveVignette(cover);
     }
@@ -2588,6 +2702,8 @@ export const clickPageElement = async (selector: string, address?: PageActionAdd
     }
     return { outputs: { hovered: true } };
   }
+  const beforePress = targetMismatch(receiver);
+  if (beforePress) return { target_mismatch: beforePress };
   if (!canPress()) return pointerDeliveryUncertain();
   if (auxiliary) return auxiliaryClick();
   if (multiClick) return gesture();

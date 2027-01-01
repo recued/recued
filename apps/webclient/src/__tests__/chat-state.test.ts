@@ -653,10 +653,9 @@ describe('PB7 webclient failure paint reducer', () => {
   });
 
   it('marks a model that spent its whole allowance before answering with the Settings affordance', () => {
-    // Its Thinking setting is there.
     const s = reduceChatThreadEvent(hydrated(), decoderFailure({ reason: 'output_limit' }));
     expect(s.turn_failures[0]).toMatchObject({ settings_link: true });
-    expect(s.turn_failures[0]?.text).toContain('turn its thinking off in Settings → AI / Models');
+    expect(s.turn_failures[0]?.text).toContain('try another model in Settings → AI / Models');
   });
 
   it('does not project non-failure, non-transparency, or unknown transparency payloads', () => {

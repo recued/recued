@@ -63,7 +63,7 @@ export const createPreapprovalBindingIdentities = (deps: PreapprovalBindingIdent
     if (authority.local_recipe) {
       const target = authority.local_recipe_id && deps.localRecipe?.(authority.local_recipe_id);
       if (!target) return unsupported('The installed local recipe identity is unavailable.');
-      return describePreapprovalInvocation(call, { family: 'mcp', label: call.manifest.name,
+      return describePreapprovalInvocation(call, { family: 'mcp',
         detail: `Run the reviewed ${target.publisher_id}/${target.recipe_id} recipe on this server.`,
         binding: json({ dispatcher_version: 1, local_recipe: target }), connection_id: null, account_id: null,
         children: [], child_inventory: { complete: true }, resources: [], dependencies: [],
@@ -95,7 +95,7 @@ export const createPreapprovalBindingIdentities = (deps: PreapprovalBindingIdent
       if (!request.argv[0]) return unsupported('The CLI executable is unresolved.');
       const program = describeProcessBinding({ command: request.argv[0], args: request.argv.slice(1), cwd: request.cwd,
         env: withFoldersAfterPath(process.env, located.path_after ?? []) });
-      return describePreapprovalInvocation(call, { family: 'cli', label: call.manifest.name, detail: call.manifest.description,
+      return describePreapprovalInvocation(call, { family: 'cli',
         binding: json({ dispatcher_version: 1, request, process: program }), connection_id: null, account_id: null,
         resources: [], dependencies: [], children: [], child_inventory: { complete: true }, nested_recipe: null,
       }, admission);
@@ -113,7 +113,6 @@ export const createPreapprovalBindingIdentities = (deps: PreapprovalBindingIdent
           env: buildStdioMcpEnvironment(request.launch.env) }) : null;
         const credential = pins.find(pin => pin.kind === 'connection_credential')!;
         return describePreapprovalInvocation(call, { family: 'mcp',
-          label: call.manifest.name, detail: call.manifest.description,
           binding: json({ dispatcher_version: 1, request, process, connection: pins[0]!, credential }),
           connection_id: pins[0]!.incarnation, account_id: credential.content_hash,
           resources: pins.map(({ until_phase: _phase, ...pin }) => pin), dependencies: pins,
@@ -135,9 +134,8 @@ export const createPreapprovalBindingIdentities = (deps: PreapprovalBindingIdent
   if (!call.catalog && slot === 'http' && Object.keys(wire).some(key => key === 'body_binary' || key.startsWith('body_file.'))) {
     return unsupported('A file upload requires a declared catalog upload binding.');
   }
-  const base: Pick<PreapprovalRuntimeIdentity, 'family' | 'label' | 'detail' | 'children' | 'child_inventory' | 'nested_recipe'> = {
-    family, label: call.manifest.name, detail: call.manifest.description,
-    children: [], child_inventory: { complete: true }, nested_recipe: null,
+  const base: Pick<PreapprovalRuntimeIdentity, 'family' | 'children' | 'child_inventory' | 'nested_recipe'> = {
+    family, children: [], child_inventory: { complete: true }, nested_recipe: null,
   };
   try {
     if (!call.catalog && slot === 'http') {
@@ -167,7 +165,8 @@ export const createPreapprovalBindingIdentities = (deps: PreapprovalBindingIdent
           return { field: file.field, file: described.snapshot.file };
         });
         if (total > upload.max_bytes!) return unsupported('The reviewed upload exceeds this operation\'s byte limit.');
-        uploaded = json({ kind: upload.kind, max_bytes: upload.max_bytes, text_parts: upload.text_parts, files });
+        uploaded = json({ kind: upload.kind, max_bytes: upload.max_bytes, text_parts: upload.text_parts, files,
+          ...(upload.tus !== undefined ? { tus: upload.tus } : {}) });
       }
       const body = uploaded ?? (request.method === 'GET' || request.method === 'HEAD' ? null
         : buildConnectionApiBody(wire, request.headers) ?? null);

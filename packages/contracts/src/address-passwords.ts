@@ -4,6 +4,7 @@
  *      postgres://shop:•••@db.example.org/shop          https://shop.example/export?user=mia&token=•••
  *      Server=db.example.org;User ID=shop;Password=•••   host=db.example.org user=shop password=•••
  *      cache.example.org:6380,password=•••,ssl=True      shop:•••@tcp(db.example.org:3306)/shop
+ *      https://hooks.slack.com/services/T024/B024/•••    https://api.telegram.org/bot4711:•••/sendMessage
  *
  *  The owner, 2026-12-26, asked about `DATABASE_URL=postgres://user:password@host`: "go ahead" with hiding only the password.
  *
@@ -185,6 +186,15 @@ const decoded = (text: string): readonly [text: string, places: readonly number[
 };
 const decodedName = (name: string): string => name.includes('%') ? decoded(name)[0] : name;
 
+// ---- The address of a webhook: `https://hooks.slack.com/services/T024/B024/…` -----------------------------------------------
+
+/** Whoever has such an address can post there: its key stands in the path. Slack, Discord and Telegram only, in the form that they give it.
+ *  ⛔ What says whose it is stays: the workspace, the webhook's number, the bot. At `evil-discord.com` everything stays: there it could be anything that is sent. */
+const WEBHOOK = /(?<![\w-])(?:hooks\.slack(?:-gov)?\.com\/(?:(?:services|triggers)(?:\/\w{1,30}){2}|workflows(?:\/\w{1,30}){3})\/|discord(?:app)?\.com\/api\/(?:v\d{1,2}\/)?webhooks\/\d{5,25}\/|api\.telegram\.org\/(?:file\/)?bot\d{4,15}(?::|%3A))([\w-]{20,200})(?![\w-])/gi;
+/** A key has a number, or large and small letters and then no hyphen either, unless it is as long as Telegram's. ⛔ `XXXXXXXXXXXXXXXXXXXXXXXX`,
+ *  `your-webhook-key-goes-here` and `Disable-ComputerRestore`, which something could run, are none. */
+const IS_A_KEY = /\d|^(?=.*[a-z])(?=.*[A-Z])(?:[A-Za-z]+|.{35,})$/;
+
 // ---- The whole text ---------------------------------------------------------------------------------------------------------
 
 const coversIn = (text: string, opens: Opens, isRun: boolean, mayRun: boolean, encoded = false): Cover[] => {
@@ -296,12 +306,13 @@ const coversIn = (text: string, opens: Opens, isRun: boolean, mayRun: boolean, e
   if (text.includes('WIFI:')) {
     for (const network of text.matchAll(/WIFI:(?:[A-Z]\d?:(?:\\.|[^;\\\r\n]){0,200};){0,8}?P:((?:\\.|[^;\\\r\n]){1,128})/g)) cover([network.index + network[0].length - network[1]!.length, network.index + network[0].length]);
   }
+  for (const hook of text.matchAll(WEBHOOK)) if (IS_A_KEY.test(hook[1]!)) cover([hook.index + hook[0].length - hook[1]!.length, hook.index + hook[0].length]);
   return covers;
 };
 
 /** `isRun`: whether this text is a command, a script or a file. */
 export const withoutPasswords = (text: string, opens: Opens, isRun = false): string => {
-  if (!/[=@]|WIFI:/.test(text)) return text;
+  if (!/[=@]|WIFI:|hooks\.slack|discord|telegram/i.test(text)) return text;
   let out = '', copied = 0;
   for (const [from, to] of coversIn(text, opens, isRun, isRun || !isNothingElse(text)).sort((one, other) => one[0] - other[0])) {
     if (from < copied) continue;

@@ -45,6 +45,8 @@ import {
   readProviderStringContinuation,
 } from '../../provider-pagination-guard.js';
 
+import { vendorLimit } from '@recued/ingredients';
+
 import { calendarSyncFailureOf, listedWindow, windowMoveMs } from './provider.js';
 import type {
   CalendarProvider,
@@ -394,6 +396,14 @@ const toAdapterError = (
   body: string,
   operation: string,
 ): CalendarAdapterError => {
+  // Google reports a reached limit as 403 or 429 (D-437 §4.7). Neither says anything about the sign-in.
+  if (vendorLimit(status, new Headers(), body, 0) !== undefined) {
+    return new CalendarAdapterError(
+      'quota_exceeded',
+      `gcal ${operation}: ${status} — rate limit / quota exceeded`,
+      body,
+    );
+  }
   if (status === 401 || status === 403) {
     const hint = status === 403 ? describeGcal403(body) : 'credentials rejected';
     return new CalendarAdapterError(
@@ -418,13 +428,6 @@ const toAdapterError = (
     return new CalendarAdapterError(
       'io_error',
       `gcal ${operation}: 410 Gone (sync token expired)`,
-      body,
-    );
-  }
-  if (status === 429) {
-    return new CalendarAdapterError(
-      'quota_exceeded',
-      `gcal ${operation}: 429 — rate limit / quota exceeded`,
       body,
     );
   }

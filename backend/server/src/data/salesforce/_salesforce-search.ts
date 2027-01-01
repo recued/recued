@@ -11,7 +11,10 @@
  *      eagerly so the harness can interrupt on budget exhaustion.
  *    - Caller-built SOQL string. Reconcilers compose `WHERE
  *      LastModifiedDate >= <iso>` filters + `ORDER BY LastModifiedDate
- *      ASC LIMIT <n>` themselves; this helper is pure transport.
+ *      ASC` themselves; this helper is pure transport. ⛔ No `LIMIT`:
+ *      the harness goes on from the last change it saw, so where a
+ *      bulk load changed more records in one second than the limit, it
+ *      got the same ones again for good (until 2026-12-29).
  *    - 503 (Salesforce's "Service Unavailable" — emitted under org
  *      concurrency limits) + 429 (less common on Query API but used
  *      under daily-limit pressure) backoff up to a small bounded count,
@@ -29,12 +32,15 @@
  *  Spec: D-130 § A.3. */
 
 import {
+  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_API_VERSION,
   resolveBearerAccessToken,
   type ConnectionAuth,
   type ConnectionRecord,
 } from '@recued/contracts';
+import { vendorLimit } from '@recued/ingredients';
 
+import { WAITED_OUT_MS } from '../../vendor-waits.js';
 import { defaultProviderApiFetch } from '../provider-api-fetch.js';
 import {
   ProviderPaginationError,
@@ -66,7 +72,7 @@ export interface RawSalesforceRecord {
 export interface SearchSalesforceObjectsOptions {
   /** Fully-formed SOQL string. The reconciler composes the SELECT
    *  list, the FROM clause, the optional `WHERE LastModifiedDate >=
-   *  <iso>` filter, and the `ORDER BY LastModifiedDate ASC LIMIT <n>`
+   *  <iso>` filter, and the `ORDER BY LastModifiedDate ASC`
    *  trailer. URL-encoding happens inside the helper. */
   soql: string;
 }
@@ -90,7 +96,7 @@ export interface SalesforceSearchDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Max rate-limit retries within one page fetch. Defaults to 3.
    *  After the cap, the helper throws `SalesforceRateLimitedError` and
-   *  the harness yields the task with `'budget_exhausted'`. */
+   *  the harness yields the task with `'vendor_budget_suspended'`. */
   rateLimitMaxRetries?: number;
 }
 
@@ -109,14 +115,13 @@ export class SalesforceAuthExpiredError extends Error {
   }
 }
 
-/** Thrown when 503 / 429 retries exhaust. */
+/** Thrown when its limit does not pass within seconds, and when it stays too busy (503). */
 export class SalesforceRateLimitedError extends Error {
   readonly code = 'SALESFORCE_RATE_LIMITED';
-  readonly retryAfterMs: number;
-  constructor(retryAfterMs: number) {
-    super(`Salesforce query rate-limited after retry budget — last Retry-After ${retryAfterMs}ms`);
+  /** `wait_ms`: how long Salesforce asked to wait, where it said so. */
+  constructor(readonly wait_ms: number | undefined) {
+    super("Salesforce's limit on calls is reached");
     this.name = 'SalesforceRateLimitedError';
-    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -181,6 +186,7 @@ export async function* searchSalesforceObjects(
         headers: {
           Authorization: `Bearer ${accessToken}`,
           Accept: 'application/json',
+          'Sforce-Query-Options': `batchSize=${PLATFORM_REFERENCE_BATCH_SIZE}`,
         },
       });
 
@@ -199,21 +205,17 @@ export async function* searchSalesforceObjects(
         continue;
       }
 
-      // 429 + 503 → backoff per Retry-After. Salesforce favors 503 for
-      // org concurrency limits + 429 for daily-quota pressure; treat
-      // both as transient.
-      if (response.status === 429 || response.status === 503) {
-        const retryAfterMs = parseRetryAfterMs(response, now);
-        if (attempt >= rateLimitMaxRetries) {
-          throw new SalesforceRateLimitedError(retryAfterMs);
-        }
-        attempt += 1;
-        await sleep(retryAfterMs);
-        continue;
-      }
-
       const errBody = await safeReadText(response);
-      throw new SalesforceSearchError(response.status, errBody);
+      // Too busy (503) passes like a limit.
+      const limit = vendorLimit(response.status === 503 ? 429 : response.status, response.headers, errBody, now());
+      if (limit === undefined) throw new SalesforceSearchError(response.status, errBody);
+      // A limit that passes within seconds is waited out here, a few times. A longer one ends the reading, and is kept for the
+      // connection. So does a 403 (`REQUEST_LIMIT_EXCEEDED`): the day's calls are used up, or too many run at once.
+      if (response.status === 403 || attempt >= rateLimitMaxRetries || (limit.wait_ms ?? 0) > WAITED_OUT_MS) {
+        throw new SalesforceRateLimitedError(limit.wait_ms);
+      }
+      attempt += 1;
+      await sleep(limit.wait_ms ?? 1_000);
     }
 
     for (const record of page.records ?? []) {
@@ -268,25 +270,6 @@ const readAccessToken = (auth: ConnectionAuth, connectionName: string): string =
   const token = resolveBearerAccessToken(auth);
   if (token === undefined) throw new SalesforceAuthExpiredError(connectionName);
   return token;
-};
-
-const parseRetryAfterMs = (
-  response: Response,
-  now: () => number,
-): number => {
-  const header = response.headers.get('Retry-After');
-  if (header === null) return 1_000;
-  const asInt = Number(header);
-  if (Number.isFinite(asInt) && asInt >= 0) {
-    // RFC 7231: delta-seconds variant.
-    return Math.min(asInt * 1_000, 60_000);
-  }
-  // RFC 7231: HTTP-date variant. Interpret as absolute time.
-  const asDate = Date.parse(header);
-  if (Number.isFinite(asDate)) {
-    return Math.max(0, Math.min(asDate - now(), 60_000));
-  }
-  return 1_000;
 };
 
 const safeReadText = async (response: Response): Promise<string> => {

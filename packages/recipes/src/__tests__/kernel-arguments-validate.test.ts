@@ -6,6 +6,22 @@ const recipe = (step: Record<string, unknown>) => ({ recipe_id: 'typed-kernel', 
   steps: [{ id: 'result', ...step }] as Record<string, unknown>[], prefetch_steps: [], output: { render: [{ type: 'json', source: 'step.result' }] } });
 const findings = (body: unknown) => validateRecipe(body).issues.filter(issue => issue.code.startsWith('kernel_argument_'));
 describe('explicit kernel argument admission', () => {
+  it('D-438 checks campaign inputs and leaves authority to the engine', () => {
+    const review = 'core.work-entity.campaign.review';
+    const op = 'core.work-entity.campaign.decide';
+    const args = { campaign: '{{config.campaign}}', revision: 1, id: '{{config.id}}', decision: 'keep' };
+    expect(findings(recipe({ op: review, args: { campaign: 'list' } }))).toEqual([]);
+    expect(findings(recipe({ op, args }))).toEqual([]);
+    expect(findings(recipe({ op: review, args: { contract_id: 'other' } })).map(i => i.code))
+      .toEqual(['kernel_argument_required', 'kernel_argument_unknown']);
+    expect(findings(recipe({ op, args: { campaign: 1, revision: 0, decision: 'delete', recipe_id: 'other' } }))
+      .map(i => [i.code, i.path])).toEqual([
+      ['kernel_argument_required', 'steps[0].args.id'], ['kernel_argument_type', 'steps[0].args.campaign'],
+      ['kernel_argument_range', 'steps[0].args.revision'], ['kernel_argument_enum', 'steps[0].args.decision'],
+      ['kernel_argument_unknown', 'steps[0].args.recipe_id'],
+    ]);
+  });
+
   it('D-434 asks for two strings and keeps event data and run identity out of the authored operation', () => {
     const op = 'core.webhook.conversation.track';
     const args = { event_ref: '{{context.webhook.event_ref}}', project: '{{config.project}}' };

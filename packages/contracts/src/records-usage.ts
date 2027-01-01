@@ -114,7 +114,14 @@ export interface RecordsUsageRecipe {
   steps?: unknown;
   prefetch_steps?: unknown;
   trigger_steps?: unknown;
+  /** Only `import` is read (D-437). */
+  output?: unknown;
 }
+
+const importOf = ({ output }: RecordsUsageRecipe): { save?: unknown } | undefined => {
+  const found = output !== null && typeof output === 'object' ? (output as { import?: unknown }).import : undefined;
+  return found !== null && typeof found === 'object' ? found : undefined;
+};
 
 /** The op id one step runs, or null.
  *
@@ -167,12 +174,18 @@ const opIdsIn = (steps: unknown, index?: PackOperationIndex): string[] => {
 
 /** Every op id the recipe names, across all three step arrays, in encounter
  *  order with duplicates kept (the caller dedupes on what it groups by). With
- *  an index, a step install lowered from a pack op counts as that op. */
-export const recipeOpIds = (recipe: RecordsUsageRecipe, index?: PackOperationIndex): string[] => [
-  ...opIdsIn(recipe.prefetch_steps, index),
-  ...opIdsIn(recipe.steps, index),
-  ...opIdsIn(recipe.trigger_steps, index),
-];
+ *  an index, a step install lowered from a pack op counts as that op.
+ *
+ *  D-437 — and the one an import saves with, which no step names. */
+export const recipeOpIds = (recipe: RecordsUsageRecipe, index?: PackOperationIndex): string[] => {
+  const save = importOf(recipe)?.save;
+  return [
+    ...opIdsIn(recipe.prefetch_steps, index),
+    ...opIdsIn(recipe.steps, index),
+    ...opIdsIn(recipe.trigger_steps, index),
+    ...(typeof save === 'string' && save !== '' ? [save] : []),
+  ];
+};
 
 export interface ResolvedOp {
   pack: RecordsUsagePack;
@@ -418,6 +431,16 @@ export const stepsAreAnalysable = (steps: unknown, index?: PackOperationIndex): 
  *  without one was trimmed, and it proves nothing. */
 export const isProvablyReadOnly = (
   recipe: RecordsUsageRecipe & { steps: unknown },
+  roster: PackOperationIndex,
+): boolean => importOf(recipe) === undefined && stepsOnlyRead(recipe, roster);
+
+/** D-437 — the same of an import's steps: they may do nothing but read, since a part can be run again.
+ *
+ *  ⛔ NEVER THE ANSWER TO "MAY THIS RUN UNASKED". Running such a recipe begins an import: it reads a vendor's
+ *  whole list and ends in a question to the owner. By its steps alone it was a view, and a pack's page runs a
+ *  view when it is looked at, and again on every change (found 2026-12-29, before any recipe used it). */
+export const stepsOnlyRead = (
+  { output: _output, ...recipe }: RecordsUsageRecipe & { steps: unknown },
   roster: PackOperationIndex,
 ): boolean => {
   const r = recipe as unknown as {

@@ -60,7 +60,7 @@ import type {
   SessionGrantRevokeRequest,
   SessionGrantView,
 } from '@recued/contracts';
-import { grantSwitchText, passActionNames, refusedSwitch, shownPassPermits, stopAllowingSummary } from '@recued/contracts';
+import { actionNameOrId, grantSwitchText, passActionNames, refusedSwitch, shownPassPermits, stopAllowingSummary } from '@recued/contracts';
 import type { RunModal } from '@recued/ui-shared';
 import type { PreapprovalCaller, RunPreapprovedWrite, StopAllowingResult } from '@recued/contracts';
 import { callerPreapprovalGroupKey } from '../contracts/caller-preapproval-panel.js';
@@ -85,7 +85,7 @@ import {
 } from '@recued/contracts';
 import { activeWorkGroups, historyOutcome, validRunYield, ERROR_CATEGORY_LABELS, CLI_FAILURE_LABELS } from './run-management.js';
 import { checkRunSearchSelection } from './run-search.js';
-import { canCompareRun } from './run-comparison.js';
+import { canCompareRun, gatewayCallId } from './run-comparison.js';
 import { createRunComparisonDialog } from './run-comparison-dialog.js';
 import { NEXT_SEARCH_RUN, PREVIOUS_SEARCH_RUN, MORE_SEARCH_RUNS, RUN_SEARCH_REVIEW_HOST, renderRunSearchReview, type RunSearchReview } from './run-search-review.js';
 import { programDisplayName } from '../settings/pack-programs-controls.js';
@@ -2573,10 +2573,24 @@ const runOutcomeCore = (detail: RunDetail): RunOutcomeCore => {
  * degradation stays a separate record warning because it does not change the
  * side-effect outcome.
  */
+/** What became of the last action of a run that was stopped or ran out of time, or of one still open. "On record": a local
+ *  program's is not. */
+const lastChangeWords = ({ does, status }: NonNullable<RunDetail['gateway']['last_change']>): string => {
+  switch (status) {
+    case 'succeeded': return `The last action on record, “${does}”, went through.`;
+    case 'in_doubt': return `Recued cannot tell whether “${does}” went through.`;
+    case 'pending':
+    case 'running': return `Whether “${does}” went through is not known yet.`;
+    default: return `The last action on record, “${does}”, did not go through.`;
+  }
+};
+
 export const projectRunOutcomeSummary = (
   detail: RunDetail,
 ): RunOutcomeSummary => {
   let core = runOutcomeCore(detail);
+  const last = detail.gateway.last_change;
+  if (last !== undefined) core = { ...core, detail: `${core.detail} ${lastChangeWords(last)}` };
   const recorded = historyOutcome(detail.audit);
   if (detail.audit.status === 'succeeded') {
     if (recorded.kind === 'refused') {
@@ -3607,7 +3621,7 @@ const formatExpiresIn = (grant: SessionGrantView, now: number): string => {
  *  the ingredient(s); append the bound connection as "via <conn>". */
 const passPermitsSummary = (grant: SessionGrantView): string => {
   const parts: string[] = [];
-  // By the names the server gave them ("Send mail"), where it printed "send-email".
+  // By the names the server gave them ("Send an email"), where it printed "send-email".
   const actions = passActionNames(grant);
   if (actions.length > 0) parts.push(actions.join(', '));
   const conns = shownPassPermits(grant).connection_names ?? [];
@@ -3756,10 +3770,11 @@ const renderApprovals = (detail: RunDetail): string => {
 const renderGatewayTraceRow = (trace: RunGatewayCallTraceEntry): string => `
   <li class="logs-detail-row">
     <div class="logs-trace-title">
-      <strong>${e(trace.ingredient)} / ${e(trace.tool)}</strong>
+      <strong>${e(trace.does ?? gatewayCallId(trace))}</strong>
       ${renderStatus(trace.verdict)}
     </div>
     <div class="logs-detail-meta">
+      ${trace.does === undefined ? '' : `<span>${e(gatewayCallId(trace))}</span>`}
       <span>ref ${e(trace.commit_id)}</span>
       <span>type ${e(trace.kind)}</span>
       <span>${e(formatStepTime(trace.dispatched_at))}</span>
@@ -3818,10 +3833,7 @@ const renderTriggerPreapproved = (
   return `
     <div data-trigger-preapproved>
       <p class="logs-detail-row">Ran without asking, as you allowed ${trigger !== undefined ? `for ${trigger}` : 'ahead'}:</p>
-      <ul class="logs-detail-list" role="list">
-        ${writes.map((write) => `<li class="logs-detail-row" data-trigger-preapproved-write="${e(write.preapproval_id)}">${e(write.op)} · ${
-          write.writes === 1 ? 'once' : `${String(write.writes)} times`}</li>`).join('')}
-      </ul>
+      ${preapprovedWrites(writes, 'data-trigger-preapproved-write')}
       ${controls}
     </div>
   `;
@@ -3850,9 +3862,9 @@ export interface RunStopAllowingView {
 export const LOGS_STOP_ALLOWING_KEY_ATTR = 'data-recued-logs-stop-allowing-key';
 export const LOGS_STOP_ALLOWING_NOTE_ATTR = 'data-recued-logs-stop-allowing-note';
 
-const callerWrites = (writes: ReadonlyArray<RunPreapprovedWrite>, preapprovalAttr: string): string => `
+const preapprovedWrites = (writes: ReadonlyArray<RunPreapprovedWrite>, preapprovalAttr: string): string => `
       <ul class="logs-detail-list" role="list">
-        ${writes.map((write) => `<li class="logs-detail-row" ${preapprovalAttr}="${e(write.preapproval_id)}">${e(write.op)} · ${
+        ${writes.map((write) => `<li class="logs-detail-row" title="${e(write.op)}" ${preapprovalAttr}="${e(write.preapproval_id)}">${e(actionNameOrId(write.op))} · ${
           write.writes === 1 ? 'once' : `${String(write.writes)} times`}</li>`).join('')}
       </ul>`;
 
@@ -3887,7 +3899,7 @@ const renderAlwaysPreapproved = (
     return `
     <div data-run-preapproved-always="${e(key)}">
       <p class="logs-detail-row">Ran without asking, as you allowed “Always” for ${e(held[0]!.caller_name ?? 'its caller')}:</p>
-      ${callerWrites(held, 'data-run-preapproved-write')}
+      ${preapprovedWrites(held, 'data-run-preapproved-write')}
       ${controls}
     </div>`;
   }).join('');
@@ -3930,7 +3942,7 @@ const renderPreapproved = (
     thisRun.length === 0 ? '' : `
     <div data-run-preapproved-this-run>
       <p class="logs-detail-row">Ran without asking, as you approved this run before it started:</p>
-      ${callerWrites(thisRun, 'data-run-preapproved-write')}
+      ${preapprovedWrites(thisRun, 'data-run-preapproved-write')}
     </div>`,
     renderAlwaysPreapproved(writes.filter((write) => write.caller !== undefined && write.this_run !== true), stop),
   ].join('');

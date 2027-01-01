@@ -37,6 +37,7 @@
  *  Spec: D-177 § N.13; landing order P6c. */
 
 import {
+  actionNameOrId,
   DELEGATION_RULE_MAX_USES,
   DELEGATION_RULE_TTL_MS,
   type ContractDefinitionView,
@@ -373,8 +374,9 @@ export const mountSuggestedRulesPanel = (
 
     const heading = doc.createElement('div');
     heading.className = 'sr-card-heading';
+    // Its id stands among the facets below.
     heading.textContent = `Let it happen without asking: ${
-      row.snapshot.operation_id ?? row.snapshot.ingredient_id
+      actionNameOrId(row.snapshot.operation_id ?? row.snapshot.ingredient_id)
     }`;
     info.appendChild(heading);
 

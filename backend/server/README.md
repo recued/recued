@@ -264,7 +264,7 @@ The main ones:
 | `PLUGIN_DATA` | -- | Set by an Agent Plugins host for each installed plugin. `recued --mcp` names the app by it when there is no `--app`, to find the key saved for that app |
 | `RECUED_RECOVERY_KEY` | -- | Recovery key for `recued archive` |
 | `RECUED_PAIR_CODE_TTL_MS` | 15 minutes | How long a pairing code lasts |
-| `RECUED_WEBHOOK_CLOCK_AUTHORITY_URL` | -- | Boot-pinned independent HTTPS time endpoint. It must return a fresh `Date` and exactly echo the request's `X-Recued-Clock-Nonce`; bounded cache-busting HEAD probes gate timestamped webhook profiles. Unset keeps them disabled. |
+| `RECUED_WEBHOOK_CLOCK_AUTHORITY_URL` | -- | An outside clock for the webhook types that check a message's time (Stripe, Paddle, Slack, signed with a timestamp). Unset: the server's own clock. It is an HTTPS address that returns a fresh `Date` and exactly echoes the request's `X-Recued-Clock-Nonce`, asked with bounded cache-busting HEAD probes. These types are off while the address can't be used, and turn messages away while it doesn't answer. |
 | `RECUED_VAULT_*` | -- | Vault entries (see **Credentials**) |
 | `RECUED_LLM_PROVIDER` | -- | Slot 1 provider (`anthropic`, `openai`, `openai-compatible` or `google`) |
 | `RECUED_LLM_MODEL` | -- | Slot 1 model name |
@@ -289,7 +289,7 @@ For a headless server, slot 1 can come from the environment, and then wins over 
 
 ```bash
 export RECUED_LLM_PROVIDER=openai
-export RECUED_LLM_MODEL=gpt-4.1-mini
+export RECUED_LLM_MODEL=gpt-6-luna
 export RECUED_LLM_API_KEY=sk-...
 ```
 

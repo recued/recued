@@ -5,6 +5,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { createFileLifecycleFixture as Factory } from './harness/file-lifecycle-backend.js';
+import { openMessageBox } from './helpers/message-box.js';
 
 let createFixture: typeof Factory;
 const target = resolve(`node_modules/.cache/chat-cloud-files-${crypto.randomUUID()}.mjs`);
@@ -39,6 +40,7 @@ const setup = async (browser: Browser, messenger = false, connectedPdf = false) 
   const input = page.locator('[data-recued-chat-route-input]'); await expect(input).toBeVisible();
   const dialog = page.getByRole('dialog', { name: 'Choose from Files' });
   const pick = async () => {
+    await openMessageBox(page);
     await page.getByRole('button', { name: 'Attach a file', exact: true }).click();
     await page.getByRole('button', { name: 'Choose from Files', exact: true }).click();
     await expect(dialog.getByRole('combobox')).toContainText('Google Drive · Work drive');

@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { RecordsExecutionBinding, RecordsImportResult, RecordsSchemaSnapshot } from '@recued/contracts';
 import { makeRecordsRpcHandlers } from '../../records-rpc-handler.js';
 import { createPreapprovalCodec } from '../../storage/preapproval-codec.js';
@@ -36,7 +36,7 @@ const openStore = () => createRecordsStore(db, {
 const run = (runId: string, lines: string[], dry_run = false, mapping: Record<string, unknown> = spec) => composeRecordsOperationExecutor(store.execute, runId)({
   binding: B.import, principal: 'user_self',
   args: { csv: ['Product,Price', ...lines].join('\n'), spec: mapping, dry_run },
-}) as RecordsImportResult;
+}) as Promise<RecordsImportResult>;
 const byName = (name: string) => store.ownerSearch({ owner, entity: 'product', filters: { name } }).records[0]!;
 const install = (bindings: Record<string, RecordsExecutionBinding> = B) => store.installNamespace({
   owner, version: 1, storage_schema_hash: B.import.storage_schema_hash,
@@ -51,17 +51,17 @@ beforeEach(() => {
   store = openStore();
   install();
 });
-afterEach(() => db.close());
+afterEach(() => { vi.restoreAllMocks(); db.close(); });
 
 it('reviews only committed import rows and reverses the reviewed safe set atomically', async () => {
-  run('initial', ['Almonds,7.25', 'Berries,10']);
+  await run('initial', ['Almonds,7.25', 'Berries,10']);
   const apples = byName('Almonds'), berries = byName('Berries');
   store.setQuota(owner, { row_limit: 4 });
   clock++;
   const lines = ['Almonds,100', 'Berries,200', 'Cocoa,300', 'Dates,400', 'Elderberries,500', 'Figs,600'];
-  expect(run('preview-only', lines, true)).toMatchObject({ updated: 2, written: 2, dry_run: true });
+  expect(await run('preview-only', lines, true)).toMatchObject({ updated: 2, written: 2, dry_run: true });
   expect(store.importUndo!.latest(owner, 'preview-only')).toBeNull();
-  expect(run('partial', lines)).toMatchObject({ updated: 2, written: 2, failed: 1, not_attempted: 1,
+  expect(await run('partial', lines)).toMatchObject({ updated: 2, written: 2, failed: 1, not_attempted: 1,
     halted_reason: expect.stringContaining('records_quota_exceeded') });
   const cocoa = byName('Cocoa'), dates = byName('Dates');
   store.execute({ binding: B.edit, principal: 'user_self',
@@ -120,10 +120,10 @@ it('keeps the first value across repeated overwrites and leaves a key-locked imp
   install({ ...B, create: { ...binding('create', 'product'), natural_key: ['name'] } });
   const { dedup_on: _dedup, ...keyedSpec } = spec;
   locked = true;
-  expect(run('locked', ['Almonds,'], false, keyedSpec).written).toBe(1);
+  expect((await run('locked', ['Almonds,'], false, keyedSpec)).written).toBe(1);
   locked = false;
   expect(store.importUndo!.latest(owner, 'locked')).toBeNull();
-  expect(run('repeated', ['Almonds,1', 'Almonds,2'], false, keyedSpec)).toMatchObject({ updated: 2 });
+  expect(await run('repeated', ['Almonds,1', 'Almonds,2'], false, keyedSpec)).toMatchObject({ updated: 2 });
   const receipt = store.importUndo!.latest(owner, 'repeated')!;
   expect(receipt.changed_rows).toBe(1);
   const target = { owner, receipt_id: receipt.receipt_id };
@@ -131,4 +131,37 @@ it('keeps the first value across repeated overwrites and leaves a key-locked imp
   expect(review.rows).toMatchObject([{ action: 'restore', fields: [{ field: 'price', previous: { text: 'Empty' }, current: { text: '2' } }] }]);
   await store.importUndo!.apply(target, review.revision!);
   expect(byName('Almonds').price).toBeNull();
+});
+
+/** Holds an import after its first 100 lines. What comes back lets it go on. */
+const holdAfterFirst = (): (() => void) => {
+  let go = (): void => {};
+  vi.spyOn(globalThis, 'setImmediate').mockImplementation(((next: () => void) => { go = next; }) as never);
+  return () => { vi.restoreAllMocks(); go(); };
+};
+const many = (count: number) => Array.from({ length: count }, (_, n) => `Product ${n},${n}`);
+
+it('undoes an import only once it is over, so that nothing of it stays behind', async () => {
+  const goOn = holdAfterFirst();
+  const going = run('long', many(250));
+  const receipt = store.importUndo!.latest(owner, 'long')!;
+  expect(receipt.changed_rows).toBe(100);
+  const target = { owner, receipt_id: receipt.receipt_id };
+  const early = await store.importUndo!.review(target, 0);
+  await expect(store.importUndo!.apply(target, early.revision!)).rejects.toMatchObject({ code: 'resource_changed' });
+  goOn();
+  expect(await going).toMatchObject({ written: 250 });
+  const review = await store.importUndo!.review(target, 0);
+  expect((await store.importUndo!.apply(target, review.revision!)).result).toEqual({ restored: 0, removed: 250, kept: 0 });
+});
+
+it('ends when Recued is locked meanwhile, instead of refusing every line that is left', async () => {
+  const goOn = holdAfterFirst();
+  const going = run('locked-halfway', many(250));
+  locked = true;
+  goOn();
+  expect(await going).toMatchObject({ written: 100, failed: 1, not_attempted: 149,
+    halted_reason: 'Recued was locked before the whole file was in. Unlock it, then import the file again.' });
+  locked = false;
+  expect(await run('again', many(250))).toMatchObject({ written: 150, replayed: 100, failed: 0 });
 });

@@ -7,6 +7,7 @@
  *
  *  Spec: D-192 (S4c2). */
 
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 
 import { createWarehouseEventBus } from '@recued/warehouse-events';
@@ -176,7 +177,7 @@ const driveOnce = async (
 ): Promise<{ watermark: string | null; ingestedIds: string[] }> => {
   reconciler.delta!.loadStartRef(connection.name, priorToken);
   const slims: GenericEngagementSlimRecord[] = [];
-  for await (const slim of reconciler.listUpdatedSince(connection, 0, 100)) {
+  for await (const slim of reconciler.listUpdatedSince!(connection, 0, 100)) {
     slims.push(slim as GenericEngagementSlimRecord);
   }
   for (const slim of slims) reconciler.selfIngest!(connection, connection.name, slim);
@@ -401,11 +402,11 @@ const makeDeltaContext = (): HousekeepingContext =>
     bus: createWarehouseEventBus(),
     now: (): number => FIXED_NOW,
     emitAuditRow: () => {},
-    // The selfIngest path never reads enrichmentStore / recipeStore / db — the
+    // The selfIngest path never reads enrichmentStore / recipeStore — the
     // reconciler owns its engagement store — so a minimal cast ctx is sound.
     enrichmentStore: {} as unknown as HousekeepingContext['enrichmentStore'],
     recipeStore: {} as unknown as HousekeepingContext['recipeStore'],
-    db: {} as unknown as HousekeepingContext['db'],
+    db: new Database(':memory:'),
   }) as unknown as HousekeepingContext;
 
 describe('D-192 S4c2 — harness delta cursor lifecycle', () => {

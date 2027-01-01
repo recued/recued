@@ -326,6 +326,36 @@ describe('D-410 slice 12d, its second part — the sweep opens a case on each or
     expect(w.notices).toHaveLength(1);
   });
 
+  it('keeps a paid order with nothing to send out of the late reads while still following the order', async () => {
+    const w = setup({ limits: { late_reads_per_sweep: 1 }, dishes: [{ dish_id: 'dsh_shop', recipe_id: 'shop-orders',
+      ai_automation: { ...SETTINGS, store_orders: { send_within_days: 2 } } }] });
+    await w.orders.sweep();
+    w.shop.put(order(1, NOW + MINUTE, { displayFulfillmentStatus: 'FULFILLMENT_NOT_REQUIRED' }));
+    w.shop.put(order(2, NOW + MINUTE));
+    w.at(NOW + 5 * MINUTE);
+    await w.orders.sweep();
+    w.shop.put(order(3, NOW + 6 * MINUTE));
+    w.at(NOW + 10 * MINUTE);
+    await w.orders.sweep();
+    w.at(NOW + DAY);
+    await w.orders.sweep();
+    // The first order never needed shipping. The second lost its last item just as it came due.
+    w.shop.change(2, NOW + 2 * DAY, { displayFinancialStatus: 'PARTIALLY_REFUNDED', displayFulfillmentStatus: 'FULFILLMENT_NOT_REQUIRED' });
+    w.at(NOW + 2 * DAY + 10 * MINUTE);
+    await w.orders.sweep();
+    expect(w.notices.map(n => n.message.text)).toEqual(['Order #1003 (GBP 45.00) is not sent yet, 2 days after it was paid.']);
+    expect(w.shop.reads.map(r => r.order_id)).toEqual(['gid://shopify/Order/3']);
+    for (const n of [1, 2]) {
+      expect(w.caseOf(n)).toMatchObject({ state: 'open', life: { state: 'paid', late_told: true } });
+    }
+    w.shop.change(1, NOW + 3 * DAY, { displayFinancialStatus: 'REFUNDED' });
+    w.shop.change(2, NOW + 3 * DAY, { displayFulfillmentStatus: 'UNFULFILLED' });
+    w.at(NOW + 3 * DAY + MINUTE);
+    await w.orders.sweep();
+    // A refund still matters. Adding items again does not restart the one late reminder.
+    expect(w.notices.slice(1).map(n => n.message.text)).toEqual(['Order #1001 (GBP 45.00) was refunded.']);
+  });
+
   it('reads again at most so many late orders a sweep, the rest at the next', async () => {
     const w = setup({ limits: { late_reads_per_sweep: 1 }, dishes: [{ dish_id: 'dsh_shop', recipe_id: 'shop-orders',
       ai_automation: { ...SETTINGS, store_orders: { send_within_days: 1 } } }] });

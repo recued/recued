@@ -8,7 +8,7 @@ const document = (): PermissionDocument => ({ title: 'Saved permission cases', c
 ] });
 const initial = (): PermissionWorkbenchView => ({ contract_id, supported: scenario !== 'unsupported', ...(scenario === 'unsupported' ? { reason: 'This agreement is inactive.' } : {}), revision: params.has('seed') ? 1 : 0,
   live_digest: 'live-1', grants: [{ entry_key: 'data.task', granted: false }], credentials: [{ id: 'assistant-token', label: 'Original assistant', active: true }],
-  catalog: [{ kind: 'collection', entry_key: 'data.task', label: 'Task collection' }, { kind: 'operation', entry_key: 'core.calendar.delete', label: 'Delete calendar event', ingredient: 'calendar-delete' }], catalog_truncated: false,
+  catalog: [{ kind: 'collection', entry_key: 'data.task', label: 'Your tasks' }, { kind: 'operation', entry_key: 'core.calendar.delete', label: 'Delete a calendar event', ingredient: 'calendar-delete' }], catalog_truncated: false,
   draft: params.has('seed') ? { revision: 1, digest: 'candidate-1', base_digest: 'live-1', created_at: Date.now(), document: document() } : null,
   drafts: params.has('seed') ? [{ revision: 1, title: 'Saved permission cases', created_at: Date.now() }] : [],
   history: params.has('seed') ? [{ kind: 'observed', sequence: 1, digest: 'grants-1', created_at: Date.now(), grants: [{ entry_key: 'data.task', granted: false }] }] : [], qualification: null });

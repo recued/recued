@@ -6,7 +6,7 @@
  *       the vendor's `oauth.token_endpoint` and parse the response.
  *    2. When the vendor declares an `oauth.access_token_introspect_url`
  *       (HubSpot deviates from RFC 6749 § 3.3 by NOT echoing `scope` on
- *       the token-exchange response), GET the introspection endpoint
+ *       the token-exchange response), query the introspection endpoint
  *       with the freshly-minted access token to read the granted-scope
  *       set.
  *
@@ -19,6 +19,8 @@
  *  Spec: D-129 § A.1 + P1.1 close memo step 6. */
 
 import {
+  HUBSPOT_OAUTH_INTROSPECT_URL,
+  HUBSPOT_OAUTH_TOKEN_URL,
   isValidOAuthEndpointUrl,
   resolveVendorOAuthEndpoints,
   resolveVendorOAuthRuntimeBase,
@@ -158,7 +160,7 @@ export const parseScopeString = (raw: string | undefined): string[] => {
 };
 
 /** Parse the granted-scope set from an introspection-endpoint response
- *  body. HubSpot's shape: `{ scopes: string[] }`. Future vendors that
+ *  body. HubSpot's shape: `{ active: true, scopes: string[] }`. Future vendors that
  *  need introspection but use a different shape can extend this with
  *  per-vendor branches; today the only consumer is HubSpot. */
 const parseIntrospectScopes = (raw: unknown): string[] => {
@@ -215,7 +217,7 @@ export interface CompleteVendorOAuthOptions {
  *
  *  Throws `VendorOAuthError` on any failure path; the rpc handler
  *  translates into `RpcError` for wire transport. Introspection
- *  failures are logged but not fatal — a missing-scopes scenario
+ *  failures are soft and never log the request. Missing permission evidence
  *  surfaces as `granted_scopes: []` so the dialog can warn the user
  *  to re-grant rather than blocking enrollment outright. */
 export const completeVendorOAuth = async (
@@ -286,25 +288,28 @@ export const completeVendorOAuth = async (
       isAbort ? 504 : 502,
       isAbort
         ? 'token exchange timed out while waiting for the vendor response'
-        : `token exchange failed: ${e instanceof Error ? e.message : String(e)}`,
+        : 'token exchange failed while contacting the vendor',
     );
   }
   if (!tokenRes.ok) {
-    const text = await tokenRes.text().catch(() => '');
+    // The description and other fields can echo credentials from the form.
+    const answer = await tokenRes.json().catch(() => null);
+    const error = answer && typeof answer === 'object' && 'error' in answer ? answer.error : undefined;
+    const reason = typeof error === 'string' && /^[a-z_]{1,40}$/.test(error) ? `, ${error}` : '';
     throw new VendorOAuthError(
       'token_exchange_failed',
       tokenRes.status,
-      `token exchange failed (${tokenRes.status}): ${text.slice(0, 200)}`,
+      `token exchange failed (${tokenRes.status}${reason})`,
     );
   }
   let tokenBody: unknown;
   try {
     tokenBody = await tokenRes.json();
-  } catch (e) {
+  } catch {
     throw new VendorOAuthError(
       'token_response_invalid',
       502,
-      `token endpoint returned malformed JSON: ${(e as Error).message}`,
+      'token endpoint returned malformed JSON',
     );
   }
   const parsed = parseTokenResponse(tokenBody);
@@ -324,6 +329,8 @@ export const completeVendorOAuth = async (
       opts.provider.oauth.access_token_introspect_url,
       parsed.access_token,
       fetcher,
+      opts,
+      token_endpoint,
     );
   }
 
@@ -355,10 +362,8 @@ export const completeVendorOAuth = async (
   };
 };
 
-/** Read the granted-scope set from the vendor's access-token
- *  introspection endpoint. HubSpot's URL pattern is
- *  `<base>/<access_token>` — the access token is path-positional and
- *  serves both as the resource id and the bearer credential.
+/** Read the granted-scope set after exchange. Only the fixed HubSpot
+ *  endpoint may receive its app secret, never an address from the caller.
  *
  *  Soft-failure semantics: a 4xx / 5xx response, malformed JSON, or
  *  a missing `scopes` field all return `[]`. The token exchange
@@ -370,15 +375,26 @@ const introspectGrantedScopes = async (
   introspect_url: string,
   access_token: string,
   fetcher: HttpFetcher,
+  opts: CompleteVendorOAuthOptions,
+  tokenEndpoint: string,
 ): Promise<string[]> => {
-  // The access token is itself a credential and becomes path material below.
-  // Keep introspection's documented soft-failure semantics, but never call an
-  // unsafe endpoint even if a restored/provider object bypassed registry checks.
   if (!isValidOAuthEndpointUrl(introspect_url)) return [];
-  const url = `${introspect_url}/${encodeURIComponent(access_token)}`;
+  const hubspot = opts.provider.vendor === 'hubspot' || tokenEndpoint === HUBSPOT_OAUTH_TOKEN_URL;
+  let url = introspect_url;
+  let init: Parameters<HttpFetcher>[1] = { method: 'GET' };
+  if (hubspot) {
+    if (tokenEndpoint !== HUBSPOT_OAUTH_TOKEN_URL || url !== HUBSPOT_OAUTH_INTROSPECT_URL || !opts.client_secret) return [];
+    init = {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: opts.client_id, client_secret: opts.client_secret,
+        token_type_hint: 'access_token', token: access_token }).toString(),
+    };
+  } else {
+    url += '/' + encodeURIComponent(access_token);
+  }
   let res: Awaited<ReturnType<HttpFetcher>>;
   try {
-    res = await fetcher(url, { method: 'GET' });
+    res = await fetcher(url, init);
   } catch {
     return [];
   }
@@ -389,5 +405,6 @@ const introspectGrantedScopes = async (
   } catch {
     return [];
   }
+  if (hubspot && (!body || typeof body !== 'object' || !('active' in body) || body.active !== true)) return [];
   return parseIntrospectScopes(body);
 };

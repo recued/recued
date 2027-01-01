@@ -66,6 +66,14 @@ describe('a draft from the AI’s answer', () => {
     });
   });
 
+  it('looks for words without the line break behind them: a reply can end with its answer', () => {
+    const rules = [...goodAnswer().rules.slice(0, 3), { target: { variable: 'state' }, source: 'body', find: { kind: 'keyword_map', cases: [{ contains: ' Delivered\n\n', value: 'delivered' }] } }];
+    const { definition } = draftFromAnswer({ ...goodAnswer(), rules }, ups, undefined, specOf);
+    expect(definition.rules[3]!.find).toEqual({ kind: 'keyword_map', cases: [{ contains: 'Delivered', value: 'delivered' }] });
+    const reply = { ...ups, subject: 'Re: UPS Update', body_text: 'Delivered' };
+    expect(runRulesPass({ ...definition, entrance: { ...definition.entrance, variables: [] } }, shipment, reply)).toMatchObject({ facts: [{ variables: { state: 'delivered' } }] });
+  });
+
   it('drops what cannot be used, rule by rule, and names each', () => {
     const answer = goodAnswer();
     answer.entrance.conditions.push({ field: 'subject', op: 'domain_is', value: 'x' });

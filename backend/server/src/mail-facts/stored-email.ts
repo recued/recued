@@ -1,10 +1,10 @@
 /**
  * D-315 §4.4, §6 — mail that already arrived, read the way the ingest read it.
  *
- * The stored row keeps the subject, the body text, the sender's address and
- * the labels; it drops the HTML, the headers and the sender's name (§4.4). A
- * template's preview (§6.2) and a backfill (§6.3) read an email as the passes
- * read it at ingest, so they fetch it again from its provider
+ * The stored row keeps the subject, the body text, the sender's address, the
+ * labels and which email it answers; it drops the HTML, the other headers and
+ * the sender's name (§4.4). A template's preview (§6.2) and a backfill (§6.3)
+ * read an email as the passes read it at ingest, so they fetch it again from its provider
  * (`MailProvider.fetchMessage`) and build the same input the ingest builds.
  *
  *   - **The RFC message id must still match.** An IMAP id is `UID@folder` with
@@ -12,9 +12,9 @@
  *     under the same UID. A mismatch is treated as the email being gone.
  *   - **When it cannot be fetched** — the provider has no single-message read,
  *     no longer has the message, or the read failed — the STORED COPY is used,
- *     and the result says so: no HTML, no headers, no sender name, no
- *     attachments, and never an owner request (whether the account sent it is
- *     the provider's record, which the stored copy does not carry, §7.4).
+ *     and the result says so: no HTML, no header but In-Reply-To, no sender
+ *     name, no attachments, and never an owner request (whether the account
+ *     sent it is the provider's record, which the stored copy does not carry, §7.4).
  *   - **An attachment is named by the file the ingest made of it**
  *     (`inboundFileRecordId`), derived the same way, so a `file` variable a
  *     backfill reads points at that file — from the email's id when it was
@@ -142,9 +142,9 @@ export const storedLabels = (record: CollectionRecord): string[] => {
   return [...labels];
 };
 
-/** The stored copy as the passes read it: no HTML, headers, sender name or
- *  attachments. `withBody: false` skips reading the body (a first cut on the
- *  hot fields alone). */
+/** The stored copy as the passes read it: no HTML, sender name or attachments,
+ *  and of the headers only what it answers. `withBody: false` skips reading the
+ *  body (a first cut on the hot fields alone). */
 export const storedCopyEmail = async (
   deps: StoredEmailDeps,
   record: CollectionRecord,
@@ -159,6 +159,7 @@ export const storedCopyEmail = async (
     from_address: address,
     from_name: '',
     headers: {},
+    in_reply_to: hotString(record, 'in_reply_to'),
     labels,
     relationships: deps.relationshipsOf?.(address) ?? [],
     attachments: [],

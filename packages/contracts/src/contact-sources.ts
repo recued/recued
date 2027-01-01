@@ -180,6 +180,9 @@ export interface ContactSourceCycleCounts {
    *  the leaf could not prove it saw everything, so NOTHING was disconnected this
    *  cycle — fail-closed, and worth seeing. */
   complete: boolean;
+  /** D-437 — how many requests to the vendor the walk took. Absent: none (a CRM's own copy was read), or a cycle of an
+   *  older version. */
+  requests?: number;
 }
 
 /** D-205 #5 — one CRM record the user could pull into their contact graph, as

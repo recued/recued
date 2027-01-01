@@ -152,7 +152,8 @@ export const createChatQueueView = (conn: ChatQueueClient, changed: () => void,
     // only when it asks for something: it did not finish, or a repeated
     // message was folded into it — D-265 runs A/A once, so running it again is
     // the one way to get a second answer to the same words.
-    const shown = pending.length > 0 ? pending : needsRetry(latest) ? [latest] : [];
+    // D-433 — nor a quiet one: the card itself shows each line's answer.
+    const shown = pending.length > 0 ? pending.filter(turn => turn.quiet !== true) : needsRetry(latest) ? [latest] : [];
     if (shown.length === 0 && !errors.has(session)) return null;
     const paused = isServerPausedNow();
     for (const turn of shown) {

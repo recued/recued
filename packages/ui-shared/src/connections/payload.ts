@@ -30,6 +30,7 @@ import {
   getFileVendorDeclaration,
   getMessengerVendorDeclaration,
   getVendorProvider,
+  oauthScopeDefaults,
   resolveMessengerConnectionIngressMode,
 } from '@recued/contracts';
 import type { ConnectionAuth, ConnectionKind, ConnectionView } from '@recued/contracts';
@@ -288,7 +289,7 @@ export const buildConnectionEditDialogPatch = (
     values['auth.target_origin'] = view.managed_oauth.target_origin;
     values['auth.requested_scopes'] = JSON.stringify(view.managed_oauth.requested_scopes);
     if (view.managed_oauth.required_scopes !== undefined) values['auth.required_scopes'] = JSON.stringify(view.managed_oauth.required_scopes);
-    values['auth.scopes'] = (view.managed_oauth.required_scopes ?? view.managed_oauth.requested_scopes).join(' ');
+    values['auth.scopes'] = oauthScopeDefaults(view, view.managed_oauth.required_scopes ?? view.managed_oauth.requested_scopes).join(' ');
     if (view.managed_oauth.imported === true) values['auth.imported'] = 'true';
   }
 

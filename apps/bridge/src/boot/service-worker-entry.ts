@@ -577,6 +577,8 @@ const bridgeServiceWorkerMain = async (): Promise<BridgeServiceWorkerHandle | un
             row_checks: true,
             // 2026-11-21 (D-402, task P) — and the card a step's element sits in, by the kind the step names.
             card_rows: true,
+            target_checks: true,
+            form_target_checks: true,
             // 2026-11-21 (D-402, task H) — a click or a sent form watched, and a page waited for to change, up to 30 s.
             long_waits: true,
             // 2026-11-20 — a read asked to settle waits for the page to stop changing (`page-settle.ts`).

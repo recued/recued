@@ -51,6 +51,8 @@ import {
   type ContactSourceListFn,
   type ContactSourceRecord,
 } from '../contact-source-sync.js';
+import { createWarehouseEventBus } from '@recued/warehouse-events';
+import { triggerSourceReady } from '../triggers/backfill-state.js';
 
 let dir: string;
 let db: Database.Database;
@@ -162,6 +164,51 @@ describe('D-205 #4b — full_import creates', () => {
     expect(out.created).toBe(0); // ← the graph grows by exactly the people you have not emailed
     expect(out.hydrated).toBe(1);
     expect(store.list({ limit: 10 })).toHaveLength(1);
+  });
+});
+
+describe('who was in the book when it was connected starts no recipe (D-437 ruling 3)', () => {
+  /** The people the last cycle added, and whether each starts the recipes that wait for a new contact. */
+  let news: string[];
+  beforeEach(() => {
+    news = [];
+    const bus = createWarehouseEventBus();
+    bus.subscribe('**', (event) => {
+      news.push(`${event.event_kind} ${store.get(event.record_id)!.name}${triggerSourceReady(event) ? '' : ', quietly'}`);
+    });
+    store = createContactStore(db, { bus });
+  });
+  const reads = async (book: readonly ContactSourceRecord[], complete = true): Promise<string[]> => {
+    await sync(book, complete);
+    return news.splice(0);
+  };
+  const ann = rec('people/a', { email: 'ann@example.com', name: 'Ann' });
+  const dentist = rec('people/d', { phone: '+15550100' });
+  const bob = rec('people/b', { email: 'bob@example.com', name: 'Bob' });
+
+  it('whoever is added after its list was followed to the end is news', async () => {
+    expect(await reads([ann, dentist])).toEqual(['created Ann, quietly', 'created Dr. Smith, quietly']);
+    expect(await reads([ann, dentist, bob])).toEqual(['created Bob']);
+    expect(await reads([ann, dentist, bob])).toEqual([]);
+  });
+
+  it('until then nobody is: they may have been in it all along', async () => {
+    expect(await reads([ann], false)).toEqual(['created Ann, quietly']);
+    expect(await reads([ann, dentist])).toEqual(['created Dr. Smith, quietly']);
+    expect(await reads([ann, dentist, bob])).toEqual(['created Bob']);
+  });
+
+  it('a book that gave no answer has not been read; an empty one has', async () => {
+    const refused = await runContactSourceSync(
+      { store, listContacts: async () => ({ ok: false, kind: 'unavailable', reason: 'no answer' }), syncState },
+      { source_id: SOURCE_ID, connection_name: 'personal', declaration: GOOGLE },
+    );
+    expect(refused.ok).toBe(false);
+    expect(await reads([ann])).toEqual(['created Ann, quietly']);
+
+    syncState.deleteForSource(SOURCE_ID); // the connection was removed, and is made again
+    expect(await reads([])).toEqual([]);
+    expect(await reads([bob])).toEqual(['created Bob']);
   });
 });
 

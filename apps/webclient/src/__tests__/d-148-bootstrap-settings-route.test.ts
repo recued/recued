@@ -152,6 +152,8 @@ interface FakeElement {
   getAttribute(k: string): string | null;
   hasAttribute(k: string): boolean;
   appendChild(el: FakeElement): FakeElement;
+  append(...next: FakeElement[]): void;
+  replaceChildren(...next: FakeElement[]): void;
   removeChild(el: FakeElement): FakeElement;
   readonly firstChild: FakeElement | null;
   remove(): void;
@@ -197,6 +199,8 @@ const makeFakeElement = (tagName: string): FakeElement => {
       next.parent = el;
       return next;
     },
+    append: (...next) => { for (const one of next) el.appendChild(one); },
+    replaceChildren: (...next) => { el.innerHTML = ''; el.append(...next); },
     removeChild: (target) => {
       const idx = children.indexOf(target);
       if (idx < 0) throw new Error('removeChild: not a child');
@@ -2406,6 +2410,37 @@ describe('D-257 — the async apply outcome reaches the Updates page', () => {
       updateProgress: { subscribe },
     });
     expect(subscribe).toHaveBeenCalledTimes(1);
+    route.dispose();
+  });
+
+  /** D-446. Through the route as well: the list stands above the page, and the dot in the rail says that something waits. */
+  it('shows what to look at after an update, and a dot while something is left', async () => {
+    const host = makeFakeElement('div');
+    let left = true, reads = 0;
+    const list = async () => { reads += 1; return { points: left === undefined ? [] : [{ id: 'lamp', title: 'Look at the lamp', text: 'Why.', names: [], done: !left }] }; };
+    const route = bootstrapSettingsRoute({
+      root: host as unknown as HTMLElement,
+      document: makeFakeDocument() as unknown as Document,
+      localStore: createInMemoryWebclientLocalStore(),
+      initialSectionId: 'server',
+      updateCheckCaller: async () => ({ status: 'up-to-date', current_version: '26.8.0', channel: 'stable' }),
+      afterUpdate: { list, setDone: async ({ done }) => { left = !done; return list(); } },
+    });
+    const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+    await settle();
+    const item = findByAttrValue(host, SETTINGS_ROUTE_NAV_ITEM_ATTR, 'updates')!;
+    const dot = () => !item.children.find((one) => one.className === 'settings-nav-badge')!.hasAttribute('hidden');
+    const section = findByAttr(host, 'data-recued-after-update')!;
+    expect([findAllByAttr(section, 'data-recued-after-update-point').length, dot()]).toEqual([1, true]);
+    expect(section.parent!.children.indexOf(section), 'below the heading, above the page').toBe(1);
+
+    const before = reads;
+    item.click();
+    await settle();
+    expect(reads, 'asked again when the owner opens the page').toBeGreaterThan(before);
+    findByAttrValue(section, 'aria-label', 'Done: Look at the lamp')!.click();
+    await settle();
+    expect(dot()).toBe(false);
     route.dispose();
   });
 

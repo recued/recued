@@ -6,6 +6,7 @@
 
 import type { ToolEntry } from './chat.js';
 import type { GoalAutomationRef } from './goals.js';
+import { GOAL_WAKES_ON_MAX, parseGoalMailKind, type GoalMailKind } from './goal-mail.js';
 import { GOAL_PACK_REF, GOAL_USE_KINDS, goalUsesOperation, type GoalSourceContext, type GoalUseKind, type GoalUses } from './goal-source.js';
 import { isPromptScheduleModel, type PromptModelIssue, type PromptModelOption, type PromptModelOptions, type PromptScheduleModel } from './prompt-schedule.js';
 
@@ -22,8 +23,8 @@ export interface GoalQuota {
 export const GOAL_TURNS_A_DAY = 10;
 export const GOAL_TURNS_A_DAY_MAX = 200;
 export const GOAL_QUOTA_DEFAULT: GoalQuota = { turns: GOAL_TURNS_A_DAY, past: 'ask' };
-/** The most packs one goal is let use. */
-export const GOAL_PACKS_MAX = 40;
+/** The most packs one goal is let use: no fewer than an owner has, since an open goal starts with all of them. */
+export const GOAL_PACKS_MAX = 200;
 
 /** What lets a goal work by itself. One without it only watches: Recued follows its number and its automations, with no
  *  AI. A goal set before this slice has none, so nothing starts to work because Recued was updated. */
@@ -32,6 +33,8 @@ export interface GoalWork {
   readonly quota: GoalQuota;
   /** The model its turns use, as a scheduled prompt has one (G1). Absent: the one Chat starts with. */
   readonly model?: PromptScheduleModel;
+  /** The kinds of email that wake it (D-444), each as it comes in. Only for one that may read the owner's mail. */
+  readonly wakes_on?: readonly GoalMailKind[];
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -40,8 +43,8 @@ const hasOnly = (value: Record<string, unknown>, known: readonly string[]): bool
 
 /** What the owner set, closed. The error is a sentence for the form. */
 export const parseGoalWork = (raw: unknown): { readonly value: GoalWork } | { readonly error: string } => {
-  if (!isRecord(raw) || !hasOnly(raw, ['uses', 'quota', 'model'])) return { error: 'Choose whether Recued works on this goal, or only watches it.' };
-  const { uses, quota, model } = raw;
+  if (!isRecord(raw) || !hasOnly(raw, ['uses', 'quota', 'model', 'wakes_on'])) return { error: 'Choose whether Recued works on this goal, or only watches it.' };
+  const { uses, quota, model, wakes_on } = raw;
   if (!isRecord(uses) || !hasOnly(uses, ['kinds', 'packs']) || !Array.isArray(uses.kinds) || !Array.isArray(uses.packs)
     || uses.kinds.some((kind) => !(GOAL_USE_KINDS as readonly unknown[]).includes(kind)) || new Set(uses.kinds).size !== uses.kinds.length
     || uses.packs.some((pack) => typeof pack !== 'string' || !GOAL_PACK_REF.test(pack)) || new Set(uses.packs).size !== uses.packs.length) {
@@ -54,9 +57,18 @@ export const parseGoalWork = (raw: unknown): { readonly value: GoalWork } | { re
   }
   if (quota.past !== 'ask' && quota.past !== 'keep_going') return { error: 'Choose what happens when its AI turns for the day are used up.' };
   if (model !== undefined && !isPromptScheduleModel(model)) return { error: 'Choose its model from the list.' };
+  if (wakes_on !== undefined && !Array.isArray(wakes_on)) return { error: 'Choose which emails wake it.' };
+  const wakes: GoalMailKind[] = [];
+  for (const one of wakes_on ?? []) {
+    const kind = parseGoalMailKind(one);
+    if ('error' in kind) return kind;
+    if (!wakes.some((other) => JSON.stringify(other) === JSON.stringify(kind.value))) wakes.push(kind.value);
+  }
+  if (wakes.length > GOAL_WAKES_ON_MAX) return { error: `At most ${String(GOAL_WAKES_ON_MAX)} kinds of email can wake a goal.` };
+  if (wakes.length > 0 && !(uses.kinds as unknown[]).includes('mail')) return { error: 'Let it read your mail too, or no email can wake it.' };
   return { value: {
     uses: { kinds: GOAL_USE_KINDS.filter((kind) => (uses.kinds as unknown[]).includes(kind)), packs: [...(uses.packs as string[])].sort() },
-    quota: { turns: quota.turns as number, past: quota.past }, ...(model !== undefined ? { model } : {}),
+    quota: { turns: quota.turns as number, past: quota.past }, ...(model !== undefined ? { model } : {}), ...(wakes.length > 0 ? { wakes_on: wakes } : {}),
   } };
 };
 
@@ -78,10 +90,33 @@ export interface GoalPackChoice {
 export const GOAL_USE_WORDS: Readonly<Record<GoalUseKind, string>> = {
   mail: 'Your mail', calendar: 'Your calendar', files: 'Your files', contacts: 'Your contacts', web: 'The web',
 };
+/** Said beside those, for a goal with an automation that runs by itself: what one found may come from where the goal may not look
+ *  (§5.13). Recued's AI works none of these: its emails and cases are read where they are. */
+export const GOAL_FINDS_WORDS = 'What its automations find';
 export const goalUsesNames = (uses: GoalUses, packs: readonly GoalPackChoice[]): string[] => [
   ...uses.kinds.map((kind) => GOAL_USE_WORDS[kind]),
   ...uses.packs.map((pack) => packs.find((one) => one.pack === pack)?.name ?? 'a pack that is not here any more'),
 ];
+
+/** Everything Chat may read that a goal can be let read: what an open one starts with (§5.13). ⛔ Never the web: a question for
+ *  it goes out without a yes, so only the owner adds that. */
+export const goalUsesAll = (packs: readonly GoalPackChoice[]): GoalUses => ({
+  kinds: GOAL_USE_KINDS.filter((kind) => kind !== 'web'), packs: packs.flatMap((one) => (one.pick_account === true ? [] : [one.pack])).sort().slice(0, GOAL_PACKS_MAX),
+});
+/** What a goal's number and its automations work with already, as far as a goal can be let use it, and its owner's mail: without
+ *  that it writes to nobody and reads no answer. Nothing for an open goal, whose parts do not say where to look.
+ *  ⛔ TRIED, 2026-12-31: for "everything my clients owe me is paid" an AI that names only what its user named left the Invoice Book
+ *  alone, so nothing could have reminded anybody. */
+export const goalUsesKnown = (packs: readonly GoalPackChoice[], parts: readonly (GoalUses | undefined)[]): GoalUses => {
+  const { kinds, packs: used } = goalUsesTogether(parts); const may = new Set(goalUsesAll(packs).packs);
+  const known = { kinds, packs: used.filter((pack) => may.has(pack)) };
+  return goalUsesEmpty(known) ? known : goalUsesTogether([known, { kinds: ['mail'], packs: [] }]);
+};
+export const goalUsesEmpty = ({ kinds, packs }: GoalUses): boolean => kinds.length + packs.length === 0;
+/** What one list has and another has not. */
+export const goalUsesBeyond = (uses: GoalUses, other: GoalUses): GoalUses => ({
+  kinds: uses.kinds.filter((kind) => !other.kinds.includes(kind)), packs: uses.packs.filter((pack) => !other.packs.includes(pack)),
+});
 
 /** What holds a goal's model back. */
 export type GoalModelIssue = PromptModelIssue | 'unavailable';
@@ -106,14 +141,13 @@ export const goalModelStart = (options: PromptModelOptions | undefined): { reado
   const use = (['slot_1', 'slot_2', 'free_pool'] as const).find(there);
   return use === undefined ? undefined : { use };
 };
-/** A new goal's own work before its owner changes any of it (G4, G5): what its number and its automations work with
- *  already, as far as a goal can be let use it, ten AI turns a day, and a question past them. */
+/** A new goal's own work before its owner changes any of it (G4, G5): it reads what its number and its automations work with
+ *  and the owner's mail, or everything where those do not say where to look, for ten AI turns a day, and asks past them. */
 export const goalWorkStart = (
   { packs, models }: { readonly packs: readonly GoalPackChoice[]; readonly models?: PromptModelOptions }, parts: readonly (GoalUses | undefined)[],
 ): GoalWork => {
-  const { kinds, packs: used } = goalUsesTogether(parts); const model = goalModelStart(models)?.use;
-  const may = new Set(packs.flatMap((one) => (one.pick_account === true ? [] : [one.pack])));
-  return { uses: { kinds, packs: used.filter((pack) => may.has(pack)) }, quota: GOAL_QUOTA_DEFAULT, ...(model !== undefined ? { model } : {}) };
+  const known = goalUsesKnown(packs, parts); const model = goalModelStart(models)?.use;
+  return { uses: goalUsesEmpty(known) ? goalUsesAll(packs) : known, quota: GOAL_QUOTA_DEFAULT, ...(model !== undefined ? { model } : {}) };
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -272,8 +306,8 @@ const text = (maxLength: number, description: string): Record<string, unknown> =
  *  result and not the turn's message, so the people in it reach the model as every result's do (D-412). */
 export const GOAL_RECORD_TOOL_ENTRY: ToolEntry = {
   name: GOAL_RECORD_TOOL, tier: 1,
-  description: 'Where this goal stands: its automations and what waits in them, what you asked the user and what they answered, the tasks'
-    + ' and results you left, and what happened lately. It is read for you as each turn begins; read it again only when you need to.',
+  description: 'Where this goal stands: its automations, what waits in them and what they found, what you asked the user and what they'
+    + ' answered, the tasks and results you left, and what happened lately. It is read for you as each turn begins; read it again only when you need to.',
   arg_schema: { type: 'object', properties: {} },
   topic_tags: ['goal'], classification: 'read', concurrency_safe: true, risk_tier: 'read',
 };
@@ -295,8 +329,8 @@ export const GOAL_KEEP_TOOL_ENTRY: ToolEntry = {
 
 export const GOAL_RESULT_TOOL_ENTRY: ToolEntry = {
   name: GOAL_RESULT_TOOL, tier: 1,
-  description: 'Read the whole text of a result kept on this goal, by its id.',
-  arg_schema: { type: 'object', required: ['result_id'], properties: { result_id: { type: 'string', description: 'The result\'s id.' } } },
+  description: 'Read the whole text of a result kept on this goal, or of something one of its automations found, by its id.',
+  arg_schema: { type: 'object', required: ['result_id'], properties: { result_id: { type: 'string', description: 'The id, as your record gives it.' } } },
   topic_tags: ['goal'], classification: 'read', concurrency_safe: true, risk_tier: 'read',
 };
 
@@ -336,7 +370,9 @@ export const GOAL_EMAIL_TOOL_ENTRY: ToolEntry = {
   name: GOAL_EMAIL_TOOL, tier: 1,
   description: 'Write an email from the user\'s own mailbox. It is not sent now: the user reads all of it first, and it goes only if'
     + ' they say yes. If its reader has written to the user, read their last email first. Write it so that it can go as it is, with nothing left for'
-    + ' someone to fill in. Its last line is a short sign-off alone, such as "Kind regards": Recued does not know the user\'s'
+    + ' someone to fill in. Any price, discount or promise in it is the user\'s own: one you have read, or that they told you. When one is'
+    + ' missing, do not make it up: leave them a task to decide it, with what you would propose, and write the email once they have.'
+    + ' Its last line is a short sign-off alone, such as "Kind regards": Recued does not know the user\'s'
     + ' name. Only when an email greets them by name, sign with that.',
   arg_schema: {
     type: 'object', required: ['to', 'subject', 'text'], properties: {
@@ -354,13 +390,15 @@ export const GOAL_EMAIL_TOOL_ENTRY: ToolEntry = {
 };
 
 /** The web is kept apart (G4): the turn that reads the owner's things writes a question, and one that is given nothing but the
- *  question looks it up. What still slips into a question, its owner reads in the trail. */
+ *  question looks it up. One with a name in it that the goal read, and that its owner did not say, asks them first
+ *  (`goal-names.ts`). What still slips into a question, they read in the trail. */
 export const GOAL_LOOK_UP_TOOL_ENTRY: ToolEntry = {
   name: GOAL_LOOK_UP_TOOL, tier: 1,
   description: 'Ask the web one question. It is looked up only after you call goal.end_turn, by another AI that sees only your question, and'
     + ' what it found is in your record at your next turn. So write a question that says all it needs, in the language of the goal, with'
     + ' the country or town when the answer depends on it. Name nobody and nothing private in it: no clients, contacts, addresses or'
-    + ' amounts. The user reads each question.',
+    + ' amounts. Only when the answer depends on a name, such as what one company does, name it: then the user is asked first, and it is'
+    + ' looked up once they say yes. The user reads each question.',
   arg_schema: {
     type: 'object', required: ['question'], properties: {
       question: text(GOAL_LOOK_UP_MAX, 'The whole question: "What does a hall for 140 people in Seville cost for an evening in June?"'),

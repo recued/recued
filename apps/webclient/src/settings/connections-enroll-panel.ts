@@ -87,7 +87,7 @@ import { escapeHtml } from '@recued/ui-shared';
 import { validatePackPermissionRepair, type PackPermissionRepair } from './pack-permission-repair.js';
 import { isWorklistRepair, validateWorklistRepair, type ConnectionPermissionRepair } from './reconnect-worklist-continuity.js';
 import { createOAuthTroubleshooting } from '../connections/oauth-troubleshooting.js';
-import { declaredConnectionSlots, requiredScopesByConnection, savedOAuthAppIssuerForEndpoints, signInLabel } from '@recued/contracts';
+import { accountHandsOutKeys, declaredConnectionSlots, isValidOAuthEndpointUrl, oauthScopeDefaults, requiredScopesByConnection, savedOAuthAppIssuerForEndpoints, signInLabel } from '@recued/contracts';
 import type { PackReconnectCaller } from './reconnect-worklist-panel.js';
 import type { PacksInstallPreviewCaller, PacksResolveCaller } from './packs-panel.js';
 import {
@@ -1826,7 +1826,8 @@ export const mountConnectionsEnrollPanel = (
       if (options?.automatic) updateDialogDraftBaselineValues(values => ({ ...values,
         'auth.broker_profile_id': profile, 'auth.integration_id': integration }));
     },
-    requiredScopes: (scopes) => {
+    requiredScopes: (required) => {
+      const scopes = oauthScopeDefaults({ base_url: state.dialog.values['config.base_url'] }, required);
       const current = (state.dialog.values['auth.scopes'] ?? '').split(/[\s,]+/).filter(Boolean);
       state.dialog.values['auth.scopes'] = [...new Set([...current, ...scopes])].sort().join(' ');
       updateDialogDraftBaselineValues(values => ({ ...values, 'auth.scopes': [...new Set([...(values['auth.scopes'] ?? '').split(/[\s,]+/).filter(Boolean), ...scopes])].sort().join(' ') }));
@@ -5244,7 +5245,7 @@ export const mountConnectionsEnrollPanel = (
       need.vendor !== vendor || need.per_org === true || provider === null || isSameVendorService(need.api_base, provider.default_base_url, vendor)));
     const union = scopeSlotsForVendor(vendor, packs).flatMap((slot) =>
       packs.flatMap((pack) => pack.required_scopes_by_connection?.[slot] ?? []));
-    return [...new Set([...(provider?.oauth.scopes ?? []), ...union])].sort().join(' ');
+    return [...new Set([...(provider?.oauth.scopes ?? []), ...oauthScopeDefaults({ vendor }, union)])].sort().join(' ');
   };
 
   /** D-223 — the installed packs' declared pre-fills for this connection.
@@ -5305,7 +5306,9 @@ export const mountConnectionsEnrollPanel = (
       // the installed packs' needs (empty when the pack list isn't loaded →
       // the field stays blank + the server computes the union itself).
       const prefill = prefillVendorScopes(vendor);
-      const vendorHints = applyConnectionHints(schema, hintSourcesFor(vendor), vendor);
+      // D-443 — these packs hint at the plain form: an example address, and a key to paste. Their own form knows better.
+      const vendorHints = applyConnectionHints(schema, hintSourcesFor(vendor), vendor)
+        .filter(({ key }) => !accountHandsOutKeys(vendor) || !['auth.type', 'config.base_url'].includes(key));
       return {
         vendor,
         values: {
@@ -5397,7 +5400,7 @@ export const mountConnectionsEnrollPanel = (
       const scopes = source?.slot === undefined
         ? Object.values(pack?.required_scopes_by_connection ?? {}).flat()
         : pack?.required_scopes_by_connection?.[source.slot] ?? [];
-      seed.values['auth.scopes'] = [...new Set(scopes)].sort().join(' ');
+      seed.values['auth.scopes'] = [...new Set(oauthScopeDefaults({ vendor }, scopes))].sort().join(' ');
     }
     state.dialog.kind = 'api';
     state.dialog.subtype = null;
@@ -8318,6 +8321,33 @@ export const mountConnectionsEnrollPanel = (
     }
   };
 
+  const fillReconnectAuthorizationUrl = (row: ConnectionView, endpoint: string): void => {
+    const values = state.dialog.values;
+    if (values['auth.authorize_url']) return;
+    if (endpoint === 'https://oauth2.googleapis.com/token') {
+      values['auth.authorize_url'] = 'https://accounts.google.com/o/oauth2/v2/auth';
+    } else if (/^https:\/\/login\.microsoftonline\.com\/[^/?#]+\/oauth2\/v2\.0\/token$/.test(endpoint)) {
+      values['auth.authorize_url'] = endpoint.replace(/\/token$/, '/authorize');
+    } else {
+      // A vendor match or a setup hint is not evidence that a pack uses this account.
+      const bound = row.bound_pack_slugs;
+      if (installedPacks === null || !bound?.length) return;
+      const missing = new Set(bound);
+      let address: string | undefined;
+      for (const pack of listedPackRows()) {
+        if (!bound.includes(pack.slug)) continue;
+        for (const { auth } of pack.connection_requirements ?? []) {
+          if (auth?.type !== 'oauth2_refresh') continue;
+          if (auth.token_endpoint !== endpoint || !isValidOAuthEndpointUrl(auth.authorize_url)
+            || (address !== undefined && address !== auth.authorize_url)) return;
+          address = auth.authorize_url;
+          missing.delete(pack.slug);
+        }
+      }
+      if (missing.size === 0 && address !== undefined) values['auth.authorize_url'] = address;
+    }
+  };
+
   /** D-322 §23 — start from a current safe row and leave the saved credential untouched. */
   let authenticationManagementPreparing = false;
   const beginAuthenticationSwitch = async (intent: 'reauthorize' | 'app' | 'method' = 'method', canChangeSavedApp = false): Promise<void> => {
@@ -8366,10 +8396,13 @@ export const mountConnectionsEnrollPanel = (
         : intent === 'app' || latest.managed_oauth || fileProvider ? 'oauth2_refresh' : 'managed_oauth';
       if (state.dialog.values['auth.type'] === 'oauth2_refresh') {
         const seed = vendorEnrollSeed(state.dialog.vendor);
+        // A setup hint can belong to a different connection of the same vendor.
+        if (intent !== 'method' && seed.hints.some(hint => hint.key === 'auth.authorize_url')) delete seed.values['auth.authorize_url'];
         for (const [key, value] of Object.entries(seed.values)) if (key.startsWith('auth.') && key !== 'auth.type') state.dialog.values[key] = value;
       }
-      state.dialog.values['auth.scopes'] = [...new Set([...latest.granted_scopes ?? [],
-        ...latest.managed_oauth?.required_scopes ?? [], ...latest.managed_oauth?.requested_scopes ?? []])].sort().join(' ');
+      const savedScopes = oauthScopeDefaults(latest, [...latest.granted_scopes ?? [],
+        ...latest.managed_oauth?.required_scopes ?? [], ...latest.managed_oauth?.requested_scopes ?? []]);
+      state.dialog.values['auth.scopes'] = [...new Set(savedScopes)].sort().join(' ');
       state.dialog.values['auth.broker_profile_id'] = latest.managed_oauth?.broker_profile_id ?? '';
       state.dialog.values['auth.integration_id'] = latest.managed_oauth?.integration_id ?? '';
       if (intent === 'reauthorize') state.dialog.values['auth.connection_id'] = latest.managed_oauth?.connection_id ?? '';
@@ -8378,6 +8411,7 @@ export const mountConnectionsEnrollPanel = (
         const setupGen = dialogGen;
         try {
           const context = await opts.runManagedOAuth({ action: 'reauthorization_context', name: latest.name, expected_updated_at: latest.updated_at! });
+          if (latest.bound_pack_slugs?.length && packsFetchInFlight) await packsFetchInFlight;
           if (disposed || setupGen !== dialogGen) return;
           if (context.action !== 'reauthorization_context' || context.auth_type !== 'oauth2_refresh' || context.name !== latest.name
             || context.updated_at !== latest.updated_at || !context.client_id || !context.token_endpoint) throw new Error('The saved OAuth app could not be confirmed. Refresh this connection.');
@@ -8385,11 +8419,9 @@ export const mountConnectionsEnrollPanel = (
           state.dialog.authenticationManagementCurrentClientId = context.client_id;
           state.dialog.values['auth.client_id'] = context.client_id;
           state.dialog.values['auth.token_endpoint'] = context.token_endpoint;
-          if (!state.dialog.values['auth.authorize_url']) {
-            if (context.token_endpoint === 'https://oauth2.googleapis.com/token') state.dialog.values['auth.authorize_url'] = 'https://accounts.google.com/o/oauth2/v2/auth';
-            else if (/^https:\/\/login\.microsoftonline\.com\/[^/?#]+\/oauth2\/v2\.0\/token$/.test(context.token_endpoint)) state.dialog.values['auth.authorize_url'] = context.token_endpoint.replace(/\/token$/, '/authorize');
-          }
-          state.dialog.values['auth.scopes'] = [...new Set([...(state.dialog.values['auth.scopes'] ?? '').split(/\s+/).filter(Boolean), ...context.required_scopes ?? []])].sort().join(' ');
+          fillReconnectAuthorizationUrl(latest, context.token_endpoint);
+          state.dialog.values['auth.scopes'] = [...new Set([...(state.dialog.values['auth.scopes'] ?? '').split(/\s+/).filter(Boolean),
+            ...oauthScopeDefaults(latest, context.required_scopes ?? [])])].sort().join(' ');
           if (savedOAuthApps?.loading) await loadSavedOAuthApps();
           if (disposed || setupGen !== dialogGen) return;
           const issuer = compatibleSavedOAuthAppIssuer(state.dialog);
@@ -10686,22 +10718,20 @@ export const mountConnectionsEnrollPanel = (
         if (JSON.stringify(state.connections.find(connection => connection.kind === 'api' && connection.name === repair.name)) !== JSON.stringify(row)) {
           throw new Error('The selected OAuth connection changed. Return to the pack and review again.');
         }
-        openEditConnection('api', repair.name); state.dialog.authenticationSwitch = row; state.dialog.authenticationRepair = true; activePermissionRepair = repair; state.dialog.authenticationManagement = 'reauthorize';
-        const granted = row.granted_scopes ?? [];
-        state.dialog.values['auth.scopes'] = [...new Set([...required, ...granted,
+        openEditConnection('api', repair.name); state.dialog.authenticationSwitch = row; state.dialog.authenticationRepair = true;
+        // Keep the original repair intact for its fingerprint checks. Only its consent defaults change.
+        activePermissionRepair = { ...repair, required_scopes: oauthScopeDefaults(row, required, 'requirements') };
+        state.dialog.authenticationManagement = 'reauthorize';
+        state.dialog.values['auth.scopes'] = [...new Set(oauthScopeDefaults(row, [...required, ...row.granted_scopes ?? [],
           ...nativeContext?.action === 'reauthorization_context' ? nativeContext.required_scopes ?? [] : [],
-          ...row.managed_oauth?.required_scopes ?? [], ...row.managed_oauth?.requested_scopes ?? []])].sort().join(' ');
+          ...row.managed_oauth?.required_scopes ?? [], ...row.managed_oauth?.requested_scopes ?? []]))].sort().join(' ');
         state.dialog.values['switch.verification_url'] = managedOAuthDefaultVerificationUrl(state.dialog.values['config.base_url'] ?? '');
         if (!row.managed_oauth) {
           if (nativeContext?.action !== 'reauthorization_context') throw new Error('The current OAuth app could not be confirmed.');
           const context = nativeContext;
           state.dialog.values['auth.client_id'] = context.client_id!;
           state.dialog.values['auth.token_endpoint'] = context.token_endpoint!;
-          if (!state.dialog.values['auth.authorize_url']) {
-            const endpoint = context.token_endpoint!;
-            if (endpoint === 'https://oauth2.googleapis.com/token') state.dialog.values['auth.authorize_url'] = 'https://accounts.google.com/o/oauth2/v2/auth';
-            else if (/^https:\/\/login\.microsoftonline\.com\/[^/?#]+\/oauth2\/v2\.0\/token$/.test(endpoint)) state.dialog.values['auth.authorize_url'] = endpoint.replace(/\/token$/, '/authorize');
-          }
+          fillReconnectAuthorizationUrl(row, context.token_endpoint!);
           const issuer = compatibleSavedOAuthAppIssuer(state.dialog);
           const matches = issuer ? savedOAuthAppsForIssuer(savedOAuthApps?.config, issuer).filter(app => app.has_secret && app.client_id === state.dialog.values['auth.client_id']) : [];
           if (issuer && matches.length === 1) {

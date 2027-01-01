@@ -7,6 +7,11 @@ import {
 } from '@recued/contracts';
 import { decideFollowUp } from './conversation-follow-up.js';
 import { conflict, growthBooks, original } from './growth-books.js';
+import { propose } from './growth-proposal.js';
+import { companyReview, visibleCompanies, type CompanyProvider } from './growth-company-review.js';
+import type { WsClient } from '../ws-server.js';
+import { growthSharing } from './growth-sharing.js';
+import { discoveryHistory } from './growth-discovery.js';
 import { reconcile, updateForm, type GrowthReception } from './growth-reception.js';
 import { recordResult, reports } from './growth-results.js';
 import * as research from './growth-research.js';
@@ -33,6 +38,10 @@ export interface GrowthDeps {
   supportsFeeds?:()=>boolean;
   supportsGithub?:()=>boolean;
   supportsGithubComments?:()=>boolean;
+  supportsDesk?:()=>boolean;
+  supportsCompanies?:()=>boolean;
+  companySearch?:CompanyProvider | ((client:WsClient,guard:()=>void)=>CompanyProvider);
+  deskContracts?:()=>{id:string;name:string}[];
   activate: () => boolean;
   ai: (model: GrowthProfile['model'], scheduled: boolean) => boolean;
   /** Run authorize after privacy preparation, immediately before provider dispatch. */
@@ -46,6 +55,7 @@ function blocked(): never {
   throw new RpcError('forbidden','Check the installed pack, server pause and permissions in Settings.',403);
 }
 const names: Record<GrowthCommand['action'],string[]> = {
+  share:['contract_id','access','scope'], company:['change'], propose:['change'],
   research:['change'],
   standout:['change'],
   follow:['change'],
@@ -92,7 +102,9 @@ function campaignName(p:GrowthProfile) {
 export function createGrowth(deps:GrowthDeps) {
   const clock=deps.now??Date.now;
   const books=growthBooks(deps.db,deps.workspace,()=>deps.key()??blocked(),clock);
-  const open=(id:string,creating=false)=>createReview(deps,books,id,creating);
+  const sharing=growthSharing(deps,books,clock);
+  const companies=companyReview(clock,deps.fetch);
+  const open=(id:string,creating=false)=>createReview(deps,books,id,creating,sharing,companies);
   function campaigns(binding:number|undefined) {
     return books.list().map(({id,book})=>{
       const status=summarize(deps,book,binding,clock());
@@ -120,17 +132,17 @@ export function createGrowth(deps:GrowthDeps) {
       ...(issue && {issue:issue.item.name+' · '+issue.status.issue}),
       ...(notice && {notice:notice.item.name+' · '+notice.status.notice})};
   }
-  async function command(raw:GrowthCommand,requireOwner?:()=>void):Promise<GrowthView> {
+  async function command(raw:GrowthCommand,requireOwner?:()=>void,client?:WsClient):Promise<GrowthView> {
     requireOwner?.();
     checkCommand(raw);
     const requested=raw.campaign===undefined?original:raw.campaign;
     const creating=requested==='new';
-    if(typeof requested!=='string' || (creating&&!['get','save','rehearse'].includes(raw.action)))
+    if(typeof requested!=='string' || (creating&&!['get','save','rehearse','propose'].includes(raw.action)))
       return invalid('Choose an existing campaign.');
     const id=creating?randomUUID():requested;
     if(!deps.key()) blocked();
     if(!creating && id!==original && !books.open(id).revision()) conflict();
-    const view=await open(id,creating).command(raw,requireOwner);
+    const view=await open(id,creating).command(raw,requireOwner,client);
     requireOwner?.();
     return {...view,campaign:creating&&raw.action!=='save'?'new':id,
       campaigns:campaigns(deps.installed()).map(r=>r.item)};
@@ -147,10 +159,12 @@ export function createGrowth(deps:GrowthDeps) {
     }
     if(firstError) throw firstError;
   }
-  return {command,summary,tick};
+  return {command,summary,tick,deskReview:sharing.deskReview,deskDecide:sharing.deskDecide,
+    companyRead:sharing.companyRead,companyDecide:sharing.companyDecide};
 }
 
-function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campaign:string,creating:boolean) {
+function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campaign:string,creating:boolean,
+  sharing:ReturnType<typeof growthSharing>, companies:ReturnType<typeof companyReview>) {
   const clock=deps.now??Date.now;
   const {read,save,clear,revision}=books.open(campaign);
   function running(b:GrowthBook) {return !!b.lease && b.lease>clock();}
@@ -160,7 +174,7 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     // Losing the pack does not erase the owner's review or require a new
     // install to delete it. Keep the name in the picker for safe deletion.
     if (binding === undefined) return {
-      ...summarize(deps,b,binding,now), revision:b.revision, cases:[], history:[], next_checks:{},
+      ...summarize(deps,b,binding,now), ...sharing.ownerSharing(b), revision:b.revision, cases:[], history:[], next_checks:{},
       usage:{day:'',calls:0,tokens:0}, can_read:false, can_schedule:false, running:false,
     };
     const reads=deps.available() && deps.reads();
@@ -169,14 +183,16 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     if(daily) {delete daily.research; delete daily.standout;}
     if(daily?.form && (!deps.available()||!deps.reception?.allowed(daily.form.endpoint,now)))
       daily.form={endpoint:daily.form.endpoint,since:daily.form.since,receipts:[],unavailable:true};
-    return { ...summarize(deps,b,binding,now,daily), revision: b.revision, ...(b.profile && { profile: b.profile }),
+    return { ...summarize(deps,b,binding,now,daily), ...sharing.ownerSharing(b), revision: b.revision, ...(b.profile && { profile: b.profile }),
       ...(daily && {daily:{...daily,replyReporting:true,researchView:research.present(b),
         standoutView:standout.present(b,b.profile!,now,reads),
         ...reports(daily,b.profile!,now),holds:Object.fromEntries(daily.work.flatMap(w=>{
         const reason=workHold(b,b.profile!,w,reads);
         return reason?[[w.id,reason]]:[];
       })),...ideaMatches(daily,b.profile!,b.cases,reads)}}),
-      cases: b.cases, history: b.history, usage: b.usage, next_checks: b.binding === binding ? b.next : {},
+      cases: b.cases, history: discoveryHistory(b), usage: b.usage, next_checks: b.binding === binding ? b.next : {},
+      can_propose:deps.available() && !running(b),
+      ...(daily && b.binding===binding && deps.supportsCompanies?.() && {companies:{saved:visibleCompanies(b)}}),
       can_feed:deps.supportsFeeds?.()??false, can_discussions:deps.supportsFeeds?.()??false,
       can_github:deps.supportsGithub?.()??false,
       can_criteria:true, can_github_comments:deps.supportsGithubComments?.()??false,
@@ -318,6 +334,8 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
         } catch { run.issues.push('Could not check Reception. The last review is still available.'); }
       }
       delete b.lease;
+      // A response check or draft should not displace the latest search details.
+      if(run.discovery) for(const prior of b.history) if(prior.discovery) delete prior.discovery.items;
       b.history = [run,...b.history].slice(0,40);
       if (run.issues.length || run.added || run.activity || run.planned || run.contribution || checks.includes('performance'))
         b.notice = run.issues[0] ?? ([run.added && run.added + (run.added === 1 ? ' new opportunity' : ' new opportunities'),run.activity && run.activity + (run.activity === 1 ? ' discussion update' : ' discussion updates'),
@@ -338,7 +356,7 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     }
   }
 
-  async function command(raw: GrowthCommand, requireOwner?: () => void): Promise<GrowthView> {
+  async function command(raw: GrowthCommand, requireOwner?: () => void, client?:WsClient): Promise<GrowthView> {
     // A paired device can lose its authority during a long manual run.
     const closed = () => { requireOwner?.(); return false; };
     const binding = deps.installed();
@@ -349,6 +367,11 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     if (b.revision !== raw.revision) conflict();
     if (raw.action === 'clear') {
       return view(clear(b));
+    }
+    if (raw.action === 'share') {
+      sharing.changeShare(b,raw);
+      save(b);
+      return view(b);
     }
     if (binding === undefined) return blocked();
     if (raw.action === 'pause' || raw.action === 'manual') {
@@ -361,6 +384,18 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     }
     if (running(b)) conflict();
     delete b.lease;
+    if (raw.action === 'propose') {
+      // A description works locally, even on a new campaign with no saved revision.
+      const check=()=>{
+        requireOwner?.();
+        if (!deps.available() || !deps.key() || deps.installed()!==binding) blocked();
+        if ((revision()??0)!==b.revision) conflict();
+      };
+      check();
+      const proposal=await propose(raw.change,()=>{check(); if(!deps.reads()) blocked();});
+      check();
+      return {...view(b),proposal};
+    }
     if (raw.action === 'rehearse' || raw.action === 'save') {
       const p = readGrowthProfile(raw.profile);
       if(campaign!==original && (!p.review || !p.campaignName)) invalid('Enter a campaign name and choose the daily review.');
@@ -401,6 +436,9 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
           }
         }
       }
+      // Setup can change which public topics and sources the contract would see.
+      delete b.shares;
+      delete b.companyShares;
       b.profile = p;
       b.binding = binding;
       b.mode = 'manual';
@@ -416,6 +454,24 @@ function createReview(deps:GrowthDeps,books:ReturnType<typeof growthBooks>,campa
     }
     const p = b.profile;
     if (!p || b.binding !== binding) return conflict();
+    if (raw.action === 'company') {
+      const guard=()=>{
+        assertCurrent(b,false,closed);
+        if (!deps.key() || !p.review || !b.desk || !deps.supportsCompanies?.()) blocked();
+      };
+      guard();
+      const authorize=()=>{guard(); if(!deps.reads()) blocked();};
+      const provider=typeof deps.companySearch==='function' ? client && deps.companySearch(client,authorize) : deps.companySearch;
+      const present=await companies(b,campaign,raw.change,provider??{},deps.reads,guard,client?.client_token_id);
+      guard();
+      if (present) {
+        const latest=read();
+        const current=view(latest);
+        return {...current,companies:{...current.companies,...present(latest)}};
+      }
+      save(b);
+      return view(read());
+    }
     if (raw.action === 'research' || raw.action === 'standout' || raw.action === 'follow') {
       if (!p.review || !b.desk) return conflict();
       const reads=deps.available() && deps.reads();

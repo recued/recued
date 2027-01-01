@@ -57,7 +57,7 @@
  */
 
 import type { Commit, IngredientManifest } from '@recued/contracts';
-import { RISK_TIER_RANK, describeCatalogOperation } from '@recued/contracts';
+import { RISK_TIER_RANK, describeCatalogOperation, ownStepName } from '@recued/contracts';
 import { momentInWords } from './in-doubt-reconciliation.js';
 import type {
   Answer,
@@ -222,7 +222,12 @@ const classifyCatalogWrite = (
     typeof args.connection === 'string' ? args.connection : '';
 
   const document = args['body.query'];
-  const matches = matchOperations(manifest, method, path, document);
+  // Several actions can go to one address (QuickBooks creates and voids an invoice at the same one). The call says which of
+  // them it was (D-181 § 7c). On an older row the riskiest stands for them, and where the pack has that action no more.
+  const operations = manifest.operations ?? {};
+  const candidates = matchOperations(manifest, method, path, document);
+  const sent = commit.sent_by?.operation;
+  const matches = sent !== undefined && operations[sent] !== undefined ? [sent] : candidates;
   if (matches.length === 0) {
     // Unclassified non-GET api dispatch — the binding came FROM the
     // manifest at dispatch time, so a miss here means the manifest
@@ -246,8 +251,8 @@ const classifyCatalogWrite = (
     if (method === 'GET' || /^(?:query\b|\{)/u.test(opening)) return null;
     return {
       commit_id: commit.commit_id,
-      operation_key: '',
-      operation_id: `${method} ${path}`,
+      operation_key: sent ?? '',
+      operation_id: sent ?? `${method} ${path}`,
       risk_tier: 'write',
       catalog_slug: commit.ingredient,
       connection_name: connection,
@@ -257,7 +262,6 @@ const classifyCatalogWrite = (
     };
   }
 
-  const operations = manifest.operations ?? {};
   let topKey = matches[0];
   let topRank = -1;
   for (const key of matches) {
@@ -270,16 +274,17 @@ const classifyCatalogWrite = (
   // Highest colliding risk ≤ read ⇒ a read call — not saga material.
   if (topRank <= RISK_RANK.read) return null;
 
+  const key = sent ?? topKey;
   return {
     commit_id: commit.commit_id,
-    operation_key: topKey,
-    operation_id: operations[topKey]?.operation_id ?? topKey,
+    operation_key: key,
+    operation_id: operations[key]?.operation_id ?? key,
     risk_tier: operations[topKey]?.risk_tier ?? 'write',
     catalog_slug: commit.ingredient,
     connection_name: connection,
     output: commit.output,
     dispatched_at: commit.dispatched_at,
-    unambiguous: matches.length === 1,
+    unambiguous: candidates.length === 1 && candidates[0] === key,
   };
 };
 
@@ -291,9 +296,10 @@ const classifyCatalogWrite = (
  *  The caller is responsible for the run-level trigger predicate
  *  (terminal failure, not awaiting approval, not trigger-skipped) —
  *  this function only answers "did writes land before it died?". */
-/** What an ingredient's manifest calls it ("Send mail"), when that says more than its id. */
-const manifestName = (slug: string, manifest: IngredientManifest | undefined): string | undefined => {
-  const name = (manifest?.name as string | undefined)?.trim();
+/** What an ingredient is called: one of Recued's own as `ownStepName` says, any other by its manifest, when that says more than
+ *  its id. */
+const ingredientName = (slug: string, manifest: IngredientManifest | undefined): string | undefined => {
+  const name = ownStepName(slug) ?? (manifest?.name as string | undefined)?.trim();
   return name === undefined || name === '' || name === slug ? undefined : name;
 };
 
@@ -305,9 +311,34 @@ export const describeCommitOperation = (
   getManifest: (slug: string) => IngredientManifest | undefined,
 ): string | null => {
   const manifest = getManifest(commit.ingredient);
+  const sent = commit.sent_by?.operation;
+  if (sent !== undefined) {
+    return describeWrite({ operation_key: sent, operation_id: sent, catalog_slug: commit.ingredient });
+  }
   const write = isCatalogManifest(manifest) ? classifyCatalogWrite(commit, manifest) : null;
-  return write === null ? manifestName(commit.ingredient, manifest) ?? null : describeWrite(write);
+  return write === null ? ingredientName(commit.ingredient, manifest) ?? null : describeWrite(write);
 };
+
+/** What a call changed, named as `describeCommitOperation` names it, else by its id. Null for one that only read, and for one
+ *  recorded before calls said what sent them: its `cancelled` does not tell whether it went through. */
+export const describeCommitChange = (
+  commit: Commit,
+  getManifest: (slug: string) => IngredientManifest | undefined,
+): string | null => {
+  if (!commit.sent_by) return null;
+  const manifest = getManifest(commit.ingredient);
+  const sent = commit.sent_by.operation;
+  const tier = (sent === undefined ? manifest : manifest?.operations?.[sent])?.risk_tier;
+  return tier === 'read' ? null : describeCommitOperation(commit, getManifest) ?? commit.ingredient;
+};
+
+/** What any call does, a read too, for the list on its run's page: named as `describeCommitOperation` names it. An app's call
+ *  only where it says which action it was: QuickBooks creates and voids an invoice at the same address. */
+export const describeCommitCall = (
+  commit: Commit,
+  getManifest: (slug: string) => IngredientManifest | undefined,
+): string | undefined => commit.sent_by?.operation === undefined && isCatalogManifest(getManifest(commit.ingredient))
+  ? undefined : describeCommitOperation(commit, getManifest) ?? undefined;
 
 export const detectTornSaga = (input: {
   run_id: string;
@@ -335,7 +366,7 @@ export const detectTornSaga = (input: {
       ? classifyCatalogWrite(commit, manifest)
       : null;
     if (commit.status === 'in_doubt') {
-      const name = write === null ? manifestName(commit.ingredient, manifest) : undefined;
+      const name = write === null ? ingredientName(commit.ingredient, manifest) : undefined;
       uncertain.push({
         commit_id: commit.commit_id,
         ingredient: commit.ingredient,
@@ -353,7 +384,7 @@ export const detectTornSaga = (input: {
       continue;
     }
     if (commit.status === 'succeeded' && commit.kind === 'action') {
-      const name = manifestName(commit.ingredient, manifest);
+      const name = ingredientName(commit.ingredient, manifest);
       other.push({
         commit_id: commit.commit_id,
         ingredient: commit.ingredient,
@@ -467,17 +498,10 @@ const plural = (n: number, word: string): string =>
  *  the plans verbatim in the handler payload so the answer dispatches
  *  exactly what was offered (no re-derivation against a drifted
  *  world). */
-/** The owner-facing rendering of one write: the composed phrase when the
- *  identifier carries a recognisable verb and entity, and the exact
- *  `operation_id` when it does not — which is what this ask printed for every
- *  write before. Never both; the id stays the audit record, not the sentence. */
-const describeWrite = (write: TornSagaWrite): string => {
-  // `order.note.update`: the last part is what was done, all before it to what ("Update order note · Shopify").
-  const parts = write.operation_key.split('.');
-  const action = parts.pop();
-  return describeCatalogOperation({ operation_key: parts.length > 0 ? `${parts.join('_')}.${action}` : write.operation_key,
-    operation_id: write.operation_id, catalog_slug: write.catalog_slug });
-};
+/** One write as the owner reads it ("Update order note · Shopify"). The id stays the audit record, not the sentence. Only a
+ *  write from before calls said what sent them, to an address its pack no longer has, goes by that: "PATCH /drifted/write". */
+const describeWrite = ({ operation_key, operation_id, catalog_slug }: Pick<TornSagaWrite, 'operation_key' | 'operation_id' | 'catalog_slug'>): string =>
+  operation_key === '' ? operation_id : describeCatalogOperation({ operation_key, catalog_slug });
 
 export const buildSagaAsk = (
   saga: TornSaga,
@@ -485,8 +509,7 @@ export const buildSagaAsk = (
 ): SagaAsk => {
   // ⚠ ALL THREE LINES USE THE SAME RENDERING. Naming only the uncertain call
   // would leave one sentence in English beside two in identifiers, which reads
-  // worse than either alone. `describeWrite` falls back to the exact id, so an
-  // uncomposable op still appears exactly as it does today.
+  // worse than either alone.
   // 2026-12-25 — said for the owner: "Recipe 'x' failed", "crashed unconfirmed", "side-effect", ids and
   // "2026-12-25T20:29:11.133Z" are gone. ⛔ "Re-run the recipe" as the way to the failed part is too: a run starts at its
   // first step, so it does the part that went through again.

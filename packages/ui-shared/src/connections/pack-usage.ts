@@ -94,7 +94,7 @@ export const packsUsingConnection = (
       pack_name: typeof pack.name === 'string' && pack.name.trim().length > 0 ? pack.name : pack.slug,
       members: [],
       needed: [...(needed ?? [])],
-      coverage: scopeCoverage(needed ?? [], granted),
+      coverage: scopeCoverage(needed ?? [], granted, vendor),
       ...(defaults.has(pack.slug) ? { is_default: true as const } : {}),
       ...(typeof pack.href === 'string' && pack.href.startsWith('#') ? { href: pack.href } : {}),
     });
@@ -108,7 +108,7 @@ export const packsUsingConnection = (
     if (into === undefined) return true;
     into.members.push(usage.pack_name);
     into.needed = [...new Set([...into.needed, ...usage.needed])].sort();
-    into.coverage = scopeCoverage(into.needed, granted);
+    into.coverage = scopeCoverage(into.needed, granted, vendor);
     return false;
   });
   for (const usage of folded) usage.members.sort((a, b) => a.localeCompare(b));

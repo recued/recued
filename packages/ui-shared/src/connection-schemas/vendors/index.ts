@@ -33,6 +33,8 @@ import { airbyteSchema } from './airbyte.js';
 import { tavilySchema } from './tavily.js';
 import { tradingviewUdfSchema } from './tradingview-udf.js';
 import { blueskySchema } from './bluesky.js';
+import { shopifySchema } from './shopify.js';
+import { zendeskSchema } from './zendesk.js';
 import type { ConnectionFormValues } from '../types.js';
 
 export {
@@ -101,6 +103,8 @@ export {
   BLUESKY_API_BASE,
   BLUESKY_SCHEMA_INITIAL_VALUES,
 } from './bluesky.js';
+export { SHOPIFY_CHANGE_SCOPES, SHOPIFY_READ_SCOPES, shopifySchema } from './shopify.js';
+export { zendeskSchema } from './zendesk.js';
 
 /** Closed list keyed on canonical vendor segment. Insertion order
  *  drives the picker rendering. */
@@ -120,6 +124,8 @@ export const VENDOR_CONNECTION_SCHEMAS = {
   tavily: tavilySchema,
   tradingview_udf: tradingviewUdfSchema,
   bluesky: blueskySchema,
+  shopify: shopifySchema,
+  zendesk: zendeskSchema,
 } as const;
 
 export type KnownVendor = keyof typeof VENDOR_CONNECTION_SCHEMAS;

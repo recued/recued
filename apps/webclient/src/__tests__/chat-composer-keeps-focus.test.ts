@@ -19,6 +19,7 @@ import {
   bootstrapChatRoute,
   CHAT_ROUTE_HISTORY_TOGGLE_ATTR,
   CHAT_ROUTE_INPUT_ATTR,
+  CHAT_ROUTE_SEND_ATTR,
   type ChatRouteConn,
 } from '../chat/bootstrap-chat-route.js';
 
@@ -37,10 +38,12 @@ interface FakeEl {
   appendChild(c: FakeEl): FakeEl;
   removeChild(c: FakeEl): FakeEl;
   remove(): void;
+  replaceChildren(...children: FakeEl[]): void;
   addEventListener(type: string, fn: (event?: unknown) => void): void;
   removeEventListener(type: string, fn: (event?: unknown) => void): void;
   click(): void;
   focus(): void;
+  blur(): void;
   setSelectionRange(start: number, end: number): void;
   querySelector(selector: string): FakeEl | null;
   querySelectorAll(selector: string): FakeEl[];
@@ -85,6 +88,7 @@ const makeWorld = () => {
         return c;
       },
       remove() { el.parent?.removeChild(el); },
+      replaceChildren(...children) { for (const child of [...el.children]) el.removeChild(child); for (const child of children) el.appendChild(child); },
       addEventListener(type, fn) {
         const list = el.listeners.get(type) ?? [];
         list.push(fn); el.listeners.set(type, list);
@@ -93,7 +97,8 @@ const makeWorld = () => {
         el.listeners.set(type, (el.listeners.get(type) ?? []).filter((each) => each !== fn));
       },
       click() { if (!el.disabled) for (const fn of el.listeners.get('click') ?? []) fn({ target: el }); },
-      focus() { doc.activeElement = el; },
+      focus() { doc.activeElement = el; for (const fn of el.listeners.get('focus') ?? []) fn({ target: el }); },
+      blur() { if (doc.activeElement === el) doc.activeElement = doc.body; },
       setSelectionRange(start, end) { el.selectionStart = start; el.selectionEnd = end; },
       querySelector(selector) { return el.querySelectorAll(selector)[0] ?? null; },
       querySelectorAll(selector) {
@@ -182,5 +187,69 @@ describe('a read finishing while the owner types in Chat', () => {
     await chat.release();
 
     expect(chat.doc.activeElement).not.toBe(chat.composer());
+  });
+});
+
+/** A phone gives the conversation the height: the message box is one line until it is opened (D-433 §12). */
+describe('the message box of a chat on a phone', () => {
+  const SESSION = { id: 'chat_1', title: 'Evening', created_at: 1, last_active_at: 2, archived: false, picker_state: { current: 'self' },
+    model_routing: { current: 'byok', provider: 'local', model_id: 'local-default', overridden: false } };
+  const SAID = { id: 'msg_1', session_id: 'chat_1', role: 'assistant', contributor: 'model', content: 'What is next?', target_server: 'self', ts: 2,
+    turn_id: 'turn_9', picker_at_send: { display_name: 'Self', signature: { server_kind: 'recued', version: '1', instance_id: 'fixture' } } };
+  const open = async (touch: boolean) => {
+    const doc = Object.assign(makeWorld(), { defaultView: { matchMedia: (query: string) => ({
+      matches: query.includes('max-width: 520px') || (touch && query === '(pointer: coarse)'), addEventListener() {}, removeEventListener() {} }) } });
+    const root = doc.createElement('div');
+    doc.body.appendChild(root);
+    const listeners = new Map<string, (event: unknown) => void>();
+    const conn = async (method: string): Promise<unknown> => {
+      if (method === 'chat.sessions.list') return { sessions: [{ ...SESSION, message_count: 1 }] };
+      if (method === 'chat.session.get') return { ...SESSION, messages: [SAID] };
+      if (method === 'chat.send') return { turn_id: 'turn_1' };
+      if (method === 'server.getLLMConfig') return { config: { slot_1: { provider: 'local', model: 'local-default', base_url: 'http://localhost:11434/v1' } } };
+      throw new Error(`not served here: ${method}`);
+    };
+    const route = bootstrapChatRoute({ root: root as unknown as HTMLElement, document: doc as unknown as Document, conn: conn as unknown as ChatRouteConn,
+      subscribe: ((kind: string, listener: (event: unknown) => void) => { listeners.set(kind, listener); return () => {}; }) as never });
+    await tick();
+    await route.openSession('chat_1');
+    await tick(40);
+    const input = () => root.querySelector(`[${CHAT_ROUTE_INPUT_ATTR}]`)!;
+    return { doc, root, input, folded: () => root.querySelector('[data-flow-quiet]')?.getAttribute('data-flow-quiet') ?? null,
+      type: (text: string) => { input().focus(); input().value = text; for (const fn of input().listeners.get('input') ?? []) fn({ target: input() }); },
+      repaint: async () => { listeners.get('chat.token_streamed')!({ kind: 'chat.token_streamed', session_id: 'chat_1', turn_id: 'turn_0', delta: 'a', cursor: 1 }); await tick(); } };
+  };
+
+  it('is one line until it is tapped, and stays open while the page is painted again', async () => {
+    const chat = await open(true);
+    expect(chat.folded()).toBe('true');
+    chat.input().focus();
+    expect(chat.folded()).toBe('false');
+    const tapped = chat.input();
+    chat.input().blur();
+    await chat.repaint();
+    expect(chat.input()).not.toBe(tapped);
+    expect(chat.folded()).toBe('false');
+  });
+
+  it('never folds over what is written in it', async () => {
+    const chat = await open(true);
+    expect(chat.folded()).toBe('true');
+    chat.type('Not sent yet');
+    chat.input().blur();
+    await chat.repaint();
+    expect(chat.input().value).toBe('Not sent yet');
+    expect(chat.folded()).not.toBe('true');
+  });
+
+  it.each([['a touch screen', true, 'puts its keyboard away and folds the box'], ['a narrow window', false, 'keeps the cursor for the next message'],
+  ])('on %s (%s), a message sent %s', async (_where, touch) => {
+    const chat = await open(touch);
+    chat.type('Add these');
+    chat.root.querySelector(`[${CHAT_ROUTE_SEND_ATTR}]`)!.click();
+    await tick(60);
+    expect(chat.input().value).toBe('');
+    expect(chat.doc.activeElement === chat.input()).toBe(!touch);
+    expect(chat.folded()).toBe(String(touch));
   });
 });

@@ -54,6 +54,7 @@ import type {
   ExecutionCaseCompiler,
 } from '../../execution-case-compiler.js';
 import { createCheckpointRetention } from '../../checkpoint-retention.js';
+import type { CommitSecretsPass } from '../../storage/commit-secrets-pass.js';
 import type { RuntimeConfigStore } from '@recued/config';
 import { HANDLED_ASK_RETENTION_MS, type NotificationBlock } from '@recued/notification';
 import type { AuditLogStore, CheckpointStore, CommitStore } from '@recued/storage';
@@ -213,6 +214,9 @@ export interface ComposeRetentionPrunersDeps {
    *  deleted or replaced schedule or trigger, a schedule's fires after 30 days, a trigger's events after 90,
    *  never a row an approval holds. The owner chose "Unread + 90-day window". Absent ⇒ no pass. */
   readonly occurrenceLedgers?: Pick<PreapprovalOccurrenceRetention, 'pruneBatch'> | undefined;
+  /** D-443, 2026-12-31 — the passwords and keys in the run log's entries of before (`storage/commit-secrets-pass.ts`),
+   *  once per server. Absent ⇒ no pass (db-less harness). */
+  readonly commitSecrets?: CommitSecretsPass | undefined;
   /** Time source for `pruneExpired` / `pruneOlderThan`. Defaults to
    *  `Date.now`. Test seam. */
   readonly now?: () => number;
@@ -238,6 +242,10 @@ export const ENGAGEMENT_LEDGER_BATCHES_PER_TICK = 20;
  *  event loop free between, as the webhook pass measured. */
 export const LEDGER_RETENTION_BATCH = 2_000;
 export const LEDGER_RETENTION_BATCHES_PER_TICK = 25;
+
+/** D-443, 2026-12-31 — the run log's pass over its older entries: up to 5,000 of them an hour, a batch at a time. */
+export const COMMIT_SECRETS_BATCH = 200;
+export const COMMIT_SECRETS_BATCHES_PER_TICK = 25;
 
 const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => { setImmediate(resolve); });
 
@@ -419,6 +427,25 @@ export const composeRetentionPruners = (
           }
         } catch {
           // Best-effort — a retention failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+
+  if (deps.commitSecrets) {
+    const secrets = deps.commitSecrets;
+    deps.backgroundServices.registerInterval({
+      name: 'commit-secrets-pass',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        try {
+          for (let batch = 0; batch < COMMIT_SECRETS_BATCHES_PER_TICK; batch += 1) {
+            if (!secrets.hideBatch(nowOf(), COMMIT_SECRETS_BATCH).more) break;
+            await yieldToLoop();
+          }
+        } catch {
+          // Best-effort — the next hour goes on from where it stopped.
         }
       },
       fireImmediate: true,

@@ -572,6 +572,10 @@ export type MailTemplateFinder =
       readonly kind: 'keyword_map';
       readonly cases: readonly { readonly contains: string; readonly value: string }[];
     }
+  /** D-444 §10 — one of these words, and nothing else, is what a person wrote: "Approved", never "Not approved" nor
+   *  "Approved once finance agrees". A greeting, a thank-you and how they sign are passed over. Any other word beside it,
+   *  or a second one of the list, and nothing is found. Read from `body`: a reply's quote is no part of it. */
+  | { readonly kind: 'word_alone'; readonly cases: readonly { readonly word: string; readonly value: string }[] }
   /** An attachment picked by name or type; the value is its file record id. */
   | { readonly kind: 'attachment'; readonly by: 'name' | 'type'; readonly match: string };
 
@@ -679,6 +683,9 @@ export interface MailTemplateDefinition {
   readonly repeat?: MailTemplateRepeat;
   readonly html: boolean;
   readonly ai: MailTemplateAi;
+  /** D-444 §10 — a variable with a list of values. Where an email comes and no pass read it, Recued asks the owner, with
+   *  those values as buttons, and nothing starts on it until they choose. */
+  readonly ask_owner?: string;
 }
 
 /** A template's health (§6.2): how often its conditions held (`matched`),
@@ -808,8 +815,8 @@ export interface MailTemplateInstallOutcome {
 // Facts and things (§5)
 // ────────────────────────────────────────────────────────────────
 
-/** Which pass filled a value. */
-export const MAIL_FACT_PASSES = ['standard', 'rule', 'ai'] as const;
+/** Which pass filled a value. `owner`: the owner chose it when Recued asked (D-444 §10). */
+export const MAIL_FACT_PASSES = ['standard', 'rule', 'ai', 'owner'] as const;
 export type MailFactPass = (typeof MAIL_FACT_PASSES)[number];
 
 export interface MailFactEmailRef {
@@ -833,6 +840,21 @@ export type MailFactAi =
    *  privacy layer could not protect the email. Its slots stay empty and the
    *  fact goes on with what the rules read. */
   | { readonly state: 'not_read'; readonly reason: string; readonly at: number };
+
+/** D-444 §10 — why the owner was not asked about an email its template read no answer from. */
+export const MAIL_FACT_NOT_ASKED_REASONS = ['not_a_reply', 'automatic', 'only_thanks', 'after_the_answer', 'answered_since', 'template_off'] as const;
+export type MailFactNotAskedReason = (typeof MAIL_FACT_NOT_ASKED_REASONS)[number];
+
+/** D-444 §10 — an email whose template asks the owner (`ask_owner`) for what no pass read in it. `value` and `signature`:
+ *  one of the words was there, above lines that Recued has not seen this person sign with, so it does not count yet. They
+ *  are kept as digests, and the owner who chooses that value has them remembered. */
+export type MailFactOwnerAsk =
+  | { readonly state: 'waiting'; readonly at: number; readonly only_thanks?: true; readonly value?: string; readonly signature?: readonly string[] }
+  | { readonly state: 'asked'; readonly at: number; readonly ask_id: string; readonly value?: string; readonly signature?: readonly string[] }
+  | { readonly state: 'not_asked'; readonly at: number; readonly reason: MailFactNotAskedReason }
+  /** They chose a value: it is in the fact, with the pass `owner`. */
+  | { readonly state: 'chosen'; readonly at: number }
+  | { readonly state: 'none'; readonly at: number };
 
 /** §6.1 — how long the server waits for the model on Draft with AI: one
  *  owner-started call drafts a whole template. The screen waits longer than
@@ -893,6 +915,8 @@ export interface MailFact {
   readonly created_at: number;
   /** The AI pass, when its template has the AI on and a slot was empty (§4.3). */
   readonly ai?: MailFactAi;
+  /** D-444 §10 — asking the owner, when its template does and no pass read the value. */
+  readonly owner?: MailFactOwnerAsk;
 }
 
 export interface MailFactThing {
@@ -1298,6 +1322,9 @@ export const mailFactOn = (type: string | null): string =>
 export const mailFactEventPattern = (type: string | null): string =>
   `data.${MAIL_FACT_EVENT_PLATFORM}.${type ?? '*'}.${MAIL_FACT_EVENT_ENTITY_TYPE}.*`;
 export const MAIL_FACT_EVENT_PATTERN = mailFactEventPattern(null);
+const MAIL_FACT_PATTERN_RE = new RegExp(`^data\\.${MAIL_FACT_EVENT_PLATFORM}\\.(?:\\*|[a-z0-9_]+)\\.${MAIL_FACT_EVENT_ENTITY_TYPE}\\.\\*$`);
+/** D-444 — whether a rule starts on what is read from emails: one kind's things, or every kind's. */
+export const isMailFactEventPattern = (pattern: string): boolean => MAIL_FACT_PATTERN_RE.test(pattern);
 
 /** The fact that caused a thing's change, carried in its event. */
 export interface MailFactEventFact {
@@ -1365,6 +1392,8 @@ export const MAIL_TEMPLATE_LIMITS = {
   maxPatternLength: 500,
   maxValueLength: 500,
   maxKeywordCases: 30,
+  /** Buttons on the question to the owner (`ask_owner`), "None of these" aside. */
+  maxOwnerChoices: 7,
   maxPromptLength: 4000,
   /** Repeated blocks read from one email: one fact each, and each fact can
    *  start every subscribed recipe. */
@@ -1434,6 +1463,8 @@ export const mailTemplateShapeProblems = (raw: unknown): string[] => {
             : find.kind === 'constant' ? typeof find.value === 'string'
               : find.kind === 'keyword_map' ? Array.isArray(find.cases) && find.cases.every((c) =>
                 plainObject(c) && typeof c.contains === 'string' && typeof c.value === 'string')
+              : find.kind === 'word_alone' ? Array.isArray(find.cases) && find.cases.every((c) =>
+                plainObject(c) && typeof c.word === 'string' && typeof c.value === 'string')
                 : find.kind === 'attachment' ? (find.by === 'name' || find.by === 'type') && typeof find.match === 'string'
                   : false;
       if (!ok) problems.push(`${at}.find is not a finder Recued knows, in the shape it takes`);
@@ -1443,6 +1474,7 @@ export const mailTemplateShapeProblems = (raw: unknown): string[] => {
     problems.push('repeat must have a source and a split, both text');
   }
   if (typeof raw.html !== 'boolean') problems.push('html must be true or false');
+  if (!optionalString(raw.ask_owner)) problems.push('ask_owner must be the name of a variable');
   const ai = raw.ai;
   if (!plainObject(ai) || typeof ai.enabled !== 'boolean') problems.push('ai must say whether it is on');
   else if (ai.enabled && (typeof ai.prompt !== 'string' || typeof ai.pool !== 'string'
@@ -1480,7 +1512,8 @@ export const mailTemplateDefinitionOf = (raw: MailTemplateDefinition): MailTempl
           : find.kind === 'whole' ? { kind: find.kind }
             : find.kind === 'constant' ? { kind: find.kind, value: find.value }
               : find.kind === 'keyword_map' ? { kind: find.kind, cases: find.cases.map((c) => ({ contains: c.contains, value: c.value })) }
-                : { kind: find.kind, by: find.by, match: find.match },
+                : find.kind === 'word_alone' ? { kind: find.kind, cases: find.cases.map((c) => ({ word: c.word, value: c.value })) }
+                  : { kind: find.kind, by: find.by, match: find.match },
       ...(rule.normalize !== undefined ? { normalize: rule.normalize } : {}),
       ...(rule.locale !== undefined ? { locale: rule.locale } : {}),
     };
@@ -1495,6 +1528,7 @@ export const mailTemplateDefinitionOf = (raw: MailTemplateDefinition): MailTempl
         ...(raw.ai.slots !== undefined ? { slots: [...raw.ai.slots] } : {}),
         ...(raw.ai.pool !== undefined ? { pool: raw.ai.pool } : {}),
       },
+  ...(raw.ask_owner !== undefined ? { ask_owner: raw.ask_owner } : {}),
 });
 
 const DATA_PATH_SHAPE_RE = /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$/;
@@ -1573,6 +1607,7 @@ export const mailTemplateNarrowsPastDomain = (
     const { find } = rule;
     if ((find.kind === 'after_label' && readsAsSomething(find.label))
       || (find.kind === 'keyword_map' && find.cases.every((c) => readsAsSomething(c.contains)))
+      || (find.kind === 'word_alone' && find.cases.every((c) => readsAsSomething(c.word)))
       || (find.kind === 'pattern' && !matchesEmpty(find.pattern, find.flags))) {
       narrowlyRead.add(rule.target.variable);
     }
@@ -1721,6 +1756,22 @@ export const validateMailTemplateDefinition = (
           });
         }
         break;
+      case 'word_alone': {
+        if (rule.source !== 'body') problems.push(`${at}: a word on its own is read from what the sender wrote: source 'body'`);
+        if (definition.repeat !== undefined) problems.push(`${at}: a word on its own is the whole answer: it does not go with a repeated block`);
+        const cases = Array.isArray(find.cases) ? find.cases : [];
+        if (cases.length === 0) problems.push(`${at}: word_alone needs cases`);
+        else if (cases.length > MAIL_TEMPLATE_LIMITS.maxKeywordCases) problems.push(`${at}: more than ${MAIL_TEMPLATE_LIMITS.maxKeywordCases} cases`);
+        const seen = new Map<string, string>();
+        cases.forEach((c, j) => {
+          if (!readsAsSomething(c.word)) problems.push(`${at}: word_alone case ${j + 1} needs a word`);
+          const read = mailFactStoredText(c.word).toLowerCase();
+          const other = seen.get(read);
+          if (other !== undefined && other !== c.value) problems.push(`${at}: '${c.word}' means two values (${other}, ${c.value})`);
+          seen.set(read, c.value);
+        });
+        break;
+      }
       case 'attachment':
         if (rule.source !== 'attachment') {
           problems.push(`${at}: an attachment finder needs source 'attachment'`);
@@ -1751,6 +1802,19 @@ export const validateMailTemplateDefinition = (
     else if (matchesEmpty(definition.repeat.split, 'i')) {
       problems.push('repeat.split matches an empty text, so it would split everywhere: it must match some text');
     }
+  }
+
+  // Asking the owner (D-444 §10): one of a closed list, and an email without it must still make a fact.
+  if (definition.ask_owner !== undefined) {
+    const asked = variables.get(definition.ask_owner);
+    const choices = asked?.values?.length ?? 0;
+    if (asked === undefined) problems.push(`ask_owner '${definition.ask_owner}' is not a variable of ${spec.id}`);
+    else if (choices === 0 || choices > MAIL_TEMPLATE_LIMITS.maxOwnerChoices) {
+      problems.push(`ask_owner '${asked.name}': the owner can be asked for a variable with a list of at most ${MAIL_TEMPLATE_LIMITS.maxOwnerChoices} values`);
+    } else if (entranceVariables.includes(asked.name)) {
+      problems.push(`ask_owner '${asked.name}' is an entrance variable: an email without it makes no fact, so there is nothing to ask about`);
+    }
+    if (definition.repeat !== undefined) problems.push('ask_owner does not go with a repeated block: the owner is asked once about one email');
   }
 
   // AI.
@@ -1876,6 +1940,11 @@ export const mailTemplateStarterProblems = (
         check(`${path}.cases[${j}].contains`, c.contains, true);
         check(`${path}.cases[${j}].value`, c.value, true);
       });
+    } else if (find.kind === 'word_alone') {
+      find.cases.forEach((c, j) => {
+        check(`${path}.cases[${j}].word`, c.word, true);
+        check(`${path}.cases[${j}].value`, c.value, true);
+      });
     }
   });
   if (definition.repeat !== undefined) check('repeat.split', definition.repeat.split, true);
@@ -1905,8 +1974,41 @@ export const isMailFactVariableName = (name: string): boolean =>
   TYPE_WORD_RE.test(name)
   && (!MAIL_FACT_RESERVED_VARIABLE_NAMES.has(name) || name === MAIL_FACT_STATE_VARIABLE || name === MAIL_FACT_NOTICE_VARIABLE);
 
-/** A state, a notice or an enum value as every kind of email writes it. */
+/** A state or a notice as every kind of email writes it. */
 export const isMailFactWord = (word: string): boolean => TYPE_WORD_RE.test(word);
+
+/** D-444 §10 — a value of an owner's own list, in their alphabet: what people answer is `approved`, `zurückgestellt` or `同意`.
+ *  As a fact stores text, so that the one a start names is the one that was read. */
+const TYPE_VALUE_RE = /^[\p{Ll}\p{Lo}][\p{Ll}\p{Lo}\p{M}\p{N}_]{0,39}$/u;
+export const isMailFactEnumValue = (value: string): boolean =>
+  TYPE_VALUE_RE.test(value) && value === mailFactStoredText(value).toLowerCase();
+
+/** The value of a list that an answer's words make: "Not now" is `not_now`. `null` when they make none. */
+export const mailFactEnumValueOf = (words: string): string | null => {
+  const value = mailFactStoredText(words).toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '');
+  return isMailFactEnumValue(value) ? value : null;
+};
+
+/** D-444 §10.1 — the words that answer alone for the variable the owner is asked for, in the template's order. */
+export const mailTemplateAnswerWords = (
+  definition: Pick<MailTemplateDefinition, 'ask_owner' | 'rules'>,
+): readonly { readonly word: string; readonly value: string }[] =>
+  definition.rules.flatMap(({ target, find }) =>
+    'variable' in target && target.variable === definition.ask_owner && find.kind === 'word_alone' ? find.cases : []);
+
+/** D-444 §10.2 — what the owner chooses from, in the kind's order: each value by the first word that stands for it, else by
+ *  itself in words. Empty when the template asks the owner nothing. */
+export const mailTemplateOwnerChoices = (
+  definition: Pick<MailTemplateDefinition, 'ask_owner' | 'rules'>,
+  spec: MailFactTypeSpec,
+): readonly { readonly value: string; readonly label: string }[] => {
+  const words = mailTemplateAnswerWords(definition);
+  const values = mailFactTypeVariables(spec).find((variable) => variable.name === definition.ask_owner)?.values ?? [];
+  return values.map((value) => {
+    const inWords = value.replaceAll('_', ' ');
+    return { value, label: words.find((one) => one.value === value)?.word ?? `${inWords.charAt(0).toUpperCase()}${inWords.slice(1)}` };
+  });
+};
 const DATA_FIELD_KINDS: ReadonlySet<string> = new Set<string>([...MAIL_FACT_VARIABLE_KINDS, 'list', 'object']);
 
 /** Problems with an owner-created type (§4.5), checked on its own. Whether its
@@ -1969,7 +2071,7 @@ export const validateMailFactCustomType = (
         problems.push(`variable '${variable.name}' has more than ${MAIL_FACT_TYPE_LIMITS.maxValues} values`);
       }
       for (const value of values) {
-        if (!TYPE_WORD_RE.test(value)) {
+        if (!isMailFactEnumValue(value)) {
           problems.push(`variable '${variable.name}': value '${value}' must be lower-case letters, digits or _`);
         }
       }

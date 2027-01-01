@@ -178,9 +178,12 @@ const HUBSPOT_FIELDS: readonly ConnectionField[] = [
  *  owner of a deal in the HubSpot Pack's reports. `oauth` is an OAuth-app scope
  *  with nothing to tick on a key, so it is left out.
  *
- *  ⚠ Owners stay out of `HUBSPOT_OAUTH_SCOPES`: every sign-in asks for that list
- *  and it cannot be trimmed, so an app made without them would be refused. */
-const SERVICE_KEY_READ_SCOPES = [...HUBSPOT_OAUTH_SCOPES.filter((scope) => scope !== 'oauth'), 'crm.objects.owners.read'];
+ *  `sales-email-read` is for the text of emails: without it HubSpot lists a
+ *  deal's emails and puts a sentence where their text would be.
+ *
+ *  ⚠ Owners and emails stay out of `HUBSPOT_OAUTH_SCOPES`: every sign-in asks for
+ *  that list and it cannot be trimmed, so an app made without them would be refused. */
+const SERVICE_KEY_READ_SCOPES = [...HUBSPOT_OAUTH_SCOPES.filter((scope) => scope !== 'oauth'), 'crm.objects.owners.read', 'sales-email-read'];
 
 /** The rest of what the HubSpot Pack's operations use: changing contacts
  *  (which HubSpot also checks for notes, tasks and meetings), companies and

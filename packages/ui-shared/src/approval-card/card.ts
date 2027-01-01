@@ -1,4 +1,4 @@
-import { BROWSER_SECRET_OTHER_CODE_LINE, renderResourceReview } from '@recued/contracts';
+import { approvalHides, BROWSER_SECRET_OTHER_CODE_LINE, hidesAValue, renderResourceReview } from '@recued/contracts';
 /** D-169 P2 Slice 3 — shared approval (D-158 `ask`) card.
  *
  *  ONE interactive primitive both the webclient and the bridge side panel
@@ -119,7 +119,7 @@ export interface AskCardModel {
    *  Mirrors `ServerPendingAsk.details` structurally, like every other field
    *  here. */
   details?: ReadonlyArray<{ label: string; value: string; detail?: true }>;
-  /** The held action's name as the owner knows it ("Send mail"), resolved by
+  /** The held action's name as the owner knows it ("Send an email"), resolved by
    *  the server. Mirrors `ServerPendingAsk.action_name`. The "Action" row shows
    *  it, and the action's id moves to the technical bits. Absent ⇒ an ask in the
    *  owner's words keeps the id in the technical bits only, and an older
@@ -215,6 +215,10 @@ export interface AskCardHandlers {
   /** D-335 slice Z — gives the secret an ask asks for (`notification.giveSecret`): resolves true
    *  when the waiting step took it. Absent ⇒ the card says where to give it instead. */
   onSecret?: (value: string, remember: boolean) => Promise<boolean>;
+  /** Shows the passwords and keys that the rows cover (`notification.askHiddenValues`), or covers them again: the host draws the
+   *  card anew, with or without `shownDetails`. Resolves with a sentence ⇒ trying again would not help, and that is why: the button
+   *  says it. Rejects ⇒ it says that it could not, and to try again. Absent ⇒ no button (the Bridge's panel). */
+  onHiddenValues?: () => Promise<string | void>;
   /** D-410 slice 4a, part 2 — takes the ask's case over (`ai_automation.case.take_over`, ruling 15): every ask in it is
    *  withdrawn, this one too, and a reply among them is kept in its Chat as a draft. Resolves once it is done: the host
    *  says what it did and drops the withdrawn asks. Rejects ⇒ the card says it could not, and it can be tried again.
@@ -230,6 +234,9 @@ export interface AskCardOptions {
    *  retire the card when the reviewed decision changes and reconcile its
    *  parent without detaching retained cards. */
   previousCard?: HTMLElement;
+  /** The rows with what they cover, once the owner asked for it. Drawn in place of the model's, which still say how the ask's
+   *  text is laid out. */
+  shownDetails?: AskCardModel['details'];
   busy?: boolean;
   /** A give-secret request survives a host repaint; its value is never kept as a draft. */
   secretBusy?: boolean;
@@ -334,6 +341,8 @@ export const ASK_CARD_WHY_ATTR = 'data-recued-ask-why';
 export const ASK_CARD_ADVICE_ATTR = 'data-recued-ask-advice';
 /** D-410 slice 4a, part 2 — Take over, on an AI automation's ask (value: the ask id). */
 export const ASK_CARD_TAKE_OVER_ATTR = 'data-recued-ask-take-over';
+/** "Show hidden values" and "Hide them again" (value: the ask id). */
+export const ASK_CARD_SHOW_HIDDEN_ATTR = 'data-recued-ask-show-hidden';
 /** D-410 slice 4b — an AI automation's ask: the line naming its case (a link to its Chat), and the link to its record
  *  (value: the ask id). */
 export const ASK_CARD_CASE_ATTR = 'data-recued-ask-case';
@@ -933,8 +942,14 @@ export const renderAskCard = (
 
   const projected = projectGeneratedApprovalAsk(model.text);
   // 2026-12-24 — what the call sends that a person can read, and what none can, which "The technical bits" hold.
-  const openRows = (model.details ?? []).filter((row) => row.detail !== true);
-  const foldedRows = (model.details ?? []).filter((row) => row.detail === true);
+  // 2026-12-28 — a key that is shown stays where it was covered: by its letters alone it would pass for an id of Recued's.
+  const foldedBefore = (model.details ?? []).filter((row) => row.detail === true);
+  const folds = (row: { label: string; detail?: true }): boolean => row.detail === true && foldedBefore.some(({ label }) => label === row.label);
+  const rowsNow = options.shownDetails ?? model.details ?? [];
+  const openRows = rowsNow.filter((row) => !folds(row));
+  const foldedRows = rowsNow.filter(folds);
+  /** "The technical bits" open by themselves when what the owner asked to see is in there. */
+  const showsInFold = options.shownDetails !== undefined && foldedBefore.some((row) => hidesAValue(row.value));
   // D-410 slice 4a, part 2 — an AI automation's held call, laid out from its text and the rows the server gives whole.
   const automationAsk = model.ai_automation;
   // D-410 slice 4b — the case it is in, by its Chat's name, which the card says on a line of its own.
@@ -1141,6 +1156,7 @@ export const renderAskCard = (
     const details = doc.createElement('details');
     details.className = 'rx-ask-card-details';
     details.setAttribute(ASK_CARD_DETAILS_ATTR, '');
+    details.open = showsInFold;
     const detailsSummary = doc.createElement('summary');
     detailsSummary.textContent = `The technical bits (${String(technical.length)})`;
     detailsSummary.setAttribute('aria-label', `The technical bits for ${actionSubject} (${String(technical.length)})`);
@@ -1215,23 +1231,23 @@ export const renderAskCard = (
       body.textContent = text;
       card.appendChild(body);
     };
-    // D-402 ruling 19 — the question before a run: what it will do, what that sends or changes, then its answers.
-    const around = askWordsAroundRows(model);
     // D-423 P3c — the question for a sign-in code that came by email: what needs it, the code and its email, what to do.
     const beside = typedFromSaid(model), lines = model.text.split('\n'), at = lines.findIndex((line) => beside.has(oneSpaced(line)));
+    // D-402 ruling 19 — the question before a run: what it will do, what that sends or changes, then its answers.
+    const around = at >= 0 ? null : askWordsAroundRows(model);
     if (at >= 0) {
       appendWords(lines.slice(0, at).join('\n'));
       appendTypedFrom();
       appendWords(lines.slice(at).filter((line) => !beside.has(oneSpaced(line))).join('\n'));
-    } else if (around === null) appendWords(model.text);
-    else {
-      appendWords(around.before);
+    } else appendWords(around?.before ?? model.text);
+    // 2026-12-28 — any other text says its values itself (an app's direct call): what it covers comes below it, once asked for.
+    if (around !== null || options.shownDetails !== undefined) {
       const summary = doc.createElement('dl');
       summary.className = 'rx-ask-card-summary';
       summary.setAttribute(ASK_CARD_SUMMARY_ATTR, '');
       appendRows(summary, openRows.map((row) => ({ label: askDetailLabel(row.label), value: row.value })), 'rx-ask-card-summary-row');
       card.appendChild(summary);
-      if (around.after !== '') appendWords(around.after);
+      if (around !== null && around.after !== '') appendWords(around.after);
       appendTechnicalBits(foldedRows.map((row) => ({ label: askDetailLabel(row.label), value: row.value })));
     }
     // D-410 part 5b, step 4 — an AI automation's ask that is not a held call (a lead's) names its case too.
@@ -1294,7 +1310,7 @@ export const renderAskCard = (
     };
     // ⛔ THE ACTION BY ITS NAME, NOT ITS ID. The row read "mail-send" under a
     // title in the owner's words (owner, 2026-10-19). The server names the
-    // action when it can ("Send mail"); otherwise an ask in the owner's words
+    // action when it can ("Send an email"); otherwise an ask in the owner's words
     // keeps the id with the other ids, in the technical bits. Only an older
     // server's ask, whose first line was its ids, still shows it here.
     const actionName = model.action_name?.trim() || undefined;
@@ -1344,6 +1360,7 @@ export const renderAskCard = (
     const details = doc.createElement('details');
     details.className = 'rx-ask-card-details';
     details.setAttribute(ASK_CARD_DETAILS_ATTR, '');
+    details.open = showsInFold;
     const detailsSummary = doc.createElement('summary');
     const technicalDetailCount = projected.fields.length
       + foldedRows.length
@@ -1391,6 +1408,30 @@ export const renderAskCard = (
     review.setAttribute('tabindex', '0');
     review.textContent = renderResourceReview(model.resource_review);
     card.appendChild(review);
+  }
+
+  // What the approval covers, for the owner to read before they answer. It answers nothing.
+  const onHiddenValues = handlers.onHiddenValues;
+  if (onHiddenValues !== undefined && approvalHides(model)) {
+    const show = doc.createElement('button');
+    show.type = 'button';
+    show.className = 'rx-ask-card-show-hidden';
+    show.setAttribute(ASK_CARD_SHOW_HIDDEN_ATTR, model.ask_id);
+    show.textContent = options.shownDetails !== undefined ? 'Hide them again' : 'Show hidden values';
+    let asked = false;
+    show.addEventListener('click', () => {
+      if (asked) return;
+      asked = true;
+      const focused = doc.activeElement === show;
+      onHiddenValues().then(
+        (why) => {
+          if (typeof why === 'string') { asked = false; show.textContent = why; }
+          else if (focused) doc.querySelector<HTMLElement>(`[${ASK_CARD_SHOW_HIDDEN_ATTR}="${model.ask_id}"]`)?.focus({ preventScroll: true });
+        },
+        () => { asked = false; show.textContent = 'Recued could not show them. Try again.'; },
+      );
+    });
+    card.appendChild(show);
   }
 
   // D-234 § 234.3 — the READ affordance, between the body and the buttons.
@@ -2816,6 +2857,10 @@ a.rx-ask-card-case { color: var(--accent, #2563eb); }
 .rx-ask-card-advice-title { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
 .rx-ask-card-advice-points { margin: 0 0 4px; padding-left: 18px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .rx-ask-card-advice-read { margin: 0; font-size: 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
+.rx-ask-card-show-hidden {
+  align-self: flex-start; justify-self: start; margin: 4px 0; padding: 0; border: 0; background: none;
+  color: var(--accent, inherit); font: inherit; text-align: start; text-decoration: underline; cursor: pointer;
+}
 /* Take over, beside its words: on its own row, never among the answers. */
 .rx-ask-card-take-over {
   display: flex;

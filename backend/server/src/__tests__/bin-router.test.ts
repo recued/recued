@@ -321,10 +321,12 @@ const BOOT_KILL_MS = 120_000;
  *  timed out first and failed as "Test timed out" instead of naming the slow boot. */
 const forBoots = (boots: number): number => boots * BOOT_KILL_MS + 60_000;
 
+/** Once it is up, nobody reads its output any more, and it is asked to stop. */
 const runServeUntilBanner = (dbPath: string): Promise<{
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  code: number | null;
 }> => serverEntry().then((entry) => new Promise((resolve) => {
   // ⛔ THE BOOT OWNS ITS INSTALL. `serve` holds the update lease at
   // `dirname(<its binary>)/recued-update.lock` while it starts, and on the
@@ -405,19 +407,26 @@ const runServeUntilBanner = (dbPath: string): Promise<{
     // naming its own cause — the invariant `d-261-boot` documents for its pair.
   }, BOOT_STOP_MS);
 
+  const stopOnceUp = (): void => {
+    // The banner comes a moment before its stop handler, and this line after it.
+    if (!stderr.includes('"phase":"dispatch-complete"') || !stdout.includes('Recued Server')
+      || !stdout.includes('[listener] path listener bound')) return;
+    child.stdout.destroy();
+    child.stderr.destroy();
+    requestStop();
+  };
   child.stdout.on('data', (chunk: Buffer) => {
     stdout += chunk.toString('utf8');
-    if (stdout.includes('Recued Server') && stdout.includes('[listener] path listener bound')) {
-      requestStop();
-    }
+    stopOnceUp();
   });
   child.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.toString('utf8');
+    stopOnceUp();
   });
-  child.once('exit', () => {
+  child.once('exit', (code) => {
     clearTimeout(timeout);
     clearTimeout(forceStop);
-    resolve({ stdout, stderr, timedOut });
+    resolve({ stdout, stderr, timedOut, code });
   });
 }));
 
@@ -960,6 +969,8 @@ describe('production router', () => {
     expect(result.stdout).toContain('Recued Server');
     expect(result.stderr).toContain('"entrypoint":"bin"');
     expect(result.stderr).toContain('"detail":"./serve-entry.js"');
+    // A clean stop: what nobody reads is dropped. It used to log that it could not log, for ever (`cli/server-log.ts`).
+    expect(result.code).toBe(0);
       // ⚠ RAISED FOR FULL-SUITE CONTENTION (D-269 REV 26), not because the work
     // grew. Alone this file is comfortably inside the old bound; under a bare
     // `vitest run` (3,717 files) it is competing for CPU with the whole tree,

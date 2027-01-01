@@ -20,6 +20,7 @@ import {
   wrapChatRegistryForCatalogMode,
   wrapChatRegistryForCatalogModes,
   wrapRegistryWithToolsSearch,
+  type ToolsSearchTurnedOffEntry,
 } from '../chat-tools-search.js';
 import type { ChatCatalogDeliveryMode } from '../chat-orchestrator.js';
 
@@ -703,6 +704,59 @@ describe('tools.search — what is installed but switched off for the owner', ()
     expect(res.match_count).toBe(1);
     expect((res.turned_off as Array<{ recipe_slug: string }>).map((r) => r.recipe_slug)).toEqual(['recued-core/weekly-rent-digest']);
     expect(String(res.guidance)).toContain('match too, but are switched off for the owner');
+  });
+
+  describe('an automation, which runs by itself whether or not the owner\'s Chat may call it', () => {
+    const BILLS = mkEntry('recued-core/weekly-rent-bills', 2, { description: 'Turn each rent bill into a commitment', topic_tags: ['rent', 'bill'] });
+    const SWITCH = 'Self (you) → Recipes on the Contracts page';
+    const search = async (query: string, off: ToolsSearchTurnedOffEntry[], callable: ToolEntry[] = []) =>
+      result(await wrapRegistryWithToolsSearch(mkInner(callable), { enabled: true, ownerTurnedOff: () => off }).dispatch(TOOLS_SEARCH_TOOL_NAME, { query }, CTX));
+    const NEVER_OFF = /switched off|turn it on|turned_off/u;
+
+    it('⛔ one that is on is never called switched off, nor its owner sent to switch it on', async () => {
+      for (const query of ['bill', BILLS.name]) {
+        const res = await search(query, [{ entry: BILLS, tab: 'Recipes', automation: 'on' }]);
+        expect(res.run_by_themselves).toEqual([{ recipe_slug: BILLS.name, description: BILLS.description, to_let_you_run_it: SWITCH }]);
+        expect(res).not.toHaveProperty('turned_off');
+        expect(String(res.guidance)).toContain('Each is switched on and starts by itself');
+        expect(JSON.stringify(res)).not.toMatch(NEVER_OFF);
+      }
+    });
+
+    it('one that is off says where it is switched on to run by itself, and where the owner lets Chat run it', async () => {
+      const res = await search('bill', [{ entry: BILLS, tab: 'Recipes', automation: 'off' }]);
+      expect(res.turned_off).toEqual([{ recipe_slug: BILLS.name, description: BILLS.description,
+        turn_on_under: `Automation, so that it runs by itself; or ${SWITCH}, so that you can run it here` }]);
+      expect(res).not.toHaveProperty('run_by_themselves');
+      expect(String(res.guidance)).toContain('switched off for the owner');
+    });
+
+    it('beside others, each list says only what is true of its own', async () => {
+      const callable = mkEntry('recued-core/rent-reminder', 2, { description: 'Remind tenants about rent', topic_tags: ['rent'] });
+      const both: ToolsSearchTurnedOffEntry[] = [{ entry: BILLS, tab: 'Recipes', automation: 'on' }, { entry: OFF_RECIPE, tab: 'Recipes' }];
+      const slugs = (rows: unknown) => (rows as Array<{ recipe_slug: string }>).map((row) => row.recipe_slug);
+      for (const res of [await search('rent', both), await search('rent', both, [callable])]) {
+        expect([slugs(res.run_by_themselves), slugs(res.turned_off)]).toEqual([[BILLS.name], [OFF_RECIPE.name]]);
+        expect(String(res.guidance)).toContain('switched off for the owner');
+        expect(String(res.guidance)).toContain('Each is switched on and starts by itself');
+      }
+      const beside = await search('rent', [both[0]!], [callable]);
+      expect(beside).not.toHaveProperty('turned_off');
+      expect(String(beside.guidance)).toContain('Call the one you need NOW');
+      expect(String(beside.guidance)).toContain('Each is switched on and starts by itself');
+      expect(String(beside.guidance)).not.toMatch(NEVER_OFF);
+      const named = await search(callable.name, both, [callable]);
+      expect(named).not.toHaveProperty('run_by_themselves');
+    });
+
+    it('one that matched much less well is named alone, with how to look it up', async () => {
+      const photos = mkEntry('recued-core/house-photos', 2, { description: 'Photos of the house for rent ads', topic_tags: ['photos'] });
+      const res = await search('rent', [{ entry: BILLS, tab: 'Recipes', automation: 'on' }, { entry: photos, tab: 'Recipes', automation: 'on' }]);
+      expect(res.run_by_themselves).toEqual([
+        { recipe_slug: BILLS.name, description: BILLS.description, to_let_you_run_it: SWITCH }, { recipe_slug: photos.name },
+      ]);
+      expect(String(res.guidance)).toContain('search that `recipe_slug` alone');
+    });
   });
 
   it('reads as before when nothing is switched off', async () => {

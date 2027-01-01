@@ -107,6 +107,8 @@ export interface ComposeObservabilityRpcDepsInput {
    *  real per-call Gateway trace rows by run id. */
   commitStore: CommitStore | undefined;
   recordsUpdateOf?: ExecutionFeedRpcDeps['recordsUpdateOf'];
+  callOf?: ExecutionFeedRpcDeps['callOf'];
+  changeOf?: ExecutionFeedRpcDeps['changeOf'];
   /** Operation-scoped approval outcome receipts. */
   gatedActionStore?: GatedActionStore;
   approvalRecovery?: ExecutionFeedRpcDeps['approvalRecovery'];
@@ -198,6 +200,8 @@ export const composeObservabilityRpcDeps = (
     checkpointStore,
     commitStore,
     recordsUpdateOf,
+    callOf,
+    changeOf,
     gatedActionStore,
     approvalRecovery,
     settledRunResults,
@@ -257,6 +261,8 @@ export const composeObservabilityRpcDeps = (
           checkpointStore,
           commitStore,
           recordsUpdateOf,
+          ...(callOf !== undefined ? { callOf } : {}),
+          ...(changeOf !== undefined ? { changeOf } : {}),
           serverInstanceId,
           recipeNameOf: id => recipeStore.get(id)?.metadata?.name,
           retryRecipeOf: (id, dishId) => {

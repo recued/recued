@@ -39,8 +39,11 @@ import { canonicalCarrierName } from './tracking-numbers.js';
  *  night. 1: as the twenty-fourth round reads. 2: every reader reads text as
  *  `canonicalMailFactText` gives it, and a fact stores text so. 3: a date and a
  *  time are read whole — a fraction of a second, and seconds after a dot, as
- *  well — and a number or an amount is checked for a card once read. */
-export const MAIL_FACT_READING_VERSION = 3;
+ *  well — and a number or an amount is checked for a card once read. 4: words
+ *  that mean a value don't count inside longer ones that mean another. 5: in a
+ *  reply, an answer is read from what its sender wrote, not from the email they
+ *  answer. */
+export const MAIL_FACT_READING_VERSION = 5;
 
 export type NormalizeResult =
   | { readonly ok: true; readonly value: MailFactValue }

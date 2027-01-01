@@ -160,6 +160,20 @@ describe('D-190 MS4 — wireCanonicalCrmReconciliation', () => {
     expect(getHousekeepingTask(reconciliationTaskId('pipedrive', 'deal', 'new-pipedrive'))).toBeDefined();
   });
 
+  it('a CRM connected before its pack is read as soon as the pack is installed, not only from the next start', () => {
+    let registry: ConnectionVendorEntity[] = [];
+    let afterInstall: (connection_name: string) => void = () => {};
+    wireCanonicalCrmReconciliation({
+      connectionStore: fakeConnectionStore([row('acme-pipedrive', 'pipedrive')]), lookupConnection: lookup, pollDeps: FAKE_POLL_DEPS,
+      getPriorHashes: noPriorHashes, resolveRegistry: () => registry, registerReconciler: (fn) => { afterInstall = fn; }, now: () => 1,
+    });
+    expect(listHousekeepingTasks()).toHaveLength(0);
+
+    registry = PIPEDRIVE_REGISTRY;
+    afterInstall('acme-pipedrive');
+    expect(getHousekeepingTask(reconciliationTaskId('pipedrive', 'deal', 'acme-pipedrive'))).toBeDefined();
+  });
+
   it('a SECOND connection of the same vendor reuses the reconciler + registers its own task', () => {
     const store = fakeConnectionStore([row('pd-1', 'pipedrive')]);
     wire(store, PIPEDRIVE_REGISTRY);

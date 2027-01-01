@@ -189,6 +189,25 @@ export const extractAskId = (subject: string): string | null => {
  *  Found live (D-410 ruling 16, part 5c): a reply from Outlook on the web read "approve ____…", which is no option. */
 const OUTLOOK_RULE_LINE = /^\s*_{10,}\s*$/;
 
+/** A line of a mail app's headers above the original it quotes, in any language: a name, a colon, a value. */
+const HEADER_LINE = /^\s*\*?[^:：]{1,30}[:：]\*?\s*(\S.*)$/u;
+/** A subject without the marks in front of it, whatever language they are in: `Re:`, `AW:`, `回复：`. */
+const bareSubject = (subject: string): string => subject.trim().replace(/^(?:[^\s:：]{1,12}\s?[:：]\s*)+/u, '').toLowerCase();
+
+/** Where the headers of a quoted original begin, or -1. `mailOwnLines` knows them by name in ten languages; here they
+ *  are known in any by the reply's own subject: one of a block of such lines gives it, after a sender and a date. */
+const quotedHeadersAt = (lines: readonly string[], subject: string): number => {
+  const own = bareSubject(subject);
+  for (let i = 2; i < lines.length; i++) {
+    const value = bareSubject(HEADER_LINE.exec(lines[i]!)?.[1] ?? '');
+    if (value === '' || !own.endsWith(value)) continue;
+    let from = i;
+    while (from > 0 && (HEADER_LINE.test(lines[from - 1]!) || lines[from - 1]!.includes('@'))) from--;
+    if (i - from >= 2 && lines.slice(from, i).some((line) => /\d/.test(line))) return from;
+  }
+  return -1;
+};
+
 /** What the person typed in a reply: the email chat's reader (`mailOwnLines`, D-318), read as a conversation that
  *  continues. The quoted original lists every option, so matching the whole body would match them all. Dropped with
  *  it: a signature after `-- ` and a phone's footer ("Sent from my iPhone", "Get Outlook for iOS"), which had made an
@@ -198,12 +217,14 @@ const OUTLOOK_RULE_LINE = /^\s*_{10,}\s*$/;
  *
  *  Before the reader, what only an answer needs: the original ends at Outlook's rule; an "On … wrote:" line above a
  *  quote goes, dated or not; and one with a date but no quote below it starts an original its mail app wrote out
- *  unquoted, so the reply ends there. */
-export const emailReplyText = (body: string): string => {
+ *  unquoted, so the reply ends there. Given the reply's `subject`, the original also ends it at headers in a language
+ *  the reader doesn't know (`quotedHeadersAt`). */
+export const emailReplyText = (body: string, subject?: string): string => {
   const lines = body.split(/\r?\n/);
+  const original = subject === undefined ? -1 : quotedHeadersAt(lines, subject);
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
-    if (OUTLOOK_RULE_LINE.test(lines[i]!)) break;
+    if (i === original || OUTLOOK_RULE_LINE.test(lines[i]!)) break;
     const attribution = mailAttributionAt(lines, i);
     if (attribution?.quoted === true) { i += attribution.lines - 1; continue; }
     if (attribution?.dated === true) break;

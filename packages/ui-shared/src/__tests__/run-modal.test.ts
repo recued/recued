@@ -16,6 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   CRON_PRESETS,
+  isFileArrivalPattern,
   type Dish,
   type EventTrigger,
   type PreapprovalResult,
@@ -28,6 +29,8 @@ import {
 
 import {
   describeMailFactTrigger,
+  fileCreateArgs,
+  fileSources,
   initialRunModalState,
   mailFactChoiceLabel,
   mailFactCreateArgs,
@@ -43,6 +46,7 @@ import {
   RUN_MODAL_CONFIG_ATTR,
   RUN_MODAL_FACT_ATTR,
   RUN_MODAL_FACTS_ATTR,
+  RUN_MODAL_FILE_ATTR,
   RUN_MODAL_NEXT_STEP_ATTR,
   RUN_MODAL_NEXT_ACTION_DONE_ATTR,
   RUN_MODAL_ACTION_ATTR,
@@ -1560,7 +1564,14 @@ describe('run-modal: a mail fact trigger', () => {
       filter: { 'record.state': 'delivered', 'record.template': 'mtpl_1' },
     };
     expect(describeMailFactTrigger(row, [{ template_id: 'mtpl_1', name: 'UPS notices', type: 'shipment' }]))
-      .toBe('a fact read from mail, when state changes, only when state is delivered, read by “UPS notices”');
+      .toBe('a fact read from mail, when state becomes delivered, read by “UPS notices”');
+    // Watching more than it compares, or comparing without watching, it says both.
+    expect(describeMailFactTrigger({ ...row, fields: ['state', 'carrier'] }, null))
+      .toBe('a fact read from mail, when state or carrier changes, only when state is delivered, read by one template');
+    expect(describeMailFactTrigger({ ...row, fields: ['carrier'] }, null))
+      .toBe('a fact read from mail, when carrier changes, only when state is delivered, read by one template');
+    expect(describeMailFactTrigger({ ...row, fields: ['state', 'last_email_at'] }, null))
+      .toBe('a fact read from mail, when state changes or a new email arrives, only when state is delivered, read by one template');
     expect(describeMailFactTrigger({ pattern: 'data.mail_fact.*.thing.*' }, null)).toBe('a fact read from mail, on every change');
     expect(describeMailFactTrigger({ pattern: 'data.mail.**' }, null)).toBeNull();
     // A trigger on one kind of email fires for that kind alone, and says so.
@@ -1741,6 +1752,98 @@ describe('run-modal: a mail fact trigger', () => {
     expect(handle.getState().mail_fact_types).toEqual([wineBox]);
     html = renderRunModal(handle.getState(), recipeEntry(), CAPS_FULL);
     expect(html).toContain('read by “UPS notices”');
+  });
+});
+
+describe('run-modal: a file that arrives (D-427 §3.5)', () => {
+  const SHEET = { key: 'sheet', label: 'Sheet' };
+  const NOTES = { key: 'notes', label: 'Notes' };
+  const asksFor = (...settings: Array<typeof SHEET>): ServerRecipeListEntry => recipeEntry('daily-brief', {
+    variables: Object.fromEntries(settings.map(({ key, label }) => [key, { label, type: 'file_ref' }])) as unknown as RecipeDefinition['variables'],
+  });
+
+  it('makes the trigger from where the file arrives, a name like it has, and what it is used as', () => {
+    const args = (draft: Partial<RunModalState['file_start']>, ...settings: Array<typeof SHEET>) =>
+      fileCreateArgs({ from: '', named: '', setting: '', ...draft }, settings);
+    expect(args({ from: 'folder:bank' }, SHEET)).toEqual({ pattern: 'data.file.bank.file.created', fills: 'sheet' });
+    expect(args({ from: 'origin:mail_attachment', named: ' Statement 2026-12.csv ' }, SHEET)).toEqual({
+      pattern: 'data.file.received.file.created',
+      fills: 'sheet',
+      filter: { 'record.origin': 'mail_attachment', 'record.name_shape': 'Statement 2026-12.csv' },
+    });
+    expect(args({ from: 'folder:bank', setting: 'notes' }, SHEET, NOTES)).toEqual({ pattern: 'data.file.bank.file.created', fills: 'notes' });
+    expect(args({}, SHEET)).toEqual({ error: 'Choose where the file arrives.' });
+    expect(args({ from: 'folder:bank' }, SHEET, NOTES)).toEqual({ error: 'Choose what the file is used as.' });
+    // Each place offered makes a trigger the server takes.
+    for (const { value } of fileSources(['bank'])) {
+      expect(isFileArrivalPattern((args({ from: value }, SHEET) as { pattern: string }).pattern), value).toBe(true);
+    }
+  });
+
+  it('is offered first by a recipe that asks for a file, and by no other', () => {
+    expect(wire({ recipe: asksFor(SHEET), initialTab: 'trigger' }).getState().trigger_kind).toBe('file');
+    expect(wire({ recipe: recipeEntry(), initialTab: 'trigger' }).getState().trigger_kind).toBe('pattern');
+    const html = (entry: ServerRecipeListEntry) => renderRunModal(
+      stateWith({ tab: 'trigger', triggers: [], trigger_kind: 'file', file_folders: ['bank'] }), entry, CAPS_FULL);
+    const one = html(asksFor(SHEET));
+    expect(one).toContain('A file that arrives');
+    expect(one).toContain('<option value="folder:bank">In the folder “bank”</option>');
+    expect(one).toContain('<option value="origin:mail_attachment">By email</option>');
+    expect(one).toContain('Each run uses the file that arrived as “Sheet”.');
+    expect(one).not.toContain(`${RUN_MODAL_FILE_ATTR}="setting"`);
+    expect(html(asksFor(SHEET, NOTES))).toMatch(/data-recued-run-modal-file="setting"[\s\S]*?<option value="notes">Notes<\/option>/);
+    expect(renderRunModal(stateWith({ tab: 'trigger', triggers: [] }), recipeEntry(), CAPS_FULL)).not.toContain('A file that arrives');
+  });
+
+  it('adds it from what the owner picks, and lists it in words', async () => {
+    const made = { ...triggerRow('t9'), pattern: 'data.file.bank.file.created', fills: 'sheet' };
+    const create = vi.fn(async () => ({ trigger: made }));
+    const handle = wire({
+      recipe: asksFor(SHEET),
+      triggersList: async () => ({ triggers: [made] }),
+      triggersCreate: create,
+      fileFolders: async () => ['bank'],
+      initialTab: 'trigger',
+    });
+    await vi.waitFor(() => expect(handle.getState().file_folders).toEqual(['bank']));
+    await handle.addTrigger();
+    expect(create).not.toHaveBeenCalled();
+    expect(handle.getState().trigger_error).toBe('Choose where the file arrives.');
+    // As the browser hands each control to the listener, with no repaint to take the next click.
+    const overlay = handle.element as unknown as FakeEl;
+    const painted = overlay.innerHTML;
+    for (const [part, value] of [['from', 'folder:bank'], ['named', 'Statement 2026-12.csv']] as const) {
+      const control = makeEl('select');
+      control.setAttribute(RUN_MODAL_FILE_ATTR, part);
+      overlay.dispatch('input', { target: Object.assign(control, { value }) });
+    }
+    expect(overlay.innerHTML).toBe(painted);
+    await handle.addTrigger();
+    expect(create).toHaveBeenCalledWith({
+      recipe_id: 'daily-brief', publisher_id: 'recued-core', pattern: 'data.file.bank.file.created', fills: 'sheet',
+      filter: { 'record.name_shape': 'Statement 2026-12.csv' },
+    });
+    expect(renderRunModal(handle.getState(), asksFor(SHEET), CAPS_FULL)).toContain('used as “Sheet”');
+  });
+
+  it('takes the trigger away again, and says why, on a server from before such triggers', async () => {
+    const triggersDelete = vi.fn(async () => ({ ok: true as const }));
+    const handle = wire({
+      recipe: asksFor(SHEET), initialTab: 'trigger', triggersDelete, fileFolders: async () => ['bank'],
+      // It knows of no setting to fill in, and would run the recipe with the file its settings name.
+      triggersCreate: vi.fn(async () => ({ trigger: triggerRow('t9') })),
+    });
+    handle.setFileStart({ from: 'folder:bank' });
+    await handle.addTrigger();
+    expect(triggersDelete).toHaveBeenCalledWith({ trigger_id: 't9' });
+    expect(handle.getState().trigger_error).toContain('This server is too old');
+  });
+
+  it('says where a folder comes from when none is connected, and nothing when they could not be read', () => {
+    const html = (file_folders: string[] | null) => renderRunModal(
+      stateWith({ tab: 'trigger', triggers: [], trigger_kind: 'file', file_folders }), asksFor(SHEET), CAPS_FULL);
+    expect(html([])).toContain('add it on the Connections page first');
+    expect(html(null)).not.toContain('add it on the Connections page first');
   });
 });
 

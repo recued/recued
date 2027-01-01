@@ -2,7 +2,7 @@ import { browserFieldEvidence } from './browser-field-evidence.js';
 import { browserControlEvidence } from './browser-control-evidence.js';
 import { browserExtractionTargets } from './browser-extraction-targets.js';
 import type { OutlinePart, PageChanges } from './page-outline.js';
-import { BROWSER_PAGE_OBSERVATION_CHARS, type BrowserPageObservation } from '@recued/contracts';
+import { BROWSER_PAGE_OBSERVATION_CHARS, isBrowserDocumentResponseStatus, type BrowserPageObservation } from '@recued/contracts';
 export { BROWSER_PAGE_OBSERVATION_CHARS, type BrowserPageObservation } from '@recued/contracts';
 
 /** Companion facts from the post-action read already made by the adapter. */
@@ -68,6 +68,7 @@ export const unavailablePageObservation = (page: string, reason: 'read_failed' |
 
 export const browserPageObservation = (input: {
   page: string; url: string; title: string; html: string; loading: boolean; source_truncated: boolean;
+  settled?: boolean; document_response_status?: unknown;
   state: 'changed' | 'unchanged' | 'snapshot'; changes?: PageChanges; part?: OutlinePart;
 }): BrowserPageObservation => {
   const { page, url, title, state, loading, source_truncated: sourceTruncated, changes, part } = input;
@@ -95,6 +96,9 @@ export const browserPageObservation = (input: {
   const out: BrowserPageObservation = { state, ...(state !== 'snapshot' ? { comparison: 'outline' } : {}),
     ...(page.length <= 128 ? { page } : {}), ...(url.length <= 2_048 ? { url } : {}),
     title: clip(title, 200), loading, source_truncated: sourceTruncated,
+    ...(state === 'snapshot' && typeof input.settled === 'boolean' ? { settled: input.settled } : {}),
+    ...(state === 'snapshot' && isBrowserDocumentResponseStatus(input.document_response_status)
+      ? { document_response_status: input.document_response_status } : {}),
     ...(delta ? { changes: delta } : {}),
     ...(part ? { range: { from: part.from, to: part.to, total: part.total, ...(part.more ? { next: part.to + 1 } : {}) } } : {}),
     ...(fields ? { field_evidence: fields } : {}), ...(omitted.length ? { truncated: true, omitted } : {}) };

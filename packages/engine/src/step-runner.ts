@@ -9,6 +9,8 @@ import type {
   PrefetchStep,
   RecipeStep,
   StepMeta,
+  ListPart,
+  NamespaceStores,
   StepOptions,
   PreflightApprovedTarget,
   ForeachCheckpointProgress,
@@ -519,6 +521,7 @@ export const runStep = async (
       ...(cliFailure ? { cli_failure: cliFailure } : {}),
       ...(programSwitch ? { program_switch: programSwitch } : {}),
       ...(termRefusal ? { refusal: termRefusal } : {}),
+      ...(adapterCode !== undefined ? adapterWait(e) : {}),
       ...(containerPick ? { container_pick: containerPick } : {}),
       ...(createPlan ? { create_plan: createPlan } : {}),
       ...(modelRefused ? {
@@ -1055,6 +1058,17 @@ export const mergeArgOverrides = (
   return merged;
 };
 
+/** D-437 §4.1 — the part of a list that a step with `from` asks for. Nothing there is the list's beginning. */
+const listPartOf = (step: Record<string, unknown>, stores: NamespaceStores): ListPart | undefined => {
+  if (step.from === undefined) return undefined;
+  const from = typeof step.from === 'string' ? resolveValue(step.from, stores) : step.from;
+  if (from !== undefined && from !== null && typeof from !== 'string') {
+    throw Object.assign(new Error(`Step '${String(step.id)}' starts its list at something that is not a place in it. Nothing ran.`),
+      { code: 'BAD_INPUT' });
+  }
+  return { from: from ?? '', pages: typeof step.pages === 'number' ? step.pages : 1 };
+};
+
 const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<unknown> => {
   const s = step as Record<string, unknown>;
   const ingredientSlug = extractIngredientSlug(step, ctx);
@@ -1148,6 +1162,9 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
     // `pages: "all"` rides beside `cache` to the gateway, which reads a Records
     // search page by page (`StepPages`). Validated authoring-side; only "all".
     if (s.pages === 'all') options.pages = 'all';
+    const part = listPartOf(s, ctx.stores);
+    // ⛔ Never from a cache: what an import saves is what the vendor has now.
+    if (part !== undefined) return { ...options, cache: 'fresh', part };
     return Object.keys(options).length > 0 ? options : undefined;
   })();
   const stepMeta = buildStepMeta(
@@ -1238,6 +1255,11 @@ const runIngredient = async (step: RecipeStep, ctx: ExecutionContext): Promise<u
       }
       throw e;
     }
+  }
+
+  // ⛔ Left unread, `from` would give the list's beginning each time, and no place to go on from, which reads as its end.
+  if (stepOptions?.part !== undefined) {
+    throw Object.assign(new Error(`'${ingredientSlug}' can't be read in parts: it is not a pack's list. Nothing ran.`), { code: 'BAD_INPUT' });
   }
 
   if (edits !== undefined) input = mergeArgOverrides(input, edits);
@@ -1558,6 +1580,14 @@ export const adapterErrorCode = (e: unknown): RecipeErrorCode | undefined => {
   if (typeof raw !== 'string') return undefined;
   if (raw !== 'AI_MODEL_REFUSED' && Object.hasOwn(ERR, raw)) return raw as RecipeErrorCode;
   return recipeCodeForRpcRefusal(raw, (e as { status?: unknown }).status);
+};
+
+/** D-437 §4.7 — how long the service asked to wait, as `{ retry_after_ms }`, or nothing. The one thing of an adapter's
+ *  own `details` that crosses besides the code: a number, checked here, that names nobody. */
+export const adapterWait = (e: unknown): { retry_after_ms?: number } => {
+  const details = e !== null && typeof e === 'object' ? (e as { details?: unknown }).details : undefined;
+  const ms = details !== null && typeof details === 'object' ? (details as { retry_after_ms?: unknown }).retry_after_ms : undefined;
+  return Number.isSafeInteger(ms) && (ms as number) > 0 ? { retry_after_ms: ms as number } : {};
 };
 
 const makeError = (

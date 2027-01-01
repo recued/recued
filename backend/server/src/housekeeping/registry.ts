@@ -439,12 +439,16 @@ export interface HousekeepingTaskInstance {
    *  window). Treat it as the budget running out: yield at the next record
    *  with the cursor where it is, and start no further outbound call. The
    *  scheduler waits for a step only `STOP_GRACE_MS` after it fires, so a
-   *  step that ignores it is simply abandoned. */
+   *  step that ignores it is simply abandoned.
+   *
+   *  `completed_at` is when the task's last step ended, if that one said
+   *  that no work remained. */
   step(
     ctx: HousekeepingContext,
     cursor: HousekeepingCursor,
     budget_ms: number,
     signal?: AbortSignal,
+    completed_at?: number,
   ): Promise<HousekeepingStepResult>;
   /** Optional invalidation hook — when a source write would make
    *  the task's cursor potentially stale, the cascade engine calls

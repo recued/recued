@@ -95,6 +95,9 @@ export const ROLE_ADDRESS_WORDS: ReadonlySet<string> = new Set([
   'customercare', 'customerservice', 'client', 'clients', 'design', 'dev', 'developer', 'developers', 'engineering', 'enquiries', 'enquiry', 'finance',
   'hr', 'inquiries', 'inquiry', 'job', 'jobs', 'legal', 'media', 'office', 'partner', 'partners', 'partnerships', 'pr', 'press', 'privacy',
   'product', 'products', 'purchasing', 'qa', 'recruiting', 'recruitment', 'reception', 'research', 'service', 'services', 'talent', 'training',
+  'bills', 'claims', 'collections', 'contract', 'contracts', 'desk', 'dispatch', 'disputes', 'estimates', 'insurance', 'lease', 'leases', 'leasing',
+  'logistics', 'maintenance', 'operations', 'ops', 'payroll', 'policies', 'policy', 'procurement', 'proposals', 'quote', 'quotes', 'renewal', 'renewals',
+  'rental', 'rentals', 'repairs', 'supplier', 'suppliers', 'tax', 'taxes', 'tenant', 'tenants', 'vendor', 'vendors', 'warehouse',
 
   // ── What a sender's address says it sends ──
   'alert', 'alerts', 'booking', 'bookings', 'community', 'daily', 'delivery', 'digest', 'document', 'documents', 'email', 'emails', 'event', 'events',

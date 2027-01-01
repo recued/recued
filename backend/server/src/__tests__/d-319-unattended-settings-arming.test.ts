@@ -44,7 +44,12 @@ const MANUAL: RecipeDefinition = {
   output: { render: [] },
 } as unknown as RecipeDefinition;
 
-const RECIPES = new Map([TIMER, MANUAL].map((recipe) => [recipe.recipe_id, recipe]));
+/** D-437 — it imports a list, which the owner looks at before it is saved. */
+const IMPORT = { ...MANUAL, recipe_id: 'copy-customers', metadata: { ...MANUAL.metadata, name: 'Copy customers' }, variables: {},
+  steps: [{ id: 'page', transform: 'default', value: [], default: [] }],
+  output: { render: [], import: { rows: '{{step.page}}', next: null } } } as unknown as RecipeDefinition;
+
+const RECIPES = new Map([TIMER, MANUAL, IMPORT].map((recipe) => [recipe.recipe_id, recipe]));
 
 const world = () => {
   const db = new Database(':memory:');
@@ -170,5 +175,19 @@ describe('the auto-run timer', () => {
     } as unknown as AutoRunRpcDeps;
     await expect(updateAutoRun(deps, { recipe_id: TIMER.recipe_id, enabled: true })).rejects.toThrow(refusedFor(['board']));
     expect(w.dishStore.listByRecipe(TIMER.recipe_id)).toEqual([]);
+  });
+});
+
+describe('a recipe that imports a list', () => {
+  it('gets no schedule and no trigger, new or switched on, and no dish is made for one', async () => {
+    const w = world(), refused = /"Copy customers" cannot run on its own: it imports a list/u;
+    const schedule = (enabled: boolean) => createSchedule(w.schedules, { recipe_id: IMPORT.recipe_id, cron_expression: '0 9 * * *', enabled });
+    expect(() => schedule(true)).toThrow(refused);
+    await expect((async () => handleTriggersCreate(w.triggers, { recipe_id: IMPORT.recipe_id, publisher_id: 'local', pattern: 'file.created' }))()).rejects.toThrow(refused);
+    expect([w.scheduleStore.list(), w.triggerStore.list(), w.dishStore.listByRecipe(IMPORT.recipe_id)]).toEqual([[], [], []]);
+    const { schedule_id } = schedule(false).schedule;
+    expect(() => updateSchedule(w.schedules, schedule_id, { enabled: true })).toThrow(refused);
+    // Its settings can be saved: whoever runs it uses them.
+    expect(createDish(w.dishes, { recipe_id: IMPORT.recipe_id }).dish.enabled).toBe(true);
   });
 });

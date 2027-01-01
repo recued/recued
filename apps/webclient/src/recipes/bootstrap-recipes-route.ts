@@ -27,6 +27,7 @@ import {
   type CallerPreapprovalPanelCallers,
   type CallerPreapprovalPanelMount,
 } from '../contracts/caller-preapproval-panel.js';
+import { mountRecipeImports, RECIPE_IMPORTS_STYLES, type RecipeImportCallers, type RecipeImportsMount } from './import-panel.js';
 import { renderActionLabel } from '@recued/ui-shared/icon-render';
 import type {
   AutoRunStatusEntry,
@@ -750,6 +751,8 @@ export interface BootstrapRecipesRouteOptions {
   autoRunUpdateCaller?: RecipesAutoRunUpdateCaller;
   /** D-402 slice F4d (§7.9) — who runs a recipe without asking, on its page, and ending it. */
   callerPreapprovals?: CallerPreapprovalPanelCallers;
+  /** D-437 §4.9 — the imports of a recipe that imports, on its page. Absent ⇒ no section. */
+  recipeImports?: RecipeImportCallers;
   /** D-315 §5.2 — the owner's mail templates, for a `mail_template` setting in
    *  the Settings editor: pick one, open it, duplicate one to edit. Absent ⇒
    *  the setting is a text box. */
@@ -1543,6 +1546,7 @@ const RECIPES_ROUTE_STYLES = `
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-detail-header,
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-result-panel,
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-main > .recipes-detail-imports,
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-support {
   box-sizing: border-box;
   padding: clamp(14px, 2vw, 22px);
@@ -2313,8 +2317,8 @@ const renderPrimaryRecipeAction = (
       ${RECIPES_ROUTE_RUN_BUTTON_ATTR}="${id}"
       ${RECIPES_ROUTE_ACTION_ATTR}="open-run"
       ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${id}"
-      aria-label="Run ${name}"${missingPackRunAttrs(missingPacks)}>
-      ${renderActionLabel('play', 'Run')}
+      aria-label="${runWord(entry)} ${name}"${missingPackRunAttrs(missingPacks)}>
+      ${renderActionLabel('play', runWord(entry))}
     </button>`
     : `<a class="recipes-button recipes-button--primary"
       href="${e(serializeShellRoute('automation', entry.recipe_id))}"
@@ -2666,7 +2670,7 @@ const renderRelatedRecipeRow = (
     && actionKind === 'manual'
     && targetRunnability?.status !== 'blocked';
   const hasSchedules = recipeSchedules(automation, entry.recipe_id).length > 0;
-  const canSchedule = actionKind === 'manual' && (hasSchedules || canCreateSchedules);
+  const canSchedule = actionKind === 'manual' && !importsAList(entry) && (hasSchedules || canCreateSchedules);
   const hasAutomationSurface =
     canSchedule
     || automationText !== ''
@@ -2699,8 +2703,8 @@ const renderRelatedRecipeRow = (
         ${canRun ? `<button type="button" class="recipes-button recipes-button--primary"
           ${RECIPES_ROUTE_RUN_BUTTON_ATTR}="${e(entry.recipe_id)}"
           ${RECIPES_ROUTE_ACTION_ATTR}="open-run"
-          aria-label="${actionName('Run')}"
-          ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}">${renderActionLabel('play', 'Run')}</button>` : ''}
+          aria-label="${actionName(runWord(entry))}"
+          ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}">${renderActionLabel('play', runWord(entry))}</button>` : ''}
         ${canSchedule ? `<button type="button" class="recipes-button"
           ${RECIPES_ROUTE_ACTION_ATTR}="open-schedule"
           aria-label="${actionName('Schedule')}"
@@ -2821,6 +2825,10 @@ const defaultRunOfferFor = (error: unknown): DefaultRunOffer | null => {
   return connection === null ? null : { kind: 'connection', connection };
 };
 
+/** D-437 — a recipe that imports: its run begins an import, and nothing else starts one. */
+const importsAList = (entry: ServerRecipeListEntry): boolean => entry.recipe.output?.import !== undefined;
+const runWord = (entry: ServerRecipeListEntry): string => (importsAList(entry) ? 'Import' : 'Run');
+
 const renderRecipeDetail = (
   entry: ServerRecipeListEntry,
   catalog: ReadonlyArray<ToolCatalogEntryView>,
@@ -2885,10 +2893,12 @@ const renderRecipeDetail = (
   const automationText = recipeAutomationSummaryText(automation, entry.recipe_id);
   const actionKind = classifyRecipeAction(entry.recipe);
   const isManual = actionKind === 'manual';
+  const imports = importsAList(entry);
   // D-319 — the recipe's timer is its main dish's; switching it is the dish's
   // switch, under "Running as".
   const autoRun = recipeAutoRun(automation, entry.recipe_id);
-  const emptyAutomationCopy = isManual
+  const emptyAutomationCopy = imports ? 'Nothing sets this off: an import begins when you press Import.'
+    : isManual
     ? 'Nothing sets this off yet. Add a schedule here, or set one up under Automation.'
     : actionKind === 'autorun'
       ? 'This Recipe runs on its own. Open Automation to see it and change it.'
@@ -2934,7 +2944,7 @@ const renderRecipeDetail = (
               <details class="recipes-library-actions" name="recipe-detail-actions" ${RECIPES_ROUTE_MENU_ATTR}="detail:${e(entry.recipe_id)}">
                 <summary class="recipes-button">Recipe actions</summary>
                 <div class="recipes-library-links">
-                  ${isManual ? `<button type="button" class="recipes-button"
+                  ${isManual && !imports ? `<button type="button" class="recipes-button"
                     ${RECIPES_ROUTE_ACTION_ATTR}="open-schedule"
                     ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}">${renderActionLabel('schedule', 'Schedule')}</button>` : ''}
                   <a class="recipes-button"
@@ -2950,10 +2960,10 @@ const renderRecipeDetail = (
                 ${RECIPES_ROUTE_ACTION_ATTR}="${canRunDefaultsDirectly ? 'run-defaults' : 'open-run'}"
                 ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"${defaultRunBusy
                   ? ' aria-disabled="true" aria-busy="true"'
-                  : ''}${missingPackRunAttrs(missingPacks)}>${renderActionLabel('play', defaultRunBusy ? 'Running…' : 'Run')}</button>
+                  : ''}${missingPackRunAttrs(missingPacks)}>${renderActionLabel('play', defaultRunBusy ? imports ? 'Reading the first part…' : 'Running…' : runWord(entry))}</button>
               ${defaultPrimitiveOnly || mainDishAnswersAll ? `<button type="button" class="recipes-button"
                 ${RECIPES_ROUTE_ACTION_ATTR}="open-run"
-                ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"${missingPackRunAttrs(missingPacks)}>${renderActionLabel('play', 'Run with overrides')}</button>` : ''}
+                ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"${missingPackRunAttrs(missingPacks)}>${renderActionLabel('play', imports ? 'Import with other settings' : 'Run with overrides')}</button>` : ''}
               <button type="button" class="recipes-button"
                 ${RECIPES_ROUTE_ACTION_ATTR}="jump-to-setup"
                 ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"
@@ -2977,7 +2987,7 @@ const renderRecipeDetail = (
                 ? `<p role="alert" class="recipes-result-file-error">${e(defaultRunError)}</p>`
                 : ''}
           </header>
-          ${renderRecipeResultPanel(
+          ${imports && resultPanel === null ? '' : renderRecipeResultPanel(
             resultPanel,
             installed,
             resultActionRegistry,
@@ -3057,7 +3067,7 @@ export const bootstrapRecipesRoute = (
     // The panel's own rules travel WITH it now — scoped to
     // `RECIPE_RESULT_HOST_ATTR`, not to this route's host, so the same sheet
     // serves `#packs/<slug>`.
-    style.textContent = `${RECIPES_ROUTE_STYLES}\n${RECIPE_RESULT_PANEL_STYLES}\n${PACK_INSTALL_OFFER_STYLES}\n${LIST_PREVIEW_STYLES}\n${RUNNING_AS_STYLES}\n${CALLER_PREAPPROVAL_PANEL_STYLES}`;
+    style.textContent = `${RECIPES_ROUTE_STYLES}\n${RECIPE_RESULT_PANEL_STYLES}\n${PACK_INSTALL_OFFER_STYLES}\n${LIST_PREVIEW_STYLES}\n${RUNNING_AS_STYLES}\n${CALLER_PREAPPROVAL_PANEL_STYLES}\n${RECIPE_IMPORTS_STYLES}`;
     doc.head.appendChild(style);
   }
 
@@ -3277,6 +3287,8 @@ export const bootstrapRecipesRoute = (
   // D-402 slice F4d — the section saying who runs the recipe without asking (`placeRecipePreapprovals`).
   let recipePreapprovals: { readonly recipe_id: string; readonly host: HTMLElement; readonly mount: CallerPreapprovalPanelMount } | null = null;
   let recipePreapprovalsShownFor: string | null = null;
+  // D-437 — its imports, below the header (`placeRecipeImports`).
+  let recipeImports: { readonly recipe_id: string; readonly host: HTMLElement; readonly mount: RecipeImportsMount } | null = null;
   let autoRunErrors = new Map<string, string>();
   const reviewedResult = opts.initialRunReviewReturn?.panel.route_recipe_id === selectedRecipeId
     ? opts.initialRunReviewReturn : undefined;
@@ -3325,6 +3337,7 @@ export const bootstrapRecipesRoute = (
     defaultRunBusy
     || autoRunBusy.size > 0
     || recipePreapprovals?.mount.pending() === true
+    || recipeImports?.mount.pending() === true
     || hasResultGridSaveInFlight()
     || hasResultFilterInFlight()
     || dishBusy.size > 0
@@ -3469,6 +3482,31 @@ export const bootstrapRecipesRoute = (
     if (!fresh && shownBefore !== recipe_id) void recipePreapprovals.mount.refresh();
   };
 
+  // D-437 §4.9 — the recipe's imports, kept across repaints in the same way.
+  const placeRecipeImports = (entry: ServerRecipeListEntry | undefined): void => {
+    const callers = opts.recipeImports, recipe_id = entry !== undefined && importsAList(entry) ? entry.recipe_id : undefined;
+    if (recipeImports !== null && recipeImports.recipe_id !== recipe_id) {
+      recipeImports.mount.dispose();
+      recipeImports = null;
+    }
+    const header = routeRoot.querySelector?.<HTMLElement>('.recipes-detail-main > .recipes-detail-header');
+    if (callers === undefined || recipe_id === undefined || !header) return;
+    if (recipeImports === null) {
+      const host = doc.createElement('section');
+      host.className = 'recipes-detail-imports';
+      host.setAttribute('aria-label', 'Imports');
+      recipeImports = { recipe_id, host, mount: mountRecipeImports({ host, document: doc, recipe_id, callers,
+        ...(entry!.recipe.output?.import?.list !== undefined ? { handed_in: true } : {}),
+        ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}) }) };
+    }
+    header.after(recipeImports.host);
+  };
+  /** An import has begun, or is under way already: its recipe's page shows it, wherever it was started. */
+  const showImport = (recipe_id: string): void => {
+    if (selectedRecipeId !== recipe_id) openRecipe(recipe_id);
+    void recipeImports?.mount.refresh('show');
+  };
+
   const render = (): void => {
     if (disposed) return;
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
@@ -3513,8 +3551,8 @@ export const bootstrapRecipesRoute = (
     const recipePreapprovalsShownBefore = recipePreapprovalsShownFor;
     recipePreapprovalsShownFor = null;
     // A control in that section keeps focus across the repaint (the section is the same node).
-    const focusedInRecipePreapprovals = recipePreapprovals !== null && activeElement !== null && activeElement !== undefined
-      && recipePreapprovals.host.contains?.(activeElement) === true ? activeElement : null;
+    const focusedInKeptSection = [recipePreapprovals, recipeImports].some((kept) => activeElement && kept?.host.contains?.(activeElement) === true)
+      ? activeElement : null;
     const focusedResultFilterAction = captureResultFilterActionFocus(activeElement);
     const focusedResultGridSubmitKey = captureResultTableEditSubmitFocus(activeElement);
     const focusedResultCodesKey = captureResultCodesTickFocus(activeElement);
@@ -3696,11 +3734,12 @@ export const bootstrapRecipesRoute = (
         }));
       }
       placeRecipePreapprovals(selected.recipe_id, recipePreapprovalsShownBefore);
+      placeRecipeImports(selected);
       const reviewedScroll = shownPanel === reviewedResult?.panel ? pendingRunReviewScroll : undefined;
       restoreListScroll(scrollRoot, reviewedScroll ?? previousDetailScroll);
       pendingRunReviewScroll = undefined;
-      if (focusedInRecipePreapprovals !== null && recipePreapprovals?.host.contains?.(focusedInRecipePreapprovals) === true) {
-        focusedInRecipePreapprovals.focus?.({ preventScroll: true });
+      if (focusedInKeptSection && [recipePreapprovals, recipeImports].some((kept) => kept?.host.contains?.(focusedInKeptSection) === true)) {
+        focusedInKeptSection.focus?.({ preventScroll: true });
         return;
       }
       if (restoreResultTableEditSubmitFocus(routeRoot, focusedResultGridSubmitKey)) {
@@ -4584,6 +4623,7 @@ export const bootstrapRecipesRoute = (
       const runAs = dish_id ?? mainDishOf(recipeId)?.dish_id;
       const result = await execute({ recipe_id: recipeId, config: {}, ...(runAs !== undefined ? { dish_id: runAs } : {}) });
       if (!stillOwnsVisit()) return;
+      if (result.import !== undefined) { showImport(recipeId); return; }
       const previous = withoutRenderedRecipe(
         panelAtDispatch ?? undefined,
         result.recipe_id,
@@ -4697,6 +4737,10 @@ export const bootstrapRecipesRoute = (
      *  approves it — in the tray, on another device — its own result replaces
      *  the note, as long as the note is still what this route shows. */
     const showRunResultAndFollow = (result: ServerExecuteResponse): void => {
+      if (result.import !== undefined) {
+        if (!disposed) showImport(recipe_id);
+        return;
+      }
       showRunResult(result);
       if (
         opts.followHeldRun === undefined
@@ -4752,6 +4796,8 @@ export const bootstrapRecipesRoute = (
       document: doc,
       initialTab: tab,
       desktopFieldGrid: true,
+      // D-437 — its button says so, and the dialog closes once the import is under way.
+      ...(importsAList(entry) ? { submitLabel: 'Import' } : {}),
       // D-319 — a run, schedule or trigger made here is a dish's.
       ...(automationData.dishes !== null
         ? { dishes: automationData.dishes.filter((dish) => dish.recipe_id === recipe_id) }
@@ -4776,7 +4822,7 @@ export const bootstrapRecipesRoute = (
       // callers lights up the Schedule tab; trigger / auto-run management
       // stays at #automation, with a lightweight bundled sibling toggle in
       // the detail panel.
-      ...(opts.schedulesListCaller !== undefined
+      ...(opts.schedulesListCaller !== undefined && !importsAList(entry)
         ? { schedulesList: opts.schedulesListCaller }
         : {}),
       ...(opts.workingDaySchedulePreview ? { workingDaySchedulePreview: opts.workingDaySchedulePreview } : {}),
@@ -4905,7 +4951,7 @@ export const bootstrapRecipesRoute = (
         update: opts.dishesUpdateCaller !== undefined,
         remove: opts.dishesDeleteCaller !== undefined,
         run: opts.recipeExecuteCaller !== undefined,
-        schedule: opts.schedulesListCaller !== undefined && opts.schedulesCreateCaller !== undefined,
+        schedule: !importsAList(entry) && opts.schedulesListCaller !== undefined && opts.schedulesCreateCaller !== undefined,
       },
       busy: switchOnReading === entry.recipe_id ? new Set([...dishBusy, '']) : dishBusy,
       openMenu: dishMenuOpen,
@@ -6196,6 +6242,8 @@ export const bootstrapRecipesRoute = (
       preapprovalActivation = null;
       recipePreapprovals?.mount.dispose();
       recipePreapprovals = null;
+      recipeImports?.mount.dispose();
+      recipeImports = null;
       for (const picker of resultGridRefPickers.splice(0)) picker.destroy();
       const urlApi = (doc.defaultView as unknown as {
         URL?: { revokeObjectURL(url: string): void };

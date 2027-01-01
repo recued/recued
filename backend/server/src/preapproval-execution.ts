@@ -15,6 +15,7 @@ import { ownWordsOf } from './auto-pii-apply.js';
 import type { createPreapprovalService } from './preapproval-service.js';
 import type { PreapprovalStorage } from './storage/preapproval-storage.js';
 import type { ExecuteResponse } from './types.js';
+import { saidOf } from './preapproval-ends.js';
 import type { PreparedFutureExecution, PreparedRecipeSnapshot, PreparedInvocation, PreapprovalExecutionBinding, PreapprovalPollBinding, PreapprovalMemberClaim } from './preapproval-model.js';
 import { preapprovalEffectHash, preapprovalHash, preapprovalPathKey } from './preapproval-invocations.js';
 import { readReviewedFileSnapshot } from './preapproval-mail.js';
@@ -113,6 +114,13 @@ export const createPreapprovalExecutionRuntime = (deps: {
   /** Hand the approval back unused when the run sent nothing; false otherwise
    *  (or on any refusal), and the caller finishes the run as before. */
   const handBack = (run: Run): Promise<boolean> => repository.handBackUnsentRun(run.binding).catch(() => false);
+  /** Its end is written down with what the run says of it. The first time counts: the driver closes a run again that `execute` has closed. */
+  const finishRun = async (run: Run, reported: 'succeeded' | 'failed' | 'in_doubt', ended: ExecuteResponse | { readonly thrown: unknown }) => {
+    // Before anything is waited for: a run that the owner stopped is theirs, though the server begins to stop just after.
+    const stopping = deps.isStopping?.() === true;
+    const members = await repository.inspectExecution(run.binding.future_execution_ref, false).then(result => result.members, () => []);
+    return repository.finishRun(run.binding, reported, saidOf(ended, members, stopping));
+  };
   const finishResponse = async (handle: object, result: ExecuteResponse): Promise<void> => {
     const run = get(handle);
     if (run.binding.run_id !== run.binding.root_run_id) {
@@ -125,9 +133,9 @@ export const createPreapprovalExecutionRuntime = (deps: {
       // Stopped by the restart before it sent anything: the approval stays
       // armed for the same occurrence, and the next boot runs it.
       if (stoppedByRestart(result.run_terminated) && await handBack(run)) return;
-      await repository.finishRun(get(handle).binding, result.errors.some(error => error && typeof error === 'object'
+      await finishRun(run, result.errors.some(error => error && typeof error === 'object'
         && 'code' in error && error.code === 'ACTION_DELIVERY_UNCERTAIN')
-        ? 'in_doubt' : result.success ? 'succeeded' : 'failed');
+        ? 'in_doubt' : result.success ? 'succeeded' : 'failed', result);
     }
   };
   const bind = async (binding: PreapprovalExecutionBinding, resumed = false) => {
@@ -168,7 +176,7 @@ export const createPreapprovalExecutionRuntime = (deps: {
         await flushNotifications();
         return result;
       } catch (error) {
-        if (poll.claimed) await repository.finishRun(get(poll.claimed).binding, 'failed');
+        if (poll.claimed) await finishRun(get(poll.claimed), 'failed', { thrown: error });
         else repository.finishPoll(poll.binding);
         throw error;
       }
@@ -308,6 +316,14 @@ export const createPreapprovalExecutionRuntime = (deps: {
       const run = runs.get(handle);
       return run ? deps.service.resolveRecipeOrigin(run.plan.origin, run.snapshot) : deps.service.resolveOrigin(candidate(handle).plan.origin);
     },
+    /** D-268 amendment 4 — the event's start or the timer whose next run this is. None for a recipe that run called, nor for a
+     *  schedule: `preapproval-ends.ts` tells how a run of it approved in advance ended, whether it waited or not. */
+    automationOf(handle: object): { readonly kind: 'trigger' | 'auto_run'; readonly id: string } | undefined {
+      const run = runs.get(handle);
+      if (run !== undefined && run.binding.run_id !== run.binding.root_run_id) return undefined;
+      const { kind, key: id } = (run ?? candidate(handle)).plan.target;
+      return kind === 'next_trigger' ? { kind: 'trigger', id } : kind === 'next_auto_run' ? { kind: 'auto_run', id } : undefined;
+    },
     cancelCheckpoint(checkpoint: Checkpoint) { repository.cancelCheckpoint(checkpoint, 'owner_denied_uncovered_call'); },
 
     async execute(handle: object, dispatch: () => Promise<ExecuteResponse>,
@@ -321,7 +337,7 @@ export const createPreapprovalExecutionRuntime = (deps: {
           // D-188 — a run not started because the server is paused is handed back the same way.
           const restart = error instanceof RpcError && ((error.code === 'run_killed' || error.code === 'draining')
             && deps.isStopping?.() === true || error.code === 'server_paused');
-          if (!(restart && await handBack(run))) await repository.finishRun(run.binding, 'failed');
+          if (!(restart && await handBack(run))) await finishRun(run, 'failed', { thrown: error });
         }
         throw error;
       }
@@ -808,9 +824,9 @@ export const createPreapprovalExecutionRuntime = (deps: {
         },
       };
     },
-    finish(handle: object, result: 'succeeded' | 'failed' | 'in_doubt') {
+    finish(handle: object, result: 'succeeded' | 'failed' | 'in_doubt', thrown?: unknown) {
       const run = runs.get(handle);
-      if (run) return repository.finishRun(run.binding, result);
+      if (run) return thrown === undefined ? repository.finishRun(run.binding, result) : finishRun(run, result, { thrown });
       const poll = candidate(handle);
       if (poll.claimed) return repository.finishRun(get(poll.claimed).binding, result);
       repository.finishPoll(poll.binding);

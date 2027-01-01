@@ -116,26 +116,22 @@ const rawAccount = (
 
 describe('D-130 P4 — buildAccountSoql', () => {
   it('emits a SELECT projecting every canonical SALESFORCE_ACCOUNT_FIELDS entry', () => {
-    const soql = buildAccountSoql(0, 200);
+    const soql = buildAccountSoql(0);
     expect(soql).toContain(`SELECT ${SALESFORCE_ACCOUNT_FIELDS.join(', ')}`);
     expect(soql).toContain('FROM Account');
   });
 
   it('omits the WHERE clause on first run (cursor=0)', () => {
-    expect(buildAccountSoql(0, 200)).not.toContain('WHERE');
+    expect(buildAccountSoql(0)).not.toContain('WHERE');
   });
 
   it('emits a WHERE LastModifiedDate >= <iso> filter on subsequent runs', () => {
     const cursor = Date.parse('2026-04-01T00:00:00.000Z');
-    expect(buildAccountSoql(cursor, 200)).toContain('WHERE LastModifiedDate >= 2026-04-01T00:00:00.000Z');
+    expect(buildAccountSoql(cursor)).toContain('WHERE LastModifiedDate >= 2026-04-01T00:00:00.000Z');
   });
 
   it('orders ASC by LastModifiedDate so the harness can advance the cursor monotonically', () => {
-    expect(buildAccountSoql(0, 200)).toContain('ORDER BY LastModifiedDate ASC');
-  });
-
-  it('caps to LIMIT <pageLimit> for budget-bounded paging', () => {
-    expect(buildAccountSoql(0, 50)).toContain('LIMIT 50');
+    expect(buildAccountSoql(0)).toContain('ORDER BY LastModifiedDate ASC');
   });
 });
 
@@ -261,7 +257,7 @@ describe('D-130 P4 — SalesforceAccountReconciler.listUpdatedSince', () => {
     });
 
     const out: Array<{ id: string; modified_at: number }> = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
       out.push({ id: slim.id, modified_at: slim.modified_at });
     }
 
@@ -291,7 +287,7 @@ describe('D-130 P4 — SalesforceAccountReconciler.listUpdatedSince', () => {
     });
 
     const ids: string[] = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
       ids.push(slim.id);
     }
     expect(ids).toEqual(['salesforce_account_acme-salesforce_good']);
@@ -310,7 +306,7 @@ describe('D-130 P4 — SalesforceAccountReconciler.listUpdatedSince', () => {
       },
     });
     const cursor = Date.parse('2026-04-15T12:00:00.000Z');
-    for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), cursor, 200)) {
+    for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), cursor)) {
       // exhaust
     }
     expect(seenUrls[0]).toContain(encodeURIComponent('WHERE LastModifiedDate >= 2026-04-15T12:00:00.000Z'));

@@ -20,7 +20,7 @@ import {
   type InDoubtAnnotationWriter,
   type InDoubtNotifier,
 } from '../in-doubt-reconciliation.js';
-import { describeCommitOperation } from '../saga-reconciliation.js';
+import { describeCommitCall, describeCommitChange, describeCommitOperation } from '../saga-reconciliation.js';
 
 const DISPATCHED_AT = Date.parse('2026-05-22T17:24:30.123Z');
 const ANSWERED_AT = Date.parse('2026-05-22T17:25:10.456Z');
@@ -111,15 +111,51 @@ describe('the question, in words', () => {
   it('names the action as its owner knows it and the moment as a person writes it', () => {
     const c = commit({ ingredient: 'mail-send', tool: 'mail-send', dispatched_at: Date.UTC(2026, 11, 25, 20, 29, 11, 133) });
     const named = buildInDoubtAsk(c, row => describeCommitOperation(row, () => ({ slug: 'mail-send', name: 'Send mail' }) as never));
-    expect(named.message.text).toBe('Recued started “Send mail” on 25 December 2026 at 20:29 UTC and cannot tell whether it went through. '
+    expect(named.message.text).toBe('Recued started “Send an email” on 25 December 2026 at 20:29 UTC and cannot tell whether it went through. '
       + 'Did it? Recued does not do it again by itself.');
     expect(`${named.message.title ?? ''} ${named.message.text}`).not.toMatch(/dispatch|crash|mail-send|\dT\d|outcome/iu);
   });
 
+  it('tells a call that changed something from one that only read, for the page of a stopped run', () => {
+    const operation = (operation_id: string, risk_tier: string) => ({ operation_id, risk_tier });
+    const rest = (method: string) => ({ kind: 'rest', method, path_template: '/orders' });
+    // Two of its actions go to one address, as creating and voiding an invoice does at QuickBooks.
+    const shop = { slug: 'shop', name: 'Shop', risk_tier: 'read',
+      operations: { 'order.read': operation('readOrder', 'read'), 'order.create': operation('createOrder', 'write'), 'order.delete': operation('deleteOrder', 'destructive') },
+      surfaces: { api: { executes: { 'order.read': rest('GET'), 'order.create': rest('POST'), 'order.delete': rest('POST') } } } };
+    const call = (operation: string, args = {}) => commit({ ingredient: 'shop', tool: 'shop', args, sent_by: { step_id: 's', operation } });
+    const posted = call('order.create', { connection_kind: 'api', method: 'POST', path: '/orders' });
+    const changed = (made: Commit, manifest: object | undefined = shop) => describeCommitChange(made, () => manifest as never);
+    const plain = (ingredient: string) => commit({ ingredient, tool: ingredient, sent_by: { step_id: 's' } });
+    expect(changed(plain('mail-send'), { slug: 'mail-send', name: 'Send mail', risk_tier: 'write' })).toBe('Send an email');
+    expect(changed(plain('acme-ring'), { slug: 'acme-ring', name: 'Ring a bell', risk_tier: 'write' })).toBe('Ring a bell');
+    expect(changed(plain('http-get'), { slug: 'http-get', name: 'Read a page', risk_tier: 'read' })).toBeNull();
+    expect(changed(posted)).toBe('Create order · Shop');
+    expect(changed(call('order.delete', { connection_kind: 'mcp', tool: 'cancel_order' }))).toBe('Delete order · Shop');
+    expect(changed(call('order.read', { connection_kind: 'mcp', tool: 'get_order' }))).toBeNull();
+    // Its pack removed: its action is known still, else its id is all there is.
+    expect(describeCommitChange(posted, () => undefined)).toBe('Create order · Shop');
+    expect(describeCommitChange(plain('gone'), () => undefined)).toBe('gone');
+    // Recorded before a call said what sent it: its "cancelled" may be an email that went out.
+    const { sent_by: _none, ...older } = posted;
+    expect(changed({ ...older, status: 'cancelled' })).toBeNull();
+    // The owner's "Did it?" names it as well.
+    expect(describeCommitOperation(posted, () => shop as never)).toBe('Create order · Shop');
+    // The list of a run's calls names every one, a read too. ⛔ Not an older one of an app: its address fits two actions.
+    const named = (made: Commit, manifest: object | undefined = shop) => describeCommitCall(made, () => manifest as never);
+    expect([posted, call('order.delete'), call('order.read')].map(made => named(made)))
+      .toEqual(['Create order · Shop', 'Delete order · Shop', 'Read order · Shop']);
+    expect(named({ ...older, status: 'succeeded' })).toBeUndefined();
+    const { sent_by: _nothing, ...olderMail } = plain('mail-send');
+    expect(named(olderMail, { slug: 'mail-send', name: 'Send mail', risk_tier: 'write' })).toBe('Send an email');
+    expect(describeCommitCall(posted, () => undefined)).toBe('Create order · Shop');
+    expect(describeCommitCall(plain('gone'), () => undefined)).toBeUndefined();
+  });
+
   it('a manifest that has only the id for a name leaves the id, said once', () => {
-    const c = commit({ ingredient: 'mail-send', tool: 'mail-send' });
-    const said = buildInDoubtAsk(c, row => describeCommitOperation(row, () => ({ slug: 'mail-send', name: 'mail-send' }) as never));
-    expect(said.message.text.match(/mail-send/gu)).toHaveLength(1);
+    const c = commit({ ingredient: 'acme-ring', tool: 'acme-ring' });
+    const said = buildInDoubtAsk(c, row => describeCommitOperation(row, () => ({ slug: 'acme-ring', name: 'acme-ring' }) as never));
+    expect(said.message.text.match(/acme-ring/gu)).toHaveLength(1);
   });
 });
 

@@ -26,7 +26,7 @@ export interface StartListenerExposureRuntimeOptions {
   >;
   readonly runtime: Omit<
     StartPostListenerRuntimeOptions,
-    'server' | 'lanAdvertisedAddress' | 'webclientServed' | 'actualPort' | 'eventTriggerDispatcher' | 'watchManager' | 'taskReadyReminders' | 'formResponseBatches' | 'recordsRecipeBatches' | 'fileRecipeBatches' | 'messengerIngressSupervisor' | 'runUpdateBootReconcile'
+    'server' | 'lanAdvertisedAddress' | 'webclientServed' | 'actualPort' | 'eventTriggerDispatcher' | 'watchManager' | 'taskReadyReminders' | 'imports' | 'formResponseBatches' | 'recordsRecipeBatches' | 'fileRecipeBatches' | 'messengerIngressSupervisor' | 'runUpdateBootReconcile'
   >;
   readonly publishWsHandleForLockout: (
     wsHandle: ComposeListenersResult['serverHandlerSet']['wsHandle'],
@@ -83,6 +83,7 @@ export const startListenerExposureRuntime = async (
     watchManager: listeners.watchManager,
     ...(listeners.taskReadyReminders ? { taskReadyReminders: listeners.taskReadyReminders } : {}),
     ...(listeners.goals ? { goals: listeners.goals } : {}),
+    ...(listeners.imports ? { imports: listeners.imports } : {}),
     ...(listeners.formResponseBatches ? { formResponseBatches: listeners.formResponseBatches } : {}),
     ...(listeners.recordsRecipeBatches ? { recordsRecipeBatches: listeners.recordsRecipeBatches } : {}),
     ...(listeners.fileRecipeBatches ? { fileRecipeBatches: listeners.fileRecipeBatches } : {}),

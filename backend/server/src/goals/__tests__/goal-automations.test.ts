@@ -15,7 +15,7 @@ interface Told { readonly name: string; readonly on?: boolean; readonly runs?: s
 const owned = () => {
   db = new Database(':memory:'); const mine = ownedAutomations(() => db!, () => 0); const automations = createGoalAutomations({ ...mine.reads, facts: mine.facts, timeZone: () => TZ });
   const ask = async (about = '', goal: { readonly dishes?: readonly string[]; readonly packs?: readonly string[] } = {}, serves: (key: string) => readonly string[] = () => []) =>
-    await automations.told({ automations: (goal.dishes ?? []).map((dish_id) => ({ ref: { kind: 'dish', dish_id }, counts: { kind: 'all' }, since: 0 })),
+    await automations.told({ words: 'Nobody pays us late', automations: (goal.dishes ?? []).map((dish_id) => ({ ref: { kind: 'dish', dish_id }, counts: { kind: 'all' }, since: 0 })),
       ...(goal.packs !== undefined ? { work: { uses: { kinds: [], packs: goal.packs }, quota: { turns: 10, past: 'ask' } } } : {}) } as never, about, serves) as unknown as Record<
       'in_this_goal' | 'the_users_others' | 'could_be_switched_on' | 'packs_they_could_add', readonly Told[]> & Record<string, unknown>;
   return { ...mine, automations, ask };
@@ -46,16 +46,96 @@ describe('what a goal is told of the owner\'s automations', () => {
     expect(told.the_users_others.map((one) => [one.name, one.settings?.length])).toEqual([['Remind late payers', 1], ['Water the plants', undefined]]);
     expect(told.could_be_switched_on.map((one) => [one.name, one.settings?.[0]?.now])).toEqual([['Chase invoices again', '3']]); expect(told.packs_they_could_add).toEqual([{ name: 'Kit Hire', has: ['Remind who has kit'] }]);
     w.state.offers = []; expect((await w.ask('repair boiler')).nothing_fits).toBe('None of the others does this, and no pack they could add does. Try other words once, or go on without one.');
+    // What a pack does stands beside its name, where its line is known.
+    w.state.offers = ['kit-hire', 'newer'].map((slug) => ({ kind: 'pack', slug, name: `The ${slug} pack`, recipes: [] })) as unknown as InstallOffer[]; w.state.lines = { 'kit-hire': 'who has your kit' };
+    expect((await w.ask('repair boiler')).packs_they_could_add).toEqual([{ name: 'The kit-hire pack', does: 'who has your kit' }, { name: 'The newer pack' }]);
     // Nobody looked at the marketplace: nothing is said of it.
     w.state.offers = undefined; expect((await w.ask('repair boiler')).nothing_fits).toBe('None of the others does this. Try other words once, or go on without one.');
   });
 
-  it('⛔ not a recipe that starts from the page in front of its owner or that another program calls, nor one that only reads', async () => {
+  describe('when no pack is found by the words of a search (§5.14)', () => {
+    /** One they have in the goal, one beside it, and two ready-made ones, of a pack they have. */
+    const searching = () => {
+      const w = owned(); w.has('remind', 'Remind late payers', { variables: { days: 7 } }, EMAIL); w.has('mail', 'Send an email', {}, EMAIL); w.has('water', 'Water the plants', {}, EMAIL, 'garden');
+      w.has('dig', 'Dig the garden over', {}, EMAIL, 'garden'); w.has('seeds', 'List the seeds', {}, [], 'garden'); w.has('answer', 'Answer customers', { ai_automation: { supported: true }, event_triggers: [{ on: 'data.mail.created' }] }, EMAIL);
+      w.owns('dsh_remind', 'remind', {}, '0 9 * * 1'); w.owns('dsh_water', 'water'); w.owns('dsh_answer', 'answer', { ai_automation: { switched_over: true, model_source_id: 'free_pool' } as never });
+      w.state.pages = { dsh_answer: { 'On its own': ['Reminds a client about an unpaid invoice.'] } };
+      return w;
+    };
+    const KIT = { slug: 'kit-hire', name: 'Kit Hire', does: 'who has your kit' };
+
+    it('the list of what each pack does is read for all they want, and for what they have with what it does', async () => {
+      const w = searching(); w.state.listed = { add: [KIT], have: [] };
+      const told = await w.ask('email who borrows', { dishes: ['dsh_remind'] });
+      expect(w.state.wished).toEqual([{ wants: 'Nobody pays us late', about: 'email who borrows', has: [{ name: 'Remind late payers', does: 'It does remind late payers.' },
+        { name: 'Send an email', does: 'It does send an email.' }, { name: 'Water the plants', does: 'It does water the plants.' },
+        // Of one that Recued's AI runs, its page says what it does.
+        { name: 'Answer customers', does: expect.stringContaining('Reminds a client about an unpaid invoice.') as string }] }]);
+      expect(told.packs_they_could_add).toEqual([{ name: 'Kit Hire', does: 'who has your kit' }]);
+      expect(told).not.toHaveProperty('no_pack_does_this'); expect(told).not.toHaveProperty('nothing_fits');
+      expect(told.how).toContain('Take one they have already, or one that could be switched on, before a pack to add.');
+    });
+
+    it('⛔ it is read only then: not when the words found one, nor when nobody may look at the marketplace, nor without words', async () => {
+      const w = searching(); w.state.listed = { add: [KIT], have: [] };
+      w.state.offers = [{ kind: 'pack', slug: 'tool-shed', name: 'Tool Shed', recipes: [] }] as unknown as InstallOffer[];
+      expect((await w.ask('repair boiler')).packs_they_could_add).toEqual([{ name: 'Tool Shed' }]);
+      w.state.offers = undefined; expect(await w.ask('repair boiler')).not.toHaveProperty('packs_they_could_add');
+      w.state.offers = []; await w.ask();
+      expect(w.state.wished).toEqual([]);
+      // A recipe that installs alone is no pack.
+      w.state.offers = [{ kind: 'recipe', slug: 'x', name: 'Not a pack', recipes: [] }] as unknown as InstallOffer[];
+      expect((await w.ask('repair boiler')).packs_they_could_add).toHaveLength(1); expect(w.state.wished).toHaveLength(1);
+    });
+
+    it('of a pack they have already, its automations come first, and none that shows nothing', async () => {
+      const w = searching(); w.state.listed = { add: [], have: ['garden'] };
+      const told = await w.ask('email who borrows');
+      expect(names(told.the_users_others)).toEqual(['Water the plants', 'Remind late payers', 'Answer customers']); expect(told.the_users_others[0]).toHaveProperty('asks_first');
+      expect(names(told.could_be_switched_on)).toEqual(['Dig the garden over', 'Send an email']);
+      for (const nothing of ['packs_they_could_add', 'no_pack_does_this', 'nothing_fits']) expect(told).not.toHaveProperty(nothing);
+      expect(told.how).not.toContain('before a pack to add');
+    });
+
+    it('⛔ when none does it, that is said beside whatever else came near, and it is not sent to look again', async () => {
+      const w = searching(); w.state.listed = { add: [], have: [] };
+      const near = await w.ask('email who borrows'); expect(names(near.could_be_switched_on)).toEqual(['Send an email']);
+      const nothing = await w.ask('repair boiler'); expect(nothing).not.toHaveProperty('could_be_switched_on');
+      for (const told of [near, nothing]) {
+        expect(told.no_pack_does_this).toMatch(/^No pack does this: .* Do not look for it again\. If nothing above does it either, do what you can of it yourself/u);
+        expect(told).not.toHaveProperty('nothing_fits'); expect(JSON.stringify(told)).not.toContain('other words');
+      }
+      // Nobody could say: it is told what the words found, as before.
+      w.state.listed = undefined; expect((await w.ask('repair boiler')).nothing_fits).toBe('None of the others does this, and no pack they could add does. Try other words once, or go on without one.');
+    });
+  });
+
+  // Live, 2027-01-01: its owner had added the pack that keeps their contracts, for a goal that asked for it, and the goal was told of
+  // the two that write a contract down, and not of the one that says which has to be decided.
+  it('one that only shows something, after those that do something, and that it can be given times', async () => {
+    const w = owned(); const SHOWS = { output: { render: [{ type: 'table', label: 'Needs a decision', source: 'step.table' }] } };
+    w.has('due', 'Contracts to decide', { ...SHOWS, variables: { within_days: 60 } }, [], 'contracts'); w.has('record', 'Record new contracts', { ...SHOWS, variables: { label: null } }, EMAIL, 'contracts');
+    w.has('one', 'One of the contracts', { ...SHOWS, variables: { id: null } }, [], 'contracts'); w.has('check', 'Check the contracts', {}, [], 'contracts'); w.state.here.add('contracts');
+    for (const [about, packs] of [['contracts', []], ['', ['recued-core.contracts']]] as const) {
+      const { could_be_switched_on: offered } = await w.ask(about, { packs }); expect(names(offered), about).toEqual(['Record new contracts', 'Contracts to decide']);
+      expect(offered[0]!.runs).toBe('Only when the user runs it.'); expect(offered[1]!.runs).toBe('Only when the user runs it. Give it times in when and it runs by itself: at your next turn you read what it shows.');
+    }
+    // By the list of what each pack does, though none of its words was looked for.
+    w.state.listed = { add: [], have: ['contracts'] }; expect(names((await w.ask('no supplier renews unasked')).could_be_switched_on)).toEqual(['Record new contracts', 'Contracts to decide']);
+    // Five of those at most, and the ones that do something are still all there.
+    for (let n = 1; n <= 7; n += 1) { w.has(`list${String(n)}`, `List ${String(n)} of contracts`, SHOWS, [], 'contracts'); w.has(`do${String(n)}`, `Write ${String(n)} of contracts`, SHOWS, EMAIL, 'contracts'); }
+    const all = (await w.ask('', { packs: ['recued-core.contracts'] })).could_be_switched_on; const many = names(all); expect(many.filter((name) => /^(?:List|Contracts)/u.test(name))).toHaveLength(5);
+    expect(many.slice(0, 8).every((name) => /^(?:Write|Record)/u.test(name))).toBe(true);
+    // One that writes something down shows that as well, and is offered no times: it would write the same again.
+    expect(all.slice(0, 8).map((one) => one.runs)).toEqual(Array(8).fill('Only when the user runs it.'));
+  });
+
+  it('⛔ not a recipe that starts from the page in front of its owner or that another program calls, nor one that shows nothing', async () => {
     const w = owned(); w.has('page', 'Chase from a page', { trigger: ['app.example.com/*'] }, EMAIL); w.has('hook', 'Chase from a hook', { webhook_triggers: [{ path: 'x' }] }, EMAIL); w.has('list', 'Chase list', {}, []);
     w.has('alone', 'Chase on its own', { auto_run: { interval_ms: 3_600_000 } }, []); w.has('used', 'Chase in use', {}, EMAIL); w.owns('dsh_used', 'used');
     expect(names((await w.ask('chase')).could_be_switched_on)).toEqual(['Chase on its own']);
     for (const name of ['Chase from a page', 'Chase from a hook']) expect(await w.automations.find(name)).toHaveProperty('near');
-    // One that is in use is the owner's own, and one that only reads may still be named.
+    // One that is in use is the owner's own, and one that shows nothing may still be named.
     expect(await w.automations.find('chase in use')).toMatchObject({ found: { kind: 'dish' } }); expect(await w.automations.find('“Chase list”')).toMatchObject({ found: { kind: 'recipe' } });
   });
 

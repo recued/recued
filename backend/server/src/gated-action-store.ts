@@ -16,7 +16,7 @@ import type {
   GatedActionStatus,
   GatedActionTerminalStatus,
 } from '@recued/contracts';
-import { GATED_ACTION_STATUSES, isGatedActionTerminal, isResourceReview, isLocalMutationReceiptSummary } from '@recued/contracts';
+import { answerWithoutSecrets, GATED_ACTION_STATUSES, isGatedActionTerminal, isResourceReview, isLocalMutationReceiptSummary } from '@recued/contracts';
 import type { Collection } from '@recued/storage';
 import type Database from 'better-sqlite3';
 
@@ -568,7 +568,7 @@ export const projectGatedActionReceipt = (
   ...(record.handoff !== undefined ? { handoff: record.handoff } : {}),
 });
 
-const receiptItems = (receipt: GatedActionReceipt): GatedActionObserved => {
+export const receiptItems = (receipt: Pick<GatedActionReceipt, 'status' | 'observed'>): GatedActionObserved => {
   if (receipt.observed !== undefined) return receipt.observed;
   return {
     items: 1,
@@ -605,7 +605,8 @@ export const projectGatedActionApprovalGroup = (
       ?? (receipt.status === 'dispatched' ? observed.items : 0);
     if (receipt.status === 'denied') counts.denied += 1;
     if (receipt.status === 'cancelled') counts.cancelled += 1;
-    if (receipt.status === 'in_doubt') counts.in_doubt += 1;
+    // One that failed with fewer items counted as failed than it has: the others got no answer (D-181 § 7c).
+    if (receipt.status === 'in_doubt' || (receipt.status === 'failed' && observed.failed < observed.items)) counts.in_doubt += 1;
   }
 
   const terminal = receipts.every((receipt) => receipt.terminal);
@@ -683,7 +684,9 @@ interface RetainedResult {
   result_omitted_reason?: GatedActionRecord['result_omitted_reason'];
 }
 
-const retainResult = (result: unknown, maxBytes: number): RetainedResult => {
+/** What a receipt keeps for its 30 days: the answer without the passwords and keys in it (D-443, 2026-12-31). Nobody works with it:
+ *  a page shows how it went, and the steps after it have their own copy in the run. */
+const retainResult = (result: unknown, maxBytes: number, action: string | undefined): RetainedResult => {
   let json: string | undefined;
   try {
     json = JSON.stringify(result);
@@ -697,7 +700,7 @@ const retainResult = (result: unknown, maxBytes: number): RetainedResult => {
     };
   }
   if (Buffer.byteLength(json, 'utf8') <= maxBytes) {
-    return { result: JSON.parse(json) as unknown };
+    return { result: answerWithoutSecrets(JSON.parse(json), action) };
   }
   return {
     result: { result_available: false },
@@ -1209,7 +1212,7 @@ export const createGatedActionStore = (
         const existing = await live(await backing.get(action_ref));
         if (existing === null || isGatedActionTerminal(existing.status) || !matches(existing)) return existing;
         const at = now();
-        const retained = retainResult(input.result, maxResultBytes);
+        const retained = retainResult(input.result, maxResultBytes, existing.operation_id ?? existing.ingredient_slug);
         return writeUpdate(existing, (current) => {
           if (isGatedActionTerminal(current.status) || !matches(current)) return null;
           const proof = options.localMutationReceipt?.(current);

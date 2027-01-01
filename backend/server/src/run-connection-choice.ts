@@ -450,27 +450,30 @@ export const assertListedConnectionsSetUp = (input: {
   slots: readonly RunConnectionSlot[];
   used: readonly ConnectionUsed[];
   bindings: readonly { connection_name: string; catalog_slug: string; installed_pack_id?: string }[];
-  /** Read only for a slot that settled none and whose pack lists some: a run that
-   *  settled every slot never reads it. */
-  enrolled: () => ReadonlySet<string>;
+  /** The connections that can carry the slot's catalogs. Read only for a slot that settled
+   *  none and whose pack lists some: a run that settled every slot never reads it. */
+  enrolled: (slot: RunConnectionSlot) => ReadonlySet<string>;
+  /** Whether an account has that name now, whatever service it is for: the owner is then told that it is no use here (D-443). */
+  isTaken?: (connection_name: string) => boolean;
   owner: boolean;
   /** A pack's vendor for the slot and what to call the sign-in; read only for the
    *  owner's refusal. */
   signInOf?: (pack_slug: string, slot: string) => { vendor?: string; label: string };
 }): void => {
-  let enrolled: ReadonlySet<string> | undefined;
   for (const slot of input.slots) {
     if (input.used.some((used) => used.slot === slot.slot)) continue;
     const listed = [...new Set(input.bindings
       .filter((binding) => slot.catalogs.includes(binding.catalog_slug))
       .map((binding) => binding.connection_name))].sort();
     if (listed.length === 0) continue;
-    enrolled ??= input.enrolled();
-    if (listed.some((name) => enrolled!.has(name))) continue;
+    const enrolled = input.enrolled(slot);
+    if (listed.some((name) => enrolled.has(name))) continue;
     const quoted = listed.map((name) => `'${name}'`);
+    const taken = listed.every((name) => input.isTaken?.(name) === true);
+    const how = taken ? 'set up for something else' : 'not set up';
     const which = quoted.length === 1
-      ? `its pack's connection ${quoted[0]} is not set up`
-      : `its pack's connections ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)} are not set up`;
+      ? `its pack's connection ${quoted[0]} is ${how}`
+      : `its pack's connections ${quoted.slice(0, -1).join(', ')} and ${quoted.at(-1)} are ${how}`;
     const pack_slug = input.owner
       ? input.bindings.find((binding) => slot.catalogs.includes(binding.catalog_slug)
         && typeof binding.installed_pack_id === 'string' && binding.installed_pack_id.length > 0)?.installed_pack_id
@@ -486,7 +489,8 @@ export const assertListedConnectionsSetUp = (input: {
       CONNECTION_NOT_SET_UP,
       input.owner
         ? `Recipe '${input.recipe_id}' needs a connection for '${slot.slot}', and ${which}. `
-          + `Set ${quoted.length === 1 ? 'it' : 'one'} up under Connections, or add a connection to the pack on its Access tab.`
+          + (taken ? 'Add a connection to the pack on its Access tab.'
+            : `Set ${quoted.length === 1 ? 'it' : 'one'} up under Connections, or add a connection to the pack on its Access tab.`)
         : `Recipe '${input.recipe_id}' needs a connection for '${slot.slot}', and no connection on its pack's list is set up.`,
       400,
       undefined,

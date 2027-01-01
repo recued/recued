@@ -131,7 +131,8 @@ test('Customer search retains the selected provider record through preview, deta
   await expect(link).toBeFocused();
   await link.press('Enter');
   await expect(panel(page).locator('[data-recued-seller-collection-detail="customer-2"]')).toBeVisible();
-  await expect(panel(page).locator('[data-recued-seller-customer-lifecycle-submit]')).toHaveCount(0);
+  // Stripe decides how long they have access, so only the two ways to a new link are here.
+  await expect(panel(page).locator('[data-recued-seller-customer-lifecycle-submit]')).toHaveCount(2);
   await page.goBack();
   await expect(filter).toHaveValue('renewal@');
   await expect(link).toBeFocused();

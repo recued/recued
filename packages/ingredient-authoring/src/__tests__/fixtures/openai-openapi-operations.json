@@ -12,44 +12,44 @@
     },
     "official_path_count": 182,
     "official_operation_count": 288,
-    "admitted_operation_count": 217,
-    "excluded_operation_count": 71,
+    "admitted_operation_count": 196,
+    "excluded_operation_count": 92,
     "official_method_counts": {
       "GET": 122,
       "POST": 123,
       "DELETE": 43
     },
     "admitted_method_counts": {
-      "GET": 103,
-      "POST": 77,
-      "DELETE": 37
+      "GET": 94,
+      "POST": 67,
+      "DELETE": 35
     },
     "pack_operation_counts": {
       "openai": 10,
-      "openai-inference-responses": 17,
-      "openai-data-retrieval": 59,
-      "openai-training-batches": 15,
+      "openai-inference-responses": 16,
+      "openai-data-retrieval": 50,
+      "openai-training-batches": 4,
       "openai-organization-observability": 26,
       "openai-organization-access": 90
     },
     "risk_counts": {
-      "read": 113,
-      "destructive": 46,
-      "write": 24,
+      "read": 103,
+      "destructive": 42,
+      "write": 17,
       "admin": 34
     },
     "approval_counts": {
-      "never": 113,
-      "always": 104
+      "never": 103,
+      "always": 93
     },
     "idempotency_counts": {
-      "safe": 113,
-      "idempotent": 37,
-      "non_idempotent": 67
+      "safe": 103,
+      "idempotent": 35,
+      "non_idempotent": 58
     },
     "pagination_counts": {
-      "none": 163,
-      "body_cursor": 43,
+      "none": 147,
+      "body_cursor": 38,
       "query_token": 11
     },
     "unpaged_collection_operation_ids": [
@@ -106,23 +106,9 @@
         "in": "query",
         "required": false,
         "reason": "omitted_compatibility_surface"
-      },
-      {
-        "operation_id": "listPaginatedFineTuningJobs",
-        "name": "metadata",
-        "in": "query",
-        "required": false,
-        "reason": "omitted_optional_complex"
-      },
-      {
-        "operation_id": "RetrieveVideoContent",
-        "name": "variant",
-        "in": "query",
-        "required": false,
-        "reason": "omitted_safe_subset"
       }
     ],
-    "raw_json_operation_count": 58,
+    "raw_json_operation_count": 52,
     "safe_request_subsets": [
       {
         "operation_id": "Compactconversation",
@@ -148,17 +134,6 @@
           "parallel_tool_calls",
           "function_call",
           "functions"
-        ],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": false
-      },
-      {
-        "operation_id": "createCompletion",
-        "pack": "openai-inference-responses",
-        "omitted_top_level_fields": [
-          "seed",
-          "stream",
-          "stream_options"
         ],
         "restricted_text_message_fields": [],
         "request_schema_closed": false
@@ -233,8 +208,7 @@
     ],
     "binary_response_capture_operation_ids": [
       "GetSkillContent",
-      "GetSkillVersionContent",
-      "RetrieveVideoContent"
+      "GetSkillVersionContent"
     ],
     "compatibility_operation_ids": [
       "model.search",
@@ -352,7 +326,7 @@
         "AdminApiKeyAuth": 119
       },
       "admitted": {
-        "openai": 101,
+        "openai": 80,
         "openai_admin": 116
       },
       "connection_isolation": "Application API key operations use openai; organization Admin API key operations use openai_admin."
@@ -370,13 +344,14 @@
     },
     "source_decision": {
       "admitted": false,
-      "reason": "OpenAI API resources are model/runtime, content, training, and organization administration objects rather than task, note, or project work entities. No semantic Source is claimed."
+      "reason": "OpenAI API resources are model/runtime, content, batches, and organization administration objects rather than task, note, or project work entities. No semantic Source is claimed."
     },
     "exclusion_category_counts": {
       "deprecated_assistants_api": 23,
       "unsupported_post_binary_or_stream": 1,
       "unsupported_multipart_request": 9,
       "credential_bearing_response": 5,
+      "retired_api": 21,
       "undocumented_content_response": 1,
       "credential_bearing_required_request": 1,
       "deprecated_evals_platform": 12,
@@ -556,6 +531,20 @@
         "reason": "OpenAI announced that the Evals platform becomes read-only on 2026-10-31 and shuts down on 2026-11-30."
       },
       {
+        "operation_id": "cancelFineTuningJob",
+        "method": "POST",
+        "path": "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "cancelRun",
         "method": "POST",
         "path": "/threads/{thread_id}/runs/{run_id}/cancel",
@@ -711,6 +700,22 @@
         "reason": "The ChatKit session response includes an ephemeral client_secret. Ordinary operation results are not a secret result channel."
       },
       {
+        "operation_id": "createCompletion",
+        "method": "POST",
+        "path": "/completions",
+        "tags": [
+          "Completions"
+        ],
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "Createcontentprovenancecheck",
         "method": "POST",
         "path": "/content_provenance_checks",
@@ -787,6 +792,38 @@
         ],
         "category": "unsupported_multipart_request",
         "reason": "The route requires multipart/form-data. The current REST composition cannot construct multipart or SDP request bodies faithfully."
+      },
+      {
+        "operation_id": "createFineTuningCheckpointPermission",
+        "method": "POST",
+        "path": "/fine_tuning/checkpoints/{fine_tuned_model_checkpoint}/permissions",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "createFineTuningJob",
+        "method": "POST",
+        "path": "/fine_tuning/jobs",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
       },
       {
         "operation_id": "createImageVariation",
@@ -919,6 +956,23 @@
         "reason": "The route requires multipart/form-data. The current REST composition cannot construct multipart or SDP request bodies faithfully."
       },
       {
+        "operation_id": "createVideo",
+        "method": "POST",
+        "path": "/videos",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [
+          "application/json",
+          "multipart/form-data"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "CreateVideoCharacter",
         "method": "POST",
         "path": "/videos/characters",
@@ -933,6 +987,57 @@
         ],
         "category": "unsupported_multipart_request",
         "reason": "The route requires multipart/form-data. The current REST composition cannot construct multipart or SDP request bodies faithfully."
+      },
+      {
+        "operation_id": "CreateVideoEdit",
+        "method": "POST",
+        "path": "/videos/edits",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [
+          "application/json",
+          "multipart/form-data"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "CreateVideoExtend",
+        "method": "POST",
+        "path": "/videos/extensions",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [
+          "application/json",
+          "multipart/form-data"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "CreateVideoRemix",
+        "method": "POST",
+        "path": "/videos/{video_id}/remix",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [
+          "application/json",
+          "multipart/form-data"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
       },
       {
         "operation_id": "createVoice",
@@ -1009,6 +1114,20 @@
         "reason": "OpenAI announced that the Evals platform becomes read-only on 2026-10-31 and shuts down on 2026-11-30."
       },
       {
+        "operation_id": "deleteFineTuningCheckpointPermission",
+        "method": "DELETE",
+        "path": "/fine_tuning/checkpoints/{fine_tuned_model_checkpoint}/permissions/{permission_id}",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "deleteMessage",
         "method": "DELETE",
         "path": "/threads/{thread_id}/messages/{message_id}",
@@ -1035,6 +1154,20 @@
         ],
         "category": "deprecated_assistants_api",
         "reason": "OpenAI deprecated the complete Assistants API, including threads and runs, and schedules it to shut down on 2026-08-26. Responses and Conversations are the replacement."
+      },
+      {
+        "operation_id": "DeleteVideo",
+        "method": "DELETE",
+        "path": "/videos/{video_id}",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
       },
       {
         "operation_id": "downloadFile",
@@ -1191,6 +1324,34 @@
         "reason": "OpenAI deprecated the complete Assistants API, including threads and runs, and schedules it to shut down on 2026-08-26. Responses and Conversations are the replacement."
       },
       {
+        "operation_id": "GetVideo",
+        "method": "GET",
+        "path": "/videos/{video_id}",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "GetVideoCharacter",
+        "method": "GET",
+        "path": "/videos/characters/{character_id}",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "hangup-realtime-call",
         "method": "POST",
         "path": "/realtime/calls/{call_id}/hangup",
@@ -1231,6 +1392,48 @@
         "reason": "OpenAI announced that the Evals platform becomes read-only on 2026-10-31 and shuts down on 2026-11-30."
       },
       {
+        "operation_id": "listFineTuningCheckpointPermissions",
+        "method": "GET",
+        "path": "/fine_tuning/checkpoints/{fine_tuned_model_checkpoint}/permissions",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "listFineTuningEvents",
+        "method": "GET",
+        "path": "/fine_tuning/jobs/{fine_tuning_job_id}/events",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "listFineTuningJobCheckpoints",
+        "method": "GET",
+        "path": "/fine_tuning/jobs/{fine_tuning_job_id}/checkpoints",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "listMessages",
         "method": "GET",
         "path": "/threads/{thread_id}/messages",
@@ -1243,6 +1446,20 @@
         ],
         "category": "deprecated_assistants_api",
         "reason": "OpenAI deprecated the complete Assistants API, including threads and runs, and schedules it to shut down on 2026-08-26. Responses and Conversations are the replacement."
+      },
+      {
+        "operation_id": "listPaginatedFineTuningJobs",
+        "method": "GET",
+        "path": "/fine_tuning/jobs",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
       },
       {
         "operation_id": "listRuns",
@@ -1271,6 +1488,20 @@
         ],
         "category": "deprecated_assistants_api",
         "reason": "OpenAI deprecated the complete Assistants API, including threads and runs, and schedules it to shut down on 2026-08-26. Responses and Conversations are the replacement."
+      },
+      {
+        "operation_id": "ListVideos",
+        "method": "GET",
+        "path": "/videos",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
       },
       {
         "operation_id": "modifyAssistant",
@@ -1337,6 +1568,20 @@
         "reason": "OpenAI deprecated the complete Assistants API, including threads and runs, and schedules it to shut down on 2026-08-26. Responses and Conversations are the replacement."
       },
       {
+        "operation_id": "pauseFineTuningJob",
+        "method": "POST",
+        "path": "/fine_tuning/jobs/{fine_tuning_job_id}/pause",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "refer-realtime-call",
         "method": "POST",
         "path": "/realtime/calls/{call_id}/refer",
@@ -1365,6 +1610,20 @@
         "reason": "Realtime routes either negotiate SDP/call transport or mint ephemeral client credentials. Neither belongs in ordinary bounded REST operation values."
       },
       {
+        "operation_id": "resumeFineTuningJob",
+        "method": "POST",
+        "path": "/fine_tuning/jobs/{fine_tuning_job_id}/resume",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
         "operation_id": "RetrieveContainerFileContent",
         "method": "GET",
         "path": "/containers/{container_id}/files/{file_id}/content",
@@ -1373,6 +1632,36 @@
         "documented_response_media": [],
         "category": "undocumented_content_response",
         "reason": "The official success response declares no media type or schema. The pack cannot honestly choose JSON decoding or bounded file capture without response authority."
+      },
+      {
+        "operation_id": "retrieveFineTuningJob",
+        "method": "GET",
+        "path": "/fine_tuning/jobs/{fine_tuning_job_id}",
+        "tags": [
+          "Fine-tuning"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
+      },
+      {
+        "operation_id": "RetrieveVideoContent",
+        "method": "GET",
+        "path": "/videos/{video_id}/content",
+        "tags": [
+          "Videos"
+        ],
+        "documented_request_media": [],
+        "documented_response_media": [
+          "application/json",
+          "image/webp",
+          "video/mp4"
+        ],
+        "category": "retired_api",
+        "reason": "OpenAI retired fine-tuning, Videos and the last legacy Completions models in 2026. See https://developers.openai.com/api/docs/deprecations."
       },
       {
         "operation_id": "runGrader",
@@ -5317,415 +5606,6 @@
       "request_schema_sha256": "a549ba278e5d68061ffeaa370558907284616c74fe5cc1f5c9b0ee625d0af8aa",
       "response_schema_sha256": "e62630cc10ae36e2fb9ab3bcf839f37db0ee32895624105a642b544a46eaa62a"
     },
-    "openai-data-retrieval.videos.create_video": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.create_video",
-      "operation_id": "createVideo",
-      "method": "POST",
-      "path": "/videos",
-      "wire_path": "/videos",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json",
-          "multipart/form-data"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "raw_json",
-        "omitted_top_level_fields": [],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "71947201f4a252cb7cbac073c6c86378f8e160bbc1d80231cbe0570d3be53234",
-      "response_schema_sha256": "1bf210dd32b3784f71a1e84d0aa09a1313eed7b98aaf5f1e6ba7d4ad11f870a0"
-    },
-    "openai-data-retrieval.videos.create_video_edit": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.create_video_edit",
-      "operation_id": "CreateVideoEdit",
-      "method": "POST",
-      "path": "/videos/edits",
-      "wire_path": "/videos/edits",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json",
-          "multipart/form-data"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "raw_json",
-        "omitted_top_level_fields": [],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "71947201f4a252cb7cbac073c6c86378f8e160bbc1d80231cbe0570d3be53234",
-      "response_schema_sha256": "1bf210dd32b3784f71a1e84d0aa09a1313eed7b98aaf5f1e6ba7d4ad11f870a0"
-    },
-    "openai-data-retrieval.videos.create_video_extend": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.create_video_extend",
-      "operation_id": "CreateVideoExtend",
-      "method": "POST",
-      "path": "/videos/extensions",
-      "wire_path": "/videos/extensions",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json",
-          "multipart/form-data"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "raw_json",
-        "omitted_top_level_fields": [],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "71947201f4a252cb7cbac073c6c86378f8e160bbc1d80231cbe0570d3be53234",
-      "response_schema_sha256": "1bf210dd32b3784f71a1e84d0aa09a1313eed7b98aaf5f1e6ba7d4ad11f870a0"
-    },
-    "openai-data-retrieval.videos.create_video_remix": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.create_video_remix",
-      "operation_id": "CreateVideoRemix",
-      "method": "POST",
-      "path": "/videos/{video_id}/remix",
-      "wire_path": "/videos/{{video_id}}/remix",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "video_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "video_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": {
-        "documented_media": [
-          "application/json",
-          "multipart/form-data"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "raw_json",
-        "omitted_top_level_fields": [],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "77be604cefbce6ac0f4bf70f8f43b6eac6fc9dff3c9f7216750986d8f425ba39",
-      "response_schema_sha256": "1bf210dd32b3784f71a1e84d0aa09a1313eed7b98aaf5f1e6ba7d4ad11f870a0"
-    },
-    "openai-data-retrieval.videos.delete_video": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.delete_video",
-      "operation_id": "DeleteVideo",
-      "method": "DELETE",
-      "path": "/videos/{video_id}",
-      "wire_path": "/videos/{{video_id}}",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "video_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "video_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "request_schema_sha256": "3a7277020ed7d535756a9a85056b0487470db071482b61b14f27af71e70caf7c",
-      "response_schema_sha256": "daa1d2892d00cb94542dfc12448e9d0d6112134dc003620fe5e7ad1c7a8f4659"
-    },
-    "openai-data-retrieval.videos.get_video": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.get_video",
-      "operation_id": "GetVideo",
-      "method": "GET",
-      "path": "/videos/{video_id}",
-      "wire_path": "/videos/{{video_id}}",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "video_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "video_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "3a7277020ed7d535756a9a85056b0487470db071482b61b14f27af71e70caf7c",
-      "response_schema_sha256": "1bf210dd32b3784f71a1e84d0aa09a1313eed7b98aaf5f1e6ba7d4ad11f870a0"
-    },
-    "openai-data-retrieval.videos.get_video_character": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.get_video_character",
-      "operation_id": "GetVideoCharacter",
-      "method": "GET",
-      "path": "/videos/characters/{character_id}",
-      "wire_path": "/videos/characters/{{character_id}}",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "character_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "character_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "aa7b2fc1cc23f9036e97a53a26c7f3b419f8d4eb1cfc30aa7ca7516df7402771",
-      "response_schema_sha256": "115a15678ac3a9fd9df1788c8c91c2038fce1e00bc90cb8c4fcbd20f1ab5031c"
-    },
-    "openai-data-retrieval.videos.list_videos": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.list_videos",
-      "operation_id": "ListVideos",
-      "method": "GET",
-      "path": "/videos",
-      "wire_path": "/videos",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "documented_type": "integer",
-          "admitted_key": "query.limit",
-          "admitted_type": "string",
-          "serialization": "decimal_string"
-        },
-        {
-          "name": "order",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.order",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "after",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.after",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": {
-        "style": "body_cursor",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100,
-          "max": 100
-        },
-        "next_when": {
-          "path": "has_more",
-          "equals": true
-        },
-        "cursor_from": {
-          "path": "data",
-          "select": "last",
-          "field": "id"
-        },
-        "cursor_to": {
-          "placement": "query",
-          "param": "after"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "35303470372ecd3c728bc9a617d89ee1874ce02bc452812762a1a5970a0c7664",
-      "response_schema_sha256": "cb6acf93654dcc82b58bb73981604d70dec54ca990300a72e808e67bf126fa92"
-    },
-    "openai-data-retrieval.videos.retrieve_video_content": {
-      "pack": "openai-data-retrieval",
-      "op": "videos.retrieve_video_content",
-      "operation_id": "RetrieveVideoContent",
-      "method": "GET",
-      "path": "/videos/{video_id}/content",
-      "wire_path": "/videos/{{video_id}}/content",
-      "tags": [
-        "Videos"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "video_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "video_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "variant",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": null,
-          "admitted_type": null,
-          "serialization": "omitted_safe_subset"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json",
-        "image/webp",
-        "video/mp4"
-      ],
-      "selected_response_media": "video/mp4",
-      "response_capture": {
-        "kind": "file_ref",
-        "mime_type": "video/mp4",
-        "filename_source": {
-          "kind": "arg",
-          "arg": "video_id"
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "3a7277020ed7d535756a9a85056b0487470db071482b61b14f27af71e70caf7c",
-      "response_schema_sha256": null
-    },
     "openai-inference-responses.audio.delete_voice_consent": {
       "pack": "openai-inference-responses",
       "op": "audio.delete_voice_consent",
@@ -6266,47 +6146,6 @@
       "request_schema_sha256": "81e21bdd4dffc1d04e7f9c98364b26b7425d6a75c8d3dc9ba242213ada599a8a",
       "response_schema_sha256": "18e7835905b513bee1cebe8e389c184ef89356b5ce79bbff819639cd9d5dea7c"
     },
-    "openai-inference-responses.completions.create_completion": {
-      "pack": "openai-inference-responses",
-      "op": "completions.create_completion",
-      "operation_id": "createCompletion",
-      "method": "POST",
-      "path": "/completions",
-      "wire_path": "/completions",
-      "tags": [
-        "Completions"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "closed_top_level_json",
-        "omitted_top_level_fields": [
-          "seed",
-          "stream",
-          "stream_options"
-        ],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": false
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": null,
-      "response_schema_sha256": "ff8e1ca22ed7972b04fcf3de4ae892521c516c1415093ea8004a6349177cd799"
-    },
     "openai-inference-responses.images.create_image": {
       "pack": "openai-inference-responses",
       "op": "images.create_image",
@@ -6345,7 +6184,7 @@
       "risk": "read",
       "approval": "never",
       "idempotency": "safe",
-      "request_schema_sha256": "593374c567c5e07f54271e42c26a3353fe315a1bc941f326a9ade03aa5b75a2d",
+      "request_schema_sha256": "44f45fb3871e82153efdafadfa6d8f73776c1c7d5e448b166e4d8b88ae217e41",
       "response_schema_sha256": "29449ee4c34e375d8aeaf2d6e07bb2d8be6729fd1753a1b0032f9bcedf7af44b"
     },
     "openai-inference-responses.images.create_image_edit": {
@@ -13686,611 +13525,6 @@
       "idempotency": "safe",
       "request_schema_sha256": "a6130188ac8e97785639dddfebc73ac156345d5dc01964b89f626d59d52ff434",
       "response_schema_sha256": "f95f0e8b68dfab264ff3f7f4296a03adb25d33814e0499f70fc9ea74690ffbb1"
-    },
-    "openai-training-batches.fine_tuning.cancel_fine_tuning_job": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.cancel_fine_tuning_job",
-      "operation_id": "cancelFineTuningJob",
-      "method": "POST",
-      "path": "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
-      "wire_path": "/fine_tuning/jobs/{{fine_tuning_job_id}}/cancel",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuning_job_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuning_job_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "df7fe992e9d6b3b5bf9392cae25bd3a4ae7874a67c2941a3805297749b661ce4",
-      "response_schema_sha256": "00b53cc7f092114b82f63fac45be08bc8ff1a0aa0fe35b3980012c56e790b4e7"
-    },
-    "openai-training-batches.fine_tuning.create_fine_tuning_checkpoint_permission": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.create_fine_tuning_checkpoint_permission",
-      "operation_id": "createFineTuningCheckpointPermission",
-      "method": "POST",
-      "path": "/fine_tuning/checkpoints/{fine_tuned_model_checkpoint}/permissions",
-      "wire_path": "/fine_tuning/checkpoints/{{fine_tuned_model_checkpoint}}/permissions",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuned_model_checkpoint",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuned_model_checkpoint",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "raw_json",
-        "omitted_top_level_fields": [],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "75c8aa253d1c200a02f086167da5740ae7dc1517b9ca53f45a612835fa627044",
-      "response_schema_sha256": "56b094dab9ba0bd56f08217b030d3f2859fa85349e1f3afe8bca664b7c503a67"
-    },
-    "openai-training-batches.fine_tuning.create_fine_tuning_job": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.create_fine_tuning_job",
-      "operation_id": "createFineTuningJob",
-      "method": "POST",
-      "path": "/fine_tuning/jobs",
-      "wire_path": "/fine_tuning/jobs",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "body_mode": "raw_json",
-        "omitted_top_level_fields": [],
-        "restricted_text_message_fields": [],
-        "request_schema_closed": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "00b53cc7f092114b82f63fac45be08bc8ff1a0aa0fe35b3980012c56e790b4e7"
-    },
-    "openai-training-batches.fine_tuning.delete_fine_tuning_checkpoint_permission": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.delete_fine_tuning_checkpoint_permission",
-      "operation_id": "deleteFineTuningCheckpointPermission",
-      "method": "DELETE",
-      "path": "/fine_tuning/checkpoints/{fine_tuned_model_checkpoint}/permissions/{permission_id}",
-      "wire_path": "/fine_tuning/checkpoints/{{fine_tuned_model_checkpoint}}/permissions/{{permission_id}}",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuned_model_checkpoint",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuned_model_checkpoint",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "permission_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "permission_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "request_schema_sha256": "c2fd01f884727d80cce4a798ab16e75626eaa08b9791cc7d611cc0a6d68632f9",
-      "response_schema_sha256": "6a042fdea3aae01032715f05ae4cfe09b2598590bc8d3820b13dda7eac99c585"
-    },
-    "openai-training-batches.fine_tuning.list_fine_tuning_checkpoint_permissions": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.list_fine_tuning_checkpoint_permissions",
-      "operation_id": "listFineTuningCheckpointPermissions",
-      "method": "GET",
-      "path": "/fine_tuning/checkpoints/{fine_tuned_model_checkpoint}/permissions",
-      "wire_path": "/fine_tuning/checkpoints/{{fine_tuned_model_checkpoint}}/permissions",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuned_model_checkpoint",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuned_model_checkpoint",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "project_id",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.project_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "after",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.after",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "documented_type": "integer",
-          "admitted_key": "query.limit",
-          "admitted_type": "string",
-          "serialization": "decimal_string"
-        },
-        {
-          "name": "order",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.order",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": {
-        "style": "body_cursor",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100
-        },
-        "next_when": {
-          "path": "has_more",
-          "equals": true
-        },
-        "cursor_from": {
-          "path": "data",
-          "select": "last",
-          "field": "id"
-        },
-        "cursor_to": {
-          "placement": "query",
-          "param": "after"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "81bd69d992f0b63d1f13879c7f83342b6a126505961c9b56627404821b5154b6",
-      "response_schema_sha256": "56b094dab9ba0bd56f08217b030d3f2859fa85349e1f3afe8bca664b7c503a67"
-    },
-    "openai-training-batches.fine_tuning.list_fine_tuning_events": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.list_fine_tuning_events",
-      "operation_id": "listFineTuningEvents",
-      "method": "GET",
-      "path": "/fine_tuning/jobs/{fine_tuning_job_id}/events",
-      "wire_path": "/fine_tuning/jobs/{{fine_tuning_job_id}}/events",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuning_job_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuning_job_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "after",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.after",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "documented_type": "integer",
-          "admitted_key": "query.limit",
-          "admitted_type": "string",
-          "serialization": "decimal_string"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": {
-        "style": "body_cursor",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100
-        },
-        "next_when": {
-          "path": "has_more",
-          "equals": true
-        },
-        "cursor_from": {
-          "path": "data",
-          "select": "last",
-          "field": "id"
-        },
-        "cursor_to": {
-          "placement": "query",
-          "param": "after"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "fd2403586608df8f276e15189ebe4b46056e4eb5d4c7d240275b40a7377ee202",
-      "response_schema_sha256": "498e233c0fb648bb1e2808b8ae4324035591387566149c776e5e21745f35f28d"
-    },
-    "openai-training-batches.fine_tuning.list_fine_tuning_job_checkpoints": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.list_fine_tuning_job_checkpoints",
-      "operation_id": "listFineTuningJobCheckpoints",
-      "method": "GET",
-      "path": "/fine_tuning/jobs/{fine_tuning_job_id}/checkpoints",
-      "wire_path": "/fine_tuning/jobs/{{fine_tuning_job_id}}/checkpoints",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuning_job_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuning_job_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "after",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.after",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "documented_type": "integer",
-          "admitted_key": "query.limit",
-          "admitted_type": "string",
-          "serialization": "decimal_string"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": {
-        "style": "body_cursor",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100
-        },
-        "next_when": {
-          "path": "has_more",
-          "equals": true
-        },
-        "cursor_from": {
-          "path": "data",
-          "select": "last",
-          "field": "id"
-        },
-        "cursor_to": {
-          "placement": "query",
-          "param": "after"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "fd2403586608df8f276e15189ebe4b46056e4eb5d4c7d240275b40a7377ee202",
-      "response_schema_sha256": "56b094dab9ba0bd56f08217b030d3f2859fa85349e1f3afe8bca664b7c503a67"
-    },
-    "openai-training-batches.fine_tuning.list_paginated_fine_tuning_jobs": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.list_paginated_fine_tuning_jobs",
-      "operation_id": "listPaginatedFineTuningJobs",
-      "method": "GET",
-      "path": "/fine_tuning/jobs",
-      "wire_path": "/fine_tuning/jobs",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "after",
-          "in": "query",
-          "required": false,
-          "documented_type": "string",
-          "admitted_key": "query.after",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "required": false,
-          "documented_type": "integer",
-          "admitted_key": "query.limit",
-          "admitted_type": "string",
-          "serialization": "decimal_string"
-        },
-        {
-          "name": "metadata",
-          "in": "query",
-          "required": false,
-          "documented_type": "object",
-          "admitted_key": null,
-          "admitted_type": null,
-          "serialization": "omitted_optional_complex"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": {
-        "style": "body_cursor",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100
-        },
-        "next_when": {
-          "path": "has_more",
-          "equals": true
-        },
-        "cursor_from": {
-          "path": "data",
-          "select": "last",
-          "field": "id"
-        },
-        "cursor_to": {
-          "placement": "query",
-          "param": "after"
-        }
-      },
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "fe80545b6be2237b1d0d0c3e769a2b4553a9b179f19d05285050c6f7662a2eb2",
-      "response_schema_sha256": "477b02bc2354d90159c74e482f0c7b8484fa923515c76eb827eadce5b83ff6c6"
-    },
-    "openai-training-batches.fine_tuning.pause_fine_tuning_job": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.pause_fine_tuning_job",
-      "operation_id": "pauseFineTuningJob",
-      "method": "POST",
-      "path": "/fine_tuning/jobs/{fine_tuning_job_id}/pause",
-      "wire_path": "/fine_tuning/jobs/{{fine_tuning_job_id}}/pause",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuning_job_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuning_job_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "df7fe992e9d6b3b5bf9392cae25bd3a4ae7874a67c2941a3805297749b661ce4",
-      "response_schema_sha256": "00b53cc7f092114b82f63fac45be08bc8ff1a0aa0fe35b3980012c56e790b4e7"
-    },
-    "openai-training-batches.fine_tuning.resume_fine_tuning_job": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.resume_fine_tuning_job",
-      "operation_id": "resumeFineTuningJob",
-      "method": "POST",
-      "path": "/fine_tuning/jobs/{fine_tuning_job_id}/resume",
-      "wire_path": "/fine_tuning/jobs/{{fine_tuning_job_id}}/resume",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuning_job_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuning_job_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "request_schema_sha256": "df7fe992e9d6b3b5bf9392cae25bd3a4ae7874a67c2941a3805297749b661ce4",
-      "response_schema_sha256": "00b53cc7f092114b82f63fac45be08bc8ff1a0aa0fe35b3980012c56e790b4e7"
-    },
-    "openai-training-batches.fine_tuning.retrieve_fine_tuning_job": {
-      "pack": "openai-training-batches",
-      "op": "fine_tuning.retrieve_fine_tuning_job",
-      "operation_id": "retrieveFineTuningJob",
-      "method": "GET",
-      "path": "/fine_tuning/jobs/{fine_tuning_job_id}",
-      "wire_path": "/fine_tuning/jobs/{{fine_tuning_job_id}}",
-      "tags": [
-        "Fine-tuning"
-      ],
-      "security": [
-        "ApiKeyAuth"
-      ],
-      "parameters": [
-        {
-          "name": "fine_tuning_job_id",
-          "in": "path",
-          "required": true,
-          "documented_type": "string",
-          "admitted_key": "fine_tuning_job_id",
-          "admitted_type": "string",
-          "serialization": "scalar"
-        }
-      ],
-      "request": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "request_schema_sha256": "df7fe992e9d6b3b5bf9392cae25bd3a4ae7874a67c2941a3805297749b661ce4",
-      "response_schema_sha256": "00b53cc7f092114b82f63fac45be08bc8ff1a0aa0fe35b3980012c56e790b4e7"
     },
     "openai.embedding.create": {
       "pack": "openai",

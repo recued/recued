@@ -428,6 +428,10 @@ export interface RunGatewayCallTraceEntry {
   kind: CommitKind;
   ingredient: string;
   tool: string;
+  /** Which of its app's actions it was ("invoice.void"). Recorded since 2026-12-29. */
+  operation?: string;
+  /** What it does, in words ("Void invoice · QuickBooks Accounting", "Send an email"). Absent where nothing names it. */
+  does?: string;
   decision: RunGatewayCallDecision;
   verdict: CommitStatus;
   dispatched_at: number;
@@ -445,6 +449,10 @@ export interface RunGatewayCallTraceEntry {
 export interface RunGatewaySummary {
   policy_result: PolicyResult;
   per_call_trace: RunGatewayCallTraceEntry[];
+  /** The last change on record of a run that was stopped or ran out of time, by its name ("Send an email"), and what became
+   *  of it: neither calls it back. One that is still open goes before a later one. Absent for any other run, and when it
+   *  has none (a local program's leaves no commit). */
+  last_change?: { does: string; status: CommitStatus };
 }
 
 /** D-341 slice B1 — what a run made without asking under its trigger's standing pre-approval:

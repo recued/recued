@@ -21,7 +21,7 @@ export function browserSiblingFilterIds(step: BrowserDataStep): string[] {
 }
 
 type Kind = 'array' | 'object' | 'string' | 'number' | 'boolean' | 'null' | 'unknown';
-const arrays = new Set(['filter', 'sort', 'map', 'unique', 'flatten', 'slice', 'chunk', 'enrich_by', 'currency_convert', 'to_list', 'pluck', 'split', 'array.concat']);
+const arrays = new Set(['filter', 'date_range', 'sort', 'map', 'unique', 'flatten', 'slice', 'chunk', 'enrich_by', 'currency_convert', 'to_list', 'pluck', 'split', 'array.concat']);
 const objects = new Set(['pick', 'omit', 'rename', 'set', 'prefix_keys']);
 const numbers = new Set(['count', 'sum']);
 const strings = new Set(['json_stringify', 'lowercase', 'uppercase', 'trim', 'replace', 'template']);

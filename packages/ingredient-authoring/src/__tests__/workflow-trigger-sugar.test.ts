@@ -174,21 +174,16 @@ describe('recipe-template trigger lowering (authoring sugar)', () => {
     ]);
   });
 
-  it('a vendor id outside the strict scope grammar keeps the inert marker and raises a decompose warning', () => {
+  it('a connection written with hyphens starts the recipe too: its vendor is spelled with underscores', () => {
     const artifacts = decomposeComposition[1]!(composition({
       template: 'notify-on-event',
       trigger: { entity: 'invoice', field: 'status' },
       operation: 'invoice.update',
     }, 'my-acme-crm'));
-    const recipe = artifacts.recipes![0]!;
-    expect(recipe.event_triggers).toEqual([
-      { event: 'composition.invoice', filter: { field: 'status' } },
+    expect(artifacts.recipes![0]!.event_triggers).toEqual([
+      { on: 'my_acme_crm.invoice.created', connection: 'my-acme-crm', fields: ['status'] },
+      { on: 'my_acme_crm.invoice.changed', connection: 'my-acme-crm', fields: ['status'] },
     ]);
-    expect(artifacts.warnings).toHaveLength(1);
-    expect(artifacts.warnings![0]).toMatchObject({
-      code: 'composition_workflow_trigger_not_reactive',
-      path: 'recipe_templates',
-    });
-    expect(artifacts.warnings![0]!.message).toContain('my-acme-crm');
+    expect(artifacts.warnings).toBeUndefined();
   });
 });

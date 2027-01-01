@@ -554,6 +554,8 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   op('core.work-entity.note.delete', 'work-entity', 'note-delete', 'destructive', 'work'),
   op('core.work-entity.task.create', 'work-entity', 'task-create', 'write', 'work'),
   op('core.work-entity.approval-workflow.continue', 'work-entity', 'approval-workflow-continue', 'write', 'recipe'),
+  op('core.work-entity.campaign.review', 'work-entity', 'campaign-review', 'read', 'work'),
+  op('core.work-entity.campaign.decide', 'work-entity', 'campaign-decide', 'write', 'work', 'owner'),
   op('core.work-entity.customer-invoice.credit', 'work-entity', 'customer-invoice-credit', 'destructive', 'work'),
   op('core.work-entity.customer-refund.apply', 'work-entity', 'customer-refund-apply', 'destructive', 'work'),
   op('core.work-entity.customer-refund.correct', 'work-entity', 'customer-refund-correct', 'destructive', 'work'),
@@ -1058,7 +1060,8 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
     'write',
     'seller',
   ),
-  op('core.seller.order.transition', 'seller', 'seller-order-transition', 'write', 'seller'),
+  // The owner's own record of where an order stands: no one else sees it, and it moves no money (F5).
+  op('core.seller.order.transition', 'seller', 'seller-order-transition', 'write', 'seller', 'owner'),
   op(
     'core.seller.order.link-work-entity',
     'seller',

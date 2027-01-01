@@ -126,7 +126,7 @@ test('Set up Chat saves a model, returns to Chat, and focuses the starter prompt
   ).toHaveValue('openai');
   await expect(
     setup.getByRole('textbox', { name: 'Model', exact: true }),
-  ).toHaveValue('gpt-4.1-mini');
+  ).toHaveValue('gpt-6-luna');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({
     path: test.info().outputPath(`full-app-chat-setup-mobile.png`),
@@ -577,6 +577,8 @@ test('Chat contains long session titles and message tokens on a narrow phone', a
           right: rect.right,
           scrollWidth: element.scrollWidth,
           clientWidth: element.clientWidth,
+          height: rect.height,
+          ellipsis: getComputedStyle(node).textOverflow === 'ellipsis',
         };
       };
       return {
@@ -598,8 +600,11 @@ test('Chat contains long session titles and message tokens on a narrow phone', a
     expect(bounds).not.toBeNull();
     expect(bounds!.left).toBeGreaterThanOrEqual(-0.5);
     expect(bounds!.right).toBeLessThanOrEqual(280.5);
-    expect(bounds!.scrollWidth).toBeLessThanOrEqual(bounds!.clientWidth);
+    // The name is one line, cut in its own box: it left the conversation no height here.
+    if (bounds === threadGeometry.title) expect(bounds).toMatchObject({ ellipsis: true });
+    else expect(bounds!.scrollWidth).toBeLessThanOrEqual(bounds!.clientWidth);
   }
+  expect(threadGeometry.title!.height).toBeLessThan(40);
   expect(threadGeometry.routeScrollWidth)
     .toBeLessThanOrEqual(threadGeometry.routeClientWidth);
 });

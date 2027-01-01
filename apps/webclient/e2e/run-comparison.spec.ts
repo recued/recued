@@ -26,6 +26,7 @@ const boot = async (page: Page, { race = false, longEvidence = false } = {}): Pr
       run_yield: { steps_run: 2, steps_skipped: 1, items_total: 0, items_failed: 0, skipped_step_ids: ['write_items'], stopped_at: null } };
     const call = (id: string, decision: RunGatewayCallTraceEntry['decision'], verdict: RunGatewayCallTraceEntry['verdict'], tool = 'write'): RunGatewayCallTraceEntry => ({
       commit_id: id, kind: 'action', ingredient: 'inventory', tool, decision, verdict, dispatched_at: at,
+      ...(tool === 'write' && { operation: 'stock.write', does: 'Write stock · Inventory' }),
     });
     const additionalCalls = longEvidence ? Array.from({ length: 14 }, (_, i) =>
       call('batch-' + i, 'allowed', 'succeeded', 'write_bin_' + String(i).padStart(2, '0'))) : [];
@@ -86,7 +87,7 @@ test('compares an earlier successful run and opens exact run records from the ev
   await expect(table(page).getByRole('row', { name: /Items attempted/ }).getByRole('cell')).toHaveText(['40', '0']);
   const approval = table(page).getByRole('row', { name: /Approval outcome/ });
   await expect(approval.getByRole('cell')).toHaveText(['Approved', 'Denied']);
-  const operation = table(page).getByRole('row', { name: /inventory \/ write/ });
+  const operation = table(page).getByRole('row', { name: /^Write stock · Inventory ?inventory \/ stock\.write · action/ });
   await expect(operation.getByRole('cell')).toHaveText(['2 allowed · succeeded', '1 blocked · failed']);
   await expect(earlierLink(page)).toHaveAttribute('href', '#logs/last-success');
   await expect(table(page).getByRole('link', { name: 'This run', exact: true })).toHaveAttribute('href', '#logs/blocked-run');

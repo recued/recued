@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  parseGoalDraft, type Goal, type GoalAutomationStanding, type GoalChoices, type GoalOpens, type GoalPage, type GoalReading, type GoalWork, type GoalWorkStanding,
+  parseGoalDraft, type Goal, type GoalAutomationDraft, type GoalAutomationStanding, type GoalChoices, type GoalOpens, type GoalPage, type GoalReading, type GoalWork, type GoalWorkStanding,
 } from '@recued/contracts';
 
 import { renderGoalChart } from '../goal-chart.js';
@@ -175,6 +175,21 @@ describe('its page', () => {
     expect(text(over('ended', 0))).toBe('Its last day has passed. Set a later one to start it again. Set a later day');
     expect(text(over('draft', 0))).toContain('Set a later one to start it. ');
   });
+  it('⛔ one that counts from a first day is started again only once its owner says from when: neither is chosen for them', () => {
+    const over = (again?: GoalPage['again'], now: { value: number; unit?: string } | null = { value: 41_000, unit: 'EUR' }) => renderGoalAsk(page({ goal: goal({ state: 'ended' }),
+      standing: { kind: 'behind', days_left: 360, ...(now !== null ? { now: { ...now, at: NOW } } : {}) }, ...(again !== undefined ? { again } : {}) }), NOW);
+    expect(text(over())).toBe('You can start it again, from its number as it is now. Start it again');
+    const asks = over({ go_on_from: '2026-01-01', anew_from: '2027-01-01' });
+    expect(text(asks)).toBe('You can start it again. From when should it count? Go on from 1 January 2026. It stays at 41,000 EUR. '
+      + 'Count anew from 1 January 2027. What came before no longer counts. Start it again');
+    expect(asks.match(/type="radio" name="count_from" value="[^"]*" required>/gu)).toEqual(['type="radio" name="count_from" value="" required>', 'type="radio" name="count_from" value="2027-01-01" required>']);
+    // Of one year, without it; and a number that was never read stays at none.
+    expect(text(over({ go_on_from: '2027-01-01', anew_from: '2027-01-05' }, null))).toContain('Go on from 1 January. Count anew from 5 January.');
+    // At its target, there is nothing to go on for: it says what the start does, and sends that day.
+    const anew = over({ anew_from: '2027-01-01' });
+    expect(text(anew)).toBe('You can start it again. It is at its target already, so it counts anew, from 1 January. Start it again');
+    expect(anew).toContain('<input type="hidden" name="count_from" value="2027-01-01">'); expect(anew).not.toContain('radio');
+  });
   it('asks before it ends or deletes one, and offers no end to one that is not running', () => {
     expect(renderGoalHead(page({ goal: goal({ state: 'draft' }) }), { busy: false }, NOW)).not.toContain('"ask-end"');
     const asking = renderGoalHead(page(), { busy: false, asking: 'delete' }, NOW);
@@ -218,6 +233,23 @@ describe('its page', () => {
     // Asked first, and only of that one.
     expect(text(shown({ goal: goal({ work: WORK }), work: working({ results: [RESULT, { ...RESULT, result_id: 'res_2', title: 'Notes' }] }) }, { deleting: 'res_2' })))
       .toMatch(/Bolt Copy Delete Notes .* Bolt Delete it\? This cannot be undone\. Delete it Keep it$/u);
+  });
+  it('⛔ counts the packs it does not name, and says where all of them are named', () => {
+    const says = (count: number): string => {
+      const names = Array.from({ length: count }, (_, index) => `Pack ${String(index)}`); const uses = { kinds: ['mail', 'files'] as const, packs: names.map((_, index) => `recued-core.p${String(index)}`) };
+      return /It reads by itself: .*?(?=<)/su.exec(shown({ goal: goal({ work: { ...WORK, uses } }), reads: ['Your mail', 'Your files', ...names, 'What its automations find'], work: working() }))![0];
+    };
+    const eight = 'Pack 0, Pack 1, Pack 2, Pack 3, Pack 4, Pack 5, Pack 6, Pack 7';
+    expect(says(9)).toBe(`It reads by itself: Your mail, Your files, ${eight}, Pack 8, What its automations find.`);
+    expect(says(40)).toBe(`It reads by itself: Your mail, Your files, ${eight}, 32 more packs, What its automations find. Edit names them all.`);
+  });
+  it('says which automations start its work with what they find', () => {
+    const link = (id: string, wakes = true) => ({ ref: { kind: 'dish', dish_id: id }, counts: { kind: 'all' }, since: 0, ...(wakes ? { wakes: true as const } : {}) } as const);
+    const standing = (id: string, name: string | undefined, over = {}) => ({ key: `dish:${id}`, on: true, stuck: [], ...(name !== undefined ? { name } : {}), ...over });
+    const automations = [standing('a', 'Morning <search>'), standing('b', 'New clients'), standing('c', 'Support', { cases: { open: 1 } }), standing('d', undefined), standing('e', 'Not ticked')];
+    const says = (...links: ReturnType<typeof link>[]): string => /It reads by itself: Your mail\.(.*?)<\/p>/su.exec(shown({ goal: goal({ work: WORK, automations: links }), reads: ['Your mail'], work: working(), automations }))![1]!.trim();
+    expect(says(link('a'))).toBe('What “Morning &lt;search&gt;” finds starts its work.'); expect(says(link('a'), link('b'), link('c'), link('d'), link('e', false))).toBe('What “Morning &lt;search&gt;” and “New clients” find starts its work.');
+    expect(says(link('c'), link('e', false))).toBe('');
   });
   it('⛔ opens the email a result rests on and no other page of the app, and is copied without its address', () => {
     const MAIL = '#data/mail/record/work/mail%3A0123456789abcdef0123456789abcdef';
@@ -304,7 +336,7 @@ describe('the list at the top of Automation', () => {
 
 describe('what only its owner knows', () => {
   it('⛔ is told to a goal Recued works on, and to no other: nothing would read it', () => {
-    expect(text(renderGoalTell(page({ goal: goal({ work: WORK }) })))).toBe('Tell it something What only you know, such as an answer it waits for. Its next turn reads it. Tell it');
+    expect(text(renderGoalTell(page({ goal: goal({ work: WORK }) })))).toBe('Tell it something What only you know, such as an answer it waits for. Its next turn reads it. What it may read, you change with Edit. Tell it');
     // A pause keeps it for the turn after it.
     expect(renderGoalTell(page({ goal: goal({ work: WORK, paused: { at: NOW, by: 'owner' } }) }))).toContain('data-goal-tell');
     for (const none of [goal(), goal({ work: WORK, state: 'draft' }), goal({ work: WORK, state: 'ended', ended_at: NOW, ended_why: 'reached' })]) expect(renderGoalTell(page({ goal: none }))).toBe('');
@@ -330,7 +362,8 @@ describe('the form', () => {
   });
   it('its own work reads what its number and automations work with until the owner ticks, and only what a goal can use', () => {
     const state = { ...goalFormState(undefined), works: true }; const uses = (over: Partial<typeof state>) => (goalDraftOf({ ...state, ...over }, choices, undefined) as { work: GoalWork }).work.uses;
-    expect(uses({})).toEqual({ kinds: [], packs: [] });
+    // An open goal reads everything but the web: nothing of it says where to look.
+    expect(uses({})).toEqual({ kinds: ['mail', 'calendar', 'files', 'contacts'], packs: ['recued-core.airtable', 'recued-core.invoice-book'] });
     const helps = { automations: [{ ref: { kind: 'dish', dish_id: 'dsh_remind' }, counts: { kind: 'all' } }] } as const;
     // HubSpot has several accounts and no default: it cannot be used yet, though the automation works with it.
     expect(uses({ automations: [...helps.automations] })).toEqual({ kinds: ['mail'], packs: ['recued-core.invoice-book'] });
@@ -339,6 +372,31 @@ describe('the form', () => {
     const ticked = [...html.matchAll(/name="uses" value="([^"]+)"( checked)?( disabled)?/gu)].map((one) => `${one[1]!}${one[2] ?? ''}${one[3] ?? ''}`);
     expect(ticked).toEqual(['mail checked', 'calendar', 'files', 'contacts', 'recued-core.invoice-book checked', 'recued-core.airtable', 'recued-core.hubspot disabled', 'web disabled']);
     expect(text(html)).toContain('HubSpot Choose its default account first'); expect(html).toContain('<a href="#packs/hubspot">');
+  });
+  it('⛔ says that it reads what its automations find, which may come from where it may not look itself', () => {
+    const remind = { ref: { kind: 'dish', dish_id: 'dsh_remind' }, counts: { kind: 'all' } } as const; const finds = { ...choices, finds: true as const };
+    const says = (automations: readonly GoalAutomationDraft[], from: GoalChoices): string => text(renderGoalForm({ ...goalFormState(undefined), works: true, automations: [...automations] }, { choices: from }));
+    const BOTH = 'What you leave out, it does not open. But it reads what the automations above find, wherever they find it.'; const ALONE = 'What you leave out, it does not read.';
+    expect(says([remind], finds)).toContain(BOTH);
+    // None in it, one that Recued's AI works, one that was deleted, and a server from before goals read that.
+    const [one] = choices.automations; const ai = { ...finds, automations: [{ ...one!, cases: ['support'] as const }] };
+    for (const html of [says([], finds), says([remind], ai), says([{ ...remind, ref: { kind: 'dish', dish_id: 'dsh_gone' } }], finds), says([remind], choices)]) { expect(html).toContain(ALONE); expect(html).not.toContain(BOTH); }
+  });
+  it('⛔ lets what an automation finds start its work, one by one: only of a goal it works on, and never one that Recued\'s AI works', () => {
+    const remind = { ref: { kind: 'dish', dish_id: 'dsh_remind' }, counts: { kind: 'all' } } as const; const search = { ref: { kind: 'prompt', schedule_id: 'ps_1' }, counts: { kind: 'all' }, wakes: true } as const;
+    const [one] = choices.automations; const from = (over: Partial<GoalChoices> = {}): GoalChoices => ({ ...choices, finds: true, automations: [one!, { ref: search.ref, name: 'Morning <search>', on: true }], ...over });
+    const state = { ...goalFormState(undefined), works: true, automations: [remind, search] as GoalAutomationDraft[] };
+    const html = renderGoalForm(state, { choices: from() }); const box = /<fieldset class="goal-choice"><legend>Work on what these find<\/legend>.*?<\/fieldset>/su;
+    expect([...box.exec(html)![0].matchAll(/name="finds" value="([^"]+)"( checked)?> ([^<]*)/gu)].map((each) => each.slice(1))).toEqual([['dish:dsh_remind', undefined, 'Remind clients'], ['prompt:ps_1', ' checked', 'Morning &lt;search&gt;']]);
+    expect(text(box.exec(html)![0])).toContain('Each start is one AI turn, and it starts once an hour at most. So tick one that runs about once a day. Without a tick, Recued reads what it found the next time it works.');
+    const saved = (over: Partial<typeof state>, with_: GoalChoices): unknown => (goalDraftOf({ ...state, ...over }, with_, undefined) as { automations: unknown }).automations;
+    expect(saved({}, from())).toEqual([remind, search]);
+    // Set to only watch, worked by Recued's AI since, deleted, or a server from before this: nothing is offered, and nothing of it is saved.
+    const { wakes: _wakes, ...plain } = search; const ai = from({ automations: [one!, { ref: search.ref, name: 'Support', on: true, cases: ['support'] }] }); const { finds: _finds, ...before } = from();
+    for (const [over, with_] of [[{ works: false }, from()], [{}, ai], [{}, from({ automations: [one!] })], [{}, before]] as const) {
+      expect(saved(over, with_)).toEqual([remind, plain]); expect(renderGoalForm({ ...state, ...over }, { choices: with_ })).not.toMatch(/name="finds" value="prompt:ps_1"/u);
+    }
+    expect(renderGoalForm({ ...state, automations: [] }, { choices: from() })).not.toContain('Work on what these find');
   });
   it('the web is ticked only where something can search it, says how it is asked, and can always be unticked', () => {
     const state = { ...goalFormState(undefined), works: true }; const box = (html: string): string => /<label class="goal-tick"><input type="checkbox" name="uses" value="web".*?<\/label>/u.exec(html)![0];
@@ -361,8 +419,12 @@ describe('the form', () => {
     const works = { ...goalFormState(undefined), works: true };
     const html = renderGoalForm({ ...works, uses: { kinds: [], packs: ['recued-core.pack-8'] } }, { choices: { ...choices, packs: many } });
     expect(html).not.toContain('Connected pool'); expect(text(html)).toContain('Your other packs (3)');
-    // One it uses is never folded away.
+    // Those it uses come first.
     expect(html.indexOf('recued-core.pack-8')).toBeLessThan(html.indexOf('data-goal-packs'));
+    // ⛔ An open goal has them all ticked: what is folded away says how many of them are.
+    const folded = (packs: readonly string[] | undefined): string | undefined => /<summary>(Your other packs[^<]*)</u.exec(renderGoalForm({ ...works, ...(packs === undefined ? {} : { uses: { kinds: [], packs } }) }, { choices: { ...choices, packs: many } }))?.[1];
+    expect([folded(undefined), folded(many.slice(0, 7).map(({ pack }) => pack)), folded(many.slice(0, 6).map(({ pack }) => pack)), folded([])])
+      .toEqual(['Your other packs (3, all ticked)', 'Your other packs (3, 1 ticked)', 'Your other packs (3)', 'Your other packs (3)']);
     const pool = { ...choices.models!, account_pool: [{ model: 'm', provider: 'p', status: 'ready' as const }] };
     expect(renderGoalForm(works, { choices: { ...choices, models: pool } })).toContain('Connected pool (uses your plans or credits)');
   });

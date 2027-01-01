@@ -15,6 +15,7 @@ import {
   createApprovalResumeAuthorityResolver,
   type ApprovalResumeAuthorityResolverDeps,
 } from '../approval-resume-authority.js';
+import { runBearerToolNames } from '../recipe-resume-authority.js';
 
 const NOW = 1_800_000_000_000;
 const TOKEN_ID = 'tok_customer_1';
@@ -369,5 +370,21 @@ describe('createApprovalResumeAuthorityResolver', () => {
       required_bearer_tool_names: [RECIPE_GRANT],
     });
     expect(liveRoute).toMatchObject({ admitted: true });
+  });
+});
+
+describe('runBearerToolNames — what must still be granted when a run goes on', () => {
+  const any = ['recued_runRecipe', 'recipe.run'], qualified = 'acme/customers', mcp = { channel: 'mcp' } as const, chat = { channel: 'chat' } as const;
+
+  it('⛔ is the grant that let it in, and never a general one after that was taken back', () => {
+    expect(runBearerToolNames(mcp, { granted_by: qualified, entry_tool_name: 'recipe.run', qualified })).toEqual([qualified]);
+    expect(runBearerToolNames(mcp, { entry_tool_name: 'recipe.run', qualified })).toEqual(['recipe.run']);
+  });
+
+  it('is any that could have let it in where nobody noted which', () => {
+    expect(runBearerToolNames(mcp, { qualified })).toEqual([...any, qualified]);
+    expect(runBearerToolNames(mcp, {})).toEqual(any);
+    // A chat of another app has recipes by their name only, so a recipe with no publisher leaves nothing that would do.
+    expect([runBearerToolNames(chat, { qualified }), runBearerToolNames(chat, {})]).toEqual([[qualified], []]);
   });
 });

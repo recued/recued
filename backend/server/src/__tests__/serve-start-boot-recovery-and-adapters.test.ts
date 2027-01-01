@@ -701,6 +701,31 @@ describe('startBootRecoveryAndAdapters — D-319 auto-run timer re-arm', () => {
   });
 });
 
+describe('startBootRecoveryAndAdapters — D-446 what an update asks of the owner', () => {
+  it('runs after the repairs, one of which may have settled a point, and says how many it told', async () => {
+    const order: string[] = [], warn = vi.fn();
+    await startBootRecoveryAndAdapters(makeOptions({
+      warn,
+      collection: { startCollectionAdapters: vi.fn(async () => { order.push('collection'); }) },
+      autoRunSwitchOnNotice: vi.fn(async () => { order.push('notice'); return { outcome: 'done' as const, named: 0, switched_on: 0 }; }),
+      afterUpdate: vi.fn(async () => { order.push('after-update'); return 3; }),
+    } as never));
+    expect(order).toEqual(['notice', 'after-update', 'collection']);
+    expect(warn).toHaveBeenCalledWith('[after-update] 3 thing(s) for the owner to look at, listed in Settings → Updates');
+  });
+
+  it('says nothing where it told nobody, and starts the server all the same where it failed', async () => {
+    const quiet = vi.fn(), warn = vi.fn(), startCollectionAdapters = vi.fn(async () => undefined);
+    await startBootRecoveryAndAdapters(makeOptions({ warn: quiet, afterUpdate: vi.fn(async () => 0) } as never));
+    expect(quiet.mock.calls.flat().filter((line) => String(line).includes('after-update'))).toEqual([]);
+    await startBootRecoveryAndAdapters(makeOptions({
+      warn, collection: { startCollectionAdapters }, afterUpdate: vi.fn(async () => { throw new Error('database is locked'); }),
+    } as never));
+    expect(warn).toHaveBeenCalledWith('[after-update] not told, retrying next boot: database is locked');
+    expect(startCollectionAdapters).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('startBootRecoveryAndAdapters — D-319 auto-run switch-on notice', () => {
   const told = { outcome: 'noticed' as const, named: 2, switched_on: 0 };
 

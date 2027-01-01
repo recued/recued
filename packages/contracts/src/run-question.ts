@@ -284,6 +284,9 @@ export interface RunQuestionHold {
   /** D-402 ruling 17 — false when "Ask me at each step" was not offered: the run's inner recipes would
    *  ask, and an inner run cannot stop to. */
   readonly each_step?: false;
+  /** 2026-12-28 — the question's calls as they go out, kept where `question.calls` covers a password or a key: read only once
+   *  the owner presses "Show hidden values" on its card (`notification.askHiddenValues`), and in no message. */
+  readonly open_calls?: readonly RunQuestionCall[];
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -355,7 +358,7 @@ export const readRunQuestionHold = (value: unknown): RunQuestionHold | undefined
   const runsAlso = q.runs_also === undefined ? undefined
     : Array.isArray(q.runs_also) && q.runs_also.length <= 20 && q.runs_also.every((name) => isText(name, 300)) ? q.runs_also as string[] : null;
   if (runsAlso === null) return undefined;
-  const calls = readCalls(q.calls);
+  const calls = readCalls(q.calls), open_calls = readCalls(value.open_calls);
   return {
     question: {
       recipe_name: q.recipe_name, runs: q.runs as number, covers: covers as RunQuestionWrite[], still: still as RunQuestionStill[],
@@ -375,5 +378,6 @@ export const readRunQuestionHold = (value: unknown): RunQuestionHold | undefined
     ...(browsers !== undefined ? { browsers } : {}),
     ...(nested !== undefined ? { nested } : {}),
     ...(value.each_step === false ? { each_step: false as const } : {}),
+    ...(open_calls !== undefined ? { open_calls } : {}),
   };
 };

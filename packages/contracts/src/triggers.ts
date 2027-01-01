@@ -112,6 +112,12 @@ export interface EventTrigger {
    *  without `changed_fields` PASS (only poll-sourced `updated` events
    *  carry the list). Materialized from a sugar entry's `fields`. */
   fields?: string[];
+  /** D-427 §3.5 — the recipe's setting that takes the file whose arrival fires this trigger, for that run alone
+   *  (`file-start.ts`). Only on a file's arrival (`isFileArrivalPattern`). */
+  fills?: string;
+  /** D-444 — the automations in whose flow this start is drawn: those that wrote the email it waits for. Only on a mail
+   *  fact, and for the owner's eye alone: the email starts it whatever became of them. */
+  after_dish_ids?: string[];
 }
 
 /** Context the server injects into `executeRecipe` when a trigger

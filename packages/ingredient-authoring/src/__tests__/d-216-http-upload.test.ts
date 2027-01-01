@@ -175,3 +175,28 @@ describe('D-216 — max_bytes lowers only', () => {
     },
   );
 });
+
+describe('D-443 — a file sent by the open tus protocol', () => {
+  const args = [{ key: 'file', type: 'file_ref', required: true }, { key: 'organization', type: 'string', required: true }, { key: 'size', type: 'number' }];
+  const found = (tus: unknown, upload: Record<string, unknown> = {}) => codes(composition({ kind: 'binary', arg: 'file', tus, ...upload }, { args }));
+
+  it('takes one that wants only the file, and one that wants a declared value beside it', () => {
+    expect(found({})).toEqual([]);
+    expect(found({ metadata: { organizationId: 'organization' } })).toEqual([]);
+  });
+
+  it.each<[string, unknown, Record<string, unknown>?]>([
+    ['for a form', {}, { kind: 'multipart', field: 'file' }],
+    ['that is no object', true],
+    ['with a setting that it doesn’t have', { endpoint: 'https://elsewhere.example' }],
+    ['with metadata that is no object', { metadata: ['organization'] }],
+    ['with a name that would break the header', { metadata: { 'organization id': 'organization' } }],
+    ['that gives the file another name', { metadata: { filename: 'organization' } }],
+    ['with an arg that isn’t declared', { metadata: { organizationId: 'org' } }],
+    ['with an arg that is no text', { metadata: { size: 'size' } }],
+    ['with the file as text', { metadata: { content: 'file' } }],
+    ['with too many names', { metadata: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, 'organization'])) }],
+  ])('refuses one %s', (_name, tus, upload) => {
+    expect(found(tus, upload)).toContain('composition_http_upload_tus');
+  });
+});

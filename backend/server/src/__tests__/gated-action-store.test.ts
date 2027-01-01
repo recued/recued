@@ -366,6 +366,14 @@ describe('GatedActionStore', () => {
       status: 'failed',
       observed: { items: 0, succeeded: 0, failed: 0 },
     }]).status).toBe('failed');
+    // D-181 § 7c — not all of them counted as failed: the others' answers got lost, and the owner is not told that they failed.
+    const lost = { ...base, status: 'failed', observed: { items: 3, succeeded: 0, failed: 0 } } as const;
+    expect(projectGatedActionApprovalGroup([lost])).toMatchObject({ status: 'in_doubt', status_message: 'settled' });
+    expect(projectGatedActionApprovalGroup([lost, { ...lost, action_ref: 'action-2' }]).status_message)
+      .toBe('Recued cannot tell whether everything you allowed went through. Check Logs before you try again.');
+    for (const [failed, status] of [[2, 'in_doubt'], [3, 'failed']] as const) {
+      expect(projectGatedActionApprovalGroup([{ ...lost, observed: { items: 3, succeeded: 0, failed } }]).status).toBe(status);
+    }
     expect(projectGatedActionApprovalGroup([{
       ...base,
       status: 'succeeded',

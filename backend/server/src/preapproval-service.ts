@@ -5,7 +5,7 @@ import {
   PREAPPROVAL_PROTOCOL_VERSION, RpcError, parsePreparePreapproval, evaluateScopeRestrictions,
   SEND_COMPOSED_MAIL_RECIPE_ID, parseMailFollowUpPreference, normalizeMailSend, mailDraftRecipeConfig, parsePreapprovalJson, type MailDraft,
   parsePreapprovalContinuation, type PreapprovalContinuationRequest,
-  type PreparePreapproval, type PreapprovalCapabilities,
+  type PreparePreapproval, type PreapprovalCapabilities, type Commit,
 } from '@recued/contracts';
 import type { CliInvocationCall } from '@recued/engine';
 import { deriveCommitKind } from '@recued/gateway';
@@ -75,6 +75,13 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
     const snapshot = plan.recipe_snapshots.find(item => preapprovalPathKey(item.invocation_path) === key);
     if (!snapshot) throw new RpcError('preapproval_stale', 'The invocation has no reviewed recipe origin.', 409);
     return resolveRecipeOrigin(plan.origin, snapshot);
+  };
+  /** What the gateway writes on its own rows (`Commit.sent_by`). */
+  const sentBy = (member: PreparedInvocation): Commit['sent_by'] => {
+    const operations = deps.execution.executorConfig.manifests.get(member.ingredient_slug)?.operations ?? {};
+    const operation = Object.keys(operations).find(key => operations[key]!.operation_id === member.op_id);
+    const step = member.invocation_path.findLast(segment => segment.kind === 'step');
+    return { ...(step ? { step_id: step.step_id } : {}), ...(operation ? { operation } : {}) };
   };
   const draftCarrier = () => {
     const row = deps.sources.recipes.getStored(SEND_COMPOSED_MAIL_RECIPE_ID);
@@ -236,7 +243,7 @@ export const createPreapprovalService = (deps: PreapprovalServiceDeps) => {
     stop: (_plan, futureRef) => { deps.activations.retire(futureRef); },
     buildPendingCommit: (claim, member, plan) => ({
       commit_id: randomUUID(), kind: deriveCommitKind(deps.execution.executorConfig.manifests.get(member.ingredient_slug)?.category),
-      ingredient: member.ingredient_slug, tool: member.op_id, args: member.input,
+      ingredient: member.ingredient_slug, tool: member.op_id, args: member.input, sent_by: sentBy(member),
       source: plan.origin.source, ...memberOrigin(plan, member),
       channel_session_id: claim.future_execution_ref, correlation_id: claim.future_execution_ref,
       request_id: claim.run_id, dispatch_depth: member.invocation_path.filter(segment => segment.kind === 'recipe').length - 1,

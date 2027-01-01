@@ -53,7 +53,7 @@ const panel = mountPacksPanel({ host: document.querySelector<HTMLElement>('#root
   runList: async () => ({ packs: withdrawn ? [] : [entry()],installed_versions: read().installed ? [{ slug,version: pack.version }] : [] }),
   runUninstall: async () => { const state = read();state.legacy_calls++;write(state);throw new Error('Use the reviewed removal flow.'); },
   ...(scenario === 'missing-manifest' || withdrawn ? { runResolvePack: async () => {
-    const state = read();state.catalog_calls++;write(state);return { manifest: null,failure: { code: 'unresolved' as const,message: 'Catalog unavailable' } };
+    const state = read();state.catalog_calls++;write(state);return { manifest: null,failure: withdrawn ? { code: 'unresolved' as const,message: 'pack was not found on the marketplace' } : { code: 'fetch_error' as const,message: 'Catalog unavailable' } };
   } } : {}),
 });
 

@@ -4,6 +4,7 @@ import { IngredientError, type Adapter, type ResolvedCall } from '@recued/ingred
 import { LLMError } from '@recued/llm';
 import { browserBatchReadsOnly, createBridgeDomAdapter } from '../bridges/dom-adapter.js';
 import { createBrowserDataStore } from '../bridges/browser-data-store.js';
+import { browserStepCommands } from '../bridges/browser-step-commands.js';
 import { createPageReadStore } from '../bridges/page-outline.js';
 import type { BridgeDispatcher, DispatchRequest } from '../bridges/dispatcher.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
@@ -299,6 +300,172 @@ describe('data steps inside the browser batch', () => {
       data: [expect.anything(), { value: [], source_complete: true }],
     });
     expect(h.dispatch).not.toHaveBeenCalled();
+  });
+
+  describe('tracked visits to collection links', () => {
+    const options = { target: 'https://example.com/*', bridge_id: 'paired' };
+    const collect = { do: 'collect', items: 'li', fields: { href: { selector: 'a', attribute: 'href' }, state: 'i' }, max_pages: 1 };
+    const visit = (urls_from: string, limit: number, exclude?: { field: string; equals: string }) => ({
+      do: 'read', form: 'text', urls_from, track_details: { limit, ...(exclude && { exclude }) },
+    });
+    const setup = (count: number, changes: Record<number, Record<string, unknown> | (() => Record<string, unknown>)> = {}, suffix = '') => {
+      const tabs = Array.from({ length: count }, (_, i) => ({
+        page: String(i + 100) + ':D', url: url + '/' + (i + 1), title: String(i + 1),
+      }));
+      const seen: number[] = [];
+      const h = harness(request => {
+        if (request.action === 'list_tabs') return { tabs };
+        const evidence = { loading: false, settled: true, document_response_status: 200 };
+        if (request.args.page === PAGE) return page('<ol>' + tabs.map((t, i) =>
+          '<li><a href="/items/' + t.title + '">Entry ' + t.title + '</a><i>' + (i === 1 ? 'Old' : 'New') + '</i></li>').join('') + '</ol>' + suffix, evidence);
+        const tab = tabs.find(t => t.page === request.args.page)!;
+        seen.push(Number(tab.title));
+        const change = changes[Number(tab.title)];
+        return page('<p>Entry ' + tab.title + '</p>', { ...tab, ...evidence, ...(typeof change === 'function' ? change() : change) });
+      });
+      const listing = async (step = {}) => (await h.batch([{ ...collect, ...step }], options)).tabs[0].reads[0].collection;
+      const check = async (step: unknown) => (await h.batch([step], { ...options, page: '' })).detail_progress;
+      return { ...h, seen, listing, check };
+    };
+
+    const titles = { fields: { ...collect.fields, title: 'a' } };
+    const verify = { region: 'article', identity: { selector: 'h1', field: 'title' }, fields: { text: 'p', date: 'time' } };
+    const checked = (source: string, field = 'title') => ({ ...visit(source, 2), track_details: { limit: 2,
+      exclude: { field: 'state', equals: 'Old' }, verify: { ...verify, identity: { selector: 'h1', field } } } });
+    const article = (n: number, body = '<p>A <b>short</b> description</p><time>Today</time>') =>
+      '<article><h1> Entry   ' + n + ' </h1>' + body + '</article>';
+
+    it('keeps only verified fields on progress rows and never reopens rejected details on resume', async () => {
+      const h = setup(7, { 1: { html: article(1) }, 3: { html: '<h1>Sign in</h1>' }, 4: { html: article(1) },
+        5: { html: article(5, '<p>Private draft</p>') + '<time>Yesterday</time>' },
+        6: { html: article(6), document_response_status: 403 }, 7: { html: article(7) } });
+      const first = await h.check(checked((await h.listing(titles)).data_ref));
+      expect(first).toMatchObject({ read: 1, excluded: 1, unverified: 1, pending: 4, complete: false });
+      h.dispatch.mockClear();
+      await expect(h.check({ ...visit(first.data_ref, 1), track_details: { limit: 1, verify } })).rejects.toThrow('verification rule');
+      expect(h.dispatch).not.toHaveBeenCalled();
+      const last = await h.check(visit(first.data_ref, 10));
+      expect(last).toMatchObject({ read: 2, pending: 0, unverified: 3, excluded: 1, inaccessible: 1, complete: false,
+        verification: { identity_field: 'title', required_fields: ['text', 'date'] } });
+      expect(last.items.slice(0, 3)).toEqual(first.items.slice(0, 3));
+      expect(last.items.slice(2)).toMatchObject([{ reason: 'record_ambiguous' }, { reason: 'identity_mismatch' },
+        { reason: 'field_missing', field: 'date' }, { reason: 'http_error' }, { state: 'read' }]);
+      const report = await h.batch([{ do: 'data', source: last.data_ref, pipeline: [{ transform: 'slice', end: 7 }] }], options);
+      const { value, source_complete } = report.data[0];
+      expect(source_complete).toBe(false);
+      const fields = { text: 'A short description', date: 'Today' };
+      expect(value).toEqual(last.items.map((item: { state: string }) => item.state === 'read' ? { ...item, fields } : item));
+      expect(h.seen).toEqual([1, 3, 4, 5, 6, 7]);
+      h.dispatch.mockClear();
+      expect(await h.check(visit(last.data_ref, 1))).toEqual(last);
+      expect(h.dispatch).not.toHaveBeenCalled();
+    });
+
+    it('requires visible, singular, complete text disjoint from the identity and every other field', async () => {
+      const bodies = ['<p>One</p><p>Two</p>', '<p> </p>', '<form><p>Draft</p></form>', '<p role="status">Notice</p>',
+        '<p>Cut…</p>', '<p hidden>Not visible</p>', '<p><time>Today</time></p>'];
+      const h = setup(bodies.length + 1, Object.fromEntries(bodies.map((body, i) =>
+        [i + 2, { html: article(i + 2, body + (body.includes('time') ? '' : '<time>Today</time>')) }])));
+      const ref = (await h.listing(titles)).data_ref;
+      const result = await h.check({ ...visit(ref, 8), track_details: { limit: 8, verify } });
+      expect(result).toMatchObject({ complete: false, read: 0, pending: 0, unverified: 8 });
+      expect(result.items.map((item: { reason: string }) => item.reason)).toEqual(['record_ambiguous', 'field_ambiguous',
+        'field_empty', 'field_unreadable', 'field_unreadable', 'field_unreadable', 'field_unreadable', 'field_ambiguous']);
+    });
+
+    it('checks only the fresh capture after a readiness wait, in both directions', async () => {
+      for (const valid of [true, false]) {
+        let calls = 0;
+        const h = setup(1, { 1: () => ({ loading: ++calls === 1, html: article((calls === 3) === valid ? 1 : 9) }) });
+        const progress = await h.check(checked((await h.listing(titles)).data_ref));
+        expect(progress).toMatchObject({ complete: valid, read: Number(valid), unverified: Number(!valid) });
+        expect(calls).toBe(3);
+      }
+    });
+
+    it('rejects missing, array and duplicate identities before opening the first detail', async () => {
+      const h = setup(3);
+      const ref = (await h.listing({ fields: { ...titles.fields, many: { selector: 'a', many: true } } })).data_ref;
+      h.dispatch.mockClear();
+      for (const field of ['absent', 'many', 'state']) await expect(h.check(checked(ref, field))).rejects.toThrow('identity field');
+      expect(h.dispatch).not.toHaveBeenCalled();
+    });
+
+    it('continues a ten-link listing in order, carrying exclusions and successful reads across calls', async () => {
+      const h = setup(10);
+      const source = await h.listing();
+      const first = await h.check(visit(source.data_ref, 2, { field: 'state', equals: 'Old' }));
+      expect(first).toMatchObject({ total: 10, read: 2, pending: 7, excluded: 1, complete: false, listing_ref: source.data_ref });
+      expect(first.items[1]).toMatchObject({ row: 2, state: 'excluded', evidence: { field: 'state', equals: 'Old' } });
+      expect(h.seen).toEqual([1, 3]);
+      const last = await h.check(visit(first.data_ref, 10));
+      expect(last).toMatchObject({ read: 9, excluded: 1, pending: 0, complete: true });
+      expect(last.items[0]).toEqual(first.items[0]);
+      expect(last.items[9]).toMatchObject({ row: 10, url: url + '/10', state: 'read', status: 200, data_ref: expect.any(String) });
+      expect(h.seen).toEqual([1, 3, 4, 5, 6, 7, 8, 9, 10]);
+      h.dispatch.mockClear();
+      expect(await h.check(visit(last.data_ref, 1))).toEqual(last);
+      expect(h.dispatch).not.toHaveBeenCalled();
+    });
+
+    it('keeps errors, redirects and incomplete observations unresolved after all pending visits finish', async () => {
+      let reads = 0;
+      const h = setup(7, { 1: { document_response_status: 403, loading: true }, 2: { url: url + '/login', loading: true }, 3: () => ({ loading: ++reads !== 2 }),
+        4: { truncated: true }, 5: { document_response_status: undefined }, 6: { settled: false } });
+      const first = await h.check(visit((await h.listing()).data_ref, 6));
+      const last = await h.check(visit(first.data_ref, 3));
+      expect(last).toMatchObject({ total: 7, read: 1, inaccessible: 1, unverified: 5, pending: 0, complete: false });
+      expect(last.items[0]).toMatchObject({ state: 'inaccessible', status: 403 });
+      expect(last.items[1]).toMatchObject({ state: 'unverified', reason: 'unexpected_page' });
+      expect(h.seen.filter(id => id !== 3 && id !== 6)).toEqual([1, 2, 4, 5, 7]);
+      expect(reads).toBe(3);
+      const report = await h.batch([{ do: 'data', source: last.data_ref, pipeline: [{ transform: 'count' }] }], options);
+      expect(report.data[0]).toMatchObject({ value: 7, source_complete: false });
+    });
+
+    it('waits on a loading detail and only credits the fresh whole read of that same document', async () => {
+      let count = 0;
+      const h = setup(1, { 1: () => ({ loading: ++count === 1 }) });
+      const step = visit((await h.listing()).data_ref, 1);
+      h.dispatch.mockClear();
+      const progress = await h.check(step);
+      expect(progress).toMatchObject({ complete: true, pending: 0, read: 1 });
+      const commands = h.dispatch.mock.calls.map(([r]) => r);
+      expect(commands.map(r => r.action)).toEqual(['list_tabs', 'inspect', 'reread', 'reread']);
+      expect(new Set(commands.map(r => r.idempotency_key)).size).toBe(commands.length);
+      const declared = browserStepCommands('core.dom.act', { steps: [step] })!.map(c => c.action);
+      expect(commands.every(r => declared.includes(r.action))).toBe(true);
+    });
+
+    it('requires an original complete collection and its caller, browser and exclusion rule', async () => {
+      const h = setup(2, {}, '<a href="/more">Next</a>');
+      const source = await h.listing();
+      const clipped = await h.listing({ next: { text: 'Next' } });
+      const copy = await h.batch([{ do: 'data', source: source.data_ref, pipeline: [{ transform: 'slice', start: 0, end: 2 }] }], options);
+      const first = await h.check(visit(source.data_ref, 1));
+      h.dispatch.mockClear();
+      for (const ref of [clipped.data_ref, copy.data[0].data_ref]) await expect(h.check(visit(ref, 1))).rejects.toThrow('collection');
+      await expect(h.check(visit(first.data_ref, 1, { field: 'state', equals: 'Old' }))).rejects.toThrow('exclusion');
+      await expect(h.check(visit(source.data_ref, 1, { field: 'missing', equals: 'Old' }))).rejects.toThrow('field');
+      await expect(h.batch([visit(first.data_ref, 1)], options, 'chat-b')).rejects.toThrow('caller scope');
+      await expect(h.batch([visit(first.data_ref, 1)], { ...options, bridge_id: 'other' })).rejects.toThrow('browser');
+      expect(h.dispatch).not.toHaveBeenCalled();
+    });
+
+    it('withholds the whole visit plan when listing destinations or coverage cannot be verified', async () => {
+      for (const [href, status, filter] of [
+        ['https://other.example/items/2', 200, false], ['/items/1', 200, false],
+        ['/items/2', 403, false], ['/items/2', 200, true],
+      ] as const) {
+        const h = harness(() => page('<ol><li><a href="/items/1">1</a><i>New</i></li>'
+          + '<li><a href="' + href + '">2</a><i>Old</i></li></ol>', { loading: false, document_response_status: status }));
+        const listed = await h.batch([{ ...collect, ...(filter && { where: { field: 'state', equals: 'New' } }) }], options);
+        const source = listed.tabs[0].reads[0].collection;
+        h.dispatch.mockClear();
+        await expect(h.batch([visit(source.data_ref, 1)], options)).rejects.toThrow('collection');
+        expect(h.dispatch).not.toHaveBeenCalled();
+      }
+    });
   });
 
   it('reports each form capture’s completeness in a named shared read', async () => {

@@ -29,6 +29,8 @@ import {
   updateSellerSettings,
   upsertSellerManualTier,
 } from '../seller-overview-handler.js';
+import { createSellerCustomerAccessLifecycle } from '../seller/customer-access-lifecycle.js';
+import { createSellerCustomerClaimSupport } from '../seller/customer-claim-delivery.js';
 import type { SellerProviderTierProvider } from '../seller/provider-tier-sync.js';
 import {
   createChatInboundTokenStore,
@@ -1317,7 +1319,7 @@ describe('issueSellerManualCustomer', () => {
       claim_url: expect.stringMatching(
         /^https:\/\/seller\.example\/reception\/claim\?t=recued_claim_/u,
       ),
-      expires_at: NOW + 60 * 60 * 1000,
+      expires_at: NOW + DAY_MS,
     });
     expect(response.claim_email_delivery).toBeNull();
     expect(JSON.stringify(response)).not.toContain('bearer_plaintext');
@@ -1396,11 +1398,11 @@ describe('issueSellerManualCustomer', () => {
       readonly body_text: string;
     }) => {
       expect(db.inTransaction).toBe(false);
-      expect(sellerStore.findCustomerBySource({
+      expect(sellerStore.listCustomersBySource({
         lifecycle_source: 'manual',
         source_customer_id: 'manual-1',
         door_id: 'door_llm',
-      })).toEqual(expect.objectContaining({
+      })[0]).toEqual(expect.objectContaining({
         claim_email_marker: expect.stringMatching(/^claim:/u),
         claim_email_sent_at: null,
       }));
@@ -1451,7 +1453,9 @@ describe('issueSellerManualCustomer', () => {
       subject: 'Your Recued access is ready',
     });
     expect(mail.body_text).toContain(response.claim!.claim_url);
-    expect(mail.body_text).toContain('can be used once');
+    // What the buyer reads is what the link does.
+    expect(mail.body_text).toContain('This link works once, for 24 hours.');
+    expect(response.claim!.expires_at).toBe(NOW + DAY_MS);
     const claimed = consumeClaim(response.claim!);
     expect(mail.body_text).not.toContain(claimed.bearer_plaintext);
     expect(JSON.stringify(mail)).not.toContain('bearer_plaintext');
@@ -2170,6 +2174,41 @@ describe('manual customer lifecycle owner handlers', () => {
     // ⛔ D-297 — a fresh link is not a reset: the new agreement keeps the edit.
     expect(reissued.customer.contract_id).not.toBe(issued.customer.contract_id);
     expect(grantEntryStore.get(reissued.customer.contract_id, 'core.just_for_them')).toBe(true);
+  });
+
+  it('sends a new link to a customer who pays through a provider, and changes nothing the provider decides', async () => {
+    putTemplate();
+    sellerStore.upsertTier({
+      tier_id: 'tier_pro', door_id: 'door_llm', lifecycle_source: 'stripe', entitlement_key: 'pro', display_name: 'Pro',
+      template_contract_id: 'ct_template_basic', now: NOW,
+    });
+    const { customer } = createSellerCustomerAccessLifecycle({
+      ...issueDeps(),
+      grantEntryStore,
+      buildClaimPayload: createSellerCustomerClaimSupport({ getPublicBaseUrl: () => 'https://seller.example' }).buildClaimPayload,
+      requireClaimOnTokenIssue: true,
+    }).issueCustomer({
+      lifecycle_source: 'stripe', door_id: 'door_llm', source_customer_id: 'cus_1', entitlement_key: 'pro', email: 'buyer@example.com',
+      current_period_end: NOW + 30 * DAY_MS, source_status: 'active', external_subscription_id: 'sub_1',
+    });
+    sellerStore.upsertSettings({ sender_mail_instance_id: 'mail_primary', now: NOW });
+    const sendClaimMail = vi.fn(async (_mail: { readonly to: string }) => ({ message_id: 'message-1', sent_at: NOW + 70 }));
+
+    const reissued = await reissueSellerManualCustomerToken(
+      { ...issueDeps(), isLiveSendCapableMailInstance: () => true, sendClaimMail },
+      { customer_id: customer.customer_id, send_claim_email: true },
+    );
+
+    expect(sendClaimMail.mock.calls.map(([mail]) => mail.to)).toEqual(['buyer@example.com']);
+    expect(consumeClaim(reissued.claim).bearer_plaintext).not.toBe('');
+    expect(reissued.customer).toMatchObject({
+      lifecycle_source: 'stripe', source_customer_id: 'cus_1', external_subscription_id: 'sub_1', source_status: 'active',
+      current_period_end: NOW + 30 * DAY_MS, access_state: 'active', claim_email_sent_at: NOW + 70,
+    });
+    // How long they have it stays the provider's to say.
+    expect(() => extendSellerManualCustomer(issueDeps(), {
+      customer_id: customer.customer_id, current_period_end: NOW + 90 * DAY_MS,
+    } as never)).toThrow(/lifecycle_source/u);
   });
 
   it('reissue WITHOUT send_claim_email surfaces the claim and sends nothing', async () => {

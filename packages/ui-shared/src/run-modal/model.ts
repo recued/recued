@@ -21,6 +21,7 @@ import {
 } from '@recued/contracts';
 
 import { connectionLines, type ConnectionLine } from '../connection-lines.js';
+import { EMPTY_FILE_DRAFT } from './file-trigger.js';
 import type { RunModalMailFactDraft, RunModalState, RunModalTab } from './types.js';
 
 /** Display name for a recipe row — its metadata name, else its id. */
@@ -203,6 +204,8 @@ export const initialRunModalState = (
   triggers: null,
   pattern_text: '',
   trigger_kind: 'pattern',
+  file_start: EMPTY_FILE_DRAFT,
+  file_folders: null,
   mail_fact: EMPTY_MAIL_FACT_DRAFT,
   mail_fact_templates: null,
   mail_fact_types: [],

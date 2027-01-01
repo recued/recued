@@ -183,14 +183,15 @@ describe('auto-run stop() during a restart drain', () => {
     }
   });
 
-  it('a run the restart killed moves no breaker and sends no notice; an ordinary kill still does', async () => {
-    const run = async (drainBegins: boolean) => {
+  it('a run that was stopped, by a restart or by the owner, moves no breaker and sends no notice', async () => {
+    const run = async (drainBegins: boolean, thrown = false) => {
       const db = new Database(':memory:');
       try {
         let isDraining = false;
         const onAutomationFailure = vi.fn();
         const handle = build(db, ['r1'], async (request) => {
           if (drainBegins) isDraining = true;
+          if (thrown) throw Object.assign(new Error('Stopped.'), { code: 'run_killed' });
           return response(request, {
             success: false,
             run_terminated: 'killed',
@@ -211,10 +212,10 @@ describe('auto-run stop() during a restart drain', () => {
       }
     };
 
-    expect(await run(true)).toEqual({ failures: 0, notices: 0 });
-    // Mutate only the drain: outside a restart a kill is the owner's, booked
-    // as it always was.
-    expect(await run(false)).toEqual({ failures: 1, notices: 1 });
+    // Outside a restart it is the owner's Stop (D-268 amendment 5).
+    for (const restarts of [true, false]) {
+      for (const thrown of [true, false]) expect(await run(restarts, thrown)).toEqual({ failures: 0, notices: 0 });
+    }
   });
 });
 

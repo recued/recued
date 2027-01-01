@@ -34,6 +34,8 @@ import { handlePacksInstall, resolvePackBySlug } from '../pack-install-handler.j
 import { createLocalManifestStore } from '../ingredient-authoring/local-manifest-store.js';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
+import { createPackConnectionDefaultStore } from '../storage/pack-connection-default-store.js';
+import { createPackConnectionHolderStore } from '../storage/pack-connection-holder-store.js';
 import { recordPackInventory } from '../pack-inventory.js';
 import { handlePacksList } from '../pack-list-handler.js';
 import { createRecipeStore, type RecipeStore } from '../recipe-store.js';
@@ -277,32 +279,79 @@ describe('an offered update carries it to the dialog', () => {
     createConnectionCatalogBindingStore(store).bind('work-acme', 'acme', PACK);
   });
 
-  it('packs.list', async () => {
+  const isConnectionSetUp = (name: string, service?: unknown) => name !== 'deleted-acme' && (service === undefined || name !== 'home-other');
+  const bundled = async (offered = v2) => {
     const recipes = mkdtempSync(join(tmpdir(), 'audience-recipes-'));
     const packDir = mkdtempSync(join(tmpdir(), 'audience-packs-'));
     try {
-      writeFileSync(join(packDir, `${PACK}.json`), JSON.stringify(v2));
-      const listed = await handlePacksList({ recipeStore: createRecipeStore(recipes, db), packDir, contractStore: store });
-      const row = listed.packs.find((entry) => entry.slug === PACK)!;
+      writeFileSync(join(packDir, `${offered.slug}.json`), JSON.stringify(offered));
+      const listed = await handlePacksList({ recipeStore: createRecipeStore(recipes, db), packDir, contractStore: store, isConnectionSetUp });
+      const row = listed.packs.find((entry) => entry.slug === offered.slug)!;
       expect(row.installed_any_version && !row.installed, 'offered as an update').toBe(true);
-      expect(row.current_audience).toEqual({ ...ONLY_YOU, contract_ids: ['door-a'] });
-      expect(row.current_connection).toBe('work-acme');
+      return row;
     } finally {
       rmSync(recipes, { recursive: true, force: true });
       rmSync(packDir, { recursive: true, force: true });
     }
+  };
+  const marketplace = (offered = v2) => resolvePackBySlug({
+    recipeStore: createRecipeStore(join(tmpdir(), 'no-recipes'), db),
+    contractStore: store,
+    isConnectionSetUp,
+    marketplaceFetch: (async () => ({
+      ok: true, status: 200, statusText: 'OK', json: async () => offered,
+    }) as unknown as Response) as typeof globalThis.fetch,
+  }, { slug: offered.slug });
+  const offers = [
+    { name: 'packs.list', offer: bundled },
+    { name: 'packs.resolveBySlug', offer: marketplace },
+  ];
+
+  it.each(offers)('$name names the whole list only when there is no single choice', async ({ offer }) => {
+    const one = await offer();
+    expect(one.current_audience).toEqual({ ...ONLY_YOU, contract_ids: ['door-a'] });
+    expect(one.current_connection).toBe('work-acme');
+    expect(one).not.toHaveProperty('current_connections');
+
+    const bindings = createConnectionCatalogBindingStore(store);
+    bindings.bind('archive-acme', 'acme', PACK);
+    bindings.bind('deleted-acme', 'acme', PACK);
+    const defaults = createPackConnectionDefaultStore(store);
+    defaults.set(PACK, 'acme', 'deleted-acme');
+    const unpicked = await offer();
+    expect(unpicked.current_connections).toEqual(['archive-acme', 'work-acme']);
+    expect(unpicked).not.toHaveProperty('current_connection');
+
+    defaults.set(PACK, 'acme', 'work-acme');
+    const picked = await offer();
+    expect(picked.current_connection).toBe('work-acme');
+    expect(picked).not.toHaveProperty('current_connections');
   });
 
-  it('packs.resolveBySlug (a marketplace update)', async () => {
-    const resolved = await resolvePackBySlug({
-      recipeStore: {} as RecipeStore,
-      contractStore: store,
-      marketplaceFetch: (async () => ({
-        ok: true, status: 200, statusText: 'OK', json: async () => v2,
-      }) as unknown as Response) as typeof globalThis.fetch,
-    }, { slug: PACK });
-    expect(resolved.current_audience).toEqual({ ...ONLY_YOU, contract_ids: ['door-a'] });
-    expect(resolved.current_connection).toBe('work-acme');
+  // An installed server has the manifests of none of these partial packs.
+  it.each(offers)('$name names what the partial packs of a main pack without operations use', async ({ offer }) => {
+    const signIn = { vendor: 'acme', authority: 'api.acme.example', api_base: 'https://api.acme.example', auth: { type: 'bearer' as const } };
+    const suite: BulkPackManifest = { ...v2, slug: 'acme-suite', contents: [{ type: 'recipe', slug: 'acme-digest', version: 1 }], connection_requirements: [signIn],
+      dependencies: ['deals', 'files', 'notes', 'mail'].map((part) => ({ type: 'pack', slug: `acme-${part}`, min_version: 1 })) };
+    const files: BulkPackManifest = { ...v2, slug: 'acme-files', connection_requirements: [{ ...signIn, from_pack: 'acme-core' }],
+      dependencies: [{ type: 'pack', slug: 'acme-core', min_version: 1 }] };
+    for (const { slug } of [suite, files]) recordPackInventory(store, { pack_slug: slug, pack_version: 1, installed_at: NOW, contents: [], local_catalogs: [] });
+    const now = async (pack: BulkPackManifest) => { const { current_connection, current_connections } = await offer(pack); return current_connection ?? current_connections; };
+    const bindings = createConnectionCatalogBindingStore(store);
+    bindings.bind('deleted-acme', 'acme-notes', 'acme-notes');
+    bindings.bind('home-other', 'acme-mail', 'acme-mail');
+    expect(await now(suite)).toEqual([]);
+
+    createPackConnectionHolderStore(store).set('acme-files', 'acme-core');
+    bindings.bind('work-acme', 'acme-core', 'acme-core');
+    expect(await now(suite)).toBe('work-acme');
+    bindings.bind('work-acme', 'acme-deals', 'acme-deals');
+    expect(await now(suite)).toBe('work-acme');
+
+    bindings.bind('archive-acme', 'acme-core', 'acme-core');
+    createPackConnectionDefaultStore(store).set('acme-core', 'acme-core', 'archive-acme');
+    expect(await now(suite)).toEqual(['archive-acme', 'work-acme']);
+    expect(await now(files)).toBe('archive-acme');
   });
 });
 
@@ -329,11 +378,11 @@ describe('⛔ an update that brings NO choice keeps the pack\'s current ones', (
    *  generated-pack re-commit, an rpc caller, the dialog before its account list
    *  loaded — got a FRESH install's answers on a pack the owner already had:
    *  authored grants only, the share withdrawn, the authored connection name. */
-  const composition = (version: number) => ({
+  const composition = (version: number, connection = 'acme') => ({
     schema_version: 1 as const,
     slug: 'acme',
     catalog_kind: 'private_byo' as const,
-    ingredients: [{ slug: 'acme', kind: 'http' as const, http: { base: 'https://api.acme.example', connection: 'acme' } }],
+    ingredients: [{ slug: 'acme', kind: 'http' as const, http: { base: 'https://api.acme.example', connection } }],
     operations: [
       { op: 'deal.read', ingredient: 'acme', risk: 'read' as const, approval: 'never' as const, bind: { kind: 'rest' as const, method: 'GET' as const, path_template: '/v1/deals' } },
       { op: 'deal.create', ingredient: 'acme', risk: 'write' as const, approval: 'ask' as const, bind: { kind: 'rest' as const, method: 'POST' as const, path_template: '/v1/deals' } },
@@ -398,6 +447,28 @@ describe('⛔ an update that brings NO choice keeps the pack\'s current ones', (
     expect(doorShare()).toEqual([
       'recued-core/acme.deal.create', 'recued-core/acme.deal.export', 'recued-core/acme.deal.read',
     ]);
+  });
+
+  it('an empty list stays empty until someone chooses an account, including the grants', async () => {
+    const install_scope = { access: 'read' };
+    await install(1, { install_scope, chosen_connection: 'work-acme' });
+    const bindings = createConnectionCatalogBindingStore(store);
+    const [old] = bindings.list();
+    bindings.unbind(old!.connection_name, old!.catalog_slug);
+    createPackConnectionDefaultStore(store).clear(PACK, 'acme');
+    await install(2, { install_scope });
+    expect(boundTo()).toEqual([]);
+    expect(groups()).toEqual([]);
+    await install(3, { install_scope, chosen_connection: 'new-acme' });
+    expect(boundTo()).toEqual(['new-acme']);
+    expect(groups()).toEqual(['new-acme acme.deal.read']);
+  });
+
+  it('renaming the connection in the pack does not pick another account', async () => {
+    await install(1, { install_scope: { access: 'read' }, chosen_connection: 'work-acme' });
+    await install(2, { manifest: { ...appPack(2), contents: [{ type: 'composition', composition: composition(2, 'other') }] } });
+    expect(boundTo()).toEqual(['work-acme']);
+    expect(groups()).toEqual(['work-acme acme.deal.read']);
   });
 
   it('a choice the caller makes still wins', async () => {

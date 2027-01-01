@@ -34,7 +34,10 @@ import {
   renderInstallGrantPicker,
 } from '../settings/install-grant-picker.js';
 import type { InstallAudienceSelection, InstallScopeWho } from '@recued/contracts';
-import { INSTALL_CONNECT_ALSO_ATTR, INSTALL_CONNECT_SUMMARY_ATTR } from '../settings/install-connect-picker.js';
+import {
+  INSTALL_CONNECT_ALSO_ATTR, INSTALL_CONNECT_CANDIDATE_ATTR, INSTALL_CONNECT_CUSTOMIZE_ATTR,
+  INSTALL_CONNECT_NONE_ATTR, INSTALL_CONNECT_SUMMARY_ATTR,
+} from '../settings/install-connect-picker.js';
 import {
   PACKS_DIALOG_INSTALL_BTN_ATTR,
   PACKS_PANEL_STYLES,
@@ -1117,7 +1120,7 @@ describe('an update keeps the account the pack uses (D-294)', () => {
   });
 });
 
-describe('D-320 slice 2j — a first install sends the shared connections left ticked', () => {
+describe('D-320 slice 2j — only a first install offers the shared connections', () => {
   const originalDoc = (globalThis as { document?: unknown }).document;
   afterEach(() => {
     (globalThis as { document?: unknown }).document = originalDoc;
@@ -1132,17 +1135,18 @@ describe('D-320 slice 2j — a first install sends the shared connections left t
       authorize_url: 'https://login.microsoftonline.com/authorize',
       token_endpoint: 'https://login.microsoftonline.com/token',
     },
-  };
+  } as const;
   const account = (name: string, display: string) => ({
     kind: 'api', name, display_name: display, base_url: 'https://graph.microsoft.com/v1.0', auth_type: 'oauth2_refresh',
   });
+  const runConnectionList = async () => ({
+    connections: [account('home-od', 'home@live'), account('team-od', 'team@contoso'), account('work-od', 'work@contoso')],
+  }) as never;
   const mountShared = (entry: Partial<PackListEntry>) => setup(
     compositionPack('http', [op('invoice.search', 'read')]),
-    { connection_requirements: [requirement], ...entry } as Partial<PackListEntry>,
+    { connection_requirements: [requirement], ...entry },
     {
-      runConnectionList: async () => ({
-        connections: [account('home-od', 'home@live'), account('team-od', 'team@contoso'), account('work-od', 'work@contoso')],
-      }) as never,
+      runConnectionList,
       runInstallPreview: async () => ({
         resolved: true,
         will_enable: [],
@@ -1176,6 +1180,82 @@ describe('D-320 slice 2j — a first install sends the shared connections left t
     await mount.whenLoaded();
     await mount.clickConfirmInstall();
     expect(installCalls[0]).not.toHaveProperty('also_connections');
+  });
+
+  const noDefault = { installed: false, installed_any_version: true, current_connections: ['team-od', 'work-od'] };
+  it('names both accounts on update and sends no pick, even with another account first', async () => {
+    const { host, mount, installCalls } = mountShared(noDefault);
+    await mount.whenLoaded();
+    mount.clickInstall('test-pack');
+    await mount.whenLoaded();
+    const keep = 'Keep its connections (team@contoso, work@contoso)';
+    expect(collectText(findByAttr(host, INSTALL_CONNECT_SUMMARY_ATTR)!)).toBe(keep);
+    findByAttr(host, INSTALL_CONNECT_CUSTOMIZE_ATTR)!.click();
+    expect(collectText(host)).toContain(keep);
+    expect(findByAttr(host, INSTALL_CONNECT_NONE_ATTR)!.checked).toBe(true);
+    expect(findAllByAttr(host, INSTALL_CONNECT_CANDIDATE_ATTR).some((c) => c.checked)).toBe(false);
+    await mount.clickConfirmInstall();
+    expect(installCalls).toHaveLength(1);
+    expect(installCalls[0]).not.toHaveProperty('chosen_connection');
+    expect(installCalls[0]).not.toHaveProperty('also_connections');
+  });
+
+  it('leaves the choice open when the only account was deleted', async () => {
+    const { host, mount, installCalls } = mountShared({ ...noDefault, current_connections: [] });
+    await mount.whenLoaded();
+    mount.clickInstall('test-pack');
+    await mount.whenLoaded();
+    expect(collectText(findByAttr(host, INSTALL_CONNECT_SUMMARY_ATTR)!)).toBe('Choose a connection');
+    await mount.clickConfirmInstall();
+    expect(installCalls).toHaveLength(1);
+    expect(installCalls[0]).not.toHaveProperty('chosen_connection');
+    expect(installCalls[0]).not.toHaveProperty('also_connections');
+  });
+
+  it('an explicit change on that update sends just the selected account', async () => {
+    const { host, mount, installCalls } = mountShared(noDefault);
+    await mount.whenLoaded();
+    mount.clickInstall('test-pack');
+    await mount.whenLoaded();
+    findByAttr(host, INSTALL_CONNECT_CUSTOMIZE_ATTR)!.click();
+    const home = findAllByAttr(host, INSTALL_CONNECT_CANDIDATE_ATTR).find((c) => c.getAttribute(INSTALL_CONNECT_CANDIDATE_ATTR) === 'home-od')!;
+    home.checked = true;
+    home.dispatch('change');
+    expect(findAllByAttr(host, INSTALL_CONNECT_ALSO_ATTR)).toHaveLength(0);
+    await mount.clickConfirmInstall();
+    expect(installCalls[0]).toMatchObject({ chosen_connection: 'home-od' });
+    expect(installCalls[0]).not.toHaveProperty('also_connections');
+  });
+
+  it('an older server with no account information still offers the first match', async () => {
+    const { mount, installCalls } = mountShared({ installed: false, installed_any_version: true });
+    await mount.whenLoaded();
+    mount.clickInstall('test-pack');
+    await mount.whenLoaded();
+    await mount.clickConfirmInstall();
+    expect(installCalls[0]).toMatchObject({ chosen_connection: 'home-od' });
+  });
+
+  it('keeps both accounts on a marketplace update resolved outside the bundled list', async () => {
+    const pack = compositionPack('http', [op('invoice.search', 'read')]);
+    const manifest = { ...pack, version: 2, connection_requirements: [requirement] };
+    const calls: unknown[] = [];
+    const { host, mount } = setup(manifest, {}, {
+      runList: async () => ({ packs: [], installed_versions: [{ slug: pack.slug, version: 1 }] }),
+      runResolvePack: async () => ({ manifest, current_connections: noDefault.current_connections }),
+      runConnectionList,
+      runInstallBySlug: async (args) => {
+        calls.push(args);
+        return { result: { ok: true, installed: [], rolled_back: [] } };
+      },
+    });
+    await mount.whenLoaded();
+    mount.clickInstall(pack.slug);
+    await mount.whenLoaded();
+    expect(collectText(findByAttr(host, INSTALL_CONNECT_SUMMARY_ATTR)!)).toBe('Keep its connections (team@contoso, work@contoso)');
+    await mount.clickConfirmInstall();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toHaveProperty('chosen_connection');
   });
 });
 

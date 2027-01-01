@@ -32,11 +32,13 @@ import { serializeShellRoute } from '../shell/route.js';
 import { connectionsEnrollAddress } from '../connections/connections-navigation.js';
 import {
   findEndpointCandidates,
+  matchesPackService,
   getSeededConnectionRequirements,
   signInLabel,
   type ConnectionRequirement,
   type ConnectionView,
   type EndpointCandidate,
+  type PackListEntry,
 } from '@recued/contracts';
 
 /** The section wrapper — carries no value (presence marks the Connect section). */
@@ -64,6 +66,8 @@ const COPY = {
   hint: 'You can install it now and set up the connection later.',
   summary_prefix: 'Will connect: ',
   carried_prefix: 'Keeps using: ',
+  keep_accounts: (names: string[]): string => `Keep its connections (${names.join(', ')})`,
+  choose: 'Choose a connection',
   keyless: (address: string): string =>
     `It asks for no key, so installing sets this up for you, at ${address}.`,
   checking: 'Checking its connection…',
@@ -95,9 +99,10 @@ export const connectCandidates = (
 ): EndpointCandidate[] => {
   const rank = (name: string): number => {
     const type = connections.find((view) => view.name === name)?.auth_type;
-    return type === 'oauth2_refresh' ? 0 : type === 'managed_oauth' ? 1 : 2;
+    return type === 'oauth2_refresh' || type === 'oauth2_client_credentials' ? 0 : type === 'managed_oauth' ? 1 : 2;
   };
-  return requirement === undefined ? [] : findEndpointCandidates(requirement, connections)
+  if (!requirement) return [];
+  return findEndpointCandidates(requirement, connections.filter(c => matchesPackService(requirement, c)))
     .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 };
 
@@ -108,6 +113,14 @@ export const connectCandidates = (
 export const defaultChosenConnection = (
   candidates: readonly EndpointCandidate[],
 ): string | undefined => (candidates.length > 0 ? candidates[0].name : undefined);
+
+/** On an update the pack may use one account, or ask which of several to
+ *  use at run time. In the latter case choosing any name changes that list. */
+type UpdateConnection = string | readonly string[];
+export const updateConnectionChoice = (pack: PackListEntry | undefined): UpdateConnection | undefined => {
+  if (pack?.installed_any_version !== true || pack.installed) return undefined;
+  return pack.current_connection ?? pack.current_connections;
+};
 
 /** Resolve the connection the install will bind — the value BOTH the render (the
  *  picker's `chosen`) and submit (the rpc's `chosen_connection`) must read, so they
@@ -128,7 +141,7 @@ export const resolveChosenConnection = (
    *  wins over the name-sorted first candidate, which silently moved an owner
    *  with two connections of one vendor to the other one. Only while it is still a
    *  candidate: a vanished connection is never bound. */
-  current?: string,
+  current?: UpdateConnection,
 ): string | undefined => {
   if (
     explicit.touched &&
@@ -136,7 +149,10 @@ export const resolveChosenConnection = (
   ) {
     return explicit.pick;
   }
-  if (current !== undefined && candidates.some((c) => c.name === current)) return current;
+  if (current !== undefined) {
+    if (typeof current !== 'string') return undefined; // No name keeps all its accounts.
+    return candidates.some((c) => c.name === current) ? current : undefined;
+  }
   return defaultChosenConnection(candidates);
 };
 
@@ -180,8 +196,8 @@ export interface RenderInstallConnectPickerOptions {
   chosen: string | undefined;
   /** Whether the "Use a different connection" expander is open. */
   expanded: boolean;
-  /** D-294 — an UPDATE: the connection the pack is bound to now. */
-  current?: string;
+  /** D-294 — the current account, or the list to keep when there is no default. */
+  current?: UpdateConnection | undefined;
   /** Disable interaction while an install rpc is in flight. */
   disabled: boolean;
   /** Pick a candidate by name, or undefined to install without connecting. */
@@ -205,6 +221,9 @@ export const renderInstallConnectPicker = (
   opts: RenderInstallConnectPickerOptions,
 ): HTMLElement => {
   const { document: doc, requirement, candidates, chosen, expanded, disabled } = opts;
+  const keepAccounts = typeof opts.current === 'object' && opts.current.length > 0
+    ? COPY.keep_accounts(opts.current.map(name => candidates.find(c => c.name === name)?.display_name ?? name))
+    : undefined;
   const vendor = signInLabel(requirement.vendor, requirement.vendor, opts.packName === undefined ? [] : [opts.packName]);
   const enrollHref = opts.packSlug === undefined
     ? serializeShellRoute('connections', 'others', 'enroll', requirement.vendor)
@@ -261,7 +280,7 @@ export const renderInstallConnectPicker = (
     return a;
   };
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && keepAccounts === undefined) {
     const line = (className: string, text: string): HTMLElement => {
       const p = doc.createElement('p');
       p.className = className;
@@ -286,15 +305,18 @@ export const renderInstallConnectPicker = (
   if (!expanded) {
     // Collapsed — the pre-selected pick, one line, with a Customize expander.
     const chosenCandidate = candidates.find((c) => c.name === chosen);
-    const keeps = opts.current !== undefined && chosenCandidate !== undefined && chosen === opts.current;
+    const keepsList = chosen === undefined && keepAccounts !== undefined;
+    const keeps = keepsList || (chosenCandidate !== undefined && chosen === opts.current);
     const summary = doc.createElement('p');
     summary.className = 'packs-dialog-connect-summary';
     summary.setAttribute(INSTALL_CONNECT_SUMMARY_ATTR, '');
     if (keeps) summary.setAttribute('data-carried-over', '');
-    summary.textContent = (keeps ? COPY.carried_prefix : COPY.summary_prefix)
-      + (chosenCandidate ? chosenCandidate.display_name : COPY.none_label);
+    summary.textContent = keepsList ? keepAccounts
+      : chosenCandidate ? (keeps ? COPY.carried_prefix : COPY.summary_prefix) + chosenCandidate.display_name
+        : opts.current !== undefined ? COPY.choose : COPY.summary_prefix + COPY.none_label;
     section.appendChild(summary);
-    if (opts.current !== undefined && !candidates.some((c) => c.name === opts.current)) {
+    if (candidates.length === 0) return section;
+    if (typeof opts.current === 'string' && !candidates.some((c) => c.name === opts.current)) {
       // Say so rather than quietly proposing another connection.
       const gone = doc.createElement('p');
       gone.className = 'packs-dialog-connect-hint';
@@ -352,7 +374,7 @@ export const renderInstallConnectPicker = (
     );
   }
   list.appendChild(
-    radioRow(INSTALL_CONNECT_NONE_ATTR, undefined, COPY.none_option, chosen === undefined),
+    radioRow(INSTALL_CONNECT_NONE_ATTR, undefined, keepAccounts ?? COPY.none_option, chosen === undefined),
   );
   section.appendChild(list);
   appendAlso(section);

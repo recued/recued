@@ -2877,15 +2877,9 @@ const renderVendorConsentDisclosure = (dialog: ConnectionsDialogState): string =
   if (dialog.values['auth.type'] === 'managed_oauth') return ''; // D-322 — broker consent is described by its panel.
   if (!dialog.vendor) return '';
   const provider = getVendorProvider(dialog.vendor);
+  // A form with no sign-in at the service has nothing to consent to.
+  if (provider === null) return '';
   const label = vendorDisplayName(dialog.vendor, provider);
-  if (provider === null) {
-    return `
-      <div class="connections-consent" data-vendor="${e(dialog.vendor)}">
-        <h4 class="connections-consent-title">Connection consent</h4>
-        <p class="connections-consent-note">Vendor enrollment metadata is unavailable for ${e(dialog.vendor)}.</p>
-      </div>
-    `;
-  }
 
   // What the form asks for: the scopes a pack brought or the owner typed. Blank, the server asks for the service's own.
   const entered = (dialog.values['auth.scopes'] ?? '').trim().split(/\s+/u).filter(Boolean);

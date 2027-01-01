@@ -121,7 +121,7 @@ const reduceStatus = (
   let bestUnderScoped: { label: string; missing: string[]; key?: true } | null = null;
   let firstUnverified: string | null = null;
   for (const conn of backing) {
-    const cov = scopeCoverage(needed, conn.granted_scopes);
+    const cov = scopeCoverage(needed, conn.granted_scopes, viewVendor(conn));
     const label = viewLabel(conn);
     if (cov.covered) return { status: 'covered', label };
     if (cov.known) {
@@ -169,7 +169,7 @@ export const connectionProblem = (
 ): ConnectionProblem | null => {
   if (signInRejected(view)) return { problem: 'rejected' };
   if (needed.length === 0) return null;
-  const coverage = scopeCoverage([...needed], view.granted_scopes);
+  const coverage = scopeCoverage(needed, view.granted_scopes, viewVendor(view));
   if (!coverage.known || coverage.covered) return null;
   return {
     problem: 'under_scoped',

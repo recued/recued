@@ -9,6 +9,7 @@
  *  keeps its line: only the word in front of it changes. */
 
 import {
+  actionNameOrId,
   installAccessFor,
   recipeOnAfterInstall,
   recipesOnAfterInstall,
@@ -75,12 +76,12 @@ export const recipeConsentLine = (r: InstallPreviewRecipe): string => {
     // be derived, and guessing would be a sentence the owner acts on.
     return `${r.name} — what this can reach could not be determined`;
   }
-  const op = r.operation_ids[0] ?? 'its action';
+  const op = r.operation_ids[0] === undefined ? 'its action' : `“${actionNameOrId(r.operation_ids[0])}”`;
   const tier = r.top_risk ?? 'read';
   const verb = tier === 'read' ? 'read' : tier === 'write' ? 'write' : tier === 'admin' ? 'administer' : 'destroy';
   return r.grant_class === 'read_adapter'
-    ? `${r.name} — lets the AI ${verb} via \`${op}\` (${tier}) with no added constraint`
-    : `${r.name} — lets the AI ${verb} via \`${op}\` (${tier}) with no added constraint; each call still asks`;
+    ? `${r.name} — lets the AI ${verb} via ${op} (${tier}) with no added constraint`
+    : `${r.name} — lets the AI ${verb} via ${op} (${tier}) with no added constraint; each call still asks`;
 };
 
 /** "your own AI can use 1 of this Pack’s 11 Recipes", for a pack's own dialog and for its row where another brings it in. */

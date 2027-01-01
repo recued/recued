@@ -99,6 +99,7 @@ import type {
   OwnerCheckPersonHold,
 } from '@recued/contracts';
 import {
+  HIDDEN_NOTE_REFUSAL, holdsHiddenNote,
   primitiveGrantEntry,
   TIER1_HOLD_CATALOG_SLUG,
   deriveDispatchScope,
@@ -108,6 +109,7 @@ import {
   isDoorDispatchSource,
   executionSourceHasContract,
   isExternallyExposableIngredient,
+  isGatedActionTerminal,
   isPreflightRequiredSignal,
   mergeValueLabels,
   parseOpId,
@@ -457,7 +459,7 @@ export type RawOpDispatchOutcome =
       /** Two id families refuse here and each keeps its own codes — D-254 kept
        *  the platform-record codes distinct from the work-entity ones so a
        *  reader chasing one is never sent to the other router. */
-      code?: QualifiedWorkEntityIdError['code'] | PlatformRecordIdError['code'] | 'field_has_no_place' | 'connection_to_name';
+      code?: QualifiedWorkEntityIdError['code'] | PlatformRecordIdError['code'] | 'field_has_no_place' | 'connection_to_name' | 'hidden_value';
       /** Work-entity refusals only: the tool to retry with. A platform-record
        *  mismatch retries the SAME tool against another connection, which the
        *  message names instead. */
@@ -607,6 +609,7 @@ const dispatchRawOpOnce = async (
   // 3b — 2026-12-22 — its fields by the names the op lists, before anything reads
   //      them: what is admitted, asked, held and sent is one and the same call.
   const args = fieldsAsListed(manifest, operation, req.args, [RAW_OP_CONNECTION_ARG]);
+  if (holdsHiddenNote(args)) return { kind: 'refused', code: 'hidden_value', message: HIDDEN_NOTE_REFUSAL };
 
   // 4 — connection resolution (Model 1): strip the reserved `connection` arg;
   //     the remainder are the op args. Done BEFORE admission (Inc B-writes) so a
@@ -2047,6 +2050,10 @@ const buildRawOpHold = async (
       item: { summary: hold.opId, args_preview: hold.opArgs },
       link: async (ask_id) => {
         if (actionRef !== undefined) await deps.gatedActionStore?.linkApproval(actionRef, actionRef, ask_id);
+      },
+      stillWaits: async () => {
+        const receipt = await deps.gatedActionStore?.getBySubject(run_id, 'raw_op') ?? null;
+        return receipt === null || (!isGatedActionTerminal(receipt.status) && receipt.current_ask_id === undefined);
       },
       // D-329 — where it went, read as below once this hold's own ask is raised.
       ...(deps.approvalAskChannels !== undefined ? { askChannels: deps.approvalAskChannels } : {}),

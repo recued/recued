@@ -5,7 +5,7 @@ import type { MailSendClaimStatus } from '@recued/contracts';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { MailSendInput } from '../../collections/mail/mail-collection.js';
-import { prepareGoalEmail, sendGoalEmail, type GoalEmailArgs, type GoalMail, type GoalMailbox, type GoalStoredEmail } from '../goal-email.js';
+import { namesAddress, prepareGoalEmail, sendGoalEmail, type GoalEmailArgs, type GoalMail, type GoalMailbox, type GoalStoredEmail } from '../goal-email.js';
 
 const ME: GoalMailbox = { slug: 'gmail', address: 'me@studio.example', sends: true };
 const WORK: GoalMailbox = { slug: 'work', address: 'Desk@Studio.example', sends: true };
@@ -38,12 +38,44 @@ describe('what its owner is asked about', () => {
       { label: 'Subject', value: 'Invoice 2031' }, { label: 'Email', value: EMAIL.text, ai_written: true }]);
   });
 
+  it('§5.8 — an amount its AI read nowhere is named right above the email, in its subject or its text: a message that is cut still has it', async () => {
+    const rows = async (read?: readonly unknown[]): Promise<string[]> => {
+      const ready = await prepareGoalEmail(mail().mail, 'g1', { ...EMAIL, subject: 'It is $92', text: 'Or $80 this week.' }, undefined, read);
+      return 'problem' in ready ? [] : ready.rows.slice(2).map(({ label, value, ai_written }) => `${label}: ${value.split('.')[0]!}${ai_written === true ? ' (AI)' : ''}`);
+    };
+    expect(await rows([{ body: 'How much is it?' }])).toEqual(['Subject: It is $92', 'Amounts to check: $92 and $80', 'Email: Or $80 this week (AI)']);
+    expect(await rows([{ body: 'It is $92.' }])).toEqual(['Subject: It is $92', 'Amount to check: $80', 'Email: Or $80 this week (AI)']);
+    expect(await rows([{ body: '$92, or $80 if they pay this week' }])).toEqual(['Subject: It is $92', 'Email: Or $80 this week (AI)']);
+    // Nobody said what was read: nothing is said of it either.
+    expect(await rows()).toEqual(['Subject: It is $92', 'Email: Or $80 this week (AI)']);
+  });
+
   it('⛔ its address first, whatever a contact is called: strangers name themselves', async () => {
     const to = async (name: string | undefined) => (await prepared(EMAIL, mail({ nameOf: () => name }).mail)).rows[0]!.value;
     expect(await to('ceo@acme.example')).toBe('billing@acme.example'); expect(await to('Ana <ceo@acme.example>')).toBe('billing@acme.example');
     expect(await to(undefined)).toBe('billing@acme.example'); expect(await to(' ')).toBe('billing@acme.example');
     expect(await to('Ana\nFrom: me')).toBe('billing@acme.example (Ana From: me)');
     expect(await to('A'.repeat(500))).toBe(`billing@acme.example (${'A'.repeat(59)}…)`);
+  });
+
+  it('§5.13 — an address nobody here knows comes with who found it; one its owner knows is not even asked about', async () => {
+    const asked: string[] = []; const answers = { slug: 'gmail', record_id: 'r1' };
+    const rows = async (over: Partial<GoalMail>, more: Record<string, unknown> = {}, by: string | null = 'Your automation “Morning search”, on 1 January') => {
+      const ready = await prepareGoalEmail(mail({ nameOf: () => undefined, ...over }).mail, 'g1', { ...EMAIL, ...more }, async (address) => { asked.push(address); return by ?? undefined; });
+      return 'problem' in ready ? [] : ready.rows.slice(0, 3).map(({ label, value }) => `${label}: ${value}`);
+    };
+    expect(await rows({}, { to: 'Billing@Acme.example' })).toEqual(['To: billing@acme.example', 'Address found by: Your automation “Morning search”, on 1 January', 'From: me@studio.example']);
+    expect(await rows({}, {}, null)).toEqual(['To: billing@acme.example', 'From: me@studio.example', 'Subject: Invoice 2031']); expect(asked).toEqual(['billing@acme.example', 'billing@acme.example']);
+    asked.length = 0; const plain = expect.not.arrayContaining([expect.stringContaining('Address found by')]);
+    expect(await rows({ nameOf: () => 'Acme Billing' })).toEqual(plain); expect(await rows({ newestFrom: () => ({ slug: 'gmail', record_id: 'r9', from: 'billing@acme.example', subject: 'Hi', received_at: 1 }) })).toEqual(plain);
+    expect(await rows({}, { answers })).toEqual(plain); expect(asked).toEqual([]);
+  });
+
+  it('§5.13 — a text names an address only where it stands whole', () => {
+    const named = (text: string): boolean => namesAddress(text, 'ann@acme.example');
+    for (const text of ['ann@acme.example', 'Write to Ann@Acme.Example.', '[Ann](mailto:ann@acme.example)', '<ann@acme.example>', 'joann@acme.example or ann@acme.example, both']) expect([text, named(text)]).toEqual([text, true]);
+    for (const text of ['', 'joann@acme.example', 'mary-ann@acme.example', 'x.ann@acme.example', 'ann@acme.example.org', 'ann@acme.example-shop.test', 'ann at acme.example']) expect([text, named(text)]).toEqual([text, false]);
+    expect(namesAddress('anything', '')).toBe(false);
   });
 
   it.each<[string, Record<string, unknown>, RegExp]>([

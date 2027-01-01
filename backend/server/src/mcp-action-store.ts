@@ -7,7 +7,8 @@
  *
  * Privacy posture:
  * - original tool arguments are never copied here;
- * - the final agent-facing result is retained only for a bounded period;
+ * - the final agent-facing result is retained only for a bounded period, and
+ *   the passwords and keys in it for a day (`withoutOldSecrets`);
  * - oversized/non-serializable results are replaced with an explicit omission
  *   receipt instead of growing the SQLite JSON table without bound.
  *
@@ -16,6 +17,7 @@
  * not a cross-runtime domain contract. */
 
 import { randomUUID } from 'node:crypto';
+import { answerWithoutSecrets, NEW_SECRET_SHOWN_MS } from '@recued/contracts';
 import type { Collection } from '@recued/storage';
 import type Database from 'better-sqlite3';
 import { pidWasReused, processStartIdentity } from './lifecycle/process-identity.js';
@@ -38,6 +40,9 @@ export const MCP_ACTION_NEXT_GATE_STATUS_MESSAGE =
  *  ⚠ Model-facing (chat-prompt log). */
 export const MCP_ACTION_DENIED_MESSAGE = `The owner said no to this. ${AFTER_OWNER_NO}`;
 export const MCP_ACTION_UNANSWERED_MESSAGE = `No one answered this in time. ${AFTER_NO_ANSWER}`;
+/** …and beside a result it comes for after a day, when a password or a key was in it. ⚠ Model-facing (chat-prompt log). */
+export const MCP_ACTION_SECRETS_HIDDEN_MESSAGE = 'Recued keeps the passwords and keys in a result for one day, so the ones in this result are hidden now. '
+  + 'If one is still needed, ask the user for it, or to make a new one in the service it belongs to.';
 
 /** Final results are a continuation aid, not an archive. */
 export const MCP_ACTION_TERMINAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -94,6 +99,8 @@ export interface McpActionRecord {
   /** Agent-facing result only; original arguments are never retained. */
   result?: unknown;
   result_omitted_reason?: 'size_limit' | 'not_serializable';
+  /** The passwords and keys in the result were looked for after a day: `hidden` when there were some (`withoutOldSecrets`). */
+  secrets?: 'hidden' | 'none';
   /** The process dispatching the resumed action, set by `markRunning`: its pid
    *  and when it started (`processStartIdentity`). Absent before it was
    *  recorded, and where the platform cannot say.
@@ -246,8 +253,9 @@ const codeOf = (value: unknown): unknown => (typeof value === 'object' && value 
 
 /** An approval that expired is kept as the run's own end (a recipe's `failed`, an operation's `cancelled`); only its
  *  result's code says nobody answered. */
-const messageFor = ({ status, result }: McpActionRecord): { message?: string } => {
+const messageFor = ({ status, result, secrets }: McpActionRecord): { message?: string } => {
   if (status === 'denied') return { message: MCP_ACTION_DENIED_MESSAGE };
+  if (secrets === 'hidden') return { message: MCP_ACTION_SECRETS_HIDDEN_MESSAGE };
   const expired = [codeOf(result), codeOf((result as { error?: unknown } | undefined)?.error)].includes('RECIPE_APPROVAL_TIMEOUT');
   return expired ? { message: MCP_ACTION_UNANSWERED_MESSAGE } : {};
 };
@@ -394,13 +402,23 @@ export const createMcpActionStore = (
     }
   };
 
+  /** D-443 (2026-12-31) — an app has a day to come for a password or a key that its call got back. After that the row keeps the
+   *  rest. Looked at once per row, whenever the rows are read. */
+  const withoutOldSecrets = async (record: McpActionRecord): Promise<McpActionRecord> => {
+    if (record.secrets !== undefined || record.terminal_at === undefined || record.terminal_at + NEW_SECRET_SHOWN_MS > now()) return record;
+    const result = answerWithoutSecrets(record.result, record.tool_name);
+    const kept: McpActionRecord = { ...record, result, secrets: result === record.result ? 'none' : 'hidden' };
+    await backing.set(record.action_ref, kept);
+    return kept;
+  };
+
   const live = async (record: McpActionRecord | null): Promise<McpActionRecord | null> => {
     if (record === null || !isMcpActionRecord(record)) return null;
     if (record.expires_at !== undefined && record.expires_at <= now()) {
       await backing.delete(record.action_ref);
       return null;
     }
-    return record;
+    return withoutOldSecrets(record);
   };
 
   const allLive = async (): Promise<McpActionRecord[]> => {
@@ -412,7 +430,7 @@ export const createMcpActionStore = (
         await backing.delete(row.action_ref);
         continue;
       }
-      out.push(row);
+      out.push(await withoutOldSecrets(row));
     }
     return out;
   };

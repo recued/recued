@@ -3,7 +3,7 @@
  * normal admission result remains separate and can never be supplied by an
  * ingredient, a recipe, or an RPC caller. */
 import {
-  closedRequestSchemaViolation, kernelOpForBackingSlug, parsePreapprovalJson,
+  closedRequestSchemaViolation, describeCatalogOperation, grantSwitchText, kernelOpForBackingSlug, kernelOpNamed, parsePreapprovalJson,
   routePlatformRecordOperationArgs, routeQualifiedWorkEntityOperationArgs,
   type PreapprovalBindingFamily, type PreapprovalJson,
 } from '@recued/contracts';
@@ -30,8 +30,9 @@ export interface PreapprovalRuntimeIdentity {
   child_inventory: PreapprovalResolvedCall['child_inventory'];
   nested_recipe: PreapprovalResolvedCall['nested_recipe'];
   dependencies: PreapprovalResolvedCall['dependencies'];
-  label: string;
-  detail: string;
+  /** Its heading and the line below, where they say more than what the action does (`preapprovalCallWords`): an email's subject. */
+  label?: string;
+  detail?: string;
 }
 export interface PreapprovalNormalAdmission {
   verdict: 'admit' | 'ask' | 'deny';
@@ -61,6 +62,18 @@ export const normalizePreapprovalCall = (call: Call): Call => {
   const violation = closedRequestSchemaViolation(operation.request_schema, args);
   if (violation !== null) throw new Error(`The operation input is invalid: ${violation}`);
   return { ...call, input: { ...call.input, args: parsePreapprovalJson(args) } };
+};
+
+/** What a call does, as its heading and the line below: a step of Recued's own as its switch says it, an app's action by its id.
+ *  Until 2026-12-29 the page had "Stripe Billing Catalog" over every action of Stripe, and a step's manifest over the rest: "Patch an
+ *  event on a warehouse calendar collection", then up to 3,140 characters for whoever builds recipes. */
+export const preapprovalCallWords = ({ catalog, input, slug, manifest }: Call): { label: string; detail: string } => {
+  if (catalog && typeof input.operation === 'string') {
+    return { label: describeCatalogOperation({ operation_key: input.operation, catalog_slug: slug }) ?? manifest.name, detail: '' };
+  }
+  const own = kernelOpNamed(slug);
+  const said = own && grantSwitchText(own.op);
+  return { label: said?.title ?? manifest.name, detail: said?.summary ?? manifest.description };
 };
 
 export const describePreapprovalInvocation = (
@@ -102,7 +115,8 @@ export const describePreapprovalInvocation = (
       connection_id: runtime.connection_id, account_id: runtime.account_id,
       risk: admission.risk, pre_lift_approval: admission.approval,
     },
-    review: { label: runtime.label, detail: runtime.detail, ineligible_reason: reason },
+    review: { ...preapprovalCallWords(call), ...(runtime.label === undefined ? {} : { label: runtime.label }),
+      ...(runtime.detail === undefined ? {} : { detail: runtime.detail }), ineligible_reason: reason },
     children: runtime.children, child_inventory: runtime.child_inventory,
     ...(runtime.parallel_children ? { parallel_children: true } : {}),
     nested_recipe: runtime.nested_recipe, dependencies: runtime.dependencies,

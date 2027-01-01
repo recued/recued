@@ -327,6 +327,25 @@ describe('createKernelAdapter', () => {
     expect(sellerOfferEnsure).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['fixed', true], ['recurring', true], ['unspecified', false], ['free', false],
+  ] as const)('an offer with %s pricing takes an amount: %s', async (pricing_kind, priced) => {
+    const sellerOfferEnsure = vi.fn(async () => ({ result: 'created' as const, offer: {} as never }));
+    const adapter = createKernelAdapter({ sellerOfferEnsure });
+    const ensure = (price: Record<string, unknown>) => adapter(mkCall('seller-offer-ensure', {
+      offer_id: 'pro-access', kind: 'access', display_name: 'Pro access', pricing_kind, ...price,
+    }, { step_id: 'offer', recipe_id: 'create-access-offer' }));
+
+    await (priced ? ensure({ amount_minor: 2_900, currency: 'USD' }) : ensure({}));
+    expect(sellerOfferEnsure).toHaveBeenCalledExactlyOnceWith({
+      offer_id: 'pro-access', kind: 'access', display_name: 'Pro access', pricing_kind,
+      created_by_recipe_id: 'create-access-offer', ...(priced ? { amount_minor: 2_900, currency: 'USD' } : {}),
+    });
+    await expect(priced ? ensure({}) : ensure({ amount_minor: 2_900 }))
+      .rejects.toMatchObject({ code: 'BAD_INPUT', message: expect.stringContaining(`for ${pricing_kind} pricing`) });
+    expect(sellerOfferEnsure).toHaveBeenCalledTimes(1);
+  });
+
   it('routes Seller offer reads through the fixed core registry', async () => {
     const sellerOfferGet = vi.fn(async () => ({ offer: null }));
     const sellerOfferList = vi.fn(async () => ({ offers: [] }));
@@ -470,6 +489,56 @@ describe('createKernelAdapter', () => {
       current_period_end: null,
       email: null,
     });
+  });
+
+  it('D-443 — hands on which purchase a customer-access step means', async () => {
+    const seen: Record<string, unknown> = {};
+    const note = (op: string) => async (input: unknown) => {
+      seen[op] = input;
+      return { result: 'extended', customer: {} as never, claim: null, claim_email_delivery: null };
+    };
+    const adapter = createKernelAdapter({
+      customerAccessIssue: note('issue'), customerAccessExtend: note('extend'),
+      customerAccessSwapTier: note('swap-tier'), customerAccessClose: note('close'),
+    } as never);
+    const buyer = { lifecycle_source: 'paddle', door_id: 'door_mcp', source_customer_id: 'ctm_1' };
+    const rest: Record<string, Record<string, unknown>> = {
+      extend: {}, 'swap-tier': { entitlement_key: 'pro' }, close: { reason: 'refunded' },
+    };
+    for (const [op, args] of Object.entries(rest)) {
+      await adapter(mkCall(`customer-access-${op}`, { ...buyer, ...args, external_subscription_id: ' sub_1 ' }));
+      expect(seen[op], op).toMatchObject({ ...buyer, external_subscription_id: 'sub_1' });
+      // Beside the access's own ID it is a check, and a blank one names nothing.
+      await adapter(mkCall(`customer-access-${op}`, { customer_id: 'seller_customer_1', ...args, external_subscription_id: 'sub_1' }));
+      expect(seen[op], op).toMatchObject({ customer_id: 'seller_customer_1', external_subscription_id: 'sub_1' });
+      await adapter(mkCall(`customer-access-${op}`, { ...buyer, ...args, external_subscription_id: '' }));
+      expect(seen[op], op).not.toHaveProperty('external_subscription_id');
+    }
+    const pass = { lifecycle_source: 'manual', door_id: 'door_mcp', source_customer_id: 'ana', entitlement_key: 'week' };
+    await adapter(mkCall('customer-access-issue', { ...pass, order_key: ' ord:pass:1 ' }));
+    expect(seen.issue).toEqual({ ...pass, order_key: 'ord:pass:1' });
+    await adapter(mkCall('customer-access-issue', { ...pass, order_key: '' }));
+    expect(seen.issue).toEqual(pass);
+  });
+
+  it('closes a one-time pass by the order that paid for it, and by nothing beside it', async () => {
+    const seen: unknown[] = [];
+    const adapter = createKernelAdapter({
+      customerAccessClose: async (input: unknown) => { seen.push(input); return { customer: {} as never }; },
+    } as never);
+    const close = (args: Record<string, unknown>) => adapter(mkCall('customer-access-close', { reason: 'refunded', ...args }));
+    await close({ order_key: ' ord:pass:1 ', customer_id: '', source_customer_id: '' });
+    expect(seen).toEqual([{ order_key: 'ord:pass:1', reason: 'refunded' }]);
+    for (const beside of [
+      { customer_id: 'seller_customer_1' },
+      { lifecycle_source: 'manual', door_id: 'door_mcp', source_customer_id: 'ana' },
+      { external_subscription_id: 'sub_1' },
+    ]) {
+      await expect(close({ order_key: 'ord:pass:1', ...beside })).rejects.toMatchObject({ code: 'BAD_INPUT' });
+    }
+    // Left blank, it names no order, and the customer fields count as before.
+    await close({ order_key: '', customer_id: 'seller_customer_1' });
+    expect(seen.slice(1)).toEqual([{ customer_id: 'seller_customer_1', reason: 'refunded' }]);
   });
 
   it('rejects customer-access target and close-reason shape errors', async () => {

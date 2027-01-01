@@ -246,6 +246,8 @@ const assignProjectionPath = (
  *  threshold to each vendor's WHERE-clause date literal — stays a documented
  *  follow-on; this is the read-projection half §8 names.) */
 const projectionRef = (field: EntityFieldRow): string => {
+  // The outcome is a closed list (`CANONICAL_CRM_FIELD_SCHEMA`): a pack that maps it to a stage still gives one of the three.
+  if (field.maps_to === 'close_state') return `{{item.${field.field_path} | close_state}}`;
   if (field.type === 'number') return `{{item.${field.field_path} | number}}`;
   if (field.type === 'datetime') return `{{item.${field.field_path} | date_ms}}`;
   return `{{item.${field.field_path}}}`;
@@ -448,6 +450,8 @@ const resolveToolOpStep = (
     // there (`op_step_iteration_unsupported`). No `optional` here — it is a
     // prefetch-only knob (the validator rejects it on every op-step).
     ...(step.foreach !== undefined ? { foreach: step.foreach } : {}),
+    ...(step.from !== undefined ? { from: step.from } : {}),
+    ...(step.pages !== undefined ? { pages: step.pages } : {}),
   };
   const binding: ResolvedBinding = {
     op_kind: 'tool',
@@ -619,7 +623,7 @@ const resolveOpStep = (
     // each vendor's raw record to the canonical field names.
     dispatchArgs = step.args ?? {};
   } else if (verb === 'search') {
-    const derived = deriveVendorSearchArgs(ctx.search_style, vendorEntity, responseRows, step.args ?? {});
+    const derived = deriveVendorSearchArgs(ctx.search_style, vendorEntity, responseRows, step.args ?? {}, step.from !== undefined);
     if (!derived.ok) {
       throw new CanonicalOpResolutionError(
         `pack '${ctx.pack_slug}' cannot derive the ${ctx.vendor} search query for canonical op '${step.op}': ${derived.reason}`,
@@ -722,6 +726,9 @@ const resolveOpStep = (
     ...(step.cache !== undefined ? { cache: step.cache } : {}),
   };
   const idRow = responseRows.find((row) => row.maps_to === 'id');
+  if (step.from !== undefined && verb !== 'search') {
+    throw new CanonicalOpResolutionError(`canonical op '${step.op}' (step '${step.id}') cannot be read in parts: only a search is a list`);
+  }
 
   // The fetched step value is NOT the bare vendor body. The catalog op dispatches
   // through the connection-api, whose response shape is
@@ -735,10 +742,11 @@ const resolveOpStep = (
   // declares, and rides the connection-api response invariant uniformly.
   //
   // search → the records array at `<raw>.result.<envelope>` (collection projection).
-  // read / create / update → the SINGLE record is the BARE vendor body at
-  // `<raw>.result` (a single-object op has NO collection envelope, so the
-  // `effectiveResultPath` records-array suffix does NOT apply — the `project`
-  // step's `object` is the bare record).
+  // read / create / update → the SINGLE record sits where the op ITSELF says
+  // (`data` on Pipedrive, `data.0` on Zoho), else it is the BARE vendor body
+  // (HubSpot, Salesforce). ⛔ Never `effectiveResultPath`: the surface default names
+  // the envelope of a LIST. Until 2026-12-29 the op's own path was not read either,
+  // and every field of a single Pipedrive record was empty in a recipe that succeeded.
   const projectionStep: TransformStep =
     verb === 'search'
       ? // clean `map` projection over the records array, KEEPING the canonical id so
@@ -770,7 +778,7 @@ const resolveOpStep = (
         {
           id: step.id,
           transform: 'project',
-          object: `{{step.${rawId}.result}}`,
+          object: `{{step.${rawId}.result${opOverride ? `.${opOverride}` : ''}}}`,
           expression: withRecordRouting(projection, {
             vendor: ctx.vendor,
             entity: vendorEntity,
@@ -783,7 +791,36 @@ const resolveOpStep = (
           ...(step.cache !== undefined ? { cache: step.cache } : {}),
         };
 
-  return { steps: [fetchRaw, projectionStep], binding };
+  if (step.from === undefined) return { steps: [fetchRaw, projectionStep], binding };
+
+  // D-437 §4.1 — one part of the list: `{ result, next_position }`, as a pack's own list gives it. ⛔ The search's bare array
+  // has nowhere to say where the list goes on, and a reference to it would be empty, which reads as the end.
+  const rowsId = `${step.id}__rows`;
+  if (reservedIds.has(rowsId) || generatedRawIds.has(rowsId)) {
+    throw new CanonicalOpResolutionError(
+      `generated step id '${rowsId}' (from canonical op '${step.op}') collides with an existing step id`,
+    );
+  }
+  generatedRawIds.add(rowsId);
+  const { fail_on: _failOn, stop_when: _stopWhen, ...rows } = projectionStep;
+  return {
+    steps: [
+      { ...fetchRaw, from: step.from, ...(step.pages !== undefined ? { pages: step.pages } : {}) },
+      { ...rows, id: rowsId, cache: 'fresh' } as TransformStep,
+      {
+        id: step.id,
+        transform: 'set',
+        source: { next_position: `{{step.${rawId}.next_position}}` },
+        field: 'result',
+        value: `{{step.${rowsId}}}`,
+        cache: 'fresh',
+        ...(step.skip_when !== undefined ? { skip_when: step.skip_when } : {}),
+        ...(step.fail_on !== undefined ? { fail_on: step.fail_on } : {}),
+        ...(step.stop_when !== undefined ? { stop_when: step.stop_when } : {}),
+      },
+    ],
+    binding,
+  };
 };
 
 /** The recipe's declared `type:'connection'` variable names, in declaration

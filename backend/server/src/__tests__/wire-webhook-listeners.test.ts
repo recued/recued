@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The D-128 vendor-connection receiver is the bundle's one listener since the
@@ -17,6 +19,11 @@ import {
   composeWebhookListeners,
   registerWebhookSourceProvider,
 } from '../composition/bin/wire-webhook-listeners.js';
+import {
+  clearDefaultReconcilerRegistry,
+  registerVendorReconciler,
+} from '../housekeeping/reconciliation/reconciler-registry.js';
+import { reconciliationTaskId } from '../housekeeping/reconciliation/vendor-reconciler.js';
 
 const originalPublicReachable = process.env.RECUED_PUBLIC_REACHABLE;
 
@@ -137,6 +144,34 @@ describe('composeWebhookListeners factory args', () => {
     const publicReachable = () => true;
     await composeWebhookListeners({ ...makeDeps(true), publicReachable } as any);
     expect(lastReceiverOptions().publicReachable).toBe(publicReachable);
+  });
+
+  // D-437 — without the positions every deal Recued does not have yet is announced as new.
+  it.each([
+    ['still on', null, 'updated'],
+    ['done', { cursor: { kind: 'time', last_seen_at: 1 } }, 'created'],
+  ])('hands the receiver the positions of the readings: with the first one %s', async (_when, row, said) => {
+    const emitted: Array<{ event_kind: string }> = [];
+    const asked: string[] = [];
+    registerVendorReconciler({
+      vendor: 'salesforce', entity: 'opportunity', default_cadence: '6h', async *listUpdatedSince() {},
+      hashOf: () => 'h', toMeta: () => ({ snapshot_at: 1, snapshot_hash: 'h' }),
+      webhookProcessor: { signature_header: 'x-signature', parseEvents: () => [{ kind: 'updated', record: { id: 'deal-1', modified_at: 1 } }] },
+    });
+    try {
+      await composeWebhookListeners({
+        ...makeDeps(true),
+        connectionStore: fakeConnectionStore([{ name: 'acme', config: { vendor: 'salesforce', webhook_secret: 'secret' } }]),
+        warehouseBus: { emit: (event: { event_kind: string }) => emitted.push(event), subscribe: () => () => {}, dispose: () => {} },
+        readingState: { get: (task_id: string) => { asked.push(task_id); return row; } },
+      } as any);
+      const headers = { 'x-signature': createHmac('sha256', 'secret').update('{}').digest('hex') };
+      await lastReceiverOptions().funnel({ vendor: 'salesforce', connection_name: 'acme', payload: {}, headers, rawBody: Buffer.from('{}') });
+    } finally {
+      clearDefaultReconcilerRegistry();
+    }
+    expect(emitted.map((event) => event.event_kind)).toEqual([said]);
+    expect(asked).toEqual([reconciliationTaskId('salesforce', 'opportunity', 'acme')]);
   });
 
   it('forwards the master pause flag to the receiver (D-188)', async () => {

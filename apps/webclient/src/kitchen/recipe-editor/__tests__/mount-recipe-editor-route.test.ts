@@ -272,10 +272,11 @@ const workflowTemplateEntry = (
         default: null,
       },
     },
+    // As a pack's install keeps it: the operation on the ingredient behind it.
     prefetch_steps: [{
       id: 'form_response',
-      op: 'core.data.form-response.get',
-      args: { submission_id: '{{context.event.payload.record_id}}' },
+      ingredient: 'form-response-get',
+      input: { submission_id: '{{context.event.payload.record_id}}' },
     }],
     steps: [{
       id: 'state_key',
@@ -778,6 +779,32 @@ describe('mountFormResponseRecipeSeedRoute — Data → Kitchen handoff', () => 
     }]);
   });
 
+  it('offers a recipe installed without a pack, and then names no pack beside it', async () => {
+    const alone = workflowTemplateEntry();
+    delete alone.recipe.metadata.recipe_bundle;
+    await expect(findFormResponseWorkflowTemplates([listRowOf(alone)], getCallerFor(alone)))
+      .resolves.toEqual([{ entry: alone, bundle_key: null }]);
+
+    for (const [entry, pack] of [[alone, 0], [workflowTemplateEntry(), 1]] as const) {
+      const root = makeFakeElement('main');
+      mountFormResponseRecipeSeedRoute({
+        root: root as unknown as HTMLElement,
+        document: makeFakeDocument() as unknown as Document,
+        formDefinitionId: 'project-intake',
+        draftKey: '0123456789abcdef0123456789abcdef',
+        listCaller: async () => ({ recipes: [listRowOf(entry)] }),
+        getCaller: getCallerFor(entry),
+        validateCaller: okValidate,
+        saveCaller: async ({ recipe }) => okSave({ recipe }),
+      });
+      await tick();
+      await tick();
+      const offered = findByAttrValue(root, FORM_RESPONSE_WORKFLOW_TEMPLATE_ATTR, entry.recipe_id)!;
+      expect(offered).toBeDefined();
+      expect(offered.children.filter((child) => child.tagName.toLowerCase() === 'code')).toHaveLength(pack);
+    }
+  });
+
   it('refuses what the ROW can already rule out, without reading any body', async () => {
     const bundledOnly = workflowTemplateEntry({ source: 'bundled' });
     const inlineOnly = workflowTemplateEntry({ source: 'inline' });
@@ -793,6 +820,8 @@ describe('mountFormResponseRecipeSeedRoute — Data → Kitchen handoff', () => 
       template: 'not inert',
     }];
     const wrongPublisher = workflowTemplateEntry({ publisher_id: 'other' });
+    const unproven = workflowTemplateEntry({ publisher_id: 'kitchen' });
+    delete unproven.recipe.metadata.recipe_bundle;
     const wrongStoredIdentity = workflowTemplateEntry({
       recipe_id: 'different-row-id',
     });
@@ -807,6 +836,7 @@ describe('mountFormResponseRecipeSeedRoute — Data → Kitchen handoff', () => 
       webhookArmed,
       reactive,
       wrongPublisher,
+      unproven,
       wrongStoredIdentity,
     ].map(listRowOf);
     // Each body would pass on its own: only the ROW is wrong, and nothing is read.
@@ -896,6 +926,12 @@ describe('mountFormResponseRecipeSeedRoute — Data → Kitchen handoff', () => 
     expect(findByAttr(root, RECIPE_EDITOR_TRIGGER_FORM_ID_ATTR)?.value).toBe(
       'project-intake',
     );
+    // The copy reads the answer already, so no second reader is offered.
+    expect(
+      findByAttr(root, RECIPE_EDITOR_FORM_RESPONSE_READER_ATTR)?.getAttribute(
+        RECIPE_EDITOR_FORM_RESPONSE_READER_ATTR,
+      ),
+    ).toBe('ready');
     expect(handle.hasUnsavedChanges()).toBe(true);
 
     findByAttr(root, RECIPE_EDITOR_SAVE_ATTR)?.click();

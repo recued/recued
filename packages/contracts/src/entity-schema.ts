@@ -252,8 +252,8 @@ export interface EntitySchemaIngredientInput {
 
 /** Entity id: simple lowercase identifier (`deal`, `contact`, `database`). */
 const IDENTIFIER_REGEX = /^[a-z][a-z0-9_]*$/;
-/** Vendor id: lowercase identifier, hyphens allowed — catalogs use hyphenated
- *  vendor ids such as `google-contacts` (spec §Google Contacts example). */
+/** Vendor id: lowercase identifier. The decomposer writes `_` (`google_contacts`), as a connection's vendor is written;
+ *  hyphens stay allowed for a pack installed before 2026-12-29, which counts as a CRM again once it is updated. */
 const VENDOR_REGEX = /^[a-z][a-z0-9_-]*$/;
 /** Canonical field name: lowercase identifier, dotted nesting allowed. */
 const META_FIELD_KEY_REGEX = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;

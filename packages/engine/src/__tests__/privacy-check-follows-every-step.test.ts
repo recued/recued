@@ -85,7 +85,7 @@ const EXAMPLES: Readonly<Record<string, readonly Step[]>> = {
   decode_base64: [{ input: 'eA==' }],
   url_encode: [{ input: 'x', form: true }, { input: 'x' }],
   split: [{ input: 'x y', delimiter: ' ' }, { input: `x, ${IT}, y`, delimiter: ', ' }, { input: `To ${IT} x`, delimiter: ' ' }, { input: `To ${IT}\nx`, delimiter: '\n' }],
-  contains_any: [{ input: 'x', terms: ['x'], case_sensitive: true }],
+  contains_any: [{ input: 'x', terms: ['x'], case_sensitive: true }, { input: `${IT} opens a plant`, terms: [IT], company_names: true }],
   concat: [{ values: ['x', 'y'] }, { values: ['Dear ', IT, ',\nyes'] }],
   replace: [{ input: 'x y', pattern: 'y', replacement: 'z', all: true }, { input: `for ${IT} y`, pattern: 'y', replacement: '' }, { input: `for ${IT}|y`, pattern: '|', replacement: '' }],
   template: [{ template: 'x' }, { template: `Dear ${IT},\nyes\n${IT}` }],

@@ -13,3 +13,19 @@ export const purgeBorrowedOAuthCursors = async (row: CollectionInstanceRecord, s
     for (const key of Object.keys(await store.getAll())) if (isCursor(key)) await store.delete(key);
   } else if (row.platform === 'mail' && row.adapter_type === 'gmail') await store.delete(prefix + 'history_id');
 };
+
+/** What an account's own sign-in is kept as, under `<provider>.<slug>.`. */
+export const OAUTH_SIGN_IN_KEYS = ['access_token', 'refresh_token', 'expires_at', 'granted_scopes', 'grant_generation'] as const;
+const CALENDAR_SIGN_IN = new RegExp(`^((?:gcal|graph)\\.[^.]+)\\.(?:${OAUTH_SIGN_IN_KEYS.join('|')})$`, 'u');
+
+/** Forgets the Google Calendar and Microsoft sign-ins that no account uses: until 2027-01-01 removing a calendar left its own
+ *  behind, and an account that could not be added still does. `rows`: every account there is, mailboxes too.
+ *  ⛔ Only before the server answers: a sign-in is written before its account's row, so later one without a row can be somebody's
+ *  who is signing in right now. */
+export const forgetUnusedSignIns = async (rows: readonly CollectionInstanceRecord[], store: Pick<OAuthAccountStore, 'getAll' | 'delete'>): Promise<void> => {
+  const used = new Set(rows.flatMap((row) => [row.slug, row.config.account_slug].map((slug) => `${row.adapter_type}.${String(slug)}`)));
+  for (const key of Object.keys(await store.getAll?.() ?? {})) {
+    const account = CALENDAR_SIGN_IN.exec(key)?.[1];
+    if (account !== undefined && !used.has(account)) await store.delete(key);
+  }
+};

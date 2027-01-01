@@ -203,3 +203,28 @@ describe('D-419 — what can be put in a goal', () => {
     ]);
   });
 });
+
+describe('whether a recipe is an automation of the owner\'s, and on', () => {
+  const now = (over: Parameters<typeof facts>[0] = {}, recipe_id = 'remind-clients') => facts(over).runsByItself()(recipe_id);
+  const starting = { recipeOf: () => ({ metadata: { name: 'Watch' }, event_triggers: [{ on: 'data.mail.*.created' }] }) as unknown as RecipeDefinition };
+
+  it('is on while something starts it and its own switch is on, in one of its dishes or in several', () => {
+    expect(now({ starts: { dsh_remind: [{ on: true }] } })).toBe('on');
+    expect(now({ starts: { dsh_remind: [{ on: false }, { on: true }] } })).toBe('on');
+    expect(now({ list: [dish({ enabled: false }), dish({ dish_id: 'dsh_two' })], starts: { dsh_remind: [{ on: true }], dsh_two: [{ on: true }] } })).toBe('on');
+  });
+
+  it('is off by either switch, by an AI automation\'s own pause, and before it was ever switched on', () => {
+    expect(now({ starts: { dsh_remind: [{ on: false }] } })).toBe('off');
+    expect(now({ list: [dish({ enabled: false })], starts: { dsh_remind: [{ on: true }] } })).toBe('off');
+    expect(now({ list: [dish({ ai_automation: { switched_over: true, grid: {}, paused: true } as never })], starts: { dsh_remind: [{ on: true }] } })).toBe('off');
+    expect(now({ list: [], ...starting })).toBe('off');
+  });
+
+  it('⛔ is none where nothing starts it: a recipe the owner only runs by hand, or one that is not there', () => {
+    expect(now()).toBeUndefined();
+    expect(now({ list: [] })).toBeUndefined();
+    expect(now({ starts: { dsh_remind: [{ on: true }] } }, 'pay-the-bill')).toBeUndefined();
+    expect(now({}, 'gone')).toBeUndefined();
+  });
+});

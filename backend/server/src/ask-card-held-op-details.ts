@@ -41,7 +41,7 @@ import {
   RUN_QUESTION_ASK_KIND, runQuestionCallRows, tier1CallDetails, tier1CallsDetails, tier1DetailLabel, WORKFLOW_NOTES_LABEL,
   type ApprovalValueLabels, type ArgEditField, type ArgEditSchema,
   type Checkpoint, type ExecutionSource, type RunQuestion, type ServerPendingAskDetail,
-  HIDDEN_SECRET_VALUE, mergeArgEdits, mergeValueLabels, rowsWithUnseenSaid, visitorRequestTimeZone, withoutSecrets, withoutSecretsOf,
+  HIDDEN_SECRET_VALUE, hidesAValue, mergeArgEdits, mergeValueLabels, rowsWithUnseenSaid, valuesAreCovered, visitorRequestTimeZone, withHiddenValuesShown, withoutSecrets, withoutSecretsOf,
 } from '@recued/contracts';
 import type { AuditEntry } from '@recued/storage';
 import type { PendingAsk } from '@recued/notification';
@@ -341,8 +341,9 @@ export const heldCallDetailRows = (
   // A single sequence lists its steps below the rows. A grouped approval needs them
   // here too. A loop's display copy already has them numbered and safe to show.
   const slug = kernelSlugOf(operation_id) ?? operation_id;
-  const listedSteps = slug === 'dom-act' && (opts.several === true || opts.labels !== undefined);
-  const sent = listedSteps && opts.several && Array.isArray(input.steps)
+  // 2026-12-28 — and here to whoever asked for what the listing covers.
+  const several = opts.several === true || !valuesAreCovered(), listedSteps = slug === 'dom-act' && (several || opts.labels !== undefined);
+  const sent = listedSteps && several && Array.isArray(input.steps)
     ? { ...input, steps: listedBrowserSteps(input.steps, checkpoint.preflight_context?.browser_target) } : input;
   // 2026-12-26 — an appointment someone asked for through a link reads in the zone they picked it in.
   const zone = visitorRequestTimeZone(operation_id, sent) ?? owner_zone;
@@ -406,7 +407,9 @@ export const heldCallDetailRows = (
   // as the request-schema rows always do (`defaultReviewDetails`). 2026-12-26 — and one inside a field's value.
   if (opts.hideSecrets === true) shown = withHidden(shown, arg_schema.fields, hide);
   // Read even with no labels: an encoded email is described all the same (D-336 §42).
-  const labels = checkpoint.preflight_context?.value_labels;
+  // What is typed into a password field has its cover as a name.
+  const named = checkpoint.preflight_context?.value_labels;
+  const labels = !valuesAreCovered() && Object.values(named?.value ?? {}).some(hidesAValue) ? { ...named, value: {} } : named;
   const known = nameKnownValues(arg_schema.fields, shown, opts.labels ? mergeValueLabels(opts.labels, labels) : labels, args);
   arg_schema = { ...arg_schema, fields: known.fields };
   shown = known.args;
@@ -454,10 +457,10 @@ export const readRecordedAskRows = (rows: unknown): ServerPendingAskDetail[] => 
   });
 };
 
-/** D-410 slice 4a, part 2 — a held AI tool call's rows as its host wrote them: an AI automation's reply, its text
- *  whole with its line breaks, whom it goes to and its thread. A held AI tool call records rows only when its host
- *  wrote them (`buildRawOpHold`), since no installed operation declares its fields. Not once the call was changed
- *  (`arg_overrides`, from its card in Chat): the rows describe the call as it was written. */
+/** D-410 slice 4a, part 2 — a held AI tool call's rows as they were written when it was held (`buildRawOpHold`): by its
+ *  host where it has them (an AI automation's reply, its text whole with its line breaks, whom it goes to and its
+ *  thread), and by the rules below for any other since 2026-12-23. Not once the call was changed (`arg_overrides`,
+ *  from its card in Chat): the rows describe the call as it was written. */
 const hostWrittenRows = (checkpoint: Checkpoint): ServerPendingAskDetail[] => {
   if (checkpoint.raw_op?.tier1_tool === undefined) return [];
   const overrides = (checkpoint as { arg_overrides?: unknown }).arg_overrides;
@@ -476,12 +479,20 @@ export const heldCheckpointDetails = (
 ): readonly ServerPendingAskDetail[] | null => {
   const at = zone ?? resolveDefaultTimeZone();
   const written = hostWrittenRows(checkpoint);
-  if (written.length > 0) return [...rowsWithUnseenSaid(written)];
   const rawOp = checkpoint.raw_op;
   const call = heldTier1Call(checkpoint);
-  if (call !== undefined) return [
+  const alone = call === undefined ? undefined : tier1CallDetails(call.tool, call.args, call.labels, call.conflicts);
+  // Its hold wrote them down with their covers on: once the owner asks, the call itself is read.
+  if (written.length > 0 && (valuesAreCovered() || !written.some(({ value }) => hidesAValue(value)))) {
+    // 2026-12-28 — and for it alone: beside others, what its own title says is a row too (which one is ticked off, a record's day).
+    const said = Object.entries(opts.among?.args ?? {}).map(([key, value], index) => ({ key, value, leads: index === 0 }))
+      .filter(({ key }) => !Object.hasOwn(alone?.args ?? {}, key));
+    const rowsOf = (leads: boolean) => said.filter((row) => row.leads === leads).map(({ key, value }) => ({ label: key, value: String(value) }));
+    return [...rowsOf(true), ...rowsWithUnseenSaid(written), ...rowsOf(false)];
+  }
+  if (call !== undefined && alone !== undefined) return [
     ...emptiesRow({ checkpoint, slug: call.tool, args: call.args, fields: [], zone: at, recordNow: deps.recordNow }),
-    ...rowsWithUnseenSaid(wholeCallRows(call.tool, call.args, opts.among ?? tier1CallDetails(call.tool, call.args, call.labels, call.conflicts), at)),
+    ...rowsWithUnseenSaid(wholeCallRows(call.tool, call.args, opts.among ?? alone, at)),
   ];
   const operation_id = rawOp !== undefined
     ? deps.rawOpOperationId?.(rawOp.catalog_slug, rawOp.operation) ?? rawOp.operation
@@ -556,7 +567,7 @@ export const runQuestionRows = (questions: ReadonlyArray<Pick<RunQuestion, 'call
  *  twelve (live drive, 2026-10-10), and the folded row still names each. */
 export const createAskCardDetailResolver = (
   deps: AskCardDetailResolverDeps,
-): ((ask: PendingAsk) => Promise<readonly ServerPendingAskDetail[] | null>) => {
+): ((ask: PendingAsk, shown?: boolean) => Promise<readonly ServerPendingAskDetail[] | null>) => {
   const zoneOf = (): string => {
     const zone = typeof deps.timeZone === 'function' ? deps.timeZone() : deps.timeZone;
     return zone ?? resolveDefaultTimeZone();
@@ -590,17 +601,20 @@ export const createAskCardDetailResolver = (
     if (rawOp === undefined && (anchor === null || anchor.commit_status !== 'awaiting_approval')) return null;
     return { checkpoint, source: rawOp?.execution_source ?? anchor?.execution_source };
   };
+  /** `shown`: the owner pressed "Show hidden values". */
+  const covering = (shown: boolean): (<T>(read: () => T) => T) => (shown ? withHiddenValuesShown : (read) => read());
   /** One held call's rows, as its own ask shows them. */
-  const holdRows = async (checkpoint_id: string): Promise<readonly ServerPendingAskDetail[] | null> => {
+  const holdRows = async (checkpoint_id: string, shown: boolean): Promise<readonly ServerPendingAskDetail[] | null> => {
     const hold = await openHold(checkpoint_id);
     // D-336 (spec §52) — the rows the hold recorded for its ask are these, read by one rule.
-    return hold === null ? null : heldCheckpointDetails(deps, zoneOf(), hold.checkpoint, { source: hold.source });
+    return hold === null ? null : covering(shown)(() => heldCheckpointDetails(deps, zoneOf(), hold.checkpoint, { source: hold.source }));
   };
   /** D-177 §N.15.9 — an approval of several held calls: each one's rows, read as its own ask's would
    *  be, the rows every member shows alike once and the rest numbered by member. One member it cannot
    *  read and it shows none: a list missing a member would say the approval covers less than it does. */
   const severalRows = async (
     checkpoint_ids: readonly unknown[],
+    shown: boolean,
   ): Promise<readonly ServerPendingAskDetail[] | null> => {
     if (checkpoint_ids.length < 2) return null;
     const holds: OpenHold[] = [];
@@ -615,16 +629,16 @@ export const createAskCardDetailResolver = (
     const among = calls.length === holds.length ? tier1CallsDetails(calls).each : [];
     const each: Array<readonly ServerPendingAskDetail[]> = [];
     for (const [index, { checkpoint, source }] of holds.entries()) {
-      const rows = heldCheckpointDetails(deps, zoneOf(), checkpoint, { source, several: true, ...(among[index] !== undefined ? { among: among[index] } : {}) });
+      const rows = covering(shown)(() => heldCheckpointDetails(deps, zoneOf(), checkpoint, { source, several: true, ...(among[index] !== undefined ? { among: among[index] } : {}) }));
       if (rows === null || rows.length === 0) return null;
       each.push(rows);
     }
     return gatheredDetailRows(each, holds.some(({ checkpoint }) => checkpoint.preflight_context?.browser_target !== undefined));
   };
-  return async (ask: PendingAsk): Promise<readonly ServerPendingAskDetail[] | null> => {
+  return async (ask: PendingAsk, shown = false): Promise<readonly ServerPendingAskDetail[] | null> => {
     // A round's gathered approval lists its members' holds (§N.15.9).
     if (ask.handler_kind === PREFLIGHT_GATHERED_HANDLER_KIND) {
-      return severalRows(preflightAskHolds(ask).map((hold) => hold.checkpoint_id));
+      return severalRows(preflightAskHolds(ask).map((hold) => hold.checkpoint_id), shown);
     }
     // D-402 ruling 19 — the question before a run: what its holds recorded, as its text lists it.
     if (ask.handler_kind === RUN_QUESTION_ASK_KIND) {
@@ -633,7 +647,8 @@ export const createAskCardDetailResolver = (
       for (const id of ids) {
         const checkpoint = typeof id === 'string' ? await deps.getCheckpoint(id).catch(() => null) : null;
         if (checkpoint?.run_question === undefined) return null;
-        questions.push(checkpoint.run_question.question);
+        const { question, open_calls } = checkpoint.run_question;
+        questions.push(shown && open_calls !== undefined ? { ...question, calls: open_calls } : question);
       }
       const rows = runQuestionRows(questions);
       return rows.length > 0 ? rows : null;
@@ -657,11 +672,11 @@ export const createAskCardDetailResolver = (
       if (typeof live === 'string' && live.length > 0 && live !== ask.ask_id) return null;
       // An AI app's batch of several: each member holds its own call, read as a gathered
       // approval's members are (the owner, 2026-11-10: "yes same fix there").
-      if (row.members.length > 1) return severalRows(row.members.map((member) => member.checkpoint_id));
+      if (row.members.length > 1) return severalRows(row.members.map((member) => member.checkpoint_id), shown);
     }
     const checkpoint_id = ask.handler_payload.checkpoint_id;
     if (typeof checkpoint_id !== 'string' || checkpoint_id.length === 0) return null;
-    return holdRows(checkpoint_id);
+    return holdRows(checkpoint_id, shown);
   };
 };
 

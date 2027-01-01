@@ -8,7 +8,8 @@
  *     ports move after a name was set.
  *  2. The program is told who visits, in Recued's own words. Every visitor
  *     reaches it from this computer, so all it knows of them is `X-Forwarded-*`,
- *     and a visitor who could write those could be anybody.
+ *     and a visitor who could write those could be anybody. Behind a proxy it
+ *     is the one that Recued counts the visit for (`visitorOf`).
  *  3. A body is passed on with a frame around it. Without one its bytes would
  *     reach the program as a second request, with headers of the visitor's
  *     choice. */
@@ -43,9 +44,13 @@ export interface NamedPrograms {
   any(): boolean;
 }
 
+/** Who visits, when a proxy in front of Recued says so. Null: whoever the connection is from. */
+export type ProgramVisitor = (req: IncomingMessage) => string | null;
+
 export interface ProgramHandoverOptions {
   programs?: NamedPrograms;
   reception?: ReceptionPrograms & { isPublic(): boolean };
+  visitorOf?: ProgramVisitor;
   /** Small limits and an injectable clock for socket tests. */
   limits?: ProgramLimitOptions;
   /** Whether Recued itself listens on this port right now. */
@@ -92,10 +97,10 @@ const messageHeaders = (from: IncomingMessage): Record<string, string[]> => {
   return out;
 };
 
-const headersForProgram = (req: IncomingMessage, prefix?: string): OutgoingHttpHeaders => {
+const headersForProgram = (req: IncomingMessage, named: string | null, prefix?: string): OutgoingHttpHeaders => {
   const out: OutgoingHttpHeaders = messageHeaders(req);
   const visitor = req.socket.remoteAddress ?? '';
-  // Only a proxy on this same computer is believed about who visits.
+  // What else a proxy wrote goes on only from this same computer.
   const believed = isThisComputer(visitor);
   for (const name of Object.keys(out)) {
     if (name.startsWith('x-forwarded-') || ABOUT_THE_VISITOR.has(name)) {
@@ -112,6 +117,7 @@ const headersForProgram = (req: IncomingMessage, prefix?: string): OutgoingHttpH
     delete out.cookie;
     out['x-forwarded-prefix'] = prefix;
   }
+  if (named !== null) out['x-forwarded-for'] = named;
   out['x-forwarded-for'] ??= visitor.replace(/^::ffff:/, '');
   out['x-forwarded-proto'] ??= (req.socket as TLSSocket).encrypted === true ? 'https' : 'http';
   return out;
@@ -240,7 +246,7 @@ const waitForRoom = (visitor: ServerResponse | Socket, leave: () => void): Promi
   });
 
 export const createProgramHandover = (options: ProgramHandoverOptions): ProgramHandover => {
-  const { programs, reception, isOwnPort, log } = options;
+  const { programs, reception, isOwnPort, visitorOf = () => null, log } = options;
   const enter = createProgramLimits(options.limits);
   /** Programs that did not answer last time: said once, not at every visit. */
   const silent = new Set<number>();
@@ -255,7 +261,9 @@ export const createProgramHandover = (options: ProgramHandoverOptions): ProgramH
     const target = receptionTarget(req, reception);
     if (!target || 'status' in target) return target;
     const { word } = target;
-    const address = visitorAddress(req.socket.remoteAddress ?? '', req.headersDistinct['x-forwarded-for']?.at(-1));
+    const named = visitorOf(req);
+    const address = named === null
+      ? visitorAddress(req.socket.remoteAddress ?? '', req.headersDistinct['x-forwarded-for']?.at(-1)) : visitorAddress(named);
     const admission = enter(word, address, again);
     if ('leaveWait' in admission) return admission;
     if ('refused' in admission) {
@@ -319,7 +327,7 @@ export const createProgramHandover = (options: ProgramHandoverOptions): ProgramH
     };
     let out: ClientRequest;
     try {
-      out = ask(target, req, headersForProgram(req, target.prefix));
+      out = ask(target, req, headersForProgram(req, visitorOf(req), target.prefix));
     } catch (error) {
       closed(error);
       return;
@@ -357,7 +365,7 @@ export const createProgramHandover = (options: ProgramHandoverOptions): ProgramH
     let out: ClientRequest;
     try {
       // A request to change the protocol has no body.
-      const { 'content-length': _length, 'transfer-encoding': _framing, ...headers } = headersForProgram(req, target.prefix);
+      const { 'content-length': _length, 'transfer-encoding': _framing, ...headers } = headersForProgram(req, visitorOf(req), target.prefix);
       out = ask(target, req, { ...headers, connection: 'Upgrade', upgrade: req.headers.upgrade });
     } catch (error) {
       closed(error);

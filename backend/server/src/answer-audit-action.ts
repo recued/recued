@@ -13,7 +13,9 @@ import {
   BROWSER_TRIAL_ASK_KIND, BROWSER_TRIAL_DO_OPTION, LASTING_ANSWER_IDS, RUN_QUESTION_ASK_KIND, RUN_QUESTION_EACH_STEP,
   RUN_QUESTION_ONCE, UPDATE_APPROVALS_ASK_KIND, UPDATE_APPROVALS_KEEP,
 } from '@recued/contracts';
-import { HELD_BATCH_HOLD_OPTION_ID, HELD_BATCH_RELEASE_OPTION_ID, isHeldBatchAsk, isPreflightApprovalKind } from '@recued/gateway';
+import {
+  CARD_ONE_BY_ONE_OPTION_ID, HELD_BATCH_HOLD_OPTION_ID, HELD_BATCH_RELEASE_OPTION_ID, isCardAsk, isHeldBatchAsk, isPreflightApprovalKind,
+} from '@recued/gateway';
 import type { ActivityAction } from '@recued/storage';
 
 import { MISSED_RUNS_ASK_KIND } from './missed-run-ask.js';
@@ -52,6 +54,9 @@ export const answerAuditAction = (
     if (option === HELD_BATCH_RELEASE_OPTION_ID) return 'approval_allow';
     if (option === HELD_BATCH_HOLD_OPTION_ID) return 'approval_hold';
   }
+  // D-433 — and a card's "One by one" decides none of its changes either.
+  if (option === CARD_ONE_BY_ONE_OPTION_ID
+    && isCardAsk({ handler_kind: ask.handler_kind, handler_payload: ask.handler_payload ?? {} })) return 'approval_hold';
   const yes = YES_OF.get(ask.handler_kind);
   if (option === 'approve' || (LASTING_ANSWER_IDS as readonly string[]).includes(option) || yes?.includes(option) === true) {
     return 'approval_allow';

@@ -32,6 +32,11 @@ describe('removalStopsWarning', () => {
     });
   });
 
+  it('does not promise a way back for a pack that left the marketplace', () => {
+    expect(removalStopsWarning({ pack, stops: [{ pack_slug: 'lists-only', actions: [] }] }, true)!.lead)
+      .toBe('Removing github-repos stops these actions. The pack is no longer on the marketplace, so you can’t install it again. Their packs’ other actions keep working.');
+  });
+
   it('says nothing when nothing stops, or from a server before D-346, which blocks instead', () => {
     expect(removalStopsWarning({ pack, stops: [] })).toBeNull();
     expect(removalStopsWarning({ pack })).toBeNull();

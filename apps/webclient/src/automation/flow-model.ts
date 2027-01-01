@@ -1,7 +1,8 @@
-import type {
-  AiAutomationWhatItDoes, AutomationConflict, AutoRunStatusEntry, Conn, DishListRow, EventTrigger, PromptSchedule, RecipeDefinition, ServerRpcRegistry, ServerSchedule,
+import {
+  isMailFactEventPattern, type AiAutomationWhatItDoes, type AutomationConflict, type AutoRunStatusEntry, type Conn, type DishLastRun, type DishListRow, type EventTrigger,
+  type MailFactTypeSpec, type PromptSchedule, type RecipeDefinition, type ServerRpcRegistry, type ServerSchedule,
 } from '@recued/contracts';
-import { formatClientDateTime } from '@recued/ui-shared';
+import { formatClientDateTime, type RunModal } from '@recued/ui-shared';
 import { serializeShellRoute } from '../shell/route.js';
 import { serverLacksMethod } from '../shell/rpc-error-copy.js';
 import { promptScheduleHref, readPromptSchedules } from './prompt-search.js';
@@ -49,6 +50,8 @@ export interface FlowStep {
   paths?: FlowStep[];
   /** D-432 — what another automation does with the same thing, each with the way to it. */
   meets?: Array<{ text: string; links: FlowLink[] }>;
+  /** D-444 — the rule of an email that this flow shows (`EventTrigger.after_dish_ids`). */
+  follows?: string;
 }
 export interface Flow {
   result?: { title: string; text: string; tone?: FlowStep['tone']; at: number; href: string };
@@ -57,11 +60,25 @@ export interface Flow {
   steps: FlowStep[];
   warnings: string[];
 }
+/** The kinds of email the owner made, and the templates that read them. */
+export interface MailKinds {
+  types: readonly MailFactTypeSpec[];
+  templates: readonly RunModal.RunModalMailFactTemplate[];
+}
+export const readMailKinds = async (call: FlowCall): Promise<MailKinds> => {
+  const [{ types }, { templates }] = await Promise.all([
+    call('mail_fact.type.list', undefined), call('mail_fact.template.list', undefined)]);
+  return { types, templates };
+};
 export interface FlowSource {
+  /** Read when a rule on this page starts on an email. Absent, a kind is named after its id. */
+  mail?: MailKinds;
   target: FlowTarget;
   name: string;
   enabled: boolean;
   dish?: DishListRow;
+  /** Its newest run. */
+  last?: DishLastRun;
   timeZone?: string;
   prompt?: PromptSchedule;
   recipe?: RecipeDefinition;
@@ -121,10 +138,13 @@ export const readFlowSource = async (target: FlowTarget, call: FlowCall, timeZon
       return undefined;
     }
   };
-  const [definition, info, met] = await Promise.all([
+  const byEmail = triggers.some(row => isMailFactEventPattern(row.pattern)
+    && (row.trigger_id === id || (!!row.dish_id && row.dish_id === dish?.dish_id) || !!row.after_dish_ids?.length));
+  const [definition, info, met, mail] = await Promise.all([
     attempt(call('recipe.get', { recipe_id: recipeId }), 'the recipe'),
     dish?.ai_automation && attempt(call('ai_automation.what_it_does', { automation_id: dish.dish_id }), 'the current permissions'),
     dish && conflicts(dish.dish_id),
+    byEmail ? readMailKinds(call).catch(() => undefined) : undefined,
   ]);
   const recipe = definition?.recipe?.recipe;
   const what = info?.automation_id === dish?.dish_id ? info : undefined;
@@ -132,10 +152,11 @@ export const readFlowSource = async (target: FlowTarget, call: FlowCall, timeZon
   if (definition && (!recipe || recipe.recipe_id !== recipeId)) warnings.push('The recipe is no longer available.');
   const actual = recipe?.recipe_id === recipeId ? recipe : undefined;
   const name = dish?.name || what?.name || actual?.metadata.name || words(recipeId);
+  const last = dish && rows.last_runs?.[dish.dish_id];
   return { target, name, recipeId, dishes, schedules, triggers, timers: entries, warnings, ...(timeZone && { timeZone }),
-    ...(rows.automation_limits && { limits: rows.automation_limits }),
+    ...(rows.automation_limits && { limits: rows.automation_limits }), ...(mail && { mail }),
     enabled: dish?.enabled !== false && !(dish?.ai_automation?.switched_over && dish.ai_automation.paused)
       && rule?.enabled !== false && !(rule && 'auto_disabled' in rule && rule.auto_disabled)
       && !(rule && 'timed_pause' in rule && rule.timed_pause?.pending),
-    ...(dish && { dish }), ...(actual && { recipe: actual }), ...(what && { what }), ...(met?.length && { conflicts: met }) };
+    ...(dish && { dish }), ...(last && { last }), ...(actual && { recipe: actual }), ...(what && { what }), ...(met?.length && { conflicts: met }) };
 };

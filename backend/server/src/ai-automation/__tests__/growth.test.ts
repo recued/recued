@@ -498,11 +498,12 @@ it('keeps a 333-entry guide private, matches public questions and retains covera
   expect(v.cases.length).toBeGreaterThan(0);
   expect(JSON.stringify(f.fetch.mock.calls)).not.toContain('private-limit');
   expect(f.generate).not.toHaveBeenCalled();
-  const saved=v.cases;
   const matched=v.daily!.matches[0]!.cases[0]!;
   const kept=v.daily!.work[0]!.id;
   v=await f.call({action:'choose',revision:v.revision,decision:{kind:'keep',id:matched,idea:id}});
   expect(v.daily?.work).toMatchObject([{id:kept,idea:id,cases:expect.arrayContaining([matched])}]);
+  const saved=v.cases;
+  expect(saved.find(c=>c.id===matched)?.choices?.[0]?.label).toBe('Kept');
   expect(v.daily?.used).toBe(1);
   expect(f.generate).not.toHaveBeenCalled();
   v=await f.call({action:'library',revision:v.revision,change:{kind:'import',library}});
@@ -1110,6 +1111,7 @@ describe('Sorting finds with AI',()=>{
     expect(v.daily?.aside?.map(c=>[c.title,c.sorted!.why]).sort()).toEqual([['More rostering news','Only news.'],['Rostering news','Only news.']]);
     expect(v.history[0]).toMatchObject({added:2,issues:[]});
     expect(v.history[0]!.notes).toContain('Sorted by AI · 2 worth a look, 2 set aside.');
+    expect(v.history[0]!.discovery?.counts).toMatchObject([{source:'hn',found:4,qualified:4,added:2,aside:2}]);
     // Two people who ask alike need two answers, so they are not one group.
     expect(v.daily?.groups).toHaveLength(2);
     expect(v.daily?.groups[0]).toMatchObject({shortlist:true,step:'Check the rules there, then write your own answer'});

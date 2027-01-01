@@ -10,7 +10,7 @@
  *  runs with, and judged with the same rule the server's watcher uses
  *  (`isWithinTimeWindow`, contracts) on the server's own clock. */
 
-import { isWithinTimeWindow, wallClockAt, type TimeWindow } from '@recued/contracts';
+import { dayRunDone, isWithinTimeWindow, wallClockAt, type TimerLastRun, type TimeWindow } from '@recued/contracts';
 
 import {
   GATE_ARG_UNREADABLE,
@@ -55,11 +55,10 @@ export const recipeTimeWindow = (
   const weekdays = gateArgValue(gate.args.weekdays, recipe, overlay);
   const start = gateArgValue(gate.args.start_hour, recipe, overlay);
   const end = gateArgValue(gate.args.end_hour, recipe, overlay);
-  if (weekdays === GATE_ARG_UNREADABLE || start === GATE_ARG_UNREADABLE || end === GATE_ARG_UNREADABLE) {
-    return { kind: 'unreadable' };
-  }
+  const once = gateArgValue(gate.args.once_a_day, recipe, overlay);
+  if ([weekdays, start, end, once].includes(GATE_ARG_UNREADABLE)) return { kind: 'unreadable' };
   // A missing value is dropped before the watcher sees it: "any day", "any hour".
-  const window: { weekdays?: number[]; start_hour?: number; end_hour?: number } = {};
+  const window: { weekdays?: number[]; start_hour?: number; end_hour?: number; once_a_day?: boolean } = {};
   if (weekdays !== undefined && weekdays !== null) {
     if (!Array.isArray(weekdays) || !weekdays.every((day) => isHour(day, 7))) return { kind: 'unreadable' };
     window.weekdays = [...weekdays] as number[];
@@ -71,6 +70,10 @@ export const recipeTimeWindow = (
   if (end !== undefined && end !== null) {
     if (!isHour(end, 24)) return { kind: 'unreadable' };
     window.end_hour = end;
+  }
+  if (once !== undefined && once !== null) {
+    if (typeof once !== 'boolean') return { kind: 'unreadable' };
+    window.once_a_day = once;
   }
   return { kind: 'window', window };
 };
@@ -115,13 +118,13 @@ export const timeWindowRunsPhrase = (intervalMs: number, window: TimeWindow): st
   if (days === null || (hasHours && start === end)) return 'never runs: its time window is empty';
   const widthMs = (hasHours ? (start < end ? end - start : 24 - start + end) : 24) * 3_600_000;
   const onDays = days === '' ? '' : ` ${days}`;
-  if (intervalMs < widthMs) {
+  if (intervalMs < widthMs && window.once_a_day !== true) {
     const span = hasHours ? ` ${hoursPhrase(start, end, ['from', 'to'])}` : '';
     return `runs every ${intervalInWords(intervalMs)}${span}${onDays}`;
   }
   // A check at most once per window: it runs once in it, or (a longer interval)
   // not on every day the window opens.
-  const once = intervalMs === widthMs ? 'once' : 'at most once';
+  const once = intervalMs <= widthMs ? 'once' : 'at most once';
   if (!hasHours) return `runs ${once} a day${onDays}`;
   return `runs ${once} ${hoursPhrase(start, end, ['between', 'and'])}${onDays}`;
 };
@@ -129,21 +132,24 @@ export const timeWindowRunsPhrase = (intervalMs: number, window: TimeWindow): st
 /** When a timer whose next check is `nextCheckMs` really runs next: the first
  *  check from then on that falls inside the window, read on the server's clock
  *  (`timeZone`; this browser's when unknown). `null` when the window never
- *  opens within the next eight days. */
+ *  opens within the next eight days. `last`, the dish's newest run: with
+ *  `once_a_day`, a day it already ran on is over. */
 export const nextRunInTimeWindow = (
   nextCheckMs: number,
   intervalMs: number,
   window: TimeWindow,
   timeZone?: string,
+  last?: TimerLastRun,
 ): number | null => {
   if (!Number.isFinite(nextCheckMs)) return null;
   const step = intervalMs > 0 ? intervalMs : 0;
   const limit = nextCheckMs + 8 * 86_400_000;
   let at = nextCheckMs;
-  // At most one jump per closed hour, and one step per check inside an open one.
+  // At most one jump per hour that runs nothing.
   for (let guard = 0; at <= limit && guard < 10_000; guard += 1) {
     const now = wallClockAt(at, timeZone);
-    if (isWithinTimeWindow(window, now)) return at;
+    if (isWithinTimeWindow(window, now)
+      && !(window.once_a_day === true && dayRunDone(window, at, last, timeZone))) return at;
     if (step === 0) return null;
     // Every check until the next hour on the server's clock sees the same day
     // and hour, so skip them: to the first check at or after that hour.
@@ -186,18 +192,19 @@ export const timerWaitsForData = (
 
 /** A timer's next CHECK that can run it: its next check, moved to the first one
  *  inside its window. `recipe` absent (the screen does not know it): the next
- *  check. */
+ *  check. `last`: the dish's newest run, for a recipe that runs once a day. */
 export const timerNextCheck = (
   timer: { readonly next_run_at: number | null; readonly interval_ms: number },
   recipe: TimeWindowSource | undefined,
   overlay?: Readonly<Record<string, unknown>>,
   timeZone?: string,
+  last?: TimerLastRun,
 ): number | null => {
   if (timer.next_run_at === null) return null;
   if (recipe === undefined) return timer.next_run_at;
   const gate = recipeTimeWindow(recipe, overlay);
   return gate.kind === 'window'
-    ? nextRunInTimeWindow(timer.next_run_at, timer.interval_ms, gate.window, timeZone)
+    ? nextRunInTimeWindow(timer.next_run_at, timer.interval_ms, gate.window, timeZone, last)
     : timer.next_run_at;
 };
 
@@ -209,7 +216,8 @@ export const timerNextRun = (
   recipe: TimeWindowSource | undefined,
   overlay?: Readonly<Record<string, unknown>>,
   timeZone?: string,
+  last?: TimerLastRun,
 ): number | null =>
   recipe !== undefined && timerWaitsForData(recipe, overlay)
     ? null
-    : timerNextCheck(timer, recipe, overlay, timeZone);
+    : timerNextCheck(timer, recipe, overlay, timeZone, last);

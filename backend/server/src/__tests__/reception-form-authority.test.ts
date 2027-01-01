@@ -39,8 +39,8 @@ const intakeConfig: IntakeFormConfig = {
 };
 
 const fixture = (kind: 'booking' | 'intake', {
-  expiry = NOW + 24 * HOUR, databasePath = ':memory:', trustForwardedFor = false,
-}: { expiry?: number; databasePath?: string; trustForwardedFor?: boolean } = {}) => {
+  expiry = NOW + 24 * HOUR, databasePath = ':memory:', trustForwardedProto = false,
+}: { expiry?: number; databasePath?: string; trustForwardedProto?: boolean } = {}) => {
   const db = new Database(databasePath);
   ensureReceptionSchema(db);
   const registry = createPublicEndpointRegistryStore(db), submissions = createReceptionFormSubmissionStore(db);
@@ -59,7 +59,7 @@ const fixture = (kind: 'booking' | 'intake', {
   const auditCalls: Array<Parameters<AuditLogStore['logActivity']>[0]> = [];
   const handler = createReceptionPortHandler({
     getStore: () => registry, getCache: () => cache, getRateLimiter: () => limiter,
-    trustForwardedFor,
+    trustForwardedProto,
     getPepper: () => PEPPER, now: () => now, getIntakeFormSubmissionStore: () => submissions,
     getSchedulingFormNonceStore: () => bookingNonce, getIntakeFormNonceStore: () => intakeNonce,
     getSchedulingCalendarReader: () => ({ list: () => [] }),
@@ -203,7 +203,7 @@ it('uses a booking expiry extension made while the request body waits', async ()
 
 describe.each(['booking', 'intake'] as const)('%s dispatcher proxy origin policy', kind => {
   it.each(['origin', 'referer'] as const)('rejects a downgraded %s behind a trusted HTTPS proxy without spending the nonce', async source => {
-    const f = fixture(kind, { trustForwardedFor: true });
+    const f = fixture(kind, { trustForwardedProto: true });
     try {
       const headers = { origin: undefined, [source]: 'http://localhost', 'x-forwarded-proto': 'https' };
       const denied = f.start({ headers }); await denied.send();
@@ -225,7 +225,7 @@ describe.each(['booking', 'intake'] as const)('%s dispatcher proxy origin policy
   });
 
   it('permits a no-JS opaque origin only with a valid form nonce', async () => {
-    const f = fixture(kind, { trustForwardedFor: true });
+    const f = fixture(kind, { trustForwardedProto: true });
     const headers = { origin: 'null', 'x-forwarded-proto': 'https' };
     try {
       const denied = f.start({ headers, nonce: 'never-issued' }); await denied.send();

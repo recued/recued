@@ -56,7 +56,7 @@ const EXPECTED_DOMAIN_COUNTS: Record<string, number> = {
   // D-210 added the 3 `core.work-entity.booking.*` CRUD ops (16 → 19).
   // D-221 added the list/get backing ingredients for pack-owned Records
   // reachability (19 → 21).
-  'work-entity': 36,
+  'work-entity': 38,
   situation: 5,
   // D-198 follow-on — `core.memory.audit.read` moved OUT of `memory` (13→12)
   // into its own `audit` domain: run history is not the knowledge pool.
@@ -457,6 +457,8 @@ describe('D-182 slice 3a — kernel op registry', () => {
       'core.work-entity.booking.create|work-entity|booking-create|write',
       'core.work-entity.booking.delete|work-entity|booking-delete|destructive',
       'core.work-entity.booking.update|work-entity|booking-update|write',
+      'core.work-entity.campaign.decide|work-entity|campaign-decide|write',
+      'core.work-entity.campaign.review|work-entity|campaign-review|read',
       'core.work-entity.commitment.cancel|work-entity|commitment-cancel|write',
       'core.work-entity.commitment.create|work-entity|commitment-create|write',
       'core.work-entity.commitment.fulfill|work-entity|commitment-fulfill|write',

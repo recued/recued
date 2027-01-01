@@ -30,6 +30,13 @@ describe('D-201 Slice 9AU segmented ASCII-token parser', () => {
     const parser = createWebhookSegmentedAsciiTokenParser(PRESET);
     expect(parser.parse(ENDPOINT_SECRET)).toBe(ENDPOINT_SECRET);
 
+    // Paddle's real keys are base64: 7 of 8 made in its test account on 2026-12-31 held one of these two.
+    for (const last of [`${'b'.repeat(31)}+`, `/${'b'.repeat(30)}/`]) {
+      const real = `${PRESET.prefix}${FIRST_SEGMENT}_${last}`;
+      expect(parser.parse(real)).toBe(real);
+      expect(isValidPaddleEndpointSecretKey(real)).toBe(true);
+    }
+
     const dashParser = createWebhookSegmentedAsciiTokenParser({
       kind: 'segmented_ascii_token.v1',
       prefix: 'fixture_',

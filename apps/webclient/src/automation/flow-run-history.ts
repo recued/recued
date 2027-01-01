@@ -1,4 +1,6 @@
 import type { DishRunRow, PromptSchedule, PromptScheduleRun, RunDetail, WorkflowKnotView, WorkflowView } from '@recued/contracts';
+import { actionNameOrId } from '@recued/contracts';
+import { gatewayCallId } from '../logs/run-comparison.js';
 import { historyOutcome, validRunYield } from '../logs/run-management.js';
 import { serializeChatAnswerAddress, serializeChatPlanAddress, serializeChatSessionAddress, serializeLogsRunAddress, serializeRecipeRunsAddress, serializeShellRoute } from '../shell/route.js';
 import { flowHref, settingsLink, words, type Flow, type FlowCall, type FlowSource, type FlowStep } from './flow-model.js';
@@ -39,6 +41,11 @@ const approvalResult = {
 
 const logLink = (runId: string) => ({ href: serializeLogsRunAddress({ runId }), label: 'Open run in Logs' });
 
+const actionWords = (id: string): string => {
+  const name = actionNameOrId(id);
+  return name === id ? words(id) : name;
+};
+
 /** The run may predate today's recipe. Use only recorded calls, decisions and skipped steps. */
 export type RecordedRun = Pick<DishRunRow, 'run_id' | 'decisions'> & Partial<Pick<DishRunRow, 'error'>>;
 const runSteps = (run: RunDetail, row: RecordedRun) => {
@@ -53,9 +60,9 @@ const runSteps = (run: RunDetail, row: RecordedRun) => {
     tone: decision.verdict === 'refused' ? 'stop' : 'done', at: decision.at, links,
   });
   for (const call of gateway.per_call_trace) steps.push({
-    role: 'decision', title: words(call.tool || call.ingredient), text: call.decision === 'blocked' ? 'Blocked before dispatch' : runStatus(call.verdict),
+    role: 'decision', title: call.does ?? words(call.tool || call.ingredient), text: call.decision === 'blocked' ? 'Blocked before dispatch' : runStatus(call.verdict),
     tone: call.decision === 'blocked' ? 'stop' : tone(call.verdict), at: call.dispatched_at,
-    facts: [call.ingredient, ...(call.cached ? ['Used a saved result.'] : []),
+    facts: [call.does === undefined ? call.ingredient : gatewayCallId(call), ...(call.cached ? ['Used a saved result.'] : []),
       ...(call.trigger_preapproval ? ['A pre-approval covered this call.'] : [])], links,
   });
   steps.sort((a, b) => a.at! - b.at!);
@@ -92,8 +99,8 @@ const runSteps = (run: RunDetail, row: RecordedRun) => {
       ...(approvals.outcome ? [`Approval result · ${approvalResult[approvals.outcome]}`] : []),
       ...(result?.skipped_step_ids ?? []).map(step => `Skipped · ${words(step)}`),
       ...(result?.stopped_at ? [`Finished early at ${words(result.stopped_at)}`] : []),
-      ...(run.made_or_changed ?? []).map(change => `${words(change.action)} · ${words(change.operation_id)}`),
-      ...(run.preapproved ?? []).map(write => `Pre-approved · ${words(write.op)}`),
+      ...(run.made_or_changed ?? []).map(change => `${words(change.action)} · ${actionWords(change.operation_id)}`),
+      ...(run.preapproved ?? []).map(write => `Pre-approved · ${actionWords(write.op)}`),
     ],
   });
   return { steps, result: {

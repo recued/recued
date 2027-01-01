@@ -31,6 +31,7 @@ import type { RequestSignatureAuth } from './connection-signing.js';
 import { sha256Hex } from '@recued/crypto/hash';
 import { canonicalArgHash } from './action-envelope.js';
 import { canonicalJSONStringify } from './passport.js';
+import { currentConnectionAddress } from './connection-addresses.js';
 
 
 /** Three kinds. Subtypes fold under each (`mcp.sse|websocket|stdio`,
@@ -422,6 +423,9 @@ export type ConnectionAuth =
       token_auth_style?: 'body' | 'basic';
       /** Optional OAuth scope string sent on the token request. */
       scope?: string;
+      /** The header the service reads the key from. Recued sets it (`accountKeySource`);
+       *  without it the key goes out as `Authorization: Bearer`. */
+      token_header?: string;
       current_access_token?: string;
       expires_at?: number;
     }
@@ -1574,7 +1578,8 @@ export const connectionViewFromRow = (row: ConnectionRow): ConnectionView => {
   for (const [k, v] of Object.entries(config)) {
     if (CONNECTION_INBOUND_SECRET_FIELDS.includes(k)) continue;
     if (CONNECTION_VIEW_RESERVED_FIELDS.includes(k)) continue;
-    filteredConfig[k] = v;
+    filteredConfig[k] = row.kind === 'api' && k === 'base_url' && typeof v === 'string'
+      ? currentConnectionAddress('service', v) : v;
   }
   const view: ConnectionView = {
     name: row.name,

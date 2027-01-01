@@ -204,6 +204,7 @@ const copyOf = (rows: readonly EventTrigger[]): EventTriggersStore & { rename(fr
         ...(row.dish_id !== undefined && row.dish_id !== null ? { dish_id: row.dish_id } : {}),
         ...(row.filter !== undefined && row.filter !== null ? { filter: row.filter } : {}),
         ...(row.fields !== undefined && row.fields !== null ? { fields: row.fields } : {}),
+        ...(row.fills !== undefined ? { fills: row.fills } : {}),
       };
       byId.set(row.trigger_id, made);
       return made;
@@ -420,6 +421,7 @@ export const simulateRecordStartChange = (
         trigger_id: NEW_TRIGGER_ID, recipe_id, publisher_id, pattern,
         enabled: request.enabled === undefined ? true : request.enabled === true, dish_id, created_at: deps.now(),
         ...(filter !== undefined ? { filter } : {}), ...(compiled?.fields !== undefined ? { fields: compiled.fields } : {}),
+        ...(text(request.fills) !== undefined ? { fills: text(request.fills) } : {}),
       });
       break;
     }

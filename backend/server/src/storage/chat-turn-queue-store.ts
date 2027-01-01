@@ -86,7 +86,9 @@ const composerDraft = (command: QueuedChatCommand): Omit<ChatWithdrawnDraft, 'tu
     ...(revision ? { revision_of_plan_id: revision } : {}) };
 };
 
-export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKeyProvider) => {
+export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKeyProvider,
+  /** D-433 — is a line of this card still open? Absent: none is. */
+  cardIsOpen?: (session_id: string, card: string) => Promise<boolean>) => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS chat_turn_queue (
       position INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -311,6 +313,8 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
       ORDER BY position`).all(session_id, session_id) as QueueRow[];
     const turns = await Promise.all(rows.map(async (row) => {
       const command = await read(row).catch(() => null);
+      const card = row.status === 'queued' || row.status === 'running' ? command?.input.held_card : undefined;
+      const quiet = typeof card === 'string' && await cardIsOpen?.(session_id, card).catch(() => false) === true;
       return {
         turn_id: row.turn_id, session_id, position: row.position, status: row.status,
         message: command?.message.slice(0, 1000) ?? 'Message unavailable',
@@ -319,6 +323,7 @@ export const createChatTurnQueueStore = (db: Database.Database, getKey?: ChatKey
         ...(row.failure_reason === 'attachment_deleted' ? { failure_reason: 'attachment_deleted' as const } : {}),
         ...((row.status === 'queued' || row.status === 'withdrawn') && command && composerDraft(command)
           ? { withdraw_to_edit_available: true } : {}),
+        ...(quiet ? { quiet: true as const } : {}),
       };
     }));
     return { generation: sessionGeneration, revision, turns };

@@ -36,6 +36,7 @@ import {
   MICROSOFT_TOKEN_URL,
 } from './foundational-oauth.js';
 import { isValidOAuthEndpointUrl, type ConnectionAuthType } from './connection.js';
+import { addressMoves, currentConnectionAddress } from './connection-addresses.js';
 
 // ────────────────────────────────────────────────────────────────
 // Cross-vendor sandbox-flag literal (D-130 — used as the
@@ -72,14 +73,9 @@ export const HUBSPOT_OAUTH_SCOPES = [
 
 export const HUBSPOT_API_BASE = 'https://api.hubapi.com';
 export const HUBSPOT_OAUTH_AUTHORIZE_URL = 'https://app.hubspot.com/oauth/authorize';
-export const HUBSPOT_OAUTH_TOKEN_URL = 'https://api.hubapi.com/oauth/v1/token';
-/** D-129 P1.2 — HubSpot access-token introspection endpoint. The
- *  token-exchange response intentionally omits `scope` (HubSpot deviates
- *  from RFC 6749 § 3.3 here); the granted-scope set is read by GETting
- *  `<HUBSPOT_OAUTH_INTROSPECT_URL>/<access_token>` post-exchange. The
- *  rpc handler appends `/<token>` at call time; the constant is the
- *  bare prefix without trailing slash. */
-export const HUBSPOT_OAUTH_INTROSPECT_URL = 'https://api.hubapi.com/oauth/v1/access-tokens';
+export const HUBSPOT_OAUTH_TOKEN_URL = addressMoves.hubspot.to;
+/** HubSpot accepts the credential in a form body only. */
+export const HUBSPOT_OAUTH_INTROSPECT_URL = HUBSPOT_OAUTH_TOKEN_URL + '/introspect';
 export const HUBSPOT_WEBHOOK_SIGNATURE_HEADER = 'X-HubSpot-Signature-v3';
 export const HUBSPOT_DEFAULT_RECONCILIATION_CADENCE = '6h' as const;
 
@@ -834,8 +830,8 @@ export interface VendorOAuthConfig {
   /** D-129 P1.2 — optional access-token introspection endpoint for
    *  vendors that do NOT echo `scope` in the token-exchange response
    *  (HubSpot is the canonical example — it deviates from RFC 6749
-   *  § 3.3). When set, the `completeVendorOAuth` rpc GETs
-   *  `<access_token_introspect_url>/<access_token>` after exchange to
+   *  § 3.3). When set, the `completeVendorOAuth` rpc asks
+   *  this address after exchange (HubSpot uses a form POST) to
    *  read the granted-scope list from the response body's `scopes`
    *  field. When unset, granted scopes are read from the token
    *  response's `scope` field per RFC. */
@@ -935,12 +931,12 @@ export const resolveVendorOAuthEndpoints = (
   ) {
     return {
       authorize_url: provider.oauth.sandbox_authorize_url,
-      token_endpoint: provider.oauth.sandbox_token_endpoint,
+      token_endpoint: currentConnectionAddress('sign-in', provider.oauth.sandbox_token_endpoint),
     };
   }
   return {
     authorize_url: provider.oauth.authorize_url,
-    token_endpoint: provider.oauth.token_endpoint,
+    token_endpoint: currentConnectionAddress('sign-in', provider.oauth.token_endpoint),
   };
 };
 

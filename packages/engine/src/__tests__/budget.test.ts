@@ -256,6 +256,6 @@ describe('RECIPE_BUDGET_EXCEEDED', () => {
     expect(result.success).toBe(false);
     expect(calls).toEqual(['remote-read']);
     expect(result.steps[0]?.result).toBeNull();
-    expect(result.steps[0]?.error?.message).toContain('run killed by the owner');
+    expect(result.steps[0]?.error?.message).toBe('The run was stopped before it finished.');
   });
 });

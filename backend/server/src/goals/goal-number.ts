@@ -91,6 +91,13 @@ const settingsOf = (recipe: RecipeDefinition, measure: RecipeMeasure): GoalNumbe
     }];
   });
 
+/** The setting that says from which day a number counts: the only day it takes beside the goal's own. */
+export const goalFirstDaySetting = (deps: Pick<GoalNumberDeps, 'recipeOf'>, number: { readonly recipe_id: string; readonly measure: string }): string | undefined => {
+  const recipe = deps.recipeOf(number.recipe_id); const measure = recipe?.output?.measures?.find((one) => one.label === number.measure);
+  const days = recipe == null || measure === undefined ? [] : settingsOf(recipe, measure).filter((one) => one.type === 'date');
+  return days.length === 1 ? days[0]!.key : undefined;
+};
+
 /** The numbers a goal can follow: one for each measure of the owner's own recipes that the proof passes. */
 export const listGoalNumbers = async (deps: GoalNumberDeps): Promise<GoalNumberOption[]> => {
   const recipes = (deps.ownRecipeIds?.() ?? []).flatMap((recipe_id) => {

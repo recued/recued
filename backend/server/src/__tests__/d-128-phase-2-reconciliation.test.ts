@@ -48,6 +48,9 @@ import {
   clearDefaultReconcilerRegistry,
 } from '../housekeeping/reconciliation/reconciler-registry.js';
 
+import { HubSpotRateLimitedError } from '../data/hubspot/_hubspot-search.js';
+import { vendorWaits } from '../vendor-waits.js';
+import { SalesforceRateLimitedError, SalesforceSearchError } from '../data/salesforce/_salesforce-search.js';
 import type { HousekeepingContext } from '../housekeeping/registry.js';
 import type { EnrichmentRowSnapshot } from '@recued/transforms';
 
@@ -771,6 +774,73 @@ describe('D-128 P2 — step() yield paths', () => {
     // Cursor advanced to the last record processed before yield.
     expect((result.cursor as { kind: 'time'; last_seen_at: number }).last_seen_at)
       .toBeGreaterThan(0);
+  });
+
+  it('a limit the vendor reports ends the step from where it is, and never counts as a failure (D-437 §4.7)', async () => {
+    const recon = makeStubReconciler();
+    const failing = (error: Error) => async function* () {
+      yield { id: 'deal-1', modified_at: 1_000 };
+      yield { id: 'deal-2', modified_at: 2_000 };
+      throw error;
+    };
+    let released = 0;
+    const gate: VendorRateGate = { acquire: () => ({ record: () => {}, release: () => { released += 1; } }) };
+    const task = buildVendorReconciliationTask({
+      reconciler: recon, connection_name: 'acme', lookupConnection: () => sampleConnection('acme'),
+    });
+    const step = () => task.step(makeContext({ rateGate: gate }), { kind: 'time', last_seen_at: 0 }, 60_000);
+
+    recon.listUpdatedSince = failing(new SalesforceRateLimitedError(1_000));
+    expect(await step()).toEqual({
+      status: 'yield', reason: 'vendor_budget_suspended', cursor: { kind: 'time', last_seen_at: 2_000, first_reading: true },
+    });
+    vendorWaits(db).clear(['acme']);
+    recon.listUpdatedSince = failing(new HubSpotRateLimitedError(1_000));
+    expect(await step()).toMatchObject({ status: 'yield', reason: 'vendor_budget_suspended' });
+    expect(released).toBe(2);
+    vendorWaits(db).clear(['acme']);
+
+    // Anything else still fails, and three failures switch the task off.
+    recon.listUpdatedSince = failing(new SalesforceSearchError(403, 'API_DISABLED_FOR_ORG'));
+    await expect(step()).rejects.toThrow('403');
+  });
+
+  it('told to wait, it asks for nothing on that connection until then, whoever was told (D-437 §4.7)', async () => {
+    let clock = 2_000_000_000_000, limit: Error | undefined;
+    const asked: string[] = [];
+    const stepOf = (name: string) => {
+      const recon = makeStubReconciler();
+      recon.listUpdatedSince = async function* () { asked.push(name); if (limit !== undefined) throw limit; };
+      const task = buildVendorReconciliationTask({ reconciler: recon, connection_name: name, lookupConnection: () => sampleConnection(name) });
+      return () => task.step(makeContext({ now: () => clock }), { kind: 'time', last_seen_at: 5 }, 60_000);
+    };
+    const step = stepOf('acme'), other = stepOf('other');
+    const held = { status: 'yield', reason: 'vendor_budget_suspended', cursor: { kind: 'time', last_seen_at: 5 } };
+
+    limit = new HubSpotRateLimitedError(30_000);
+    expect(await step()).toEqual(held);
+    limit = undefined;
+    clock += 29_999;
+    expect(await step()).toEqual(held);
+    expect(await other()).toMatchObject({ status: 'complete' });
+    expect(asked).toEqual(['acme', 'other']);
+    clock += 1;
+    expect(await step()).toMatchObject({ status: 'complete' });
+
+    // An import was told so.
+    vendorWaits(db, () => clock).put(['acme'], 60_000);
+    expect(await step()).toEqual(held);
+    clock += 60_000;
+    expect(await step()).toMatchObject({ status: 'complete' });
+
+    // It did not say how long: a minute, then two. Once it has answered, a minute again.
+    const waited = async (): Promise<number> => { await step(); const until = vendorWaits(db, () => clock).until(['acme'])!, wait = until - clock; clock = until; return wait; };
+    limit = new HubSpotRateLimitedError(undefined);
+    expect([await waited(), await waited(), await waited()]).toEqual([60_000, 120_000, 240_000]);
+    limit = undefined;
+    expect(await step()).toMatchObject({ status: 'complete' });
+    limit = new HubSpotRateLimitedError(undefined);
+    expect(await waited()).toBe(60_000);
   });
 
   it('cursor with kind != time treats last_seen_at as 0 (defensive)', async () => {

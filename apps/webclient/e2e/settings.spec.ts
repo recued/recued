@@ -1518,7 +1518,8 @@ test('Settings Seller Orders finds the right customer for two purchases of the s
   await expect(link).toHaveAttribute('href', '#settings/seller/customers/detail/customer-2');
   await link.click();
   await expect(page.locator('[data-recued-seller-collection-detail="customer-2"]')).toBeVisible();
-  await expect(page.locator('[data-recued-seller-customer-lifecycle-submit]')).toHaveCount(0);
+  // Stripe decides how long they have access. A new link is still the seller's to send.
+  await expect(page.locator('[data-recued-seller-customer-lifecycle-submit]')).toHaveCount(2);
   expect(await page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(0);
 });
 

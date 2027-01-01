@@ -103,6 +103,17 @@ export const HOUSEKEEPING_PRESET_DEFAULTS: Record<
 // Cursor — closed discriminated union
 // ────────────────────────────────────────────────────────────────
 
+/** One reading of a vendor's list from end to end. */
+export interface ListReadThrough {
+  started_at: number;
+  /** How many requests it took, or has taken so far. */
+  requests: number;
+  /** Where it goes on; `''`: at the beginning, with the next step. Absent: it is over. */
+  from?: string | undefined;
+  /** The vendor did not go on from a place it had given, and the reading began again. It does so once. */
+  again?: true;
+}
+
 /** Per-task progress marker. Closed discriminator over five kinds
  *  plus `complete`. New shapes require widening the union — keeps
  *  the persistence layer's serialize / deserialize flat.
@@ -124,7 +135,18 @@ export const HOUSEKEEPING_PRESET_DEFAULTS: Record<
  *  `shapeDeltaOutcome` undrained-suppression rule). Cold start = `token: ''`
  *  ⇒ the vendor leaf drains from scratch. */
 export type HousekeepingCursor =
-  | { kind: 'time'; last_seen_at: number }
+  | {
+      kind: 'time';
+      last_seen_at: number;
+      /** D-437 — for a reader of a whole list (a CRM's): whether it is still on its way through it for the first time.
+       *  `last_seen_at` alone cannot say: it moves on with each partial step, and an empty list ends at 0. Absent: a list
+       *  at 0 has not been read, one further on has. */
+      first_reading?: boolean;
+      /** D-437 — for a CRM list that is read in parts, which can take several cycles: its last reading from end to end, or
+       *  the one under way. `last_seen_at` is then the moment up to which Recued knows what changed. Absent: an older
+       *  version wrote this, which stopped at the 1,000th record and called that the end. */
+      whole?: ListReadThrough;
+    }
   | { kind: 'time_email'; last_seen_at: number; last_email: string }
   | { kind: 'index'; collection: string; offset: number }
   | { kind: 'auto_id'; collection: string; max_id_seen: number }
@@ -150,7 +172,8 @@ export type HousekeepingYieldReason =
   | 'dependency_pending'
   | 'pool_policy_unsatisfiable'
   // D-184 — the shared per-(connection, vendor) VendorRateGate: the daily API
-  // budget is spent (`vendor_budget_suspended`) or another reconciler pull is
+  // budget is spent, or the vendor says that its own limit is reached
+  // (`vendor_budget_suspended`), or another reconciler pull is
   // already in flight for the same connection (`vendor_pull_in_flight`); both
   // are clean yields (resume next idle window), not errors.
   | 'vendor_budget_suspended'

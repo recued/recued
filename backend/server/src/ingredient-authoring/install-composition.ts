@@ -95,6 +95,7 @@ import {
 } from '@recued/contracts';
 import type {
   AuthoringValidationIssue,
+  BulkPackManifest,
   CatalogKind,
   CompositionIngredient,
   ConnectionVendorEntity,
@@ -136,6 +137,7 @@ import {
   syncBorrowerToHolder,
   syncBorrowersOf,
 } from '../pack-connection-borrowing.js';
+import { slotOfCatalog } from '../pack-connection-slots.js';
 import { createPackConnectionHolderStore } from '../storage/pack-connection-holder-store.js';
 import type { RecipeStore } from '../recipe-store.js';
 import type { ContractStore } from '../storage/contract-store.js';
@@ -347,9 +349,8 @@ const thirdPartyRegistryMerge = (
   // the built-ins, so it catches the composition's OWN inconsistency but NOT a
   // cross-pack conflict with an already-installed manifest sharing the same vendor
   // id — that is caught at runtime by `liveVendorRegistry` (which walks every
-  // manifest). Only the engagement invariants (not the full
-  // `assertConnectionVendorRegistry`, whose vendor-id regex would reject legit
-  // hyphenated pack vendors).
+  // manifest). Only the engagement invariants: the entries' own shape was checked
+  // when the pack was decomposed.
   if (assertEngagementRegistryInvariants(vendorEntities).length > 0) {
     return { vendorForCatalog: baseVendorForCatalog, registry: CONNECTION_VENDOR_ENTITIES };
   }
@@ -1614,13 +1615,18 @@ const syncInstallAudienceCustomerTokens = (
 /** Apply one pack's already-resolved grant ids to the D-196 checklist target set.
  *  `replace` owns the source-pack pre-clean; callers that append a recipe-only
  *  grant set after composition provisioning pass false because the composition
- *  path already replaced the same source. */
+ *  path already replaced the same source.
+ *  `forCustomers`: of a pack's recipes, the ones a seller's customers get at the level
+ *  picked (D-247 D15.1). ⛔ Everybody else's rows are of them all. By these names they
+ *  open nothing (an app's key reads each recipe's own switch): an update reads from them
+ *  whom the pack is shared with, and that "You" was not ticked ({@link currentPackAudience}). */
 export const applyInstallAudienceGrantIds = (
   deps: ApplyInstallAudienceGrantIdsDeps,
   grantIds: readonly string[],
   sourcePack: string,
   installScope: InstallGrantSelection | undefined,
   replace = true,
+  forCustomers?: readonly string[],
 ): void => {
   const grantEntryStore = createContractGrantEntryStore(deps.contractStore);
   const definitionStore = createContractDefinitionStore(deps.contractStore);
@@ -1685,10 +1691,9 @@ export const applyInstallAudienceGrantIds = (
   }
 
   for (const def of installAudienceContracts(installScope, definitionStore, customers, nowMs)) {
-    if (def.grant_kind === 'customer_instance') {
-      affectedCustomerContracts.add(def.contract_id);
-    }
-    for (const grantId of ids) {
+    const isCustomer = def.grant_kind === 'customer_instance';
+    if (isCustomer) affectedCustomerContracts.add(def.contract_id);
+    for (const grantId of isCustomer && forCustomers !== undefined ? ids.filter((id) => forCustomers.includes(id)) : ids) {
       grantEntryStore.setForSourcePack(
         def.contract_id,
         opGrantEntry(grantId),
@@ -1807,18 +1812,14 @@ const writeConnectionBinding = (
   // D-320 — the slot the binding serves (`PreparedComposedPack.connectionSlot`),
   // recorded on the row because the decomposed catalog no longer carries it.
   slot?: string,
+  keepAccounts = false,
 ): string[] => {
   const catalogSlug = catalog.slug;
   const bindingStore = createConnectionCatalogBindingStore(deps.contractStore);
   const mine = bindingStore.list().filter((b) => b.installed_pack_id === packSlug);
-  // ⛔ D-320 slice 2b — AN UPDATE KEEPS THE PACK'S LIST. When the install's
-  // connection is already one the pack is bound to (an update starts from the
-  // pack's default, `currentPackConnection`), every connection on the list stays,
-  // rebound to the catalog's new slug if a reinstall renamed it. Otherwise — a first
-  // install, or a reinstall onto a connection not on the list (an authored name that
-  // moved) — the list is that one connection, as before. It was always replaced, so
-  // an update dropped every connection the owner had added.
-  const keepList = connection !== undefined && mine.some((b) => b.connection_name === connection);
+  // D-320 — keep the whole list when updating without a pick or picking
+  // one of its members. A renamed catalog still needs its bindings moved.
+  const keepList = connection !== undefined && (keepAccounts || mine.some((b) => b.connection_name === connection));
   const targets = keepList
     ? [...new Set(mine.map((b) => b.connection_name))]
     : connection !== undefined ? [connection] : [];
@@ -1941,13 +1942,39 @@ const connectionHolderOf = (manifest: Record<string, unknown>): string | undefin
   return undefined;
 };
 
+type AccountDeps = Pick<ProvisionAuthoredDeps, 'contractStore' | 'registry' | 'localManifestStore'
+  | 'reconcileConnectionProfile' | 'reconcileWorkEntitySources'>;
+
 /** An installed pack's catalogs that a connection serves (an HTTP or MCP
  *  surface), read from its inventory. */
-const packConnectionCatalogs = (deps: ProvisionAuthoredDeps, pack: string): string[] =>
+const packConnectionCatalogs = (deps: AccountDeps, pack: string): string[] =>
   packIngredientIds(deps.contractStore, pack).filter((id) => {
     const manifest = deps.registry.get(id) ?? deps.localManifestStore.getManifest(id);
     return manifest?.surfaces?.api !== undefined;
   });
+
+/** An explicit choice for the suite applies to the whole family.
+ *  Wait until all its members passed review before moving the default. */
+export const selectSuiteAccount = (deps: AccountDeps, manifest: BulkPackManifest, name: string): void => {
+  const catalogsOf = (pack: string) => packConnectionCatalogs(deps, pack);
+  const holder = manifest.slug;
+  const catalogs = catalogsOf(holder);
+  if (!catalogs[0]) return;
+  // Removing the last account also removed the binding that named the slot.
+  const slot = slotOfCatalog(catalogs[0], createConnectionCatalogBindingStore(deps.contractStore).list(), manifest);
+  const touched = new Set<string>();
+  deps.contractStore.transaction(() => {
+    if (addConnectionToPackList(deps.contractStore, holder, catalogs, slot, name)) {
+      touched.add(name);
+      for (const other of syncBorrowersOf(deps.contractStore, holder, catalogsOf)) touched.add(other);
+    }
+    createPackConnectionDefaultStore(deps.contractStore).set(holder, slot, name);
+  });
+  for (const account of touched) {
+    deps.reconcileConnectionProfile?.(account);
+    deps.reconcileWorkEntitySources?.(account);
+  }
+};
 
 /** D-320 — write the connections an install binds this pack's catalog to, its
  *  grants on them and its default. Returns connections it bound or unbound
@@ -1973,6 +2000,7 @@ const writePackConnections = (
     grantWriteSet: readonly PackOperationGroupContentRef[];
     alsoConnections?: readonly string[];
   },
+  keepAccounts = false,
 ): string[] => {
   const touched = new Set<string>();
   const holders = createPackConnectionHolderStore(deps.contractStore);
@@ -2020,9 +2048,9 @@ const writePackConnections = (
   // the accounts its sign-in shares (an update keeps the list it has).
   const firstList = !createConnectionCatalogBindingStore(deps.contractStore).list()
     .some((binding) => binding.installed_pack_id === p.packSlug);
-  const listed = writeConnectionBinding(deps, p.packSlug, p.body, p.grantConnection, p.connectionSlot);
-  writePackGrants(deps, p.packSlug, p.grantWriteSet, grantConnectionsFor(listed, p.grantConnection));
-  writeConnectionDefault(deps, p.packSlug, p.connectionSlot, p.chosenConnection, listed);
+  const listed = writeConnectionBinding(deps, p.packSlug, p.body, p.grantConnection, p.connectionSlot, keepAccounts);
+  writePackGrants(deps, p.packSlug, p.grantWriteSet, keepAccounts ? listed : grantConnectionsFor(listed, p.grantConnection));
+  if (!keepAccounts) writeConnectionDefault(deps, p.packSlug, p.connectionSlot, p.chosenConnection, listed);
   if (
     firstList
     && p.chosenConnection !== undefined
@@ -2869,6 +2897,9 @@ export const provisionPackCompositionForBulkInstall = (
 
   try {
     commit(deps, body, entitySchemas, () => {
+      // Only a first install can use the authored name by default. Test
+      // before recording the pack, including when its last account is gone.
+      const keepAccounts = chosenConnection === undefined && getInstalledPack(deps.contractStore, packSlug) !== null;
       if (preservingState !== undefined) {
         // The precondition above proved this exact row still exists. Change
         // only its pack version, declared dependency evidence and paid operations: preserve installed_at, authored identity,
@@ -2908,7 +2939,7 @@ export const provisionPackCompositionForBulkInstall = (
         touchedConnections.push(...writePackConnections(deps, {
           packSlug, body, grantConnection, connectionSlot, connectionHolder, chosenConnection, grantWriteSet,
           ...(options.alsoConnections !== undefined ? { alsoConnections: options.alsoConnections } : {}),
-        }));
+        }, keepAccounts));
         // D-182 §7.2 / D-196 — per-door op-admission fan-out (REPLACE; see
         // `provisionPack`). Same txn; writes only for non-owner scopes on
         // connection-backed packs.

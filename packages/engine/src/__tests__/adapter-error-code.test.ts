@@ -55,6 +55,14 @@ describe('runPrefetch — a failed prefetch op is named as a sequential one is',
     expect(stopped!.error!.code).toBe('run_killed');
   });
 
+  it('keeps how long the service asks to wait, as a sequential step does', async () => {
+    const [limited] = await runPrefetch(throwing(Object.assign(new Error('limit'), {
+      code: 'API_RATE_LIMITED', details: { status: 429, name: 'someone@example.com', retry_after_ms: 60_000 },
+    })));
+    expect(limited!.error).toMatchObject({ code: 'API_RATE_LIMITED', details: { retry_after_ms: 60_000 } });
+    expect(JSON.stringify(limited!.error!.details)).not.toContain('@');
+  });
+
   it('an error that names nothing still falls back, and a cancelled slot keeps its marker', async () => {
     const [plain] = await runPrefetch(throwing(new Error('socket hang up')));
     expect(plain!.error!.code).toBe('NETWORK_ERROR');

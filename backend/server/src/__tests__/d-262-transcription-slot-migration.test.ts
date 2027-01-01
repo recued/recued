@@ -123,7 +123,7 @@ describe('D-262 § B5 — deriving the transcription slot from a pool entry', ()
         provider: 'openai',
         // No transcription model was named, so the provider default stands —
         // the same resolution the retired pool path applied.
-        model: 'whisper-1',
+        model: 'gpt-transcribe',
         api_key: 'sk-byok',
       });
     } finally { db.close(); }

@@ -6,6 +6,8 @@ export interface BrowserInteractionTarget {
   label: string;
   /** The captured HTML id, distinct from the document-scoped ref. */
   dom_id?: string;
+  /** Observed column of a native table field. Index starts at one. The header is not a control name. */
+  table_column?: { index: number; header: string };
   /** Exact HTTP(S) destination of a captured anchor. The ref still belongs to this document. */
   href?: string;
   /** Resolved address of an anchor's fragment in its current document. */
@@ -157,7 +159,7 @@ export const isBrowserInteractionTargets = (v: unknown): v is BrowserInteraction
       && /^(?:bridge:[^:]+:)?\d{1,10}:[\w-]{1,128}$/.test(frame.page)))
   && Array.isArray(v.items) && v.items.length <= 12 && v.items.every(item => object(item)
     && keys(item, ['ref', 'tag', 'label', 'dom_id', 'href', 'fragment_href', 'next_page', 'label_truncated', 'type', 'role', 'contenteditable', 'disabled', 'readonly', 'actions', 'context',
-      'draggable', 'drag_selection', 'select_all_text', 'pointer_hint', 'multiple', 'expanded', 'frame_path', 'controls_region',
+      'draggable', 'drag_selection', 'select_all_text', 'pointer_hint', 'multiple', 'expanded', 'frame_path', 'controls_region', 'table_column',
       'json_named_arrays', 'json_rows_in_column_order', 'json_row_groups', 'json_row_groups_required'])
     && text(item.ref, 32) && /^e[1-9]\d{0,8}$/.test(item.ref) && text(item.tag, 64) && /^[a-z][\w.:-]*$/.test(item.tag)
     && text(item.label, 160) && (item.label_truncated === undefined || item.label_truncated === true)
@@ -182,6 +184,11 @@ export const isBrowserInteractionTargets = (v: unknown): v is BrowserInteraction
       && v.contexts.some(value => object(value) && value.id === item.context))
     && Array.isArray(item.actions) && item.actions.length <= 3
     && item.actions.every((action, index, all) => all.indexOf(action) === index && supports(item, action))
+    && (item.table_column === undefined || (v.scope === 'page' || v.scope === 'region') && v.source_complete && item.frame_path === undefined
+      && ['input', 'select', 'textarea'].includes(item.tag) && item.actions.includes('type')
+      && object(item.table_column) && keys(item.table_column, ['index', 'header'])
+      && Number.isInteger(item.table_column.index) && Number(item.table_column.index) >= 1 && Number(item.table_column.index) <= 32
+      && text(item.table_column.header, 80) && item.table_column.header.trim().length > 0)
     && (item.href === undefined || item.tag === 'a' && item.actions.includes('click') && webAddress(item.href))
     && (item.fragment_href === undefined || item.href === undefined && item.tag === 'a' && item.actions.includes('click')
       && typeof item.fragment_href === 'string' && webAddress(item.fragment_href) && /#.+/u.test(item.fragment_href))

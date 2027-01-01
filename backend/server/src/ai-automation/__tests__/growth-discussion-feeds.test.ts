@@ -67,6 +67,7 @@ describe('Public GitHub Discussions in Marketing', () => {
     const {book,run} = await discover(readGrowthProfile(profile),pack.fetch);
     expect(get.mock.calls).toEqual([[feed,expect.objectContaining({maxRedirects:0,httpsOnly:true,overflow:'fail',maxBytes:512000})]]);
     expect(run.issues).toEqual([]);
+    expect(run.discovery).toMatchObject({counts:[{source:'discussions',found:1,qualified:1}],items:[{source:'discussions',url:thread+'42'}]});
     expect(book.cases).toMatchObject([{source:'feed',feed,url:thread+'42',excerpt:'Night shift',
       published:Date.UTC(2026,11,26),watching:false,drafts:[]}]);
     const item = book.cases[0]!;

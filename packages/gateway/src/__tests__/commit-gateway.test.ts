@@ -183,6 +183,7 @@ describe('wrapWithCommitGateway', () => {
         ingredient: 'calendar.create',
         tool: 'calendar.create',
         args: input,
+        sent_by: { step_id: 'step-create' },
         source: runIdentity.source,
         channel_session_id: 'chat:chat-1',
         correlation_id: 'corr-happy',
@@ -220,6 +221,7 @@ describe('wrapWithCommitGateway', () => {
       ingredient: 'calendar.create',
       tool: 'calendar.create',
       args: input,
+      sent_by: { step_id: 'step-create' },
       source: runIdentity.source,
       channel_session_id: 'chat:chat-1',
       correlation_id: 'corr-happy',
@@ -301,6 +303,22 @@ describe('wrapWithCommitGateway', () => {
     });
     expect(JSON.stringify(commit)).not.toContain(temp.path);
     expect(JSON.stringify(commit)).not.toContain('/tmp/also-secret');
+  });
+
+  // D-443 (2026-12-31) — a new account's key stayed readable in the run log as long as the run did.
+  it('keeps no password or key of a call, in what was sent and what came back; the steps after it have both', async () => {
+    const live = { result: { id: 'key_7', value: 'made-up-key' } }, sent = { method: 'POST', path: '/v1/secrets', 'body.password': 'made-up-word' };
+    let passedOn: unknown;
+    const executor = wrapWithCommitGateway(async (_slug, input) => { passedOn = input; return live; }, deps());
+    await expect(executor('recued-core/shop', sent, undefined, undefined, {
+      step_id: 'make', recipe_id: 'recipe-1', surface_dispatch: true, surface_operation_key: 'secret.create',
+    })).resolves.toBe(live);
+    expect(passedOn).toBe(sent);
+    const kept = (await store.get('commit-1'))!;
+    expect(kept.args).toEqual({ ...sent, 'body.password': 'Hidden: this looks like a secret' });
+    // By what the action makes: "value" alone would say nothing.
+    expect(kept.output).toEqual({ result: { id: 'key_7', value: 'Hidden: this looks like a secret' } });
+    expect(live.result.value).toBe('made-up-key');
   });
 
   it('omits uninspectable successful output evidence without changing the live result', async () => {
@@ -590,35 +608,28 @@ describe('wrapWithCommitGateway', () => {
     expect(await store.get('commit-no-notifier')).toMatchObject({ status: 'in_doubt' });
   });
 
-  it('terminalizes a provider result observed after run abort as cancelled without output', async () => {
+  // D-181 § 7c — a Stop calls nothing back. Until 2026-12-29 each of these was recorded "cancelled", an email that had gone out too.
+  it.each([
+    ['did its work', async () => ({ delivered: true }), { status: 'succeeded', output: { delivered: true } }, 'run killed', 0],
+    ['was turned down by the app', async () => ({ refused: true }), { status: 'failed' }, 'run killed', 0],
+    ['got no answer', async () => { throw uncertain(); }, { status: 'in_doubt' }, 'delivery uncertain', 1],
+    ['did not leave', async () => { throw new Error('connection refused'); }, { status: 'cancelled' }, 'connection refused', 0],
+  ] as const)('says of a call that %s what became of it, though its run was stopped meanwhile, and gives the run nothing of it', async (_what, answer, outcome, thrown, asked) => {
     const controller = new AbortController();
-    let resolveInner!: (value: { delivered: true }) => void;
-    const innerResult = new Promise<{ delivered: true }>((resolve) => {
-      resolveInner = resolve;
-    });
-    const executor = wrapWithCommitGateway(() => innerResult, deps({
-      runAbortSignal: controller.signal,
-      genCommitId: sequence(['commit-abandoned']),
-      genIdempotencyKey: sequence(['idem-abandoned']),
-      now: sequence([650, 690]),
+    const { asks, notifier } = captureInDoubt();
+    const executor = wrapWithCommitGateway(async () => { controller.abort(); return answer(); }, deps({
+      runAbortSignal: controller.signal, inDoubtNotifier: notifier,
+      genCommitId: sequence(['stopped']), genIdempotencyKey: sequence(['idem-stopped']), now: sequence([650, 690]),
     }));
 
-    const pending = executor('ai.generate', { prompt: 'slow' });
-    await vi.waitFor(async () => {
-      expect(await store.get('commit-abandoned')).toMatchObject({ status: 'pending' });
-    });
-    controller.abort();
-    resolveInner({ delivered: true });
+    await expect(executor('shopify', {}, undefined, undefined, { step_id: 'note', recipe_id: 'recipe-1', surface_dispatch: true,
+      surface_operation_key: 'order.note.update', surface_refused: (said: unknown) => (said as { refused?: true }).refused === true }))
+      .rejects.toThrow(thrown);
 
-    await expect(pending).rejects.toMatchObject({ code: 'run_killed' });
-    const row = await store.get('commit-abandoned');
-    expect(row).toMatchObject({
-      commit_id: 'commit-abandoned',
-      status: 'cancelled',
-      completed_at: 690,
-      duration_ms: 40,
-    });
-    expect(row).not.toHaveProperty('output');
+    const row = (await store.get('stopped'))!;
+    expect(row).toMatchObject({ ...outcome, completed_at: 690, duration_ms: 40 });
+    expect('output' in row).toBe(outcome.status === 'succeeded');
+    expect(asks).toHaveLength(asked);
   });
 
   it('refuses dispatch when a run stops during asynchronous reviewed validation', async () => {
@@ -854,6 +865,11 @@ describe('wrapWithCommitGateway D-177 P1b action-identity stamping', () => {
       'issues.create',
     );
     expect(getHashExcludeArgs).toHaveBeenNthCalledWith(3, 'forged.dispatch', undefined);
+    // D-181 § 7c — the row says which of its pack's actions a call was, for the catalog gate's calls alone.
+    const sentBy = async (id: string) => (await store.get(id))!.sent_by;
+    expect(await sentBy('commit-plain')).toEqual({});
+    expect(await sentBy('commit-surface')).toEqual({ step_id: 'step-surface', operation: 'issues.create' });
+    expect(await sentBy('commit-forged')).toEqual({ step_id: 'step-forged' });
     expect(resolveArgsForHash.mock.calls.map((c) => c[2])).toEqual([
       { surfaceDispatch: false },
       { surfaceDispatch: true },

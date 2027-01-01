@@ -27,6 +27,8 @@ describe('D-148 P4 — broadcast subscriber', () => {
     // D-410 slice 10, part 3 — an ask listed with no notice anywhere: Approvals, the top bar and Reception read again.
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('notification.ask_listed');
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('reception.endpoint_changed');
+    // D-261 — the page of a run approved in advance reads it again when the server says it changed.
+    expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('reviewed_run_changed');
     // R2 build step 4c.4 — the #recipes route's runnability pills patch in
     // place from the carried snapshot (M-CHAT-1: listener lands with this).
     expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain('recipe_runnability_changed');

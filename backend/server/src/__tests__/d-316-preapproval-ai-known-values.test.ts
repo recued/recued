@@ -75,3 +75,10 @@ describe('D-316 amendment — the reviewed AI request carries the executor\'s ma
     expect(reviewedRequest(executorWith())).toContain('Dana Whitfield');
   });
 });
+
+it('an AI step in an approval in advance is headed by what it does and the model it asks', () => {
+  const db = new Database(':memory:');
+  dbs.push(db);
+  const step = { ...(call as object), slug: 'core-ai-classify' } as never;
+  expect(createPreapprovalAi({ db, executor: executorWith() })(step, domain)!.label).toBe('Sort into a category: gpt-fast');
+});

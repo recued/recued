@@ -6,6 +6,7 @@ import {
   type IngredientManifest, type ResourceReview, type ResourceReviewHooks,
   type ReviewedResource,
 } from '@recued/contracts';
+import { importYesOf } from './imports/import-yes.js';
 import type { RecordsStore } from './records/store.js';
 
 export const resourceReviewHash = (value: unknown): string =>
@@ -37,6 +38,8 @@ export const assertReviewedResource = (current: ReviewedResource): ReviewedResou
 export const createResourceReviewHooks = (deps: {
   manifest(slug: string): IngredientManifest | undefined;
   calendar?: (operation: 'calendar-update' | 'calendar-delete', input: Record<string, unknown>) => ReviewedResource;
+  /** The event a chat's `calendar.update` names by the id its search shows first (`calendarEventOfRecordId`). */
+  calendarEventOf?: (id: string) => { slug: string; source_id: string } | undefined;
   records?: RecordsStore;
   now?: () => number;
 }): ResourceReviewHooks => ({
@@ -44,7 +47,8 @@ export const createResourceReviewHooks = (deps: {
     if (approved && !isResourceReview(approved)) resourceConflict('The saved resource review is invalid. Request a new review.');
     if (slug === 'calendar.update') {
       slug = 'calendar-update';
-      input = calendarChatUpdateInput(input);
+      const call = calendarChatUpdateInput(input);
+      input = { ...call, ...deps.calendarEventOf?.(call.source_id) };
     }
     if ((slug === 'calendar-update' || slug === 'calendar-delete') && input.scope == null) {
       // The semantic dispatch omits an unset optional scope. Preparation may
@@ -64,6 +68,8 @@ export const createResourceReviewHooks = (deps: {
         || !['update', 'delete', 'upsert', 'batch'].includes(binding.action)) return undefined;
       const args = input.args as Record<string, unknown>;
       if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+      // D-437 §5 — the yes to an import names the review it is for, and is refused once that is no longer the last one.
+      if (importYesOf(binding, args) !== undefined) return undefined;
       operation = manifest!.operations![key]!.operation_id;
       try { resources = deps.records.reviewMutation(binding, args, approved?.resources); }
       catch (error) {

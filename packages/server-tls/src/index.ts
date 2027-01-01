@@ -55,7 +55,7 @@ export {
   type SniCertDispatchResult,
 } from './path-listener-set.js';
 
-export type { NamedPrograms } from './program-handover.js';
-export { isThisComputer } from './reception-program-limits.js';
+export type { NamedPrograms, ProgramVisitor } from './program-handover.js';
+export { isThisComputer, visitorAddress } from './reception-program-limits.js';
 export type { StaffPrograms } from './staff-program.js';
 export type { ReceptionPrograms } from './reception-program.js';

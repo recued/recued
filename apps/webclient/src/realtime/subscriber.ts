@@ -35,6 +35,10 @@ export const WEBCLIENT_DEFAULT_SUBSCRIPTIONS: ReadonlyArray<BroadcastEventKind> 
   'ai_automation.waiting_changed',
   // D-419 — a goal was looked at, changed or ended: ids only, so the Automation page reads its goals again.
   'goals_changed',
+  // D-437 — a long import moved on: ids only, so the recipe's page reads its imports again.
+  'import_changed',
+  // D-261 — a run approved in advance began, went on or ended: its id only, so its page reads it again (`approvals/run-follow.ts`).
+  'reviewed_run_changed',
   // D-174 — #approvals deep queue. The route also opens the legacy
   // `approval.subscribe` push path, but the D-121 bus emits per-id
   // `approval` pending/resolved invalidations; subscribe so paired

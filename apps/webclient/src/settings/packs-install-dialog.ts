@@ -51,7 +51,7 @@ import {
   type InstallGrantPickerModel,
 } from './install-grant-picker.js';
 import { ownAiAfterInstall, ownAiCanUse, renderInstallRecipeList, type BroughtInPack, type InstallPreviewRecipe } from './install-recipe-list.js';
-import { alsoConnectsNote, connectionSetUpByInstall, renderInstallConnectPicker } from './install-connect-picker.js';
+import { alsoConnectsNote, connectionSetUpByInstall, renderInstallConnectPicker, updateConnectionChoice } from './install-connect-picker.js';
 import { bodyGrantInWords, grantNamer, operationNamed, recipeNamer } from './install-names.js';
 import { programConsequence, programDisplayName, programStateText } from './pack-programs-controls.js';
 import {
@@ -1867,7 +1867,7 @@ export const renderPacksInstallDialog = (
           props.installPreview?.keyless_connections, props.vendorPermissionsLoading === true),
         chosen: props.chosenConnection,
         expanded: props.connectExpanded,
-        ...(isUpdate && pack.current_connection !== undefined ? { current: pack.current_connection } : {}),
+        current: updateConnectionChoice(pack),
         disabled: installing,
         onPick: (name) => props.onPickConnection(name),
         onToggleExpanded: () => props.onToggleConnectExpanded(),

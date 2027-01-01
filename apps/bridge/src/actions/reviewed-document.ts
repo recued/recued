@@ -2,9 +2,9 @@
  * Functions injected below are deliberately self-contained. They do not
  * capture extension variables across Chrome's serialization boundary. */
 import { BRIDGE_REVIEW_DOCUMENT_LIMIT, isBridgeDocumentIdentity, isBrowserClickRefusal, readBrowserClickPoint, readBrowserClickModifiers, readBrowserAuxiliaryButton,
-  isBridgeFormObservation, type BridgeAction, type BridgeDocumentIdentity } from '@recued/contracts';
+  isBridgeFormObservation, isBrowserTargetMismatch, type BridgeAction, type BridgeDocumentIdentity } from '@recued/contracts';
 import type { ActionExecutorOutcome } from '../queue/dispatcher.js';
-import { clickPageElement, fillPageField, readNavigationGuard, readPageField } from './page-fields.js';
+import { clickPageElement, fillPageField, readNavigationGuard, readPageField, requiredClickTarget, targetRefusal } from './page-fields.js';
 import { preparePageScrollbars } from './page-scrollbars.js';
 import {
   describeOutcome,
@@ -89,6 +89,8 @@ export const executeReviewedBridgeDocument = async (
   const missingAcknowledgement = (): ActionExecutorOutcome =>
     action === 'fill' || action === 'click' ? unconfirmed() : blocked();
   if (!isBridgeDocumentIdentity(document)) return blocked();
+  const requiredTarget = requiredClickTarget(action, args);
+  if (requiredTarget === null) return blocked();
   const target = { tabId: document.tab_id, documentIds: [document.document_id] };
   // D-335 — a reviewed inspect or describe reads the reviewed document and no
   // other: a page handle, if one is given, must name it.
@@ -155,7 +157,8 @@ export const executeReviewedBridgeDocument = async (
     ? scripting.executeScript({ target, func: readPageField, args: [named.selector, document.url] })
     : action === 'fill'
       ? scripting.executeScript({ target, func: fillPageField, args: [named.selector ?? '', args.value, document.url, ...ref] })
-      : scripting.executeScript({ target, func: clickPageElement, args: [named.selector ?? '', document.url,
+      : scripting.executeScript({ target, func: clickPageElement, args: [named.selector ?? '',
+        requiredTarget ? { url: document.url, require_target: requiredTarget } : document.url,
         ...(clickButton ? [named.ref ?? null, ...Array(8).fill(null), clickPoint ?? null, null, null, clickButton]
           : clickCount !== undefined || clickPoint || clickModifiers ? [named.ref ?? null, null, null, null, null, null, null, null, clickCount ?? null,
           ...(clickModifiers ? [clickPoint ?? null, clickModifiers] : clickPoint ? [clickPoint] : [])]
@@ -169,10 +172,11 @@ export const executeReviewedBridgeDocument = async (
   if (result?.documentId !== document.document_id || !result.result || typeof result.result !== 'object'
     || Array.isArray(result.result)) return missingAcknowledgement();
   const value = result.result as { blocked?: boolean; missing?: boolean; stale?: boolean; protected?: boolean; uncertain?: boolean;
-    not_applied?: unknown; outputs?: Record<string, unknown>; several?: unknown; partial_clicks?: unknown; auxiliary_link?: unknown };
+    not_applied?: unknown; target_mismatch?: unknown; outputs?: Record<string, unknown>; several?: unknown; partial_clicks?: unknown; auxiliary_link?: unknown };
   // Only one canonical branch can acknowledge the injected operation. Truthy
   // flags or conflicting success/refusal fields do not prove that it settled.
   if (Object.keys(value).length !== 1) return missingAcknowledgement();
+  if (requiredTarget && isBrowserTargetMismatch(value.target_mismatch)) return targetRefusal(value.target_mismatch);
   if (clickButton === 'middle' && typeof value.auxiliary_link === 'string') {
     return { status: 'ok', outputs: { auxiliary_link: value.auxiliary_link } };
   }

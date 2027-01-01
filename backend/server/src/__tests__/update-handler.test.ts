@@ -809,3 +809,34 @@ describe('makeUpdateHandlers', () => {
     });
   });
 });
+
+describe('what to look at after an update (D-446)', () => {
+  const point = (done: boolean) => ({ id: 'lamp', title: 'Look at the lamp', text: 'Why.', names: ['Hall'], done });
+  const withList = () => {
+    let done = false;
+    return makeUpdateHandlers({ ...handlerDeps(), afterUpdate: {
+      list: () => ({ points: [point(done)] }),
+      setDone: (id, to) => { if (id !== 'lamp') return false; done = to; return true; },
+    } })!;
+  };
+
+  it('gives the list, and the list as it is after a point was ticked off or taken back', async () => {
+    const slice = withList();
+    expect(await call(slice, 'update.points', undefined, REG)).toEqual({ points: [point(false)] });
+    expect(await call(slice, 'update.point_done', { id: 'lamp', done: true }, REG)).toEqual({ points: [point(true)] });
+    expect(await call(slice, 'update.point_done', { id: 'lamp', done: false }, REG)).toEqual({ points: [point(false)] });
+  });
+
+  it('refuses a point that is not on the list, a call without its parts, and a client that is not registered', async () => {
+    const slice = withList();
+    await expect(call(slice, 'update.point_done', { id: 'fan', done: true }, REG)).rejects.toMatchObject({ code: 'not_found' });
+    await expect(call(slice, 'update.point_done', { id: 'lamp' }, REG)).rejects.toMatchObject({ code: 'invalid_args' });
+    await expect(call(slice, 'update.points', undefined, { instance_id: null })).rejects.toThrow(/registered/);
+    await expect(call(slice, 'update.point_done', { id: 'lamp', done: true }, { instance_id: null })).rejects.toThrow(/registered/);
+    expect(await call(slice, 'update.points', undefined, REG)).toEqual({ points: [point(false)] });
+  });
+
+  it('has nothing to look at where no list is kept', async () => {
+    expect(await call(makeUpdateHandlers(handlerDeps())!, 'update.points', undefined, REG)).toEqual({ points: [] });
+  });
+});

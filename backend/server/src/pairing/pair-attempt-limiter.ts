@@ -9,9 +9,10 @@
  *
  *  Failed code and recovery-key checks are counted per source address and in
  *  total. Past either limit the route answers 429 for a while WITHOUT checking
- *  anything, so the rate of guesses is bounded however they arrive. Generous
- *  per source, because behind a reverse proxy every client shares one
- *  address; a success clears that source's count. */
+ *  anything, so the rate of guesses is bounded however they arrive. A success
+ *  clears that source's count. An address that stands for many
+ *  (`network/visitor.ts`) has the total alone: refused by itself, it would
+ *  keep the owner out for what a stranger behind the same proxy does. */
 
 /** Failed checks one source may make in a window before it is refused. */
 export const PAIR_FAILURES_PER_SOURCE = 10;
@@ -26,7 +27,7 @@ export interface PairAttemptLimiter {
   /** True while `source` (or everyone) is being refused. */
   refused(source: string, now: number): boolean;
   /** Count a failed code or recovery-key check. */
-  failed(source: string, now: number): void;
+  failed(source: string, now: number, many?: boolean): void;
   /** A successful pairing clears its source's count. */
   succeeded(source: string): void;
 }
@@ -48,7 +49,9 @@ export const createPairAttemptLimiter = (): PairAttemptLimiter => {
     refused(source, now) {
       return (sources.get(source)?.coolUntil ?? 0) > now || (total?.coolUntil ?? 0) > now;
     },
-    failed(source, now) {
+    failed(source, now, many) {
+      total = bump(total, now, PAIR_FAILURES_TOTAL);
+      if (many) return;
       const entry = bump(sources.get(source), now, PAIR_FAILURES_PER_SOURCE);
       sources.delete(source);
       sources.set(source, entry);
@@ -56,7 +59,6 @@ export const createPairAttemptLimiter = (): PairAttemptLimiter => {
         const oldest = sources.keys().next().value;
         if (oldest !== undefined) sources.delete(oldest);
       }
-      total = bump(total, now, PAIR_FAILURES_TOTAL);
     },
     succeeded(source) {
       sources.delete(source);

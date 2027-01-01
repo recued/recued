@@ -296,7 +296,7 @@ import { renderDishDecision, type DishDecision } from './dish-review.js';
 import { timerView, timerOverview, type TimerView } from './auto-run-view.js';
 import { DISH_PAGE_STYLES } from './dish-page-styles.js';
 import { templatesHref } from './playbook-template-model.js';
-import { emailSetupHref } from './email-automation-entry.js';
+import { emailSetupHref, oneWordHref } from './email-automation-entry.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { focusListTarget, readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
@@ -808,6 +808,8 @@ export interface BootstrapAutomationRouteOptions {
   closureCalendars?: ClosureCalendarCallers;
   /** `triggers.create` — the modal's Add-trigger. */
   triggersCreateCaller?: RunModal.RunModalTriggersCreateCaller;
+  /** D-427 §3.5 — the connected folders, for the modal's "A file that arrives". */
+  fileFoldersCaller?: RunModal.RunModalFileFoldersCaller;
   /** D-315 §5.1 — the owner's mail templates, for the modal's "A mail fact"
    *  "Read by" picker. Absent ⇒ no template narrowing is offered. */
   mailFactTemplatesCaller?: RunModal.RunModalMailFactTemplatesCaller;
@@ -3719,6 +3721,7 @@ export const bootstrapAutomationRoute = (
       ...(opts.triggersCreateCaller !== undefined
         ? { triggersCreate: opts.triggersCreateCaller }
         : {}),
+      ...(opts.fileFoldersCaller !== undefined ? { fileFolders: opts.fileFoldersCaller } : {}),
       ...(opts.mailFactTemplatesCaller !== undefined
         ? { mailFactTemplates: opts.mailFactTemplatesCaller }
         : {}),
@@ -4578,7 +4581,7 @@ export const bootstrapAutomationRoute = (
       const origin = dishOrigin(d);
       const recipe = (recipeEntries ?? []).find(entry => entry.recipe_id === d.recipe_id)?.recipe;
       const timeZone = opts.serverTimeZone?.();
-      let next = dishNextRun(d, rows, { ...(recipe && { recipe }), ...(timeZone && { timeZone }) });
+      let next = dishNextRun(d, rows, { ...(recipe && { recipe }), ...(timeZone && { timeZone }), ...(last && { last }) });
       if (d.enabled) {
         for (const schedule of rows.schedules) {
           const first = schedule.timed_pause?.pending?.first_run_at;
@@ -4859,7 +4862,7 @@ export const bootstrapAutomationRoute = (
     const recipe = recipeEntries?.find(entry => entry.recipe_id === a.recipe_id)?.recipe;
     const overlay = dish?.inherited_config
       ? { ...dish.inherited_config, ...dish.config_overlay } : dish?.config_overlay ?? a.config_overlay;
-    return { dish, recipe, overlay, timeZone: opts.serverTimeZone?.(),
+    return { dish, recipe, overlay, timeZone: opts.serverTimeZone?.(), last: dish && dishLastRuns[dish.dish_id],
       missingDish: !!a.dish_id && !!opts.dishesListCaller && (!dish || errors.dishes !== undefined),
       missingRecipe: !!opts.recipeEntriesCaller && (!recipe || recipeEntriesError !== null),
       stale: errors.auto_run !== undefined };
@@ -6746,6 +6749,7 @@ export const bootstrapAutomationRoute = (
             exactConditions.push(['Filter', `<code>${e(text)}</code>`]);
           }
           if (t.fields && t.fields.length > 0) exactConditions.push(['Fields', e(t.fields.join(' / '))]);
+          if (t.fills !== undefined) exactConditions.push(['The file goes into', `<code>${e(t.fills)}</code>`]);
         }
         body = `
           <header class="automation-detail-header automation-trigger-heading">
@@ -6771,7 +6775,7 @@ export const bootstrapAutomationRoute = (
               ${inWorkspace ? '' : flow}
               ${t.preapproval ? renderPreapprovalButtons('event_trigger', t.trigger_id, t.preapproval.proposal_id)
                 : opts.preapprovalPrepareCaller && opts.onPreapprovalPrepared && t.lifecycle_revision !== undefined
-                    && canPreapprove('next_trigger')
+                    && canPreapprove('next_trigger') && t.fills === undefined
                   ? `<button type="button" class="automation-button" ${ACTION_ATTR}="preapprove:event_trigger" ${ROW_ID_ATTR}="${e(t.trigger_id)}">Look at the next run</button>` : ''}
               ${t.origin === 'recipe' ? '' : `<span class="automation-detail-remove">${renderDeleteButtons('event_trigger', t.trigger_id)}</span>`}
             </div>
@@ -7407,7 +7411,8 @@ export const bootstrapAutomationRoute = (
             `<a href="${e(templatesHref())}">Start from a template</a>
              <a href="${e(templatesHref('describe'))}">Describe what you want</a>
              <a href="${e(templatesHref('blank'))}">Build from scratch</a>
-             <a href="${e(emailSetupHref())}">Set up email help</a>` + addButton('schedules') + addButton('triggers'), 'primary')}
+             <a href="${e(emailSetupHref())}">Set up email help</a>
+             <a href="${oneWordHref()}">Get a one-word answer by email</a>` + addButton('schedules') + addButton('triggers'), 'primary')}
         </div>
         ${lockBanner()}
       </header>` : `

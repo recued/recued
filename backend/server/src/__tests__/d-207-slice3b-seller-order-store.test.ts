@@ -266,6 +266,20 @@ describe('D-207 slice 3b — F5: `transition` cannot reach a phase that asserts 
     }
   });
 
+  it('moves the order its public handle names, under the same rules, and nothing for a handle no order has', () => {
+    activeOffer();
+    const { order } = orders.openOrder({ offer_id: OFFER, origin_kind: 'reception_submission', origin_ref: ORIGIN, now: NOW });
+    const move = (order_handle: string, next_phase: 'cancelled' | 'paid', expected_revision = order.revision) =>
+      orders.transitionOrder({ order_handle, expected_revision, next_phase, now: NOW });
+    expect(() => move(order.order_handle, 'paid')).toThrow(/money moved/);
+    expect(() => move(order.order_handle, 'cancelled', order.revision + 1)).toThrow();
+    for (const unknown of [`oh_${'0'.repeat(64)}`, 'oh_short', order.order_key]) {
+      expect(() => move(unknown, 'cancelled')).toThrow(`no order has the handle '${unknown}'`);
+    }
+    expect(orders.getOrder(order.order_key)).toEqual(order);
+    expect(move(order.order_handle, 'cancelled').order).toMatchObject({ order_key: order.order_key, phase: 'cancelled' });
+  });
+
   /** ⛔ THE FREE PDF. The graph really does contain `awaiting_payment -> paid`, so
    *  a graph-only validator would let this through and the customer would be
    *  fulfilled without paying. The refusal must NOT depend on the graph. */

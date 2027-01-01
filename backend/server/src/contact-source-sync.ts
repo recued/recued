@@ -182,6 +182,8 @@ export type ContactSourceListOutcome =
        *  the declaration first; inventing one here would be a cursor with nothing
        *  behind it. */
       complete: boolean;
+      /** How many requests to the vendor it took; the Source rests accordingly. */
+      requests?: number;
     }
   | {
       ok: false;
@@ -206,6 +208,9 @@ export type ContactSourceAdapterResolver = (
 // ────────────────────────────────────────────────────────────────
 // Runner
 // ────────────────────────────────────────────────────────────────
+
+/** After so many people everything else the server does gets a turn (D-437). */
+const RECORDS_AT_A_TIME = 50;
 
 export interface ContactSourceSyncDeps {
   store: ContactStore;
@@ -435,6 +440,8 @@ interface ResolveDestinationInput {
    *  not create (guaranteed absent only for `hydrate_on_match` — the runner
    *  refused the cycle otherwise). */
   rowSource: ContactSource | undefined;
+  /** The Source is being read for the first time: a person it brings starts no recipe. */
+  first_reading: boolean;
   now: number;
 }
 
@@ -468,7 +475,7 @@ interface ResolveDestinationInput {
  *     contact book belongs in your contact graph. `hydrate_on_match` says the
  *     opposite (a 10k-row CRM is mostly strangers) and stops here. */
 const resolveDestination = (input: ResolveDestinationInput): Destination => {
-  const { store, record, declaration, key, matched, prior, rowSource, now } = input;
+  const { store, record, declaration, key, matched, prior, rowSource, first_reading, now } = input;
 
   // 1. THE ADDRESS WINS.
   if (matched !== null) {
@@ -561,6 +568,7 @@ const resolveDestination = (input: ResolveDestinationInput): Destination => {
         ...(address === null && hasPhone ? { identity_status: 'partial' as const } : {}),
       },
       now,
+      first_reading ? { in_drain: true } : {},
     );
     return {
       kind: 'contact',
@@ -648,8 +656,25 @@ export const runContactSourceSync = async (
   const { store, listContacts, syncState } = deps;
   const now = deps.now ?? ((): number => Date.now());
   const { source_id, connection_name, declaration } = input;
+  // What an address book held when it was connected is no news (D-437 ruling 3), and it has not been read before its list
+  // was once followed to the end. An older version stopped at the 1,000th person, every time. A cycle that was refused
+  // read nothing, and leaves no counts.
+  const first_reading = syncState.get(source_id)?.last_cycle?.complete !== true;
 
   syncState.markStarted(source_id, now());
+
+  /** Its connection can be removed at any moment in which this waits, and its health row goes with it. What it brought
+   *  may be going as well, so nothing more is saved. */
+  const removed = (): boolean => syncState.get(source_id) === null;
+  const stopped: ContactSourceSyncResult = { ok: false, kind: 'unavailable', reason: 'its connection was removed meanwhile' };
+  let handled = 0;
+  /** Gives everything else the server does a turn after every so many people. False: stop here. */
+  const goOn = async (): Promise<boolean> => {
+    handled += 1;
+    if (handled % RECORDS_AT_A_TIME !== 0) return true;
+    await new Promise<void>((done) => { setImmediate(done); });
+    return !removed();
+  };
 
   /** Refuse the cycle — and RECORD the refusal. Every one of these guards exists to
    *  turn a silent zero-import into a loud failure, and returning the reason to a
@@ -722,6 +747,7 @@ export const runContactSourceSync = async (
     vendor: declaration.vendor,
     declaration,
   });
+  if (removed()) return stopped;
   if (!outcome.ok) return refuse(outcome.kind, outcome.reason);
 
   // ── 5. Per record: key → verify → match → re-point → hash-skip → dedupe ──
@@ -768,6 +794,8 @@ export const runContactSourceSync = async (
   let repointed = 0;
 
   for (const record of outcome.records) {
+    // eslint-disable-next-line no-await-in-loop
+    if (!await goOn()) return stopped;
     // Key FIRST — a record that fails anything downstream is still PRESENT and must
     // never enter the delete diff as absent. A record with no key is UNKEYABLE:
     // counted, and it fail-closes the delete proof below (a record we cannot key is
@@ -834,6 +862,7 @@ export const runContactSourceSync = async (
       matched,
       prior,
       rowSource,
+      first_reading,
       now: now(),
     });
 
@@ -970,6 +999,8 @@ export const runContactSourceSync = async (
   let linked = 0;
 
   for (const staged of winners.values()) {
+    // eslint-disable-next-line no-await-in-loop
+    if (!await goOn()) return stopped;
     // The hash-skip is an OPTIMISATION over a contact whose record set for this
     // Source did not move. If a sibling record just disconnected or re-pointed away,
     // this winner is the Source's NEW best record for that person — and the Source's
@@ -1079,6 +1110,8 @@ export const runContactSourceSync = async (
   // platform record to link to.
   if (declaration.vendor_entity !== null) {
     for (const staged of toMirror) {
+      // eslint-disable-next-line no-await-in-loop
+      if (!await goOn()) return stopped;
       if (!staged.changed && !resettled.has(staged.contact_id)) continue;
       if (failedKeys.has(staged.key)) continue;
       try {
@@ -1109,6 +1142,8 @@ export const runContactSourceSync = async (
   // contributions failed (the raw payload is the audit trail, and the input to a
   // re-derive after a mapping fix — no re-fetch needed).
   for (const staged of toMirror) {
+    // eslint-disable-next-line no-await-in-loop
+    if (!await goOn()) return stopped;
     if (!staged.changed && !resettled.has(staged.contact_id)) continue;
     // 🔑 The retry guard (see `failedKeys`). Mirroring a record whose write failed
     // would advance its snapshot_hash, and the next cycle would hash-skip it forever.
@@ -1145,7 +1180,11 @@ export const runContactSourceSync = async (
   // ONE materialize per touched contact, after every contribution for them has
   // landed. Materializing per-write would re-project the same person N times and,
   // worse, briefly project them from a HALF-written contribution set.
-  for (const contact_id of touched) store.materializeContactProjection(contact_id, now());
+  for (const contact_id of touched) {
+    // eslint-disable-next-line no-await-in-loop
+    if (!await goOn()) return stopped;
+    store.materializeContactProjection(contact_id, now());
+  }
 
   // ── 8. RECORD the cycle (D-205 item #1) ───────────────────────
   // Everything above this line was already true; the outcome simply had nowhere to
@@ -1169,6 +1208,7 @@ export const runContactSourceSync = async (
     mirror_failed,
     linked,
     complete: outcome.complete,
+    ...(outcome.requests === undefined ? {} : { requests: outcome.requests }),
   };
   // A DEGRADED cycle still landed its good rows — but it does not bump
   // `last_success_at`, so the freshness reader treats the Source as stale however
@@ -1188,6 +1228,11 @@ export const runContactSourceSync = async (
 
 export const contactSourceSyncTaskId = (source_id: string): string =>
   `contact-source-sync.${source_id}`;
+
+/** How long a Source rests after a walk for each request it took, and at most (D-437). Up to ten requests, it is walked in
+ *  every cycle of a quarter of an hour. */
+const REST_PER_REQUEST_MS = 80_000;
+const LONGEST_REST_MS = 3 * 60 * 60_000;
 
 const buildContactSourceSyncTask = (
   deps: ContactSourceSyncDeps,
@@ -1215,7 +1260,12 @@ const buildContactSourceSyncTask = (
     // outcome" over a runner whose every count was dropped on the floor, which is
     // how a leaf that forgot a promised field could fail every record, every cycle,
     // in silence. The claim is now backed.
-    await runContactSourceSync({ ...deps, now: deps.now ?? ctx.now }, input);
+    const now = deps.now ?? ctx.now;
+    const last = deps.syncState.get(input.source_id);
+    const rest = Math.min((last?.last_cycle?.requests ?? 0) * REST_PER_REQUEST_MS, LONGEST_REST_MS);
+    if (last?.degraded !== false || now() - (last.last_sync_started_at ?? 0) >= rest) {
+      await runContactSourceSync({ ...deps, now }, input);
+    }
     return { status: 'complete', cursor: { kind: 'complete' } };
   },
 });

@@ -81,7 +81,7 @@ import type {
 // `ConnectionRow` (a backend type). `deriveDependencyReadAdmissions` is the
 // shared source-dependency read admission (D-192 Slice 7) the consent-disclosure
 // UIs also call, so the gate and the disclosure can never drift.
-import { catalogSlugForVendor, deriveDependencyReadAdmissions } from '@recued/contracts';
+import { catalogSlugForVendor, connectionViewFromRow, deriveDependencyReadAdmissions, isAnotherServices } from '@recued/contracts';
 import { RECEPTION_LOCAL_BASE_URL } from '@recued/ingredients';
 import { resolveConnectionVendor, type ConnectionStoreSqlite } from './storage/connection-store.js';
 import type { ContractGrantStore } from './storage/contract-grant-store.js';
@@ -272,6 +272,10 @@ export const deriveGroupGatedOperations = (
   return out;
 };
 
+/** What the profiles read of the bindings. `serviceOf` is left out by a store that knows no packs. */
+type CatalogBindings = Pick<ConnectionCatalogBindingStore, 'resolveCatalogSlug' | 'list'>
+  & Partial<Pick<ConnectionCatalogBindingStore, 'serviceOf'>>;
+
 export interface WireCatalogOperationProfilesInput {
   /** The connection store to scan + observe. */
   connectionStore: ConnectionStoreSqlite;
@@ -298,7 +302,7 @@ export interface WireCatalogOperationProfilesInput {
    *  catalog is gateway-dispatchable. Registered vendors resolve via `config.vendor`;
    *  local catalogs resolve via this store (keyed by connection name). Omitted →
    *  registered-vendor-only seeding (the pre-gap-#2 behaviour). */
-  connectionCatalogBindingStore?: Pick<ConnectionCatalogBindingStore, 'resolveCatalogSlug' | 'list'>;
+  connectionCatalogBindingStore?: CatalogBindings;
 }
 
 /** The deps subset needed to derive + write ONE connection's operation profile. */
@@ -410,9 +414,13 @@ const rowsOf = (
  *  (`reception-<kind>`, whose surface is the local-dispatch sentinel the executor
  *  routes in process, `RECEPTION_LOCAL_BASE_URL`), runs on its name alone and keeps
  *  its profile with no row, as it was built to (D-173 cold start). Any other catalog's
- *  profile seeds once its row is set up (the upsert observer below). */
+ *  profile seeds once its row is set up (the upsert observer below).
+ *
+ *  ⛔ Nor does it count on a row that is certainly another service's (`isAnotherServices`, D-443): the name of a deleted
+ *  account, given to a new one of another service, brought the pack's requests to that service. The binding stays, so the
+ *  name works again for whoever gives it back. */
 const catalogsServedBy = (
-  bindingStore: Pick<ConnectionCatalogBindingStore, 'resolveCatalogSlug' | 'list'> | undefined,
+  bindingStore: CatalogBindings | undefined,
   connectionName: string,
   rows: ConnectionRowsOf,
   getManifest: (slug: string) => IngredientManifest | null | undefined,
@@ -424,7 +432,9 @@ const catalogsServedBy = (
     if (binding.connection_name !== connectionName || out.includes(binding.catalog_slug)) continue;
     const surface = getManifest(binding.catalog_slug)?.surfaces?.api;
     const needsNoRow = surface === undefined || surface.default_base_url === RECEPTION_LOCAL_BASE_URL;
-    if (needsNoRow || (surface.transport === 'mcp' ? rows.mcp : rows.api !== null)) {
+    const service = rows.api === null ? undefined : bindingStore?.serviceOf?.(binding);
+    if (needsNoRow || (surface.transport === 'mcp' ? rows.mcp
+      : rows.api !== null && !(service && isAnotherServices(service, connectionViewFromRow(rows.api))))) {
       out.push(binding.catalog_slug);
     }
   }
@@ -621,7 +631,7 @@ export const createSeededCatalogOperationProfileStore = (input: {
   /** D-170 gap #2 — connection → local composition-catalog bindings, so a
    *  private/local catalog connection is seeded + dispatchable. Omit for
    *  registered-vendor-only seeding. */
-  connectionCatalogBindingStore?: Pick<ConnectionCatalogBindingStore, 'resolveCatalogSlug' | 'list'>;
+  connectionCatalogBindingStore?: CatalogBindings;
 }): SeededCatalogOperationProfiles => {
   const profileStore = createInMemoryConnectionOperationProfileStore();
   const { reconcileConnectionProfile } = wireCatalogOperationProfiles({

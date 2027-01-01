@@ -1170,7 +1170,7 @@ describe('D-337 §7.9, §7.10, §7.17 — through the real queue and orchestrato
       ...(now !== undefined ? { now } : {}),
     });
     carry = createCarriedHeldResults({ turns, queue });
-    return { queue, turns, continuations, notes };
+    return { queue, turns, continuations, notes, orchestrator };
   };
   const world = (session: string) => {
     const db = new Database(':memory:');
@@ -1184,6 +1184,32 @@ describe('D-337 §7.9, §7.10, §7.17 — through the real queue and orchestrato
     expect(live).toEqual([]);
   }, { timeout: 8_000, interval: 10 });
   const DONE = 'The action that waited for your approval, "Add a calendar event", is done.';
+
+  it('reads the clock of the message it goes on from, a continuation of a continuation too', async () => {
+    const { db, chatStore } = world('s1');
+    const packets: Packet[] = [];
+    const live = boot(db, chatStore, async (_manifest, aiInput) => {
+      const packet = packetOf(aiInput);
+      if (packet !== undefined) packets.push(packet);
+      return said('Fine.');
+    });
+    const clock = (packet: Packet | undefined) => JSON.stringify(packet).match(/[+-]\d\d:\d\d(?=[^\d])/u)?.[0];
+    try {
+      // Kathmandu: no server of a test stands on +05:45.
+      const { turn_id } = await live.orchestrator.runTurn({ session_id: 's1', message: 'Lunch with Marta at one.',
+        picker_state: { current: 'self' }, time_zone: 'Asia/Kathmandu' });
+      await settled(live.queue, 's1');
+      for (const [run_id, from] of [['run-a', turn_id], ['run-b', undefined]] as const) {
+        const before = (await live.queue.snapshot('s1')).turns.at(-1)!.turn_id;
+        await live.continuations.continueWith(continuation({ run_id, turn_id: from ?? before }));
+        await settled(live.queue, 's1');
+      }
+      expect(packets.map(clock)).toEqual(['+05:45', '+05:45', '+05:45']);
+    } finally {
+      live.queue.close();
+      db.close();
+    }
+  });
 
   it('§7.9 — interrupted before it acted, it runs once more when the server is back', async () => {
     const { db, chatStore } = world('s1');

@@ -29,6 +29,8 @@ export interface ComposeCanonicalCrmReconciliationInput {
   crmRecordMirror: CrmRecordMirrorStore | undefined;
   /** The shared vendor connection lookup published by `composeVendorSubstrate`. */
   lookupConnection: ConnectionLookup | undefined;
+  /** `AppContext.registerWorkEntitySourceReconcilerRef`: what runs right after a pack is installed. */
+  registerReconciler?: ((fn: (connectionName: string) => void) => void) | undefined;
 }
 
 export const composeCanonicalCrmReconciliation = (
@@ -59,5 +61,6 @@ export const composeCanonicalCrmReconciliation = (
     pollDeps,
     getPriorHashes: (scope) => crmRecordMirror.listSnapshotHashes(scope),
     resolveRegistry,
+    registerReconciler: input.registerReconciler,
   });
 };

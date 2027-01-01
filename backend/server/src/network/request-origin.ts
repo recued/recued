@@ -10,11 +10,11 @@ import { isOwnNetworkAddress } from './resolve-lan-address.js';
 
 type Origin = Pick<IncomingMessage, 'headers' | 'socket'>;
 
-const headerText = (value: string | string[] | undefined): string | undefined =>
+export const headerText = (value: string | string[] | undefined): string | undefined =>
   Array.isArray(value) ? value.join(',') : value;
 
 /** `192.0.2.1`, `192.0.2.1:4711`, `2001:db8::1` or `[2001:db8::1]:4711`. */
-const hopAddress = (raw: string): string => {
+export const hopAddress = (raw: string): string => {
   const text = raw.trim().replace(/^"|"$/gu, '');
   const bracketed = /^\[([^\]]+)\](?::\d+)?$/u.exec(text);
   if (bracketed !== null) return bracketed[1]!;

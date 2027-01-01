@@ -1074,7 +1074,7 @@ export const makeDishHandlers = (
     handlers: {
       'dishes.list': async (args) => ({
         ...await listDishes(deps, args),
-        ...(deps.recipeAiAutomation && { automation_limits: { booking_days: true as const, draft_only: true as const } }),
+        ...(deps.recipeAiAutomation && { automation_limits: { booking_days: true as const, draft_only: true as const, email_steps: true as const, one_word_answers: true as const } }),
       }),
       'dishes.create': async (args) => createDish(deps, args),
       'dishes.update': async (args) => {

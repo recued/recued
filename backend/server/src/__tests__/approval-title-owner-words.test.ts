@@ -115,7 +115,7 @@ const card = (risk_tier: string, title?: string, text?: string, named?: 'named')
 describe('an approval in the owner\'s words, on the card', () => {
   for (const [tier, title] of [
     ['admin', 'Approve: Send a composed email — changes account settings or access'],
-    ['destructive', 'Approve: Send a composed email — cannot be undone'],
+    ['destructive', 'Approve: Send a composed email — can’t always be undone'],
   ] as const) {
     it(`${tier}: titled by the recipe, and approving takes a second click`, () => {
       const c = card(tier);
@@ -220,9 +220,9 @@ describe('a held run records its recipe\'s title, and its ask is titled by it', 
       trigger_source: 'chat', execution_source: owner,
     } as never);
     expect(response.awaiting_approval).toBe(true);
-    expect(checkpoints[0]!.preflight_context?.recipe_title).toBe('Send mail');
+    expect(checkpoints[0]!.preflight_context?.recipe_title).toBe('Send an email');
     const message = (ask.mock.calls[0] as unknown as [{ title?: string }])[0];
-    expect(message.title).toBe('Approve: Send mail');
+    expect(message.title).toBe('Approve: Send an email');
     expect(message.title).not.toContain('Run Ingredient');
   });
 });
@@ -397,10 +397,10 @@ describe('a body in the owner\'s words, read by the card', () => {
     expect(allText(c.el).some((t) => t.includes('Technical:'))).toBe(false);
   });
 
-  it('the summary names the action as its manifest does, not by its id', () => {
+  it('the summary names the action in words, not by its id', () => {
     const c = card('write', undefined, undefined, 'named');
-    expect(c.action_name).toBe('Send mail');
-    expect(rows(summaryOf(c.el))[0]).toEqual(['Action', 'Send mail']);
+    expect(c.action_name).toBe('Send an email');
+    expect(rows(summaryOf(c.el))[0]).toEqual(['Action', 'Send an email']);
     expect(allText(summaryOf(c.el)).join(' ')).not.toContain('mail-send');
     expect(rows(technicalOf(c.el))).toEqual(expect.arrayContaining([['Action', 'mail-send']]));
     countsItsRows(c.el);
@@ -418,7 +418,7 @@ describe('a body in the owner\'s words, read by the card', () => {
     expect(c.answered).toEqual(['approve']);
     // A newer server names it even there, and the id moves to the technical bits.
     const named = card('write', undefined, older, 'named');
-    expect(rows(summaryOf(named.el))[0]).toEqual(['Action', 'Send mail']);
+    expect(rows(summaryOf(named.el))[0]).toEqual(['Action', 'Send an email']);
     expect(rows(technicalOf(named.el))).toEqual(expect.arrayContaining([['Action', 'mail-send']]));
     countsItsRows(named.el);
   });

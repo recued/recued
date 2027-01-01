@@ -11,6 +11,7 @@ import { getAccessToken, getGrantedScopes, keyPrefix, assertNoPermissionCleanup,
 import { readOAuthAppId } from './collections/mail/oauth.js';
 import { collectionAuthenticationLocks } from './collection-authentication-locks.js';
 import { makeBoundedOriginHttpFetcher } from './bounded-origin-http-fetcher.js';
+import { refusesSignIn } from './sign-in-refusal.js';
 import { createAuthenticationRepairActionStore } from './authentication-repair-action-store.js';
 import { collectionOAuthBinding, collectionOAuthSourceName, type CollectionOAuthSources, type CollectionOAuthTransport } from './collection-oauth-sources.js';
 import { collectionProvider, collectionIdentityUrl, collectionAbilities, collectionSelections, collectionScopesCover,
@@ -156,7 +157,7 @@ export const createCollectionAuthenticationService = (deps: {
         }
         const authenticated: HttpFetcher = async (url, init) => {
           await assertActive(); const response = await fetcher(url, init);
-          if (response.status === 401 || response.status === 403) throw new RpcError('credential_verification_failed', 'Saved authentication could not read this collection.',
+          if (await refusesSignIn(response, now())) throw new RpcError('credential_verification_failed', 'Saved authentication could not read this collection.',
             422, 'collection.connection.managedOAuth', { verification_status: 'auth_failed' });
           return response;
         };
@@ -167,7 +168,7 @@ export const createCollectionAuthenticationService = (deps: {
           && !matchingCollectionAccount(JSON.parse(recorded.identity_json) as ManagedOAuthAccountIdentity, identity)) throw changed();
         await verifyCollectionReads(row, authenticated, grants);
         await assertActive(); const control = await anonymous(collectionIdentityUrl(row), { method: 'GET' });
-        if (control.status !== 401 && control.status !== 403) throw new RpcError('credential_verification_failed', 'This check did not prove protected account access.',
+        if (!await refusesSignIn(control, now())) throw new RpcError('credential_verification_failed', 'This check did not prove protected account access.',
           422, 'collection.connection.managedOAuth', { verification_status: 'unknown' });
         await assertActive();
         return [{ kind: 'collection_read', status: 'passed' }, { kind: 'write_permissions', status: 'unconfirmed', reason: 'not_executed' }];

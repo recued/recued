@@ -285,6 +285,7 @@ import {
   createCommitmentEvidenceLedger,
   type CommitmentEvidenceLedger,
 } from '../storage/commitment-evidence-ledger.js';
+import { vendorWaits } from '../vendor-waits.js';
 import { wireMessengerCommitmentFunnel } from '../wire-messenger-commitment-funnel.js';
 import {
   createMessageCommitmentLedger,
@@ -1363,6 +1364,8 @@ export const composeAppContext = (
     wireConnectionGrantCleanup(connectionStoreRef, contractGrantStoreRef);
     // D-320 — a deleted connection is no pack's default any more.
     wirePackConnectionDefaultCleanup(connectionStoreRef, createPackConnectionDefaultStore(contractStoreRef));
+    // D-437 §4.7 — another account under the same name does not wait for what this one's vendor asked.
+    connectionStoreRef.addOnDelete((_kind, name) => { vendorWaits(db).clear([name]); });
     // D-170 gap #2 — the connection→local-catalog binding store (stateless wrapper
     // over the same contract store). The binding SURVIVES a connection delete (it is
     // install-state, written by the install planner from the composition's

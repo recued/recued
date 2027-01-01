@@ -14,6 +14,7 @@ import {
 import type { MailSendInput, MailSendResult } from '../collections/mail/mail-collection.js';
 import { mailChatAnswerReferences, mailChatAnswerSubject } from '../mail-chat-door/answers.js';
 import { ownIdsIn } from './goal-codes.js';
+import { amountsReadNowhere, amountsToCheck } from './goal-figures.js';
 
 export interface GoalMailbox {
   readonly slug: string;
@@ -82,6 +83,15 @@ export interface GoalEmailArgs extends Record<string, unknown> {
   readonly reconciliation_id: string;
 }
 
+/** Whether this address stands in a text, and not as a part of another one. */
+export const namesAddress = (said: string, address: string): boolean => {
+  const all = said.toLowerCase(); const one = address.toLowerCase();
+  for (let from = all.indexOf(one); one !== '' && from >= 0; from = all.indexOf(one, from + 1)) {
+    if (!/[\p{L}\p{N}._%+-]$/u.test(all.slice(0, from)) && !/^(?:[\p{L}\p{N}-]|\.[\p{L}\p{N}])/u.test(all.slice(from + one.length))) return true;
+  }
+  return false;
+};
+
 /** Exactly what an email says and to whom: the same again is the same email. */
 export const goalEmailDigest = (args: Pick<GoalEmailArgs, 'to' | 'subject' | 'text'>): string =>
   createHash('sha256').update(JSON.stringify([args.to, args.subject, args.text])).digest('hex');
@@ -91,8 +101,10 @@ export const goalEmailId = (goal_id: string, digest: string): string => `goal:${
 
 const NAME_SHOWN = 60;
 
-/** The email as its owner is asked about it, or what the goal's turn has to put right first. */
-export const prepareGoalEmail = async (mail: GoalMail, goal_id: string, raw: Record<string, unknown>):
+/** The email as its owner is asked about it, or what the goal's turn has to put right first. `foundBy`: who found an address
+ *  for the goal that its owner has neither had an email from nor has among their contacts (§5.13). `read`: what its AI read before it
+ *  wrote, so that an amount which stands in none of it is named above the email (§5.8). */
+export const prepareGoalEmail = async (mail: GoalMail, goal_id: string, raw: Record<string, unknown>, foundBy?: (address: string) => Promise<string | undefined>, read?: readonly unknown[]):
 Promise<{ readonly args: GoalEmailArgs; readonly rows: readonly AiAutomationAskRow[] } | { readonly problem: string }> => {
   const to = aiAutomationAddressOf(raw.to); const subject = text(raw.subject).replace(/\s+/gu, ' '); const body = text(raw.text);
   if (!ADDRESS.test(to)) return { problem: 'Give the one address it goes to, such as name@example.com.' };
@@ -142,13 +154,17 @@ Promise<{ readonly args: GoalEmailArgs; readonly rows: readonly AiAutomationAskR
   }
   // Its address first, and whole: a contact can carry any name a stranger gave themselves, another address too.
   const name = (mail.nameOf(to) ?? '').replace(/\s+/gu, ' ').trim(); const known = name !== '' && !name.includes('@');
+  const found = name !== '' || answered !== undefined || mail.newestFrom(to) !== undefined ? undefined : await foundBy?.(to);
+  const check = read === undefined ? undefined : amountsToCheck(amountsReadNowhere(`${subject}\n${body}`, read));
   return {
     args: { ...made, from: box.address, ...(answers !== undefined ? { answers } : {}), reconciliation_id },
     rows: [
       { label: 'To', value: known ? `${to} (${name.length > NAME_SHOWN ? `${name.slice(0, NAME_SHOWN - 1)}…` : name})` : to },
+      ...(found !== undefined ? [{ label: 'Address found by', value: found }] : []),
       { label: 'From', value: box.address },
       ...(answered !== undefined ? [{ label: 'Answers', value: answered.subject.trim() === '' ? 'An email without a subject' : answered.subject.trim() }] : []),
       { label: 'Subject', value: subject },
+      ...(check !== undefined ? [check] : []),
       { label: 'Email', value: body, ai_written: true as const },
     ],
   };

@@ -6,6 +6,10 @@ export const AUTOMATION_REVIEW_VERSION = 3 as const;
 export interface AutomationDeskLimits {
   booking_days?: true;
   draft_only?: true;
+  /** D-444 — a start on a mail fact is kept with the automation it follows. */
+  email_steps?: true;
+  /** D-444 §10 — a template can read a word that stands alone, and ask the owner about any other answer. */
+  one_word_answers?: true;
 }
 export const AUTOMATION_SELECTION_LIMIT = 50;
 export const AUTOMATION_REPORT_LIMIT = 500;

@@ -189,7 +189,9 @@ export interface SellerOrderConfirmRefundInput {
 }
 
 export interface SellerOrderTransitionInput {
-  readonly order_key: string;
+  /** Which order: its key, or its handle, the name a paid order's event gives it. */
+  readonly order_key?: string;
+  readonly order_handle?: string;
   readonly expected_revision: number;
   readonly next_phase: SellerOrderPhase;
   readonly error_code?: string | null;
@@ -236,6 +238,8 @@ export interface SellerOrderListQuery {
   readonly phase?: SellerOrderPhase;
   readonly origin_kind?: SellerOrderOriginKind;
   readonly origin_ref?: string;
+  /** The orders that gave this customer their access. */
+  readonly customer_id?: string;
   readonly limit?: number;
   readonly offset?: number;
 }
@@ -254,13 +258,13 @@ export interface SellerOrderStore {
    *  newest when several name it; null when none does. A dispute names the payment it disputes. */
   getOrderByPayment(provider: string, provider_payment_id: string): SellerOrder | null;
   listOrders(query?: SellerOrderListQuery): SellerOrder[];
-  /** D-309 — when a customer's PAID orders for one package were paid, first and
-   *  last; null when there are none. The key is the order's own snapshot of what
-   *  it sold, so a customer since moved to another package has none for it. */
-  paidOrderSpan(input: {
+  /** D-309 — when a customer's PAID orders for one package were paid, the earliest
+   *  first. The key is the order's own snapshot of what it sold, so a customer since
+   *  moved to another package has none for it. */
+  paidOrderTimes(input: {
     readonly customer_id: string;
     readonly entitlement_key: string;
-  }): { readonly first_paid_at: number; readonly last_paid_at: number } | null;
+  }): readonly number[];
   quoteOrder(input: SellerOrderQuoteInput): SellerOrderMutationResult;
   attachOrderPayment(input: SellerOrderAttachPaymentInput): SellerOrderMutationResult;
   confirmOrderPayment(input: SellerOrderConfirmPaymentInput): SellerOrderMutationResult;
@@ -413,10 +417,10 @@ export const createSellerOrderStore = (
   const getOrderByPaymentStmt = db.prepare(
     `SELECT * FROM ${SELLER_ORDERS_TABLE} WHERE provider = ? AND provider_payment_id = ? ORDER BY created_at DESC LIMIT 1`,
   );
-  const paidOrderSpanStmt = db.prepare(`
-    SELECT MIN(paid_at) AS first_paid_at, MAX(paid_at) AS last_paid_at
-      FROM ${SELLER_ORDERS_TABLE}
+  const paidOrderTimesStmt = db.prepare(`
+    SELECT paid_at FROM ${SELLER_ORDERS_TABLE}
      WHERE customer_id = ? AND entitlement_key = ? AND paid_at IS NOT NULL
+     ORDER BY paid_at
   `);
   const getOfferStmt = db.prepare(
     `SELECT * FROM ${SELLER_OFFERS_TABLE} WHERE offer_id = ?`,
@@ -434,6 +438,12 @@ export const createSellerOrderStore = (
 
   const readOrder = (order_key: string): SellerOrder | null => {
     const row = getOrderStmt.get(order_key) as OrderRow | undefined;
+    return row === undefined ? null : orderFromRow(row);
+  };
+
+  const readOrderByHandle = (order_handle: string): SellerOrder | null => {
+    if (!isSellerOrderHandle(order_handle)) return null;
+    const row = getOrderByHandleStmt.get(order_handle) as OrderRow | undefined;
     return row === undefined ? null : orderFromRow(row);
   };
 
@@ -613,11 +623,7 @@ export const createSellerOrderStore = (
       return isSellerOrderKey(order_key) ? readOrder(order_key) : null;
     },
 
-    getOrderByHandle(order_handle) {
-      if (!isSellerOrderHandle(order_handle)) return null;
-      const row = getOrderByHandleStmt.get(order_handle) as OrderRow | undefined;
-      return row === undefined ? null : orderFromRow(row);
-    },
+    getOrderByHandle: readOrderByHandle,
 
     getOrderByPayment(provider, provider_payment_id) {
       if (provider === '' || provider_payment_id === '') return null;
@@ -625,12 +631,9 @@ export const createSellerOrderStore = (
       return row === undefined ? null : orderFromRow(row);
     },
 
-    paidOrderSpan(input) {
-      const row = paidOrderSpanStmt.get(input.customer_id, input.entitlement_key) as
-        { first_paid_at: number | null; last_paid_at: number | null };
-      return row.first_paid_at === null || row.last_paid_at === null
-        ? null
-        : { first_paid_at: row.first_paid_at, last_paid_at: row.last_paid_at };
+    paidOrderTimes(input) {
+      return (paidOrderTimesStmt.all(input.customer_id, input.entitlement_key) as { paid_at: number }[])
+        .map((row) => row.paid_at);
     },
     listOrders(query = {}) {
       const clauses: string[] = [];
@@ -650,6 +653,10 @@ export const createSellerOrderStore = (
       if (query.origin_ref !== undefined) {
         clauses.push('origin_ref = @origin_ref');
         params.origin_ref = query.origin_ref;
+      }
+      if (query.customer_id !== undefined) {
+        clauses.push('customer_id = @customer_id');
+        params.customer_id = query.customer_id;
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
       // ⛔ The clamp lives in `@recued/contracts` so the owner rpc's `truncated`
@@ -991,7 +998,14 @@ export const createSellerOrderStore = (
           ? null
           : requireBoundedString(input.error_code, 'error_code', 256);
 
-      return mutate(input.order_key, input.expected_revision, input.now, (order) => {
+      const order_key = input.order_handle === undefined
+        ? requireOrderKey(input.order_key)
+        : readOrderByHandle(input.order_handle)?.order_key;
+      if (order_key === undefined) {
+        throw new SellerStoreValidationError(`no order has the handle '${String(input.order_handle)}'`);
+      }
+
+      return mutate(order_key, input.expected_revision, input.now, (order) => {
         if (order.phase === input.next_phase) return null;
         if (!isSellerOrderTransitionAllowed(order.phase, input.next_phase)) {
           throw new SellerStoreValidationError(

@@ -164,9 +164,9 @@ describe('a collector hint grounded in the cleaned page', () => {
       navigate: async address => page(address), assertActive() {} });
     expect(result.complete).toBe(true);
     expect(result.records.map(record => record.values)).toEqual([
-      { headline: 'Notice', time: '08:30 UTC', headline_href: '/bulletin/early' },
-      { headline: 'Notice', time: '09:15 UTC', headline_href: '/bulletin/late' },
-      { headline: 'Notice', time: '22:40 UTC', headline_href: '/bulletin/night' },
+      { headline: 'Notice', time: '08:30 UTC', datetime_attribute: '2025-02-01T08:30:00Z', headline_href: '/bulletin/early' },
+      { headline: 'Notice', time: '09:15 UTC', datetime_attribute: '2025-02-01T09:15:00Z', headline_href: '/bulletin/late' },
+      { headline: 'Notice', time: '22:40 UTC', datetime_attribute: '2025-02-01T22:40:00Z', headline_href: '/bulletin/night' },
     ]);
     expect(result.linked_targets).toEqual({ field: 'headline_href', urls: [
       'https://example.com/bulletin/early', 'https://example.com/bulletin/late', 'https://example.com/bulletin/night',
@@ -184,6 +184,25 @@ describe('a collector hint grounded in the cleaned page', () => {
     expect(unresolved.complete).toBe(true);
     expect(unresolved.linked_targets).toBeUndefined();
     expect(unresolved.records.every(record => record.link_url === undefined)).toBe(true);
+  });
+
+  it('keeps the authored offset and requires an explicit choice between publication and edit times', async () => {
+    const listing = ['A', 'B', 'C'].map(id => '<article><span class="name">' + id + '</span>'
+      + '<time class="posted" datetime="2026-03-04T23:30:00-08:00">Yesterday</time>'
+      + '<time class="edited" datetime="2026-03-05T09:00:00Z">Today</time></article>').join('');
+    const hint = browserCollectHint(listing, url)!;
+    expect(Object.values(hint.step.fields).some(field => field.attribute === 'datetime')).toBe(false);
+    const read = (html: string) => {
+      const parsed = parseBrowserCollectSpec({ items: 'article', max_pages: 1,
+        fields: { name: '.name', published: { selector: 'time.posted', attribute: 'datetime' } } });
+      if (!parsed.ok) throw new Error(parsed.error);
+      return collectBrowserPages({ spec: parsed.spec, assertActive() {}, navigate: vi.fn(),
+        read: async () => ({ page: '7:DOC1', url, title: 'News', html, truncated: false }) });
+    };
+    const result = await read(listing);
+    expect(result.records[0]?.values).toEqual({ name: 'A', published: '2026-03-04T23:30:00-08:00' });
+    expect(await read(listing.replace(' datetime="2026-03-04T23:30:00-08:00"', '')))
+      .toMatchObject({ complete: false, count: 0, stop_reason: 'missing_field:published' });
   });
 
   it('collects the text of a paginated native list using its observed item scope', async () => {

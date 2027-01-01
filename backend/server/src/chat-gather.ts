@@ -21,7 +21,9 @@
  *  known (`readsOnceAsked`), and the round's end gives it that (`heldOnceAsked`), so the model is
  *  told what a single held call's result tells it. */
 
-import { TIER1_HOLD_CATALOG_SLUG, triggerPreapprovalTier1Op, type ChatDispatchResult } from '@recued/contracts';
+import {
+  TIER1_HOLD_CATALOG_SLUG, triggerPreapprovalTier1Op, type ChatDispatchResult, type ExecutionSource, type Tier1ToolName,
+} from '@recued/contracts';
 import {
   raiseGatheredPreflightAsk,
   raisePreflightAsk,
@@ -29,7 +31,10 @@ import {
   type PreflightNotifier,
 } from '@recued/gateway';
 
-import { conversationCarriesOn, earlierCallWaits, ROUND_GATHER_STATE } from './chat-carries-on.js';
+import {
+  CHAT_CARD_STATE, conversationCarriesOn, earlierCallWaits, isOwnAppChatSource, isOwnMessengerSource, ROUND_GATHER_STATE,
+} from './chat-carries-on.js';
+import { withChangeMarks } from './chat-output-policy.js';
 import { isRunQuestionGatherKey, raiseGatheredRunQuestionAsk } from './run-question.js';
 
 /** One held call kept for its round's end. */
@@ -44,6 +49,9 @@ export interface DeferredHold extends GatheredHoldAsk {
   readonly link: (ask_id: string) => Promise<void>;
   /** Where a raised ask went (D-329), read as the hold's own raise reads it. */
   readonly askChannels?: (ask_id: string) => Promise<readonly string[] | undefined>;
+  /** D-433 — does it still wait for an approval, with none of its own out? It can be answered in the app before the round or
+   *  the reply that keeps it asks. Absent: it does. */
+  readonly stillWaits?: () => Promise<boolean>;
 }
 
 /** A kept hold, as its round knows it: the call that made it. */
@@ -165,6 +173,8 @@ export const roundAccepts = (
 ): boolean => {
   const round = roundOf(turn_state);
   if (round === undefined || round.closed || earlierCallWaits(turn_state)) return false;
+  // D-433 — nor while the reply's card has a line: what is asked on its own comes once that is answered.
+  if ((cardOf(turn_state)?.members.length ?? 0) > 0) return false;
   const [first] = round.members;
   return first === undefined || (first.call_key === call_key && (op_key === undefined || first.op_key === op_key));
 };
@@ -181,6 +191,56 @@ export const deferToRound = (turn_state: Map<string, unknown> | undefined, membe
   }
   round.members.push(member);
   return true;
+};
+
+/** D-433 — a card with this many lines takes no more: a further change is asked for once it is answered (slice K). ⚠ Changes a
+ *  round makes at the same moment (`TIER1_CONCURRENCY_SAFE`) join together and can pass it. None is hidden by that: an approval
+ *  with no room for every line offers no yes to all. */
+export const CHAT_CARD_LINES_MAX = 10;
+
+/** D-433 §3 — the chat's own changes to what the owner keeps in Recued. ⛔ Not a recipe on a schedule, which may reach anyone,
+ *  nor starting a goal or telling one something, whose text the owner reads each time. */
+export const CHAT_CARD_TOOLS: ReadonlySet<Tier1ToolName> = new Set<Tier1ToolName>([
+  'work.create', 'work.update', 'calendar.create', 'calendar.update', 'contact.write', 'memory.write', 'memory.forget', 'episode.record',
+  'schedule.run_prompt', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.remove',
+]);
+
+const cardOf = (turn_state: Map<string, unknown> | undefined): { readonly members: RoundMember[] } | undefined =>
+  turn_state?.get(CHAT_CARD_STATE) as { readonly members: RoundMember[] } | undefined;
+
+/** D-433 §3 — whose replies have a card: the owner's own chat, in the app or a messenger. A scheduled prompt's approvals offer to
+ *  always allow it, and an AI automation and a goal have their own. */
+export const mayHaveCard = (source: ExecutionSource): boolean => isOwnAppChatSource(source) || isOwnMessengerSource(source);
+
+/** Open the reply's card, and its AI's prompt with how a change names the one it must wait for (`withChangeMarks`). ⛔ Never the one
+ *  without the other: untold, it would put both on the card, and a yes to the second alone would make it first. */
+export const openCard = (turn_state: Map<string, unknown>, prompt: string): string | undefined => {
+  const told = withChangeMarks(prompt);
+  if (told !== undefined && cardOf(turn_state) === undefined) turn_state.set(CHAT_CARD_STATE, { members: [] });
+  return told;
+};
+
+/** D-433 §3 — may this change of the owner's own records go on the card of the reply being written? While it is open and has
+ *  room, and nothing else waits for them: neither a call held in this turn nor one its round keeps. */
+export const cardTakes = (turn_state: Map<string, unknown> | undefined, tool_name: string): boolean =>
+  (CHAT_CARD_TOOLS as ReadonlySet<string>).has(tool_name)
+  && !earlierCallWaits(turn_state) && (roundOf(turn_state)?.members.length ?? 0) === 0
+  && (cardOf(turn_state)?.members.length ?? CHAT_CARD_LINES_MAX) < CHAT_CARD_LINES_MAX;
+
+/** Keep a change for the reply's card. */
+export const deferToCard = (turn_state: Map<string, unknown> | undefined, member: RoundMember): boolean =>
+  (cardOf(turn_state)?.members.push(member) ?? 0) > 0;
+
+/** The lines of the reply's card that still wait: one can be answered in the app while the reply goes on. */
+export const waitsOnCard = async (turn_state: Map<string, unknown> | undefined): Promise<readonly RoundMember[]> => {
+  const waits: RoundMember[] = [];
+  for (const member of cardOf(turn_state)?.members ?? []) if (await member.stillWaits?.().catch(() => true) !== false) waits.push(member);
+  return waits;
+};
+
+/** Ask for the reply's card: one approval of every line that still waits, in the order the AI asked for them. */
+export const raiseCard = async (turn_state: Map<string, unknown> | undefined): Promise<void> => {
+  await raiseRoundGather(cardOf(turn_state)?.members.splice(0) ?? [], { card: true });
 };
 
 /** Was this run's hold kept for its round's end? */
@@ -247,13 +307,17 @@ export const roundHoldsFirst = (turn_state: Map<string, unknown> | undefined): s
 export const raiseRoundGather = async (
   members: ReadonlyArray<RoundMember>,
   /** D-410 slice 10, part 3 — `held`: an AI automation's batch held past its limits, each group of several answered
-   *  Release or Hold (`buildGatheredPreflightAsk`); a group of one still asks as its hold would have. */
-  opts?: { readonly held?: true },
+   *  Release or Hold (`buildGatheredPreflightAsk`); a group of one still asks as its hold would have.
+   *  D-433 — `card`: a reply's card: one approval of them all, whatever their kinds. */
+  opts?: { readonly held?: true; readonly card?: true },
 ): Promise<ReadonlyArray<RaisedMember>> => {
   const groups = new Map<string, RoundMember[]>();
   for (const member of members) {
-    const group = groups.get(member.op_key);
-    if (group === undefined) groups.set(member.op_key, [member]);
+    // D-433 — answered in the app while its round or its reply went on: it has its answer, or an approval of its own.
+    if (opts?.held !== true && await member.stillWaits?.().catch(() => true) === false) continue;
+    const key = opts?.card === true ? 'card' : member.op_key;
+    const group = groups.get(key);
+    if (group === undefined) groups.set(key, [member]);
     else group.push(member);
   }
   const raised: RaisedMember[] = [];
@@ -267,7 +331,10 @@ export const raiseRoundGather = async (
         ? await raiseGatheredRunQuestionAsk(lead.notifier, group.map((member) => member.checkpoint))
         : group.length === 1
           ? await raisePreflightAsk(lead.notifier, { checkpoint: lead.checkpoint, context: lead.context })
-          : await raiseGatheredPreflightAsk(lead.notifier, group, opts?.held === true ? { held: true } : undefined);
+          : await raiseGatheredPreflightAsk(lead.notifier, group, {
+            ...(opts?.held === true ? { held: true as const } : {}),
+            ...(opts?.card === true ? { card: { mixed: new Set(group.map((member) => member.op_key)).size > 1 } } : {}),
+          });
       for (const member of group) {
         await member.link(ask_id).catch((error: unknown) => {
           console.warn(`[chat-gather] the ask of run ${member.run_id} was not recorded on its hold`, error);

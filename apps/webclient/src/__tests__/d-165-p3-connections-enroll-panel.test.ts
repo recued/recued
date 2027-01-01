@@ -924,6 +924,15 @@ describe('D-322 pack access review entry point', () => {
   });
 });
 
+const xeroSignIn = { vendor: 'xero', api_base: 'https://api.xero.com',
+  token_endpoint: 'https://identity.xero.com/connect/token', authorize_url: 'https://login.xero.com/identity/connect/authorize' };
+const oauthPack = (slug: string, service = xeroSignIn): PackListEntry => ({
+  slug, name: slug, publisher: 'recued-core', description: 'Fixture', version: 1, pre_install: false, installed: true,
+  requires: [], recipe_count: 0, recipe_refs: [], body_visibility_grant_keys: [], body_visibility_grant_count: 0,
+  connection_requirements: [{ vendor: service.vendor, api_base: service.api_base, authority: new URL(service.authorize_url).hostname,
+    auth: { type: 'oauth2_refresh', token_endpoint: service.token_endpoint, authorize_url: service.authorize_url } }],
+});
+
 describe('pack-guided permission repair editor', () => {
   const source = (broker = false): ConnectionView => ({ name: 'saved-sheets', kind: 'api', display_name: 'Saved sheets',
     auth_type: broker ? 'managed_oauth' : 'oauth2_refresh', base_url: 'https://sheets.googleapis.com/v4', updated_at: 2,
@@ -977,9 +986,26 @@ describe('pack-guided permission repair editor', () => {
     expect(dialog.authenticationRepair).toBe(true); expect(dialog.values.name).toBe('saved-sheets');
     expect(dialog.values['auth.type']).toBe('oauth2_refresh'); expect(dialog.values['auth.scopes']).toBe('new read');
     expect(dialog.values['auth.client_id']).toBe('saved-client'); expect(dialog.values['auth.client_secret']).toBeUndefined();
+    expect(dialog.values['auth.authorize_url']).toBe('https://accounts.google.com/o/oauth2/v2/auth');
     expect(f.getHtml()).toContain('Reconnect'); expect(f.getHtml()).toContain('Verify access and return to pack');
     expect(f.calls.runEnroll).not.toHaveBeenCalled(); expect(f.calls.runUpdate).not.toHaveBeenCalled();
     f.click({ action: 'connections-return-to-pack-repair' }); expect(returned).toHaveBeenCalledWith(false); f.mount.dispose();
+  });
+  it('also replaces old Xero defaults in the pack-guided repair form', async () => {
+    const row = { ...source(), base_url: xeroSignIn.api_base, bound_pack_slugs: ['xero'], granted_scopes: ['accounting.transactions.read'] };
+    const f = mountPanel({ connections: [row], initialPermissionRepair: repair(), runPermissionRepairPreview: async () => preview(),
+      runPacksList: async () => ({ packs: [oauthPack('xero')] }),
+      runManagedOAuth: async request => request.action === 'reauthorization_context'
+        ? { action: 'reauthorization_context', name: row.name, updated_at: 2, auth_type: 'oauth2_refresh',
+          client_id: 'saved-client', token_endpoint: xeroSignIn.token_endpoint, required_scopes: ['accounting.payments'] }
+        : { action: 'profiles', profiles: [] } });
+    try {
+      await f.mount.whenLoaded();
+      await vi.waitFor(() => expect(f.mount.getState().dialog.authenticationRepair).toBe(true));
+      expect(f.mount.getState().dialog.values['auth.authorize_url']).toBe(xeroSignIn.authorize_url);
+      expect(f.mount.getState().dialog.values['auth.scopes']).toBe(
+        'accounting.banktransactions.read accounting.invoices.read accounting.manualjournals.read accounting.payments accounting.payments.read email new offline_access openid profile');
+    } finally { f.mount.dispose(); }
   });
   it('keeps installed-pack requirements in the native request when granted scope evidence is missing', async () => {
     const f = mountPanel({ connections: [{ ...source(), granted_scopes: undefined }], initialPermissionRepair: repair(),
@@ -12248,6 +12274,52 @@ describe('R26.2 Option B — a LOOPBACK PWA authorizes without a public server',
     setInterval: () => () => undefined,
   });
 
+  const procore = { vendor: 'procore', api_base: 'https://api.procore.com',
+    token_endpoint: 'https://login.procore.com/oauth/token', authorize_url: 'https://login.procore.com/oauth/authorize' };
+  const otherUrl = 'https://other.example/authorize';
+  const unrelated = { ...oauthPack('other', { ...xeroSignIn, authorize_url: otherUrl }),
+    connection_hints: [{ connection: 'xero', values: { 'auth.authorize_url': otherUrl } }] };
+  const market = oauthPack('procore-action-plan-templates', procore);
+
+  it.each([
+    { service: xeroSignIn, bound: ['xero', 'ledger'], inventory: { packs: [unrelated, oauthPack('xero'), oauthPack('ledger')] } },
+    { service: procore, bound: [market.slug], inventory: { packs: [], installed_versions: [{ slug: market.slug, version: 1,
+      sign_in: { name: market.name, connection_requirements: market.connection_requirements } }] } },
+  ])('opens the bound packs’ sign-in page on $service.vendor reconnect without typing an address', async ({ service, bound, inventory }) => {
+    const popup = makeFakePopup();
+    const bus: Parameters<typeof loopbackEnv>[0] = {};
+    const packs = deferred<typeof inventory>();
+    const f = mountPanel({
+      connections: [connection('work-api', { vendor: service.vendor, base_url: service.api_base, updated_at: 2,
+        auth_type: 'oauth2_refresh', bound_pack_slugs: bound })],
+      runPacksList: () => packs.promise,
+      runManagedOAuth: async request => request.action === 'reauthorization_context'
+        ? { action: 'reauthorization_context', name: 'work-api', updated_at: 2, auth_type: 'oauth2_refresh',
+          client_id: 'saved-client', token_endpoint: service.token_endpoint } : { action: 'profiles', profiles: [] },
+      oauth: { env: makeFakeOAuthEnv(popup).env, runComplete: vi.fn(), foundationalEnv: loopbackEnv(bus), runStart: vi.fn() },
+    });
+    try {
+      // The connection can be opened before the parallel pack list arrives.
+      await vi.waitFor(() => expect(f.mount.getState().connections).toHaveLength(1));
+      f.click({ action: 'connections-edit', kind: 'api', name: 'work-api' });
+      f.click({ action: 'connections-manage-authentication' });
+      await vi.waitFor(() => expect(f.mount.getState().dialog.authenticationManagement).toBe('reauthorize'));
+      packs.resolve(inventory);
+      await f.mount.whenLoaded();
+      await vi.waitFor(() => expect(f.mount.getState().dialog.values['auth.client_id']).toBe('saved-client'));
+      const input = f.getHtml().match(/<input[^>]*data-conn-field="auth.authorize_url"[^>]*>/)?.[0];
+      expect(input).toContain(service.authorize_url);
+      expect(input).not.toMatch(/readonly|disabled/);
+      f.click({ action: 'connections-authorize-vendor' });
+      await vi.waitFor(() => expect(popup.location.href.split('?')[0]).toBe(service.authorize_url));
+      const query = new URL(popup.location.href).searchParams;
+      expect(query.get('client_id')).toBe('saved-client');
+      expect(query.get('redirect_uri')).toBe('http://127.0.0.1:7841/webclient/oauth-callback.html');
+      bus.fire?.({ origin: 'http://127.0.0.1:7841', data: { kind: 'recued:oauth-code', error: 'access_denied', state: query.get('state') } });
+      await tick();
+    } finally { f.mount.dispose(); }
+  });
+
   it.each(['complete', 'navigate away'] as const)('keeps loopback OAuth work protected through token exchange: $0', async phase => {
     const popup = makeFakePopup();
     const oauthEnv = makeFakeOAuthEnv(popup);
@@ -12710,6 +12782,80 @@ describe('Manage authentication on existing API connections', () => {
   const context = () => ({ action: 'reauthorization_context' as const, name: 'work-api', updated_at: 2,
     auth_type: 'oauth2_refresh' as const, client_id: 'current-client', token_endpoint: 'https://oauth2.googleapis.com/token',
     required_scopes: ['https://www.googleapis.com/auth/drive.readonly'] });
+  const otherPack = (change: Partial<typeof xeroSignIn>) => oauthPack('other', { ...xeroSignIn, ...change });
+  it.each([
+    { reason: 'sign-in pages disagree', bound: ['xero', 'other'], extra: otherPack({ authorize_url: 'https://other.example/authorize' }) },
+    { reason: 'a token endpoint differs by one slash', bound: ['xero', 'other'], extra: otherPack({ token_endpoint: xeroSignIn.token_endpoint + '/' }) },
+    { reason: 'the only bound pack names another token endpoint', bound: ['other'], extra: otherPack({ token_endpoint: 'https://other.example/token' }) },
+    { reason: 'the sign-in address is not HTTPS', bound: ['other'], extra: otherPack({ authorize_url: 'http://other.example/authorize' }) },
+    { reason: 'a bound pack lacks sign-in details', bound: ['xero', 'other'], extra: { ...oauthPack('other'), connection_requirements: [] } },
+    { reason: 'only an uninstalled pack uses the connection', bound: ['other'], extra: { ...oauthPack('other'), installed: false } },
+    { reason: 'the server lacks binding information', bound: undefined },
+  ])('leaves Authorization URL empty when $reason', async ({ bound, extra }) => {
+    const row = { ...saved(), vendor: 'xero', base_url: xeroSignIn.api_base, bound_pack_slugs: bound };
+    const f = mountPanel({ connections: [row], runPacksList: async () => ({ packs: [oauthPack('xero'), ...(extra ? [extra] : [])] }),
+      runManagedOAuth: async request => request.action === 'reauthorization_context'
+        ? { ...context(), token_endpoint: xeroSignIn.token_endpoint } : { action: 'profiles', profiles: [] } });
+    try {
+      await f.mount.whenLoaded();
+      f.click({ action: 'connections-edit', kind: 'api', name: row.name });
+      f.click({ action: 'connections-manage-authentication' });
+      await vi.waitFor(() => expect(f.mount.getState().dialog.values['auth.token_endpoint']).toBe(xeroSignIn.token_endpoint));
+      expect(f.mount.getState().dialog.values['auth.authorize_url'] ?? '').toBe('');
+    } finally { f.mount.dispose(); }
+  });
+
+  it.each(['current app', 'replacement app', 'manual scope'])('sends only current Xero defaults on reconnect with %s', async choice => {
+    const replace = choice === 'replacement app';
+    const row = { ...saved(), vendor: 'xero', base_url: 'https://api.xero.com/api.xro/2.0', bound_pack_slugs: ['xero'],
+      granted_scopes: replace ? ['accounting.transactions.read', 'accounting.reports.read']
+        : ['accounting.journals.read', 'accounting.transactions'] };
+    const token = xeroSignIn.token_endpoint;
+    const runStart = vi.fn<ConnectionsStartVendorOAuthCaller>(async () => ({
+      authorize_url: 'https://example.invalid/consent', flow_id: 'xero', server_identity_public_key_b64: 'pk', claim_secret: 'fixture',
+    }));
+    const f = mountPanel({ connections: [row], oauth: { env: makeFakeOAuthEnv(makeFakePopup()).env,
+      subscribe: makeFakeSubscribe().subscribe, runStart, runTake: vi.fn() },
+      runPacksList: async () => ({ packs: [oauthPack('xero')] }),
+      runManagedOAuth: async request => request.action === 'reauthorization_context'
+        ? { ...context(), token_endpoint: token, required_scopes: ['accounting.reports.read', 'accounting.payments.read'] }
+        : { action: 'profiles', profiles: [] } });
+    try {
+      await f.mount.whenLoaded();
+      f.click({ action: 'connections-edit', kind: 'api', name: row.name });
+      f.click({ action: 'connections-manage-authentication' });
+      await vi.waitFor(() => expect(f.mount.getState().dialog.values['auth.client_id']).toBe('current-client'));
+      if (replace) {
+        // Generic OAuth apps are entered by hand under Change authentication method.
+        f.click({ action: 'connections-authentication-choice', choice: 'method' });
+        await vi.waitFor(() => expect(f.mount.getState().dialog.authenticationManagement).toBe('method'));
+        f.field('auth.type', 'oauth2_refresh', 'SELECT');
+        f.field('auth.client_id', 'new-client');
+        f.field('auth.token_endpoint', token);
+      }
+      const expected = [
+        'email', 'offline_access', 'openid', 'profile',
+        ...['banktransactions', 'invoices', 'manualjournals', 'payments'].map(name => 'accounting.' + name + (replace ? '.read' : '')),
+        ...['aged', 'balancesheet', 'banksummary', 'budgetsummary', 'executivesummary', 'profitandloss', 'taxreports', 'trialbalance']
+          .map(name => 'accounting.reports.' + name + '.read'),
+        ...replace ? [] : ['accounting.journals.read', 'accounting.payments.read'],
+      ].sort();
+      const names = f.mount.getState().dialog.values['auth.scopes'];
+      expect(names).toBe(expected.join(' '));
+      expect(f.getHtml().match(/<input[^>]*data-conn-field="auth.scopes"[^>]*>/)?.[0]).toContain(names);
+      const address = choice === 'manual scope' ? 'https://owner.example/authorize' : xeroSignIn.authorize_url;
+      if (choice !== 'current app') f.field('auth.authorize_url', address);
+      if (choice === 'manual scope') {
+        expected.push('accounting.transactions');
+        f.field('auth.scopes', expected.join(' '));
+      }
+      f.click({ action: 'connections-authorize-vendor' });
+      await vi.waitFor(() => expect(runStart).toHaveBeenCalledWith(expect.objectContaining({
+        client_id: replace ? 'new-client' : 'current-client', scopes: expected, token_endpoint: token, authorize_url: address,
+      })));
+    } finally { f.mount.dispose(); }
+  });
+
   it('defaults to current-app consent and retains recorded grants and current Pack requirements', async () => {
     const call = vi.fn<import('../settings/managed-oauth-panel.js').ManagedOAuthCaller>(async request => request.action === 'reauthorization_context'
       ? context() : { action: 'profiles', profiles: [] });

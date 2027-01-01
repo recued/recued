@@ -228,7 +228,7 @@ const conversation = (turns: ReadonlyArray<{ tool: string; result: unknown; writ
     },
     carriedHeldResults: async () => {
       const calls = options.untold?.[turn];
-      return calls === undefined ? undefined : { calls, run_ids: new Set<string>(), told: () => undefined };
+      return calls === undefined ? undefined : { calls, run_ids: new Set<string>(), of_a_card: false, told: () => undefined };
     },
     ...(options.situation ? { getSituationAccess: () => ({ namesPrivateIn: () => false, toolRoundCap: () => undefined,
       ...options.situation }) as never } : {}),

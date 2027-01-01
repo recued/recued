@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parsePreapprovalJson } from '@recued/contracts';
 import { createMailScheduledFollowUpFixture, prepareLinkedFollowUpDraft } from './fixtures/mail-scheduled-follow-up-fixture.js';
 
@@ -35,13 +35,14 @@ const setup = async (trackTask = false) => {
 
 describe('scheduled send only if there is still no reply', () => {
   it('skips without a new reply watch, records the exact reply, and cannot send later after that evidence disappears', async () => {
-    const f = await setup(), proposal = await f.approve();
+    const f = await setup(), proposal = await f.approve(), notify = vi.spyOn(f.notifications, 'notify');
     f.time(f.at - 1000);
     const reply = f.add();
     const ref = f.reference('work', reply.record_id);
     f.time(f.at);
     await f.tick();
     expect(f.deliveries).toEqual([]);
+    expect(notify, 'held back as they had chosen: no failure to hear of').not.toHaveBeenCalled();
     expect(f.sendStore.activeIds()).toEqual([]);
     expect(await f.inspect(proposal)).toMatchObject({
       mail_follow_up_stop: { kind: 'reply', reply_ref: ref }, status_message: expect.stringContaining('Skipped because a recipient replied'),
@@ -74,7 +75,7 @@ describe('scheduled send only if there is still no reply', () => {
   });
 
   it.each(['stale inbound sync', 'unclear response'] as const)('holds for review with %s', async signal => {
-    const f = await setup(), proposal = await f.approve();
+    const f = await setup(), proposal = await f.approve(), notify = vi.spyOn(f.notifications, 'notify');
     f.time(f.at - 6 * 60000);
     f.completeInboundSync();
     f.time(f.at);
@@ -95,6 +96,8 @@ describe('scheduled send only if there is still no reply', () => {
     f.completeInboundSync();
     await f.tick();
     expect(f.deliveries).toEqual([]);
+    expect(notify.mock.calls.map(([message]) => message), 'it waits for them, so they hear of it, once').toEqual([
+      { title: 'Your scheduled email was not sent', text: 'Open it to see why.', link_url: `#approvals/preapproval/${proposal}` }]);
   });
 
   it('checks again after the reviewed provider admission yields and records a confirmed refusal instead of an unknown send', async () => {

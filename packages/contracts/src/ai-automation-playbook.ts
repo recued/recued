@@ -974,7 +974,7 @@ export interface StoreOrderCaseLife extends AiAutomationCaseLifeBase {
   /** D-410 slice 12d, its second part — when a read first found it sent: its case stops following it
    *  `STORE_ORDER_FOLLOW_SENT_DAYS` later with no delivery read. */
   readonly sent_at?: number;
-  /** The owner was told it was not sent within their days: told once. */
+  /** The one late reminder was sent or skipped because the store said there was nothing left to send. */
   readonly late_told?: true;
   /** Its payment's open dispute, as the last read said. */
   readonly dispute?: StoreOrderDispute;
@@ -2850,8 +2850,11 @@ const stepStoreOrderRead = (
     why.push(STORE_ORDER_MOVE_WORDS[stage]);
     if (stage === 'cancelled' || stage === 'refunded') news.push(stage);
   }
-  const late_told = life.late_told === true || (late && state === 'paid');
-  if (late_told && life.late_told !== true) {
+  const skipLate = stage === 'paid' && read.nothing_to_send === true;
+  const late_told = life.late_told === true || (state === 'paid' && (late || skipLate));
+  if (skipLate && !life.late_told) {
+    why.push('there is nothing left to send');
+  } else if (late_told && life.late_told !== true) {
     news.push('late');
     why.push('it is not sent within your days');
   }

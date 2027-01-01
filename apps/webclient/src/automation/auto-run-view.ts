@@ -1,4 +1,4 @@
-import type { AutoRunStatusEntry, DishListRow, ServerRecipeListEntry } from '@recued/contracts';
+import type { AutoRunStatusEntry, DishListRow, ServerRecipeListEntry, TimerLastRun } from '@recued/contracts';
 import {
   e, formatClientDateTime, intervalInWords, recipeTimeWindow, timerNextCheck, timerRunsPhrase, timerWaitsForData,
   counted,
@@ -10,6 +10,8 @@ type TimerContext = {
   dish: DishListRow | undefined;
   overlay: Readonly<Record<string, unknown>>;
   timeZone: string | undefined;
+  /** The dish's newest run: a recipe that runs once a day has run today. */
+  last?: TimerLastRun | undefined;
   missingDish: boolean;
   missingRecipe: boolean;
   stale: boolean;
@@ -20,7 +22,7 @@ const when = (at: number) => formatClientDateTime(at, { includeWeekday: true, in
 /** A roster timestamp is a check. A recipe's hours can move the first
  * eligible run, and a calendar or page change can make it unknowable. */
 export const timerView = (timer: AutoRunStatusEntry, context: TimerContext) => {
-  const { recipe, dish, overlay, timeZone, missingDish, missingRecipe, stale } = context;
+  const { recipe, dish, overlay, timeZone, last, missingDish, missingRecipe, stale } = context;
   const id = timer.dish_id ?? timer.recipe_id;
   const name = timer.recipe_name || recipe?.metadata.name || timer.recipe_id;
   const desk = dish?.name ?? timer.dish_name;
@@ -42,7 +44,7 @@ export const timerView = (timer: AutoRunStatusEntry, context: TimerContext) => {
     : `Checks every ${intervalInWords(timer.interval_ms)}`;
   // Coming up can include a separately marked last-known time on a failed read.
   const candidate = timer.enabled && !blocked && !tripped && !held && !readIssue
-    ? timerNextCheck(timer, recipe, overlay, timeZone) : null;
+    ? timerNextCheck(timer, recipe, overlay, timeZone, last) : null;
   const at = stale ? null : candidate;
   const nextLabel = check ? 'Next check' : 'Next run';
   const next = stale || readIssue ? 'Timing unavailable'

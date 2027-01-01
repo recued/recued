@@ -10,6 +10,7 @@ import {
 } from '@recued/contracts';
 import { missingUnattendedSettings } from '@recued/recipes';
 
+import type { PackLine, PackWish } from '../install-offers/pack-list.js';
 import { mergeRecipeConfigLayers } from '../recipe-effective-config.js';
 import { goalRunsText, goalSettingsNow, readGoalSettings, type GoalSettingChoice, type GoalSettingNow, type GoalSettingsFrom, type GoalTimes } from './goal-automation-words.js';
 import { goalCutText, goalRecipeWords, type GoalAutomationStart, type GoalFacts, type GoalFactsDeps } from './goal-facts.js';
@@ -19,9 +20,17 @@ import { goalCutText, goalRecipeWords, type GoalAutomationStart, type GoalFacts,
 const OTHERS_MAX = 30;
 const FITS_MAX = 5;
 const READY_MAX = 15;
+/** Of the ready-made ones that only show something, so many at most, after those that do something; and as many of a pack they
+ *  have that the list of packs named. */
+const SHOWS_MAX = 5;
 /** Past so many of its own, the rest come without their settings. */
 const FULL_MAX = 12;
 const PROMPT_SAID = 300;
+/** Told once a list of what every pack does was read for this search and none does it (§5.14). ⛔ Not "try other words": the
+ *  list was read for all they want, and another search of it finds no more. */
+const NO_PACK_DOES = 'No pack does this: what each of them does was read. Do not look for it again. If nothing above does it either, do what you can of it yourself, and say in your note that no automation does it.';
+/** Beside when a ready-made one runs that only shows something. */
+const SHOWS_AT_TIMES = ' Give it times in when and it runs by itself: at your next turn you read what it shows.';
 /** As much of what one does as its owner reads before a yes: every shipped recipe says it in fewer. */
 const DOES_WHOLE = 600;
 
@@ -57,7 +66,14 @@ export interface GoalAutomationsDeps {
    *  suggested; and one by its name, here or there. */
   readonly packs: {
     readonly toAdd: (about: string) => Promise<readonly InstallOffer[] | undefined>;
+    /** Those that a list of what each pack does names for a search whose words found none (§5.14): the ones to add, and the
+     *  slugs of those that are here. Undefined when nobody can say. */
+    readonly listed: (turn_state: Map<string, unknown> | undefined, wish: PackWish) => Promise<{ readonly add: readonly PackLine[]; readonly have: readonly string[] } | undefined>;
+    /** What one does, in this server's own line about it. ⛔ Handed over like the rest, never imported here: the browser tests load this
+     *  file without the server's build, and cannot load that list. */
+    readonly does: (slug: string) => string | undefined;
     readonly named: (name: string) => Promise<{ readonly slug: string; readonly name: string } | undefined>;
+    readonly here: (slug: string) => boolean;
   };
   readonly timeZone: () => string;
 }
@@ -172,15 +188,23 @@ export const createGoalAutomations = (deps: GoalAutomationsDeps) => {
     });
   };
   const rank = <One extends GoalAutomationFound>(among: readonly One[], about: string, limit: number): One[] => rankSearchableScored(among, fields, about, limit).map(({ item }) => item);
-  /** A ready-made one does nothing by itself, or nothing anybody would see, unless it starts on its own or changes something. */
-  const worksAlone = (one: GoalAutomationFound): boolean => one.kind !== 'recipe' || startsOnItsOwn(one.recipe) || deps.stepsOf(one.recipe, heldBy(one)).length > 0;
+  /** Whether a ready-made one starts on its own or changes something. */
+  const acts = (one: GoalAutomationFound): boolean => one.kind !== 'recipe' || startsOnItsOwn(one.recipe) || deps.stepsOf(one.recipe, heldBy(one)).length > 0;
+  /** Whether all it does is show something, such as what is due: with times of its own it runs in a goal, which reads what it showed
+   *  (§5.13). Live, 2027-01-01: a goal had the pack added that keeps the owner's contracts, and was told of none that lists
+   *  them. ⛔ Not one that lacks what only a person gives it: "One agreement" opens the one they clicked. */
+  const onlyShows = (one: GoalAutomationFound): boolean => one.kind === 'recipe' && !acts(one) && (one.recipe.output?.render ?? []).length > 0
+    && missingUnattendedSettings(one.recipe, heldBy(one)).length === 0;
+  const useful = <One extends GoalAutomationFound>(among: readonly One[]): One[] => [...among.filter(acts), ...among.filter(onlyShows).slice(0, SHOWS_MAX)];
 
+  /** What one does, in a line: an AI automation by all that its page tells its owner. */
+  const said = (one: GoalAutomationFound): string => [doesOf(one), ...(one.kind === 'dish' && one.page !== undefined ? Object.values(one.page).flat().map(String) : [])].filter((part) => part !== undefined).join(' ');
   const shortly = (one: GoalAutomationFound): Record<string, unknown> => {
     // Live, 2026-12-23: told only "answers your customers' email", a goal asked to remind two clients whom it reminds by itself.
     // Its page says when it does each thing: "Starts when an email arrives" beside it read as that it reminds nobody by itself.
     const page = one.kind === 'dish' ? one.page : undefined; const does = doesOf(one);
     return { name: one.name, ...(one.kind === 'recipe' ? {} : { on: one.on }), ...(page !== undefined ? { its_page_tells_the_user: page }
-      : { ...(does !== undefined ? { does } : {}), runs: runsOf(one).replace('Only when you run it.', 'Only when the user runs it.') }), ...(goalRunsByAi(one) && one.kind === 'recipe' ? { only_the_user_sets_it_up: true } : {}) };
+      : { ...(does !== undefined ? { does } : {}), runs: `${runsOf(one).replace('Only when you run it.', 'Only when the user runs it.')}${onlyShows(one) ? SHOWS_AT_TIMES : ''}` }), ...(goalRunsByAi(one) && one.kind === 'recipe' ? { only_the_user_sets_it_up: true } : {}) };
   };
   const fully = async (one: GoalAutomationFound, serves: readonly string[] = []): Promise<Record<string, unknown>> => {
     const { settings, asks, free, ai } = await sheetOf(one);
@@ -226,27 +250,37 @@ export const createGoalAutomations = (deps: GoalAutomationsDeps) => {
       }));
     },
     /** What a goal is told of them. `serves`: the owner's other goals that use one, by their words. */
-    told: async (goal: Pick<Goal, 'automations' | 'work'>, about: string, serves: (key: string) => readonly string[]): Promise<Record<string, unknown>> => {
+    told: async (goal: Pick<Goal, 'words' | 'automations' | 'work'>, about: string, serves: (key: string) => readonly string[], turn_state?: Map<string, unknown>): Promise<Record<string, unknown>> => {
       const known = await all(); const own = new Set(goal.automations.map((link) => goalAutomationKey(link.ref))); const packOf = new Map(deps.recipes().map(({ recipe_id, pack }) => [recipe_id, pack]));
       const mine = known.filter((one) => own.has(one.id)); const others = known.filter((one) => one.kind !== 'recipe' && !own.has(one.id));
       const ready = known.filter((one) => one.kind === 'recipe');
       const packs = new Set([...(goal.work?.uses.packs ?? []).map((pack) => pack.slice(pack.indexOf('.') + 1)),
         ...mine.flatMap((one) => (one.kind === 'dish' ? packOf.get(one.dish.recipe_id) ?? [] : []))]);
-      const fits = about === '' ? [] : rank(others, about, FITS_MAX);
-      const offered = (about === '' ? ready.filter((one) => one.kind === 'recipe' && one.pack !== undefined && packs.has(one.pack)) : rank(ready, about, READY_MAX)).filter(worksAlone).slice(0, READY_MAX);
+      const fitting = about === '' ? [] : rank(others, about, FITS_MAX);
+      const near = useful(about === '' ? ready.filter((one) => one.kind === 'recipe' && one.pack !== undefined && packs.has(one.pack)) : rank(ready, about, READY_MAX));
+      const offers = about === '' ? undefined : await deps.packs.toAdd(about); const matched = (offers ?? []).filter(({ kind }) => kind === 'pack');
+      const listed = offers === undefined || matched.length > 0 ? undefined : await deps.packs.listed(turn_state, { wants: goal.words, about,
+        has: [...new Set([...mine, ...fitting, ...near, ...others])].map((one) => ({ name: one.name, does: said(one) })) });
+      // In a pack they have already, though none of its words was looked for.
+      const inTheirs = <One extends GoalAutomationFound>(among: readonly One[]): One[] => among.filter((one) => listed?.have.includes((one.kind === 'recipe' ? one.pack : one.kind === 'dish' ? packOf.get(one.dish.recipe_id) : undefined) ?? '') === true);
+      const fits = [...new Set([...inTheirs(others), ...fitting])].slice(0, FITS_MAX); const offered = [...new Set([...useful(inTheirs(ready)), ...near])].slice(0, READY_MAX);
       const rest = others.filter((one) => !fits.includes(one));
-      const offers = about === '' ? undefined : await deps.packs.toAdd(about); const add = (offers ?? []).filter(({ kind }) => kind === 'pack');
+      // Live, 2027-01-01: told a pack's name alone, a goal wrote to its owner that it "can watch your mail", which it cannot.
+      const add = [...matched.map(({ slug, name, recipes }) => { const says = deps.packs.does(slug); return { name, ...(says !== undefined ? { does: says } : {}), ...(recipes.length > 0 ? { has: recipes } : {}) }; }), ...(listed?.add ?? []).map(({ name, does }) => ({ name, does }))];
       const servesOf = (one: GoalAutomationFound): readonly string[] => serves(one.id);
       return {
         in_this_goal: await Promise.all(mine.map((one, at) => (at < FULL_MAX ? fully(one, servesOf(one)) : shortly(one)))),
         ...(others.length > 0 ? { the_users_others: [...await Promise.all(fits.map((one) => fully(one, servesOf(one)))), ...rest.slice(0, OTHERS_MAX).map(shortly)] } : {}),
         ...(rest.length > OTHERS_MAX ? { and_others: `${String(rest.length - OTHERS_MAX)} more. Say in about what you look for.` } : {}),
         ...(offered.length > 0 ? { could_be_switched_on: await Promise.all(offered.map((one, at) => (about !== '' && at < FITS_MAX ? fully(one) : shortly(one)))) } : {}),
-        ...(add.length > 0 ? { packs_they_could_add: add.map(({ name, recipes }) => ({ name, ...(recipes.length > 0 ? { has: recipes } : {}) })) } : {}),
-        ...(about !== '' && fits.length + offered.length + add.length === 0 ? { nothing_fits: `None of the others does this${offers === undefined ? '' : ', and no pack they could add does'}. Try other words once, or go on without one.` } : {}),
-        how: `Suggest one with ${GOAL_SUGGEST_TOOL}: only the user's yes does it. For a pack to add, or what only the user sets, leave them a task with ${GOAL_TASK_TOOL} and name it in opens.`,
+        ...(add.length > 0 ? { packs_they_could_add: add } : {}),
+        ...(listed !== undefined && add.length + listed.have.length === 0 ? { no_pack_does_this: NO_PACK_DOES }
+          : about !== '' && fits.length + offered.length + add.length === 0 ? { nothing_fits: `None of the others does this${offers === undefined ? '' : ', and no pack they could add does'}. Try other words once, or go on without one.` } : {}),
+        how: `Suggest one with ${GOAL_SUGGEST_TOOL}: only the user's yes does it. For a pack to add, or what only the user sets, leave them a task with ${GOAL_TASK_TOOL} and name it in opens.${
+          add.length > 0 ? ' Take one they have already, or one that could be switched on, before a pack to add.' : ''}`,
       };
     },
+    packHere: (slug: string): boolean => deps.packs.here(slug),
     /** The page a task opens, by the name a turn gave: a pack's, one of the owner's automations', or where they connect an account. */
     opens: async (name: string): Promise<GoalOpens | undefined> => {
       const one = (await all()).find((known) => plain(known.name) === plain(name)); const ref = one === undefined ? undefined : goalAutomationRefOf(one);

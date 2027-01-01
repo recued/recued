@@ -3,9 +3,7 @@
  *  Covers the contract surface P3 ships:
  *  - `CONNECTION_VENDOR_ENTITIES` includes `hubspot.contact` with the
  *    canonical 6-field meta_fields shape (spec § A.2).
- *  - `HUBSPOT_CONTACT_PROPERTIES` is the 8-property request projection
- *    (spec § Constants — deviating to `hs_lastmodifieddate` so the
- *    search helper's hard-coded filter + sort work).
+ *  - `HUBSPOT_CONTACT_PROPERTIES` is the request projection.
  *  - Lookup helpers resolve the new entry by scope + (vendor, entity).
  *
  *  Reconciler-side concerns (search pagination / hashOf / toMeta /
@@ -105,7 +103,7 @@ describe('D-129 P3 — HUBSPOT_CONTACT_PROPERTIES', () => {
       'hubspot_owner_id',
       'associatedcompanyid',
       'notes_last_contacted',
-      'hs_lastmodifieddate',
+      'lastmodifieddate',
       // D-138 P1
       'phone',
       'address',
@@ -130,13 +128,11 @@ describe('D-129 P3 — HUBSPOT_CONTACT_PROPERTIES', () => {
     expect(HUBSPOT_CONTACT_PROPERTIES).toContain('company');
   });
 
-  it('includes hs_lastmodifieddate so the search helper cursor filter has the field', () => {
-    // The search helper hard-codes filter + sort on hs_lastmodifieddate
-    // and listUpdatedSince reads raw.properties.hs_lastmodifieddate to
-    // stamp modified_at — without this property in the request body
-    // the response wouldn't carry it back and every record would be
-    // skipped.
-    expect(HUBSPOT_CONTACT_PROPERTIES).toContain('hs_lastmodifieddate');
+  it('asks for the change date by the name HubSpot fills in on a contact', () => {
+    // Under the other records' name, `hs_lastmodifieddate`, a real account answers null, and the reader skips a record
+    // without a change date.
+    expect(HUBSPOT_CONTACT_PROPERTIES).toContain('lastmodifieddate');
+    expect(HUBSPOT_CONTACT_PROPERTIES).not.toContain('hs_lastmodifieddate');
   });
 
   it('includes email so the canonical join key for engagement_score_per_contact is populated', () => {

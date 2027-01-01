@@ -1,8 +1,8 @@
 /** D-123 Phase 3 — `audit-compaction` housekeeping task.
  *
  *  Walks `audit_entries` in `started_at` ASC order and dedupes
- *  consecutive rows of the same `(recipe_id, recipe_hash)` that
- *  arrive within a 2-minute window, keeping the earliest. Targets
+ *  consecutive rows of the same `(recipe_id, recipe_hash)`, dish and kind of
+ *  start that a clock started within one window, keeping the earliest. Targets
  *  the noisy reactive recipe shape — same-version recipe firing
  *  every tick, succeeding, producing near-identical audit rows
  *  with no work to do.
@@ -91,7 +91,13 @@ interface AuditRow {
   started_at: number;
   recipe_id: string;
   recipe_hash: string;
+  dish_id: string | null;
+  trigger_source: string | null;
 }
+
+/** ⛔ Only a clock repeats a run. An event, a person or an AI starts each one for its own reason: of three orders paid
+ *  within five minutes, only the first one's run stayed on record. A start that is not listed here is kept. */
+const BY_CLOCK: ReadonlySet<string | null> = new Set(['auto_run', 'schedule', 'housekeeping']);
 
 const cursorStartedAt = (cursor: HousekeepingCursor): number =>
   cursor.kind === 'time' ? cursor.last_seen_at : 0;
@@ -120,7 +126,9 @@ export const auditCompactionTask: HousekeepingTaskInstance = {
       SELECT key,
              json_extract(data, '$.started_at')   AS started_at,
              json_extract(data, '$.recipe_id')    AS recipe_id,
-             json_extract(data, '$.recipe_hash')  AS recipe_hash
+             json_extract(data, '$.recipe_hash')  AS recipe_hash,
+             json_extract(data, '$.dish_id')      AS dish_id,
+             json_extract(data, '$.trigger_source') AS trigger_source
         FROM audit_entries
        WHERE json_extract(data, '$.started_at') > ?
          AND json_extract(data, '$.commit_status') = 'succeeded'
@@ -151,23 +159,23 @@ export const auditCompactionTask: HousekeepingTaskInstance = {
       }
 
       const toDelete: string[] = [];
-      let anchor: { recipe_id: string; recipe_hash: string; started_at: number } | null = null;
+      // ⛔ The run that stays, for each dish and kind of start: two dishes of one recipe repeat
+      // nothing, and neither do a timer and the owner. A daily recipe asks this history whether
+      // its dish ran today (`watchers/timer-day.ts`): the second dish's run was deleted here, and
+      // its message came again.
+      let recipe = '';
+      const anchors = new Map<string, number>();
 
       for (const row of rows) {
-        if (
-          anchor &&
-          anchor.recipe_id === row.recipe_id &&
-          anchor.recipe_hash === row.recipe_hash &&
-          row.started_at - anchor.started_at <= AUDIT_COMPACTION_WINDOW_MS
-        ) {
-          toDelete.push(row.key);
-        } else {
-          anchor = {
-            recipe_id: row.recipe_id,
-            recipe_hash: row.recipe_hash,
-            started_at: row.started_at,
-          };
-        }
+        const of = `${row.recipe_id} ${row.recipe_hash}`;
+        if (of !== recipe) anchors.clear();
+        recipe = of;
+        const start = `${row.dish_id} ${row.trigger_source}`;
+        const anchor = anchors.get(start);
+        const repeats = BY_CLOCK.has(row.trigger_source) && anchor !== undefined
+          && row.started_at - anchor <= AUDIT_COMPACTION_WINDOW_MS;
+        if (repeats) toDelete.push(row.key);
+        else anchors.set(start, row.started_at);
         if (row.started_at > last_seen_at) last_seen_at = row.started_at;
       }
 

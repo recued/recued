@@ -6,8 +6,11 @@
  *    - Pagination via `after` cursor on `paging.next.after` until the
  *      response stops returning one. Each page yields its results
  *      eagerly so the harness can interrupt on budget exhaustion.
- *    - `hs_lastmodifieddate >= cursor_ms` filter when `modifiedSince`
- *      is non-zero — first run skips the filter to walk every record.
+ *    - Past 10,000 records, where HubSpot ends a search: the walk goes on
+ *      with a new one from the last change it has seen.
+ *    - A `>= cursor_ms` filter on the change date (`changeDateOf`) when
+ *      `modifiedSince` is non-zero — first run skips the filter to walk
+ *      every record.
  *    - `properties` projection — caller passes the canonical property
  *      list (`HUBSPOT_DEAL_PROPERTIES` / contact / company at P3-P4).
  *    - 429 retry-with-backoff up to a small bounded count, honoring
@@ -30,9 +33,12 @@ import {
   type ConnectionAuth,
   type ConnectionRecord,
 } from '@recued/contracts';
+import { vendorLimit } from '@recued/ingredients';
 
+import { WAITED_OUT_MS } from '../../vendor-waits.js';
 import { defaultProviderApiFetch } from '../provider-api-fetch.js';
 import {
+  ProviderPaginationError,
   ProviderPaginationGuard,
   readProviderStringContinuation,
 } from '../../provider-pagination-guard.js';
@@ -44,9 +50,8 @@ import {
 /** HubSpot object types this helper supports. The set widens with the
  *  P3 contact reconciler (`'contacts'`) and P4 company reconciler
  *  (`'companies'`). D-139 P1a.1 widens to `'emails'` for the
- *  HubSpot email engagement reconciler — the search helper's
- *  `hs_lastmodifieddate` cursor + 429 backoff + 401 refresh logic
- *  apply uniformly. */
+ *  HubSpot email engagement reconciler — the search helper's change
+ *  date cursor + 429 backoff + 401 refresh logic apply uniformly. */
 export type HubSpotObjectType =
   | 'deals'
   | 'contacts'
@@ -76,8 +81,8 @@ export interface SearchHubSpotObjectsOptions {
    *  response's `properties` object. The reconciler's canonical field
    *  set lives in `@recued/contracts` (`HUBSPOT_DEAL_PROPERTIES`, etc.). */
   properties: ReadonlyArray<string>;
-  /** Unix-ms — only records with `hs_lastmodifieddate >= modifiedSince`
-   *  are returned. `0` walks every record (first run). */
+  /** Unix-ms — only records changed at or after `modifiedSince` are
+   *  returned. `0` walks every record (first run). */
   modifiedSince: number;
   /** Per-page limit. HubSpot caps at 100; the helper passes through
    *  the caller's value but never exceeds 100. The harness uses
@@ -105,7 +110,7 @@ export interface HubSpotSearchDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Max 429 retries within one page fetch. Defaults to 3. After the
    *  cap, the helper throws `HubSpotRateLimitedError` and the harness
-   *  yields the task with `'budget_exhausted'`. */
+   *  yields the task with `'vendor_budget_suspended'`. */
   rateLimitMaxRetries?: number;
 }
 
@@ -124,14 +129,13 @@ export class HubSpotAuthExpiredError extends Error {
   }
 }
 
-/** Thrown when 429 retries exhaust. */
+/** Thrown when its limit does not pass within seconds. */
 export class HubSpotRateLimitedError extends Error {
   readonly code = 'HUBSPOT_RATE_LIMITED';
-  readonly retryAfterMs: number;
-  constructor(retryAfterMs: number) {
-    super(`HubSpot search rate-limited after retry budget — last Retry-After ${retryAfterMs}ms`);
+  /** `wait_ms`: how long HubSpot asked to wait, where it said so. */
+  constructor(readonly wait_ms: number | undefined) {
+    super("HubSpot's limit on calls is reached");
     this.name = 'HubSpotRateLimitedError';
-    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -148,6 +152,27 @@ export class HubSpotSearchError extends Error {
 }
 
 // ────────────────────────────────────────────────────────────────
+// When a record was changed
+// ────────────────────────────────────────────────────────────────
+
+/** A contact has a name of its own for it. HubSpot leaves `hs_lastmodifieddate` empty on a contact, so a filter on it
+ *  finds none. Recued asked for contacts by that name until 2026-12-29, and never copied one. */
+const changeDateOf = (kind: HubSpotObjectType): string =>
+  (kind === 'contacts' ? 'lastmodifieddate' : 'hs_lastmodifieddate');
+
+/** When a record was last changed, in milliseconds, or null where HubSpot does not say. It writes the time as a number
+ *  or as an ISO date. */
+export const hubSpotChangedAt = (kind: HubSpotObjectType, record: RawHubSpotRecord): number | null => {
+  const said = record.properties[changeDateOf(kind)];
+  if (!said) return null;
+  const ms = Number(said) > 0 ? Math.trunc(Number(said)) : Date.parse(said);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+/** HubSpot ends a search here, however many records it found: a page that would reach further is refused (400). */
+const SEARCH_ENDS_AT = 10_000;
+
+// ────────────────────────────────────────────────────────────────
 // Public entry point
 // ────────────────────────────────────────────────────────────────
 
@@ -160,18 +185,16 @@ export async function* searchHubSpotObjects(
   deps: HubSpotSearchDeps,
 ): AsyncGenerator<RawHubSpotRecord, void, unknown> {
   const fetcher = deps.fetcher ?? defaultProviderApiFetch;
-  const now = deps.now ?? (() => Date.now());
-  const sleep = deps.sleep ?? defaultSleep;
-  const rateLimitMaxRetries = deps.rateLimitMaxRetries ?? 3;
 
   let auth = connection.auth;
+  let since = options.modifiedSince;
   let cursor: string | undefined;
   let authRefreshed = false;
-  const pagination = new ProviderPaginationGuard('HubSpot search');
+  let pagination = new ProviderPaginationGuard('HubSpot search');
 
   for (;;) {
     pagination.claim(cursor ?? '');
-    const body = buildSearchBody(options, cursor);
+    const body = buildSearchBody(options, since, cursor);
     let attempt = 0;
     let page: HubSpotSearchPage | null = null;
 
@@ -201,19 +224,7 @@ export async function* searchHubSpotObjects(
         continue;
       }
 
-      // 429 → backoff per Retry-After (seconds).
-      if (response.status === 429) {
-        const retryAfterMs = parseRetryAfterMs(response, now);
-        if (attempt >= rateLimitMaxRetries) {
-          throw new HubSpotRateLimitedError(retryAfterMs);
-        }
-        attempt += 1;
-        await sleep(retryAfterMs);
-        continue;
-      }
-
-      const errBody = await safeReadText(response);
-      throw new HubSpotSearchError(response.status, errBody);
+      await waitOrThrow(response, attempt++, deps);
     }
 
     for (const record of page.results ?? []) {
@@ -225,7 +236,22 @@ export async function* searchHubSpotObjects(
       'HubSpot search',
     );
     if (next === undefined) return;
-    cursor = next;
+    if (!(Number(next) + pageSize(options) > SEARCH_ENDS_AT)) {
+      cursor = next;
+      continue;
+    }
+    // This search ends, the list does not. Go on with a new one from the last change this one brought. The records of
+    // that moment come a second time, and unchanged.
+    const last = page.results?.at(-1);
+    const from = last === undefined ? null : hubSpotChangedAt(options.objectType, last);
+    if (from === null || from <= since) {
+      throw new ProviderPaginationError(
+        `HubSpot search: more than ${SEARCH_ENDS_AT} ${options.objectType} were changed in the same moment, and a search ends there`,
+      );
+    }
+    since = from;
+    cursor = undefined;
+    pagination = new ProviderPaginationGuard('HubSpot search');
   }
 }
 
@@ -245,24 +271,27 @@ interface HubSpotSearchPage {
 const searchUrl = (objectType: HubSpotObjectType): string =>
   `${HUBSPOT_API_BASE}/crm/v3/objects/${objectType}/search`;
 
+const pageSize = (options: SearchHubSpotObjectsOptions): number => Math.min(options.limit, 100);
+
 const buildSearchBody = (
   options: SearchHubSpotObjectsOptions,
+  since: number,
   cursor: string | undefined,
 ): Record<string, unknown> => {
-  const limit = Math.min(options.limit, 100);
+  const propertyName = changeDateOf(options.objectType);
   const body: Record<string, unknown> = {
     properties: [...options.properties],
-    limit,
-    sorts: [{ propertyName: 'hs_lastmodifieddate', direction: 'ASCENDING' }],
+    limit: pageSize(options),
+    sorts: [{ propertyName, direction: 'ASCENDING' }],
   };
-  if (options.modifiedSince > 0) {
+  if (since > 0) {
     body.filterGroups = [
       {
         filters: [
           {
-            propertyName: 'hs_lastmodifieddate',
+            propertyName,
             operator: 'GTE',
-            value: String(options.modifiedSince),
+            value: String(since),
           },
         ],
       },
@@ -283,23 +312,15 @@ const readAccessToken = (auth: ConnectionAuth, connectionName: string): string =
   return token;
 };
 
-const parseRetryAfterMs = (
-  response: Response,
-  now: () => number,
-): number => {
-  const header = response.headers.get('Retry-After');
-  if (header === null) return 1_000;
-  const asInt = Number(header);
-  if (Number.isFinite(asInt) && asInt >= 0) {
-    // HubSpot uses seconds.
-    return Math.min(asInt * 1_000, 60_000);
-  }
-  // RFC 7231: HTTP-date variant. Interpret as absolute time.
-  const asDate = Date.parse(header);
-  if (Number.isFinite(asDate)) {
-    return Math.max(0, Math.min(asDate - now(), 60_000));
-  }
-  return 1_000;
+/** HubSpot answered something else than a result. A limit that passes within seconds is waited out here, a few times. A longer
+ *  one ends the reading, and is kept for the connection. Anything else is an error. */
+const waitOrThrow = async (
+  response: Response, attempt: number, deps: Pick<HubSpotSearchDeps, 'now' | 'sleep' | 'rateLimitMaxRetries'>,
+): Promise<void> => {
+  const body = await safeReadText(response), limit = vendorLimit(response.status, response.headers, body, (deps.now ?? Date.now)());
+  if (limit === undefined) throw new HubSpotSearchError(response.status, body);
+  if (attempt >= (deps.rateLimitMaxRetries ?? 3) || (limit.wait_ms ?? 0) > WAITED_OUT_MS) throw new HubSpotRateLimitedError(limit.wait_ms);
+  await (deps.sleep ?? defaultSleep)(limit.wait_ms ?? 1_000);
 };
 
 const safeReadText = async (response: Response): Promise<string> => {
@@ -343,9 +364,6 @@ export const getHubSpotObject = async (
   deps: HubSpotSearchDeps,
 ): Promise<RawHubSpotRecord | null> => {
   const fetcher = deps.fetcher ?? defaultProviderApiFetch;
-  const now = deps.now ?? (() => Date.now());
-  const sleep = deps.sleep ?? defaultSleep;
-  const rateLimitMaxRetries = deps.rateLimitMaxRetries ?? 3;
 
   let auth = connection.auth;
   let authRefreshed = false;
@@ -376,19 +394,7 @@ export const getHubSpotObject = async (
       continue;
     }
 
-    // 429 → backoff per Retry-After (seconds).
-    if (response.status === 429) {
-      const retryAfterMs = parseRetryAfterMs(response, now);
-      if (attempt >= rateLimitMaxRetries) {
-        throw new HubSpotRateLimitedError(retryAfterMs);
-      }
-      attempt += 1;
-      await sleep(retryAfterMs);
-      continue;
-    }
-
-    const errBody = await safeReadText(response);
-    throw new HubSpotSearchError(response.status, errBody);
+    await waitOrThrow(response, attempt++, deps);
   }
 };
 
@@ -451,9 +457,6 @@ export const listHubSpotAssociations = async (
   options: { page_cap?: number; cursor?: string } = {},
 ): Promise<ListHubSpotAssociationsResult | null> => {
   const fetcher = deps.fetcher ?? defaultProviderApiFetch;
-  const now = deps.now ?? (() => Date.now());
-  const sleep = deps.sleep ?? defaultSleep;
-  const rateLimitMaxRetries = deps.rateLimitMaxRetries ?? 3;
 
   let auth = connection.auth;
   let authRefreshed = false;
@@ -501,18 +504,7 @@ export const listHubSpotAssociations = async (
         continue;
       }
 
-      if (response.status === 429) {
-        const retryAfterMs = parseRetryAfterMs(response, now);
-        if (attempt >= rateLimitMaxRetries) {
-          throw new HubSpotRateLimitedError(retryAfterMs);
-        }
-        attempt += 1;
-        await sleep(retryAfterMs);
-        continue;
-      }
-
-      const errBody = await safeReadText(response);
-      throw new HubSpotSearchError(response.status, errBody);
+      await waitOrThrow(response, attempt++, deps);
     }
 
     pages_fetched += 1;

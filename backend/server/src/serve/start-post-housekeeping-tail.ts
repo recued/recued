@@ -25,6 +25,7 @@ import { startRetentionPruners } from './start-retention-pruners.js';
 import { composeReceptionInboxCleanup } from '../reception-inbox-cleanup.js';
 import { createRecordsReceiptRetention } from '../records/delivery-receipt-retention.js';
 import { createPreapprovalOccurrenceRetention } from '../storage/preapproval-occurrence-retention.js';
+import { createCommitSecretsPass } from '../storage/commit-secrets-pass.js';
 import type { GatedActionStore } from '../gated-action-store.js';
 
 export type PostHousekeepingTailStorageContext = Pick<
@@ -212,6 +213,7 @@ export const startPostHousekeepingTail = (
       ? {
           recordsReceipts: createRecordsReceiptRetention(storage.db),
           occurrenceLedgers: createPreapprovalOccurrenceRetention(storage.db),
+          commitSecrets: createCommitSecretsPass(storage.db),
         }
       : {}),
     // D-219 — bound the capture-only argument buffer. Absent (db-less /

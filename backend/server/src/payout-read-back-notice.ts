@@ -16,7 +16,7 @@
  *    ledger's `differs` row is what a later lift on evidence reads (slice 9).
  *
  *  Never throws into the ledger: the payout is kept either way. */
-import { formatMinorAmount, type PayoutDifference, type PayoutLedgerEntry } from '@recued/contracts';
+import { actionNameFromId, formatMinorAmount, type PayoutDifference, type PayoutLedgerEntry } from '@recued/contracts';
 import type { NotificationBlock } from '@recued/notification';
 import type { AuditLogStore } from '@recued/storage';
 
@@ -52,7 +52,7 @@ export const payoutReadBackMessage = (
   const text = [
     `Recued read a ${what} back from the vendor after it went through${record}, and ${differs.length > 0 ? listed(differs) : 'what it paid'}`
       + ` ${differs.length > 1 ? 'are' : 'is'} not what Recued checked before it went.`,
-    `It went through ${entry.operation_id} on the connection ${entry.connection}${paid !== undefined ? `; the vendor says it paid ${paid}` : ''}.`,
+    `It went through “${actionNameFromId(entry.operation_id) ?? entry.operation_id}” on the connection ${entry.connection}${paid !== undefined ? `; the vendor says it paid ${paid}` : ''}.`,
     automation === undefined ? `Look at the ${what} at the vendor.`
       : automation.paused
         ? `Recued paused ${automation.name}: it does nothing more until you resume it on the Automation page. Look at the ${what} at the vendor first.`

@@ -17,9 +17,11 @@
  *  file's citation opens nothing, and breaks nothing else. */
 import type Database from 'better-sqlite3';
 import {
+  actionNameFromId,
   MAIL_FACT_BUILTIN_TYPES,
   resolvePaidDocumentDirectCheckoutClaimConfiguration,
   storageKeyWords,
+  tier1CallTitle,
   type Asset,
   type Checkpoint,
   type Dish,
@@ -243,7 +245,8 @@ export const reviewedSendFileUses = (deps: { db: Database.Database }): FileUsage
   what: 'reviewed sends', kind: 'mail_send',
   scan() {
     if (!hasTable(deps.db, 'preapproval_dependencies') || !hasTable(deps.db, 'preapproval_executions')) return [];
-    // As `invalidateDependency` (`preapproval-repository.ts`): the executions a change of the file would stop.
+    // As `invalidateDependency` (`preapproval-repository.ts`): the executions a change of the file would stop. And those that nobody
+    // can tell the end of, which the owner has to look into.
     const rows = deps.db.prepare(`SELECT DISTINCT d.key FROM preapproval_dependencies d JOIN preapproval_executions e USING(future_ref)
       WHERE d.kind = 'file_source' AND e.state IN ('prepared','active','running','held','in_doubt')
         AND (d.until_phase = 'terminal' OR e.state = 'prepared')`).all() as Array<{ key: string }>;
@@ -440,7 +443,9 @@ export const pausedRunFileUses = (deps: {
       const checkpoint = await deps.checkpoints.get(record.current_checkpoint_id);
       if (!checkpoint) continue;
       // A held AI action keeps its frozen arguments on `raw_op`, its step state empty.
-      const operation = checkpoint.raw_op?.operation ?? record.operation_id;
+      const held = checkpoint.raw_op;
+      const operation = (held?.tier1_tool !== undefined ? tier1CallTitle(held.tier1_tool, held.op_args)
+        : actionNameFromId(held?.op_id ?? record.operation_id ?? '')) ?? held?.operation ?? record.operation_id;
       const name = (record.recipe_id && deps.recipeName?.(record.recipe_id)) || record.recipe_id;
       const label = name ? `A run of ${quoted(name)} waiting for your approval`
         : `An action waiting for your approval${operation ? ` (${operation})` : ''}`;

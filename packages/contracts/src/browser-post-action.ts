@@ -96,6 +96,18 @@ export interface BridgeFormObservation {
   check_was_unmet?: true;
 }
 export const BRIDGE_FORM_OBSERVATION_KEY = 'form_observation';
+/** Private command metadata. An attempt is associated with a form only by
+ * the Bridge, in the isolated world, on an observed trusted submit event. */
+export interface BridgeFormGuard {
+  attempt: string;
+  blocked: string[];
+}
+const formAttempt = (id: unknown) => typeof id === 'string'
+  && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+export const isBridgeFormGuard = (v: unknown): v is BridgeFormGuard =>
+  object(v) && keys(v, ['attempt', 'blocked']) && formAttempt(v.attempt)
+    && Array.isArray(v.blocked) && v.blocked.every(formAttempt);
+
 export const isBridgeFormObservation = (v: unknown): v is BridgeFormObservation => {
   if (!object(v) || !keys(v, ['submit_events', 'script_error', 'required_controls', 'check_was_unmet'])
     || !Number.isSafeInteger(v.submit_events) || Number(v.submit_events) < 1
@@ -107,22 +119,41 @@ export const isBridgeFormObservation = (v: unknown): v is BridgeFormObservation 
     && Number.isSafeInteger(counts.missing) && Number(counts.missing) >= 0 && Number(counts.missing) <= Number(counts.total);
 };
 
-/** Outcome of the submitting step's own check. Even a new, matching UI
- * confirmation does not prove a durable write at the remote service. */
+export const BROWSER_RECORD_FAILURES = ['read_failed', 'unexpected_document', 'response_unverified', 'page_incomplete',
+  'record_ambiguous', 'identity_mismatch', 'value_mismatch'] as const;
+const savedIssues = [...BROWSER_RECORD_FAILURES, 'destination_unverified', 'control_unverified', 'control_mismatch',
+  'append_count_mismatch', 'unexpected_change'] as const;
+export type BrowserSavedIssue = typeof savedIssues[number];
+
+/** A receipt and, when requested, a separate observation of the record.
+ * Neither proves write causation or durable storage at the remote service. */
 export type BrowserSubmission = { automatic_retry: false; observation?: BridgeFormObservation } & (
   | { status: 'confirmed'; reason: 'confirmation_observed' }
+  | { status: 'confirmed'; reason: 'saved_state_observed'; checked_fields: number; form?: true; change?: 'one_item_appended' | 'fields_replaced' }
+  | { status: 'unverified'; reason: 'saved_state_unverified'; issue: BrowserSavedIssue }
   | { status: 'rejected'; reason: 'native_validation' | 'failure_condition' }
-  | { status: 'unverified'; reason: 'confirmation_missing' | 'page_problem' | 'check_incomplete' }
+  | { status: 'unverified'; reason: 'confirmation_missing' | 'confirmation_not_fresh' | 'page_problem' | 'check_incomplete' }
 );
-const submissionValid = (v: unknown, action: unknown): boolean => {
-  if (!object(v) || !keys(v, ['status', 'reason', 'automatic_retry', 'observation']) || v.automatic_retry !== false
-    || v.observation !== undefined && !isBridgeFormObservation(v.observation)) return false;
+const submissionValid = (v: unknown, action: unknown, after: unknown, check: unknown): boolean => {
+  if (!object(v) || v.automatic_retry !== false || v.observation !== undefined && !isBridgeFormObservation(v.observation)) return false;
+  const common = ['status', 'reason', 'automatic_retry', 'observation'];
+  if (v.reason === 'saved_state_observed' || v.reason === 'saved_state_unverified') {
+    if (action !== 'acknowledged' || Number(after) >= BROWSER_ACT_MAX_STEPS) return false;
+    return v.reason === 'saved_state_observed'
+      ? keys(v, [...common, 'checked_fields', 'change', 'form'])
+        && (v.form === undefined || v.form === true && v.change === undefined)
+        && (v.change === undefined || v.change === 'one_item_appended' || v.change === 'fields_replaced') && v.status === 'confirmed' && check === 'passed'
+        && Number.isInteger(v.checked_fields) && Number(v.checked_fields) >= 1 && Number(v.checked_fields) <= (v.form ? 8 : 4)
+      : keys(v, [...common, 'issue']) && v.status === 'unverified' && check === 'failed' && savedIssues.some(issue => issue === v.issue);
+  }
+  if (!keys(v, common)) return false;
   if (v.reason === 'native_validation') return v.status === 'rejected' && v.observation === undefined
     && (action === 'refused' || action === 'acknowledged');
   if (action !== 'acknowledged') return false;
   if (v.status === 'confirmed') return v.reason === 'confirmation_observed';
   if (v.status === 'rejected') return v.reason === 'failure_condition';
-  return v.status === 'unverified' && (v.reason === 'confirmation_missing' || v.reason === 'page_problem' || v.reason === 'check_incomplete');
+  return v.status === 'unverified' && (v.reason === 'confirmation_missing' || v.reason === 'confirmation_not_fresh'
+    || v.reason === 'page_problem' || v.reason === 'check_incomplete');
 };
 export interface BrowserPostActionState {
   submission?: BrowserSubmission;
@@ -198,7 +229,7 @@ export const isBrowserFailureObservation = (v: unknown): v is BrowserFailureObse
   && JSON.stringify(v).length <= BROWSER_POST_ACTION_CHARS;
 export const isBrowserPostActionState = (v: unknown): v is BrowserPostActionState => {
   if (!object(v) || !keys(v, ['target', 'controlled_region_ref', 'after_step', 'view_after_reads', 'action_status', 'check_status', 'application_outcome', 'before_page', 'current_page', 'transition', 'view_status', 'view', 'reason', 'file_links_absent_before', 'submission'])
-    || v.submission !== undefined && !submissionValid(v.submission, v.action_status)
+    || v.submission !== undefined && !submissionValid(v.submission, v.action_status, v.after_step, v.check_status)
     || v.target !== undefined && !isBrowserActionTarget(v.target)
     || !Number.isSafeInteger(v.after_step) || Number(v.after_step) < 1 || Number(v.after_step) > BROWSER_ACT_MAX_STEPS
     || v.view_after_reads !== undefined && (v.view_after_reads !== true || v.view_status !== 'fresh'

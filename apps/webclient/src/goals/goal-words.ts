@@ -5,21 +5,30 @@
 
 import {
   AI_AUTOMATION_PLAYBOOK_WORDS, GOAL_MOMENTS_DAYS, goalAmountText, goalAtBestText, goalHeldBackText, goalStandingLabel, goalTurnWhyWords, isAssetDate, isYesNoGoal,
-  type Goal, type GoalAutomationStanding, type GoalCounts, type GoalEntry, type GoalReading, type GoalSummary, type GoalWork, type GoalWorkStanding,
+  type Goal, type GoalAgain, type GoalAutomationStanding, type GoalCounts, type GoalEntry, type GoalReading, type GoalSummary, type GoalWork, type GoalWorkStanding,
 } from '@recued/contracts';
 import { timeAgo } from '@recued/ui-shared';
 
-const dayText = (at: number, now: number, timeZone?: string): string => {
+const dayText = (at: number, now: number, timeZone?: string, withYear = false): string => {
   const zone = timeZone === undefined ? {} : { timeZone };
   const yearOf = (one: number, of: { timeZone?: string }): string => new Intl.DateTimeFormat('en-GB', { ...of, year: 'numeric' }).format(one);
-  const sameYear = yearOf(at, zone) === yearOf(now, {});
+  const sameYear = !withYear && yearOf(at, zone) === yearOf(now, {});
   return new Intl.DateTimeFormat('en-GB', { ...zone, day: 'numeric', month: 'long', ...(sameYear ? {} : { year: 'numeric' as const }) }).format(at);
 };
 /** A moment's day: "3 January", with its year when that is not this one. */
 export const goalDayWords = (at: number, now: number): string => dayText(at, now);
-/** A calendar day (YYYY-MM-DD), the same in every time zone. */
-export const goalDateWords = (date: string, now: number): string =>
-  (isAssetDate(date) ? dayText(Date.parse(`${date}T00:00:00Z`), now, 'UTC') : date);
+/** A calendar day (YYYY-MM-DD), the same in every time zone. `withYear`: said beside a day of another year. */
+export const goalDateWords = (date: string, now: number, withYear = false): string =>
+  (isAssetDate(date) ? dayText(Date.parse(`${date}T00:00:00Z`), now, 'UTC', withYear) : date);
+
+/** What starting a goal again can mean, where its number counts from a first day (§5.14). */
+export const goalAgainWords = ({ go_on_from, anew_from }: GoalAgain, { now: stood }: GoalSummary['standing'], now: number): { readonly go_on?: string; readonly anew: string } => {
+  const years = go_on_from !== undefined && go_on_from.slice(0, 4) !== anew_from.slice(0, 4);
+  const anew = goalDateWords(anew_from, now, years);
+  return go_on_from === undefined ? { anew: `It is at its target already, so it counts anew, from ${anew}.` }
+    : { go_on: `Go on from ${goalDateWords(go_on_from, now, years)}.${stood === undefined ? '' : ` It stays at ${goalAmountText(stood.value, stood.unit)}.`}`,
+      anew: `Count anew from ${anew}. What came before no longer counts.` };
+};
 
 export type GoalTone = 'late' | 'good' | 'plain';
 export interface GoalWhere {

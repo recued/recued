@@ -1,8 +1,10 @@
 import {
   githubDiscussionFeed, githubDiscussionProject, githubDiscussionUrl,
-  GROWTH_PACK, RpcError, growthGoals, growthMetrics, growthChannels, growthProject, growthSources, isChatModelSourceId,
+  GROWTH_PACK, RpcError, growthRejections, growthGoals, growthMetrics, growthChannels, growthProject, growthSources, isChatModelSourceId,
   type GrowthCase, type GrowthIssue, type GrowthPlan, type GrowthOpportunity, type GrowthProfile, type GrowthSource,
 } from '@recued/contracts';
+import { resolveKernelClosedKindOpStep } from '@recued/recipes';
+import { RECORDS_NON_OWNER_CONTRACT_REFUSAL } from '../records/non-owner-exposure.js';
 import { setTimeout } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { RecipeStore } from '../recipe-store.js';
@@ -198,6 +200,43 @@ function addressTemplate(store: Pick<RecipeStore, 'get'>, read: keyof typeof rea
   if (isDeepStrictEqual(get,{ id: 'results', op: 'core.http.get', args: { address } })
     || isDeepStrictEqual(get,{ id: 'results', ingredient: 'http-get', input: { address } })) return address;
 }
+const deskRecipes = ['read-audience-review', 'decide-audience-find'] as const;
+const companyRecipes = ['read-audience-companies', 'decide-audience-company'] as const;
+const staffOnly = {
+  id: 'staff_only', transform: 'template', template: 'staff', fail_on: RECORDS_NON_OWNER_CONTRACT_REFUSAL,
+  fail_reason: 'Use an app key the campaign owner has granted access to. The owner can review campaigns in Automation.',
+};
+
+/** D-438. Even listing campaigns must pass the contract check. Pin the two
+ * steps as authored or as installed, including the inputs and the one result.
+ * A release can stamp a newer minimum version without changing either call. */
+function validDeskRecipe(store: Pick<RecipeStore, 'get'>, id: typeof deskRecipes[number] | typeof companyRecipes[number]) {
+  const recipe = store.get(id);
+  if (!recipe) return false;
+  const { metadata, variables, steps, ...body } = recipe;
+  const { name, description, tags, min_recued_version, ...settings } = record(metadata);
+  if (!isDeepStrictEqual(settings, { author: 'recued-core', supported_platforms: [], budget_ms: 30000 })) return false;
+  if (!isDeepStrictEqual(body, {
+    recipe_id: id, version: 1, ttl: 0, chat_exposed: false, requires: [], depends_on: [],
+    output: { render: [{ type: 'json', source: 'step.answer' }] },
+  })) return false;
+  const decide = id === 'decide-audience-find' || id === 'decide-audience-company';
+  const inputs = {
+    campaign: { type: 'string' },
+    ...(decide ? { revision: { type: 'number' }, id: { type: 'string' },
+      decision: { type: 'enum', options: id === 'decide-audience-company' ? ['keep','dismiss'] : ['keep', ...Object.keys(growthRejections)] } } : {}),
+  };
+  const fields = Object.fromEntries(Object.entries(record(variables)).map(([key, value]) => {
+    const { label, help, ...field } = record(value);
+    return [key, field];
+  }));
+  if (!isDeepStrictEqual(fields, inputs)) return false;
+  const args = Object.fromEntries(Object.keys(inputs).map(key => [key, '{{config.' + key + '}}']));
+  const call = { id: 'answer', op: 'core.work-entity.campaign.' + (decide ? 'decide' : 'review'), args, cache: 'fresh' } as const;
+  const installed = resolveKernelClosedKindOpStep(call);
+  return installed !== null && (isDeepStrictEqual(steps, [staffOnly, call]) || isDeepStrictEqual(steps, [staffOnly, installed]));
+}
+
 /** GitHub answers ten searches a minute to one address without an account. All campaigns share them. */
 function githubTurn(now = Date.now, wait: (ms: number) => Promise<unknown> = setTimeout) {
   const asked: number[] = [];
@@ -218,9 +257,33 @@ export function growthPack(contracts: Pick<ContractStore, 'get'>, recipes: Pick<
        isDeepStrictEqual(r.steps,[{id:'results',ingredient:'http-get',input:args}]));
   }
   const inventory=()=>record(contracts.get('installed_pack',[GROWTH_PACK])?.value);
-  // Version 2 brought feeds, 3 GitHub issues and 4 their discussions.
-  const version=()=>Number(['1','2','3','4'].find(v=>v===inventory().version) ?? 0);
+  // Version 2 brought feeds, 3 GitHub issues, 4 their discussions, 5 Marketing Desk and 6 company research.
+  const version = (row = inventory()) => Number(['1','2','3','4','5','6'].find(v => v === row.version) ?? 0);
   const supportsGithubComments=()=>version()>=4 && validIssueRecipe(recipes.get(githubCommentsId));
+  function installed(row: Record<string, unknown>) {
+    const v = version(row);
+    if (row.pack_slug !== GROWTH_PACK || row.publisher !== 'recued-core' || !v || typeof row.installed_at !== 'number') return;
+    const sources = (Object.keys(reads) as (keyof typeof reads)[]).filter(read => read !== 'github' || v >= 3);
+    const required: string[] = sources.map(read => reads[read][0]);
+    if (v >= 2) {
+      if (!validFeed()) return;
+      required.push(feedId);
+    }
+    if (v >= 4) {
+      if (!validIssueRecipe(recipes.get(githubCommentsId))) return;
+      required.push(githubCommentsId);
+    }
+    if (v >= 5) {
+      if (!deskRecipes.every(id => validDeskRecipe(recipes, id))) return;
+      required.push(...deskRecipes);
+    }
+    if (v >= 6) {
+      if (!companyRecipes.every(id => validDeskRecipe(recipes, id))) return;
+      required.push(...companyRecipes);
+    }
+    if (!isDeepStrictEqual([...recipes.listForPack(GROWTH_PACK)].sort(), required.sort())) return;
+    if (sources.every(read => addressTemplate(recipes, read))) return row.installed_at;
+  }
   async function readJson(read: GrowthRead, address: string, get: typeof publicFetch) {
     const github = read === 'github' || read === 'githubComments';
     // Sixteen issues or ten comments can each include up to 64 KB of text.
@@ -238,23 +301,15 @@ export function growthPack(contracts: Pick<ContractStore, 'get'>, recipes: Pick<
     supportsFeeds:()=>version()>=2 && validFeed(),
     supportsGithub:()=>version()>=3 && !!addressTemplate(recipes,'github'),
     supportsGithubComments,
-    installed: () => {
+    supportsDesk: () => {
       const row = inventory();
-      if (row.pack_slug !== GROWTH_PACK || row.publisher !== 'recued-core' || !version()
-        || typeof row.installed_at !== 'number') return;
-      const has=(Object.keys(reads) as (keyof typeof reads)[]).filter(read=>read!=='github' || version()>=3);
-      const required:string[]=has.map(read=>reads[read][0]);
-      if(version()>=2) {
-        if(!validFeed()) return;
-        required.push(feedId);
-      }
-      if(version()>=4) {
-        if(!supportsGithubComments()) return;
-        required.push(githubCommentsId);
-      }
-      if(!isDeepStrictEqual([...recipes.listForPack(GROWTH_PACK)].sort(),required.sort())) return;
-      if (has.every(read => addressTemplate(recipes,read))) return row.installed_at;
+      return version(row) >= 5 && installed(row) !== undefined;
     },
+    supportsCompanies: () => {
+      const row = inventory();
+      return row.version === '6' && installed(row) !== undefined;
+    },
+    installed: () => installed(inventory()),
     fetch: async (read: GrowthRead, term: string, host?: string, guard?:()=>void) => {
       // A pause can land while waiting for a search slot or the previous page.
       const get: typeof publicFetch = (address, options) => {
@@ -324,6 +379,11 @@ function rows(value: unknown) {
   if (!Array.isArray(value)) throw new Error('Missing results.');
   return value.slice(0, 16).map(record);
 }
+/** Use only named counters on the returned page. A missing count is different from zero. */
+function counters(values:Partial<Record<keyof NonNullable<GrowthOpportunity['engagement']>,unknown>>) {
+  const entries=Object.entries(values).filter(([,n])=>commentCount(n)!==undefined);
+  return entries.length ? {engagement:Object.fromEntries(entries)} : {};
+}
 const botUser = (user: Record<string,unknown>) => user.type === 'Bot' ||
   (typeof user.login === 'string' && /\[bot\]$/i.test(user.login));
 
@@ -370,6 +430,7 @@ export function opportunities(source: GrowthSource, raw: unknown, p: GrowthProfi
       const published = Date.parse(clean(row.last_posted_at));
       const excerpt = clean(posts.find(post => idOf(post.topic_id) === id)?.blurb);
       return [rankOpportunity(p,{source,title,excerpt,url:'https://'+host+'/t/'+id,thread:id,
+        ...counters({replies:row.reply_count,views:row.views,likes:row.like_count}),
         ...(Number.isFinite(published) && { published })},now)];
     });
   }
@@ -392,6 +453,7 @@ export function opportunities(source: GrowthSource, raw: unknown, p: GrowthProfi
     const updated = Date.parse(clean(row.updated_at)), comments = commentCount(row.comments);
     const issue: GrowthIssue = { state:row.state, ...(bot !== undefined && { bot }), ...(Number.isFinite(updated) && { updated }), ...(comments !== undefined && { comments }) };
     return [rankOpportunity(p,{source,title,url,issue,excerpt:issueText(row.body,[...p.topics,...p.competitors]),
+      ...counters({comments,reactions:record(row.reactions).total_count}),
       ...(Number.isFinite(published) && { published })},now)];
   });
   const data = rows(source === 'hn' ? record(raw).hits : source === 'dev' ? raw : record(raw).results);
@@ -408,6 +470,8 @@ export function opportunities(source: GrowthSource, raw: unknown, p: GrowthProfi
     const published = Date.parse(clean(hn ? row.created_at : dev ? row.published_at : row.releaseDate));
     const excerpt = clean(hn ? row.story_text : dev ? row.description : row.artistName);
     return [rankOpportunity(p, { source, url, title, excerpt, ...(hn || dev ? { thread: id } : {}),
+      ...(hn ? counters({points:row.points,comments:row.num_comments})
+        : dev ? counters({comments:row.comments_count,reactions:row.public_reactions_count}) : {}),
       ...(Number.isFinite(published) && { published }) }, now)];
   });
 }

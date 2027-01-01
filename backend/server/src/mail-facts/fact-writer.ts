@@ -44,6 +44,10 @@
  * (ruling 39) — and fires what its change fires. An AI that cannot answer
  * places it all the same, on what the rules read.
  *
+ * D-444 §10.2 — a template can have the owner asked for a value no pass read.
+ * The fact is placed without it and carries the question (`owner`), which
+ * `owner-ask.ts` raises; what the owner chooses is written by `answerByOwner`.
+ *
  * Spec: D-315 §4, §4.1, §5, §5.3, §9.
  */
 
@@ -60,6 +64,7 @@ import {
   type MailFact,
   type MailFactAi,
   type MailFactEmailRef,
+  type MailFactOwnerAsk,
   type MailFactPass,
   type MailFactThing,
   type MailFactTriggerRecord,
@@ -74,7 +79,14 @@ import type { MailRecordsRemoval } from '../collections/mail/mail-collection.js'
 import type { MailFactAiJob, MailFactStore, StoredMailFact } from '../storage/mail-fact-store.js';
 import { identityValueKey, MAIL_FACT_NAME_VARIABLES, MAIL_FACT_READING_VERSION } from './normalize.js';
 import { readAsSent, recognizeOwnerRequest } from './owner-request.js';
-import { labelAsRead, runRulesPass, setPath, type MailFactSourceEmail, type RulesPassFact } from './rules-pass.js';
+import {
+  labelAsRead,
+  runRulesPass,
+  setPath,
+  type MailFactSourceEmail,
+  type RulesPassFact,
+  type UnreadAnswer,
+} from './rules-pass.js';
 import { byWhatItSays, couldBeOne, pairEach, thingGroups } from './matching.js';
 import { looksLikeSecurityNotice } from './security-notice.js';
 import { diffThing, foldThing, identitiesDisagree, identityKeysOf, type FoldedThing } from './thing-fold.js';
@@ -161,6 +173,11 @@ export interface MailFactWriter {
    *  fire what their change fires, then retire the job. An answer to a job
    *  queued again since settles nothing. */
   applyAi(job: MailFactAiJob, readings: readonly MailFactAiReading[]): MailFactWriteResult;
+  /** D-444 §10.2 — the owner's answer to the question `ask_id`: the value no pass read in its email, or `null`, none of
+   *  them. The value is theirs (`owner`), and the one change its thing makes: what started when the email came does not
+   *  start again. `from`: the address whose signature they saw under that very word (§10.3). `gone`: nothing asks it any
+   *  more — answered already, the email deleted, its template off. */
+  answerByOwner(answer: { readonly ask_id: string; readonly value: string | null; readonly from?: string }): 'taken' | 'gone';
   /** An email was deleted, pruned or dropped from sync: its facts go, and their
    *  things re-fold silently. D-348: an email read here that can come back
    *  (`removal`, any way but the owner's purge) is stamped by its Message-ID,
@@ -315,6 +332,44 @@ const stable = (value: unknown): string => JSON.stringify(value, (_key, item: un
 const sameReading = (fact: MailFact, read: RulesPassFact): boolean =>
   stable([fact.variables, fact.passes, fact.data, fact.missing, fact.refused])
     === stable([read.variables, read.passes, read.data, read.missing, read.refused]);
+
+/** D-444 §10.2 — a reading with what the owner chose for this email before: that stands over any reading of it, while the
+ *  kind still has the value. */
+const withOwnersChoice = (spec: MailFactTypeSpec, reading: RulesPassFact, prior: StoredMailFact | undefined): RulesPassFact => {
+  const chosen = mailFactTypeVariables(spec)
+    .filter(({ name, values }) => prior?.passes[name] === 'owner' && values?.includes(prior.variables[name] as string) === true)
+    .map((variable) => variable.name);
+  if (chosen.length === 0) return reading;
+  const variables = { ...reading.variables, ...Object.fromEntries(chosen.map((name) => [name, prior!.variables[name]!])) };
+  const missing = reading.missing.filter((name) => (variables[name] ?? null) === null);
+  return {
+    ...reading,
+    variables,
+    passes: { ...reading.passes, ...Object.fromEntries(chosen.map((name) => [name, 'owner' as const])) },
+    missing,
+    complete: missing.length === 0,
+  };
+};
+
+/** D-444 §10.2 — the question to the owner about a fact, as it stands after a reading: `news` raises one where the template
+ *  asks for a value that is not there. Read again, a fact keeps its question, or how it ended. `unread`: what stands where
+ *  the answer should be. */
+const ownerAskOf = (
+  template: MailTemplate | null | undefined,
+  reading: Pick<RulesPassFact, 'variables' | 'passes'>,
+  was: MailFactOwnerAsk | undefined,
+  news: boolean,
+  at: number,
+  unread: UnreadAnswer | undefined,
+): MailFactOwnerAsk | undefined => {
+  const asks = template?.ask_owner;
+  if (was?.state === 'chosen') {
+    return asks === undefined || reading.passes[asks] === 'owner' ? was : undefined;
+  }
+  if (asks === undefined || (reading.variables[asks] ?? null) !== null) return undefined;
+  if (was !== undefined && was.state !== 'waiting') return was;
+  return was !== undefined || news ? { state: 'waiting', at: was?.at ?? at, ...unread } : undefined;
+};
 
 /** A fact to store, and whether it joins a thing. */
 interface PlannedFact {
@@ -694,6 +749,8 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
     // A fact whose news came another way than this reading's: a queued
     // call's, which keeps the origin it came with.
     const newsOrigin = new Map<string, 'live' | 'backfill'>();
+    // D-444 §10.2 — a fact told before, as it was then: its news is what is new since.
+    const toldBefore = new Map<string, StoredMailFact>();
     // This email's facts placed so far, which the key index does not show
     // until their thing is folded: per type, every thing that holds a key —
     // two blocks can each hold it and disagree — and every key a thing holds.
@@ -857,11 +914,12 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
       },
       /** A fact of this email now on its thing; `isNews` when its change is
        *  news a subscriber has not heard. */
-      placed: (fact: MailFact, spec: MailFactTypeSpec, isNews: boolean, origin?: 'live' | 'backfill'): void => {
+      placed: (fact: MailFact, spec: MailFactTypeSpec, isNews: boolean, origin?: 'live' | 'backfill', was?: StoredMailFact): void => {
         affected.set(fact.thing_id!, spec);
         seed(spec, fact.identity_keys);
         if (!isNews) return;
         newsFacts.set(fact.fact_id, fact);
+        if (was !== undefined) toldBefore.set(fact.fact_id, was);
         if (origin !== undefined) newsOrigin.set(fact.fact_id, origin);
         const set = news.get(fact.thing_id!) ?? new Set<string>();
         set.add(fact.fact_id);
@@ -887,9 +945,10 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
           // mail (a backfill that runs recipes, oldest first): only what was
           // told before it; the later mail it has not told yet is no part of
           // what a subscriber knew, and would hide every change but the last.
-          const others = live
-            ? facts.filter((fact) => !ids.has(fact.fact_id))
-            : facts.filter((fact) => fact.announced && !ids.has(fact.fact_id));
+          const others = [
+            ...facts.filter((fact) => (live || fact.announced) && !ids.has(fact.fact_id)),
+            ...[...ids].flatMap((id) => toldBefore.get(id) ?? []),
+          ];
           const shown = live ? facts : [...others, ...facts.filter((fact) => ids.has(fact.fact_id))];
           const before = others.length === 0 ? null : foldThing(spec, others);
           const now = live ? folded : foldThing(spec, shown);
@@ -1008,7 +1067,7 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
           || (a.template_id < b.template_id ? -1 : 1),
       );
       for (const template of ordered) {
-        const outcome = runRulesPass(template, spec, input.email);
+        const outcome = runRulesPass(template, spec, input.email, store.signatureSeen);
         // A backfill counts only the template it reads for: the others read
         // these emails already, and counting them again would skew their
         // health. And no revision counts one email twice.
@@ -1192,7 +1251,8 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
             continue;
           }
           if (prior.thing_id === null) continue;
-          const announced: StoredMailFact = { ...prior, announced: true };
+          const asked = ownerAskOf(template, prior, prior.owner, newsOrigin === 'live', at, read.unread_answer);
+          const announced: StoredMailFact = { ...prior, announced: true, ...(asked !== undefined ? { owner: asked } : {}) };
           store.updateFact(announced);
           placement.placed(announced, spec, true, newsOrigin);
           continue;
@@ -1202,7 +1262,7 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
         // anew — its rules edited since: what the pass read while it was on
         // fills what the rules leave, the owner's rule first, as it did then.
         // (Rules that now name another thing replace no fact, and keep nothing.)
-        const reading = offNow && prior !== undefined ? combineFacts(spec, read, standardsReadingOf(prior)) : read;
+        const reading = withOwnersChoice(spec, offNow && prior !== undefined ? combineFacts(spec, read, standardsReadingOf(prior)) : read, prior);
         const keys = reading === read ? identityKeys : identityKeysOf(spec, reading.variables);
         const waits = !unpaired
           && template !== undefined
@@ -1211,6 +1271,8 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
         const priorThing = prior?.thing_id ?? prior?.prior_thing_id ?? null;
         const thing_id = unpaired || waits ? null : placement.thingFor(spec, keys, priorThing);
         const announce = !waits && thing_id !== null && mayAnnounce;
+        // Where AI is to read it first, the question waits with it (`applyAi`).
+        const owner = ownerAskOf(template, reading, prior?.owner, mayAnnounce && newsOrigin === 'live', at, read.unread_answer);
         const fact: StoredMailFact = {
           fact_id: prior?.fact_id ?? store.mintId('mfact'),
           type: spec.id,
@@ -1230,6 +1292,7 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
           revision: prior === undefined ? 1 : sameReading(prior, reading) ? prior.revision : prior.revision + 1,
           created_at: prior?.created_at ?? at,
           ...(waits ? { ai: { state: 'waiting' as const, since: at } } : {}),
+          ...(owner !== undefined ? { owner } : {}),
           template_revision: template?.revision ?? null,
           announced: (prior?.announced ?? false) || announce,
           // A re-read that waits for the AI returns to its thing after.
@@ -1406,8 +1469,18 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
           .map((variable) => variable.name);
         const identity_keys = identityKeysOf(spec, variables);
         const announce = stored.may_trigger && live && !fact.announced;
+        const { owner: was, ...read } = fact;
+        const owner = ownerAskOf(
+          template,
+          { variables, passes: reading.passes },
+          was,
+          announce && stored.origin !== 'backfill',
+          at,
+          was?.state === 'waiting' ? was : undefined,
+        );
         const next: StoredMailFact = {
-          ...fact,
+          ...read,
+          ...(owner !== undefined ? { owner } : {}),
           variables,
           passes: reading.passes,
           data: reading.data,
@@ -1442,6 +1515,51 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
     emitAll(events);
     if (placed > 0) changed('facts');
     return { facts: placed, events: events.length };
+  };
+
+  const answerByOwner: MailFactWriter['answerByOwner'] = ({ ask_id, value, from }) => {
+    const at = deps.now();
+    const events: WarehouseEvent[] = [];
+    const outcome = store.transaction(() => {
+      const fact = store.factAskedBy(ask_id);
+      const asked = fact?.owner;
+      const template = fact === null || fact.template_id === null ? null : store.getTemplate(fact.template_id);
+      const spec = fact === null ? undefined : typeSpecOf(store, fact.type);
+      const name = template?.active === true ? template.ask_owner : undefined;
+      if (fact === null || fact.thing_id === null || asked?.state !== 'asked' || spec === undefined || name === undefined) return 'gone' as const;
+      if (value === null) {
+        store.setFactOwner(fact.fact_id, asked, { state: 'none', at });
+        return 'taken' as const;
+      }
+      if (mailFactTypeVariables(spec).find((variable) => variable.name === name)?.values?.includes(value) !== true) return 'gone' as const;
+      if (from !== undefined && asked.value === value) store.rememberSignature(from, asked.signature ?? []);
+      const variables: Record<string, MailFactValue | null> = { ...fact.variables, [name]: value };
+      const missing = spec.variables
+        .filter((variable) => variable.required && (variables[variable.name] ?? null) === null)
+        .map((variable) => variable.name);
+      const identity_keys = identityKeysOf(spec, variables);
+      const placement = createPlacement();
+      const next: StoredMailFact = {
+        ...fact,
+        variables,
+        passes: { ...fact.passes, [name]: 'owner' },
+        missing,
+        complete: missing.length === 0,
+        identity_keys,
+        thing_id: placement.thingFor(spec, identity_keys, fact.thing_id),
+        revision: fact.revision + 1,
+        announced: true,
+        owner: { state: 'chosen', at },
+      };
+      store.updateFact(next);
+      if (next.thing_id !== fact.thing_id) placement.touch(fact.thing_id, spec);
+      placement.placed(next, spec, true, 'live', fact);
+      events.push(...placement.fold(at, undefined));
+      return 'taken' as const;
+    });
+    emitAll(events);
+    if (outcome === 'taken') changed('facts');
+    return outcome;
   };
 
   const removeEmails = (slug: string, record_ids: readonly string[], removal?: MailRecordsRemoval): void => {
@@ -1531,7 +1649,16 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
         readingRank: (a, b) => a.position - b.position,
         share: true,
       });
-      for (const fact of heard.keys()) store.updateFact({ ...fact, announced: true });
+      for (const [fact, was] of heard) {
+        store.updateFact({ ...fact, announced: true });
+        // D-444 §10.2 — and what the owner was asked, or chose, is this email's.
+        const spec = typeSpecOf(store, fact.type);
+        if (was.owner === undefined || spec === undefined) continue;
+        const { position, variables, passes, data, refused, missing, complete } = fact;
+        const reading = withOwnersChoice(spec, { position, variables, passes, data: data as RulesPassFact['data'], refused, missing, complete }, was);
+        store.updateFact({ ...fact, ...reading, announced: true, owner: was.owner });
+        if (fact.thing_id !== null) placement.touch(fact.thing_id, spec);
+      }
       // Read first under the old id, the email keeps that reading's date and
       // place: read again under the new one, a future-dated transit notice was
       // dated then — past the delivery that came since.
@@ -1607,5 +1734,5 @@ export const createMailFactWriter = (deps: MailFactWriterDeps): MailFactWriter =
     return page.length < MAIL_FACT_SWEEP_PAGE ? null : page[page.length - 1]!;
   };
 
-  return { write, markNews, applyAi, removeEmails, rekeyEmail, sweepGone };
+  return { write, markNews, applyAi, answerByOwner, removeEmails, rekeyEmail, sweepGone };
 };

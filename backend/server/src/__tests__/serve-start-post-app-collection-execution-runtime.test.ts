@@ -334,6 +334,7 @@ describe('startPostAppCollectionExecutionRuntime', () => {
     // The composer binds it and boot recovery runs it; without this hop the
     // notice is never told, and a test of either end stays green.
     const autoRunSwitchOnNotice = vi.fn();
+    const afterUpdate = vi.fn(); // D-446, the same hop
     const recoveries: Array<Record<string, unknown>> = [];
     bridgeMocks.composeCollectionContext.mockImplementation(() => ({
       collectionRegistry: { tag: 'collection-registry' },
@@ -351,12 +352,14 @@ describe('startPostAppCollectionExecutionRuntime', () => {
         executeDeps: { tag: 'execute-deps' },
         notificationBlock: { tag: 'notification-block' },
         serverDisplayName: 'test-server',
-        ...(bound ? { autoRunSwitchOnNotice } : {}),
+        ...(bound ? { autoRunSwitchOnNotice, afterUpdate } : {}),
       }));
       await startPostAppCollectionExecutionRuntime(makeOptions());
     }
     expect(recoveries[0]?.autoRunSwitchOnNotice).toBe(autoRunSwitchOnNotice);
     expect(recoveries[1]).not.toHaveProperty('autoRunSwitchOnNotice');
+    expect(recoveries[0]?.afterUpdate).toBe(afterUpdate);
+    expect(recoveries[1]).not.toHaveProperty('afterUpdate');
   });
 
   it('D-319: threads the pre-bound timer re-arm into boot recovery, and nothing when none is bound', async () => {

@@ -64,11 +64,12 @@ const INVOICES = { publisher: 'recued-core', pack_slug: 'invoice-book' };
  *  26.10.12 cut), and quote-pipeline 3 is 2 with `show-quote-quote-pipeline` pinned at v2
  *  and `record-outcome` at v4 (the 26.10.20 cut). quote-pipeline 4 is 3 with its recipes
  *  re-pinned for each stop's reason (the 26.10.22 cut), and 5 is 4 with its recipes and
- *  words changed since (the 26.12.26 cut). invoice-book 10 is 9 with its
+ *  words changed since (the 26.12.26 cut); 6 is 5 with the recipe that adds up won quotes
+ *  (the 27.1.1 cut). invoice-book 10 is 9 with its
  *  billing recipes re-pinned and its migrations moved into 10 (after the 26.12.14 cut).
  *  An owner who has not updated the pack yet keeps working. */
 export const QUOTE_SIGNOFF_PACK_VERSIONS: Readonly<Record<string, readonly number[]>> = {
-  'quote-pipeline': [2, 3, 4, 5],
+  'quote-pipeline': [2, 3, 4, 5, 6],
   'invoice-book': [4, 5, 6, 7, 8, 9, 10],
 };
 const TABLE = 'quote_signoffs';

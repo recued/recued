@@ -40,6 +40,7 @@ import type {
 
 import {
   getHubSpotObject,
+  hubSpotChangedAt,
   type HubSpotObjectType,
   type HubSpotSearchDeps,
   type RawHubSpotRecord,
@@ -203,7 +204,7 @@ export const buildHubSpotWebhookProcessor = (
         );
         if (raw === null) continue; // 404 — record deleted between webhook fire + GET.
 
-        const modifiedAt = parseUnixMs(raw.properties.hs_lastmodifieddate);
+        const modifiedAt = hubSpotChangedAt(objectType, raw);
         if (modifiedAt === null) continue;
 
         out.push({
@@ -223,16 +224,4 @@ export const buildHubSpotWebhookProcessor = (
       return out;
     },
   };
-};
-
-// ────────────────────────────────────────────────────────────────
-// Helpers
-// ────────────────────────────────────────────────────────────────
-
-const parseUnixMs = (raw: string | null | undefined): number | null => {
-  if (raw === null || raw === undefined || raw === '') return null;
-  const asInt = Number(raw);
-  if (Number.isFinite(asInt) && asInt > 0) return Math.trunc(asInt);
-  const asDate = Date.parse(raw);
-  return Number.isFinite(asDate) ? asDate : null;
 };

@@ -15,6 +15,7 @@ export type VendorSubstrateAppContext = Pick<
   | 'engagementStoreRef'
   | 'enrichmentStoreRef'
   | 'crmRecordMirrorStoreRef'
+  | 'housekeepingStateRef'
   | 'contactStoreRef'
   | 'upstreamMergeStoreRef'
   | 'warehouseBus'
@@ -62,6 +63,7 @@ export const composeVendorSubstrateContext = async (
     ...(options.prefsTimezone ? { prefsTimezone: options.prefsTimezone } : {}),
     enrichmentStore: app.enrichmentStoreRef,
     crmRecordMirror: app.crmRecordMirrorStoreRef,
+    readingState: app.housekeepingStateRef,
     contactStore: app.contactStoreRef,
     upstreamMergeStore: app.upstreamMergeStoreRef,
     upstreamMergeRegistry,

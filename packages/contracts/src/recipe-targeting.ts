@@ -53,6 +53,8 @@ const ENGINE_CONTEXT_FIELDS: ReadonlySet<string> = new Set([
   'caller',
   // D-320 phase 3 — the connection the run settled on, per slot.
   'connections',
+  // D-437 — where this part of an import begins.
+  'import',
 ]);
 
 /** One caller-suppliable target requirement. */

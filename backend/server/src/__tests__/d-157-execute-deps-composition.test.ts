@@ -59,6 +59,11 @@ const NOW = Date.parse('2026-05-22T18:00:00.000Z');
 const cleanups: Array<() => void> = [];
 
 const directExecuteDepKeys = [
+  // D-268 amendment 4 — there from the start, so that a copy made before an automation registers has it too.
+  'waitedRunEnded',
+  // D-437 — the same: what begins an import is there only once the server listens.
+  'imports',
+  'runShown',
   'auditLog',
   'baseVault',
   // D-181 slice 2/4 — the long-op execution-control fields are constructed

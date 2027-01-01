@@ -55,6 +55,7 @@ import {
   WORK_ENTITY_SOURCE_COALESCABLE_CANONICAL,
   WORK_ENTITY_SOURCE_DERIVABLE_CANONICAL,
   WORK_ENTITY_SOURCE_TRANSFORMABLE_CANONICAL,
+  toRecentMs,
   type ProjectState,
   type TaskPriority,
   type WorkEntityCanonicalNumberEquals,
@@ -122,18 +123,24 @@ const coerceText = (v: unknown, field: string, max: number): Coerced<string> => 
   return { ok: true, value: s };
 };
 
-/** Unix-ms coercion: finite numbers pass through, digit strings are
- *  epoch numbers (HubSpot ms-epoch property strings), anything else
- *  goes through `Date.parse` (ISO 8601 and RFC dates). */
+/** Intercom and Front count in seconds, Front with a fraction. */
+const epochMs = (n: number): number => Math.round(toRecentMs(n) ?? n);
+
+/** Microsoft To Do puts the zone beside its times, and that is UTC. `Date.parse` alone would take the server's. */
+const WITHOUT_ZONE = /^\d{4}-\d{2}-\d{2}T[\d:.]+$/;
+
+/** Unix-ms coercion: numbers and digit strings are epoch numbers
+ *  (HubSpot ms-epoch property strings), anything else goes through
+ *  `Date.parse` (ISO 8601 and RFC dates). */
 const coerceDateMs = (v: unknown, field: string): Coerced<number> => {
   if (absent(v)) return { ok: true, value: undefined };
   if (typeof v === 'number') {
     return Number.isFinite(v)
-      ? { ok: true, value: v }
+      ? { ok: true, value: epochMs(v) }
       : { ok: false, reason: `${field}: non-finite number` };
   }
   if (typeof v === 'string') {
-    const ms = /^\d+$/.test(v) ? Number(v) : Date.parse(v);
+    const ms = /^\d+$/.test(v) ? epochMs(Number(v)) : Date.parse(WITHOUT_ZONE.test(v) ? `${v}Z` : v);
     return Number.isNaN(ms)
       ? { ok: false, reason: `${field}: unparseable date '${v}'` }
       : { ok: true, value: ms };
@@ -209,16 +216,24 @@ const coercePriority = (v: unknown): Coerced<TaskPriority> => {
 const PROJECT_STATE_VOCAB: Record<string, ProjectState> = {
   active: 'active', open: 'active', in_progress: 'active', started: 'active',
   paused: 'paused', on_hold: 'paused', onhold: 'paused', blocked: 'paused',
-  completed: 'completed', done: 'completed', closed: 'completed', finished: 'completed',
+  completed: 'completed', complete: 'completed', done: 'completed', closed: 'completed', finished: 'completed', solved: 'completed',
   archived: 'archived', cancelled: 'archived', canceled: 'archived',
+  // How Azure DevOps, Front, Linear, DocuSign (two) and Apollo call one that ended undone.
+  removed: 'archived', deleted: 'archived', duplicate: 'archived', declined: 'archived', voided: 'archived', skipped: 'archived',
 };
+const projectStateOf = (word: string): ProjectState | undefined => {
+  const key = word.toLowerCase().replaceAll(' ', '_').replaceAll('-', '_');
+  return PROJECT_STATE_SET.has(key as ProjectState) ? key as ProjectState : PROJECT_STATE_VOCAB[key];
+};
+
+/** Whether a task's state says that it is finished: the words that end a project.
+ *  ⛔ Not `resolved`: in Azure DevOps that is fixed, and still to be checked by whoever reported it. */
+export const taskStateEnds = (state: string): boolean => ['completed', 'archived'].includes(projectStateOf(state) ?? '');
 
 const coerceProjectState = (v: unknown, field: string): Coerced<ProjectState> => {
   if (absent(v)) return { ok: true, value: undefined };
   if (typeof v !== 'string') return { ok: false, reason: `${field}: expected text, got ${typeof v}` };
-  const key = v.toLowerCase().replaceAll(' ', '_').replaceAll('-', '_');
-  if (PROJECT_STATE_SET.has(key as ProjectState)) return { ok: true, value: key as ProjectState };
-  const mapped = PROJECT_STATE_VOCAB[key];
+  const mapped = projectStateOf(v);
   if (mapped === undefined) {
     return { ok: false, reason: `${field}: vendor state '${v}' maps to no canonical project state` };
   }
@@ -524,6 +539,12 @@ const projectLanes = (
       reason: 'task completion signal (done or state) is absent on the vendor row',
     };
   }
+  // A source that declares no `done`: a time of completion or its state says so. ⛔ Until 2026-12-29 nothing read either, and
+  // every finished HubSpot, Linear and Microsoft To Do task was kept as an open one.
+  // ⛔ Never `false` here: it would change what every open task is compared by, and the next reading would write them all
+  // again. A HubSpot task that its owner has ticked off in Recued alone would be open again.
+  if (declaration.kind === 'task' && canonical.done === undefined
+    && (canonical.completed_at !== undefined || taskStateEnds(String(canonical.state)))) canonical.done = true;
   const signal = declaration.projection.canonical.done;
   if (canonical.done === false && canonical.completed_at !== undefined && signal
     && typeof signal === 'object' && !Array.isArray(signal) && signal.kind === 'completion_status') {

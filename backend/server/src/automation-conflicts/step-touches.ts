@@ -233,8 +233,9 @@ const namedBy = (args: Values, kind: string | undefined): readonly string[] => {
   return name === undefined ? [] : [name];
 };
 
-/** What the steps of a recipe do, with one automation's settings in place. */
-export const recipeTouches = (recipe: RecipeDefinition, settings: Values, deps: TriggerPreapprovalOpDeps): StepTouch[] => {
+/** What the steps of a recipe do, with one automation's settings in place. `filled`: the settings that take the file whose
+ *  arrival started the run (`EventTrigger.fills`, D-427 §3.5), over what the owner set. */
+export const recipeTouches = (recipe: RecipeDefinition, settings: Values, deps: TriggerPreapprovalOpDeps, filled: ReadonlySet<string> = new Set()): StepTouch[] => {
   const concrete = concreteSteps(recipe, deps);
   const written = new Map<string, Step>();
   /** A value a `defaults` step publishes under a name of its own. */
@@ -348,6 +349,7 @@ export const recipeTouches = (recipe: RecipeDefinition, settings: Values, deps: 
     const parts = path === '' ? [] : path.split('.');
     switch (ns) {
       case 'config': {
+        if (parts.length === 1 && filled.has(parts[0]!)) return { as: 'event.record', event: true };
         const value = parts.reduce<unknown>((at, part) => (isObject(at) || Array.isArray(at) ? (at as Values)[part] : undefined), settings);
         return literal(value ?? null);
       }

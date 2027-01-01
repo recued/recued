@@ -270,6 +270,56 @@ const envelope = (over: Partial<MailFactEnvelope> = {}): MailFactEnvelope => ({
   ...over,
 });
 
+describe('an order or an invoice that is not the owner’s to pay', () => {
+  // As WooCommerce writes it, into the buyer's confirmation and the shop's "New order" alike.
+  const order = (buyer?: string, merchant: object = {}) => ({
+    '@context': 'http://schema.org/', '@type': 'Order', orderNumber: '1042', price: '49.00', priceCurrency: 'EUR',
+    billingAddress: { '@type': 'PostalAddress', name: 'Ana Ruiz', ...(buyer !== undefined ? { email: buyer } : {}) },
+    customer: { '@type': 'Person', name: 'Ana Ruiz' }, merchant: { '@type': 'Organization', name: 'Tile Shop', ...merchant },
+  });
+  const invoice = (buyer?: string, provider: object = {}) => ({
+    '@context': 'http://schema.org/', '@type': 'Invoice', confirmationNumber: 'INV-7', totalPaymentDue: { price: '49.00', priceCurrency: 'EUR' },
+    paymentDueDate: '2027-02-01', provider: { '@type': 'Organization', name: 'Tile Shop', ...provider },
+    ...(buyer !== undefined ? { customer: { '@type': 'Person', name: 'Ana Ruiz', email: buyer } } : {}),
+  });
+  const read = (markup: object, over: Partial<MailFactEnvelope> = {}, headers: Record<string, string> = {}) =>
+    runStandardsPass(email({ html: jsonLd(markup), headers }), envelope({ sent_by_account: false, ...over })).map((fact) => fact.type);
+
+  it.each([['an order', order, 'purchase'], ['an invoice', invoice, 'bill']] as const)('leaves %s out where the addresses say so', (_name, markup, type) => {
+    const shop = { account_email: 'sam@tiles.example', to: ['sam@tiles.example'] };
+    // The shop's own notice of it: the buyer is somebody the email was not sent to.
+    expect(read(markup('ana@home.example'), shop)).toEqual([]);
+    expect(read(markup('ana@gmail.com'), { account_email: 'sam@gmail.com', to: ['Sam <sam@gmail.com>'] })).toEqual([]);
+    // A copy of what went to the buyer: a reply goes to the owner, or the markup names their address as the seller's.
+    const copy = { account_email: 'sam@tiles.example', to: ['ana@home.example'], cc: ['sam@tiles.example'] };
+    expect(read(markup('ana@home.example'), copy, { 'reply-to': '"Tiles, Sam" <Sam+shop@tiles.example>' })).toEqual([]);
+    expect(read(markup(undefined, { email: 'mailto:sam@tiles.example' }), copy)).toEqual([]);
+
+    // The buyer's own: sent to them, or to another address of theirs that forwards here, or within their company.
+    expect(read(markup('ana@home.example'), { account_email: 'ana@home.example', to: ['ana@home.example'] })).toEqual([type]);
+    expect(read(markup('ana@home.example'), { account_email: 'ana@gmail.com', to: ['Ana@Home.example'] })).toEqual([type]);
+    expect(read(markup('buying@office.example'), { account_email: 'ana@office.example', to: ['ana@office.example'] })).toEqual([type]);
+    expect(read(markup('an.a+shop@googlemail.com'), { account_email: 'ana@gmail.com', to: ['list@shop.example'] })).toEqual([type]);
+    // A reply that goes to the shop, or to the shop's company, says nothing about who pays.
+    expect(read(markup('ana@home.example'), { account_email: 'ana@home.example', to: ['ana@home.example'] }, { 'reply-to': 'help@home.example' })).toEqual([type]);
+  });
+
+  it('keeps it where the addresses do not say', () => {
+    const shop = { account_email: 'sam@tiles.example', to: ['sam@tiles.example'] };
+    expect(read(invoice(), shop)).toEqual(['bill']);
+    expect(read(invoice('see your account'), shop)).toEqual(['bill']);
+    // Everybody in Bcc: whom it was sent to is not known.
+    expect(read(invoice('ana@home.example'), { ...shop, to: ['undisclosed-recipients:;'] })).toEqual(['bill']);
+    expect(runStandardsPass(email({ html: jsonLd(invoice('ana@home.example')) }), null)).toHaveLength(1);
+  });
+
+  it('takes nothing else out of the same email', () => {
+    const parcel = { '@type': 'ParcelDelivery', trackingNumber: '986578788855', carrier: { name: 'FedEx' } };
+    expect(read({ '@context': 'http://schema.org/', '@graph': [order('ana@home.example'), parcel] },
+      { account_email: 'sam@tiles.example', to: ['sam@tiles.example'] }, { 'reply-to': 'sam@tiles.example' })).toEqual(['shipment']);
+  });
+});
+
 describe('owner requests (§7.4)', () => {
   const request = email({ subject: 'call the plumber', body_text: '  Friday at 9, please.  ', labels: ['SENT', 'INBOX'] });
 

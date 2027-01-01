@@ -31,7 +31,7 @@ const config: DropLinkConfig = {
   on_upload: { create_data_file_entity: true, auto_attach_to_contact: false },
 };
 type Transport = 'single' | 'resumable';
-const fixture = (overrides: Partial<DropLinkConfig> = {}, databasePath = ':memory:', trustForwardedFor = false) => {
+const fixture = (overrides: Partial<DropLinkConfig> = {}, databasePath = ':memory:', trustForwardedProto = false) => {
   const root = mkdtempSync(join(tmpdir(), 'drop-admission-'));
   const db = new Database(databasePath);
   ensureReceptionSchema(db);
@@ -54,7 +54,7 @@ const fixture = (overrides: Partial<DropLinkConfig> = {}, databasePath = ':memor
     getDropBlobPiiKey: () => key, auditLog, now: () => now, minChunkBytes: 1,
     invalidateRegistryCache: endpoint => cache.invalidate(endpoint) });
   const handler = createReceptionPortHandler({ getStore: () => registry, getCache: () => cache,
-    trustForwardedFor,
+    trustForwardedProto,
     getRateLimiter: () => limiter, getPepper: () => PEPPER, now: () => now,
     getDropBlobStore: () => drops, getBlobStore: () => cas, getDropLinkNonceStore: () => nonce,
     getDropBlobPiiKey: () => key, getDropBlobsRoot: () => root, auditLog, getReceptionUploadService: () => service });

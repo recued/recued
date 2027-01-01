@@ -24,6 +24,7 @@ import {
   isMailFactDataPath,
   MAIL_TEMPLATE_LIMITS,
   mailFactTypeVariables,
+  mailTemplateAnswerWords,
   type MailFactPass,
   type MailFactRefusal,
   type MailFactTypeSpec,
@@ -33,9 +34,13 @@ import {
   type MailTemplateDefinition,
   type MailTemplateRule,
 } from '@recued/contracts';
+import { emailReplyText } from '@recued/notification';
 
+import { normalizeRfcMessageId } from '../collections/mail/provider.js';
+import { subjectReplies } from '../mail-chat-door/filters.js';
 import { containsCardNumber, containsIban, normalizeValue } from './normalize.js';
 import { runTemplatePattern, TemplatePatternTimeout } from './template-pattern.js';
+import { readWordAlone, type WordAlone, type WordCase } from './word-alone.js';
 
 /** A fact's data is capped (ruling 16): every event carries it. */
 export const MAIL_FACT_DATA_MAX_BYTES = 64 * 1024;
@@ -57,6 +62,9 @@ export interface MailFactSourceEmail {
   readonly from_name: string;
   /** Header names in lower case. */
   readonly headers: Readonly<Record<string, string>>;
+  /** The email it answers, where that came as a property of the message (Outlook) or from the stored row: read as the
+   *  In-Reply-To header when there is none. */
+  readonly in_reply_to?: string;
   readonly labels: readonly string[];
   /** The sender's relationships from the contact graph (`family`, `work`,
    *  `social`, `other`), none when the sender is not a known contact. A
@@ -75,7 +83,20 @@ export interface RulesPassFact {
   /** Required variables left unread. */
   readonly missing: readonly string[];
   readonly complete: boolean;
+  /** D-444 §10 — there when its template asks the owner for a value (`ask_owner`) and no rule read it. */
+  readonly unread_answer?: UnreadAnswer;
 }
+
+/** What an email says in place of the answer its template looks for: only a thank-you, or one of the words above lines nobody
+ *  has seen this person sign with (`word-alone.ts`). Neither when it says anything else. */
+export interface UnreadAnswer {
+  readonly only_thanks?: true;
+  readonly value?: string;
+  readonly signature?: readonly string[];
+}
+
+/** Whether the owner has seen this person sign with a line, by its digest. */
+export type SignatureSeen = (address: string, digest: string) => boolean;
 
 /** Each outcome may carry warnings for the template's health: a pattern that
  *  ran too long and was stopped (§6.2). */
@@ -107,6 +128,8 @@ const canonicalEmail = (email: MailFactSourceEmail): MailFactSourceEmail => {
   const known = canonicalEmails.get(email);
   if (known !== undefined) return known;
   const read = (text: string): string => canonicalMailFactText(text.slice(0, RULES_TEXT_MAX_CHARS)).slice(0, RULES_TEXT_MAX_CHARS);
+  const answered = email.headers['in-reply-to'] === undefined ? normalizeRfcMessageId(email.in_reply_to) : undefined;
+  const headers = answered === undefined ? email.headers : { ...email.headers, 'in-reply-to': `<${answered}>` };
   const canonical: MailFactSourceEmail = {
     ...email,
     subject: read(email.subject),
@@ -114,16 +137,51 @@ const canonicalEmail = (email: MailFactSourceEmail): MailFactSourceEmail => {
     html: email.html === null ? null : read(email.html),
     from_address: read(email.from_address),
     from_name: read(email.from_name),
-    headers: Object.fromEntries(Object.entries(email.headers).map(([name, value]) => [name, read(value)])),
+    headers: Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, read(value)])),
     attachments: email.attachments.map((attachment) => ({ ...attachment, filename: read(attachment.filename) })),
   };
   canonicalEmails.set(email, canonical);
   return canonical;
 };
 
+/** What mail apps write for `Re:` where `subjectReplies` doesn't know it: Chinese, Japanese, Korean, Italian, Polish,
+ *  Croatian, Turkish, Hungarian, Greek, Lithuanian, Indonesian, Vietnamese, Russian, Arabic and Hebrew ones. Not `VS:`, a
+ *  reply in Finnish and a forward in Danish. */
+const REPLY_ELSEWHERE = /^\s*(?:回复|回覆|答复|答覆|返信|회신|답장|r|rif|odp|odg|ynt|yan|vá|απ|σχετ|ats|bls|trả lời|отв|رد|השב)\s*(?:\[\d+\])?\s*:/iu;
+
+const repliesRead = new WeakMap<MailFactSourceEmail, string | null>();
+
+/** Whether a subject says that the email answers another, in any language whose mail apps are known here. */
+export const isReplySubject = (subject: string): boolean => subjectReplies(subject) || REPLY_ELSEWHERE.test(subject);
+
+/** What the sender of a reply wrote themselves, without the email they answer; `null` for any other email. "Reply APPROVED
+ *  or REJECTED" stands below every answer to it, with both words: read whole, each refusal was a yes (2026-12-31). */
+const replyWords = (email: MailFactSourceEmail): string | null => {
+  let own = repliesRead.get(email);
+  if (own === undefined) {
+    own = isReplySubject(email.subject) ? emailReplyText(email.body_text, email.subject) : null;
+    repliesRead.set(email, own);
+  }
+  return own;
+};
+
 // ────────────────────────────────────────────────────────────────
 // Conditions (§4.1)
 // ────────────────────────────────────────────────────────────────
+
+/** The one word a person wrote, in a reply or not. */
+const wordAlone = (email: MailFactSourceEmail, cases: readonly WordCase[], seen: SignatureSeen | undefined): WordAlone =>
+  readWordAlone(
+    replyWords(email) ?? emailReplyText(email.body_text, email.subject),
+    cases.map((c) => ({ word: canonicalMailFactText(c.word), value: c.value })),
+    { name: email.from_name, address: email.from_address },
+    (digest) => seen?.(email.from_address, digest) === true,
+  );
+
+const unreadAnswer = (template: MailTemplateDefinition, email: MailFactSourceEmail, seen: SignatureSeen | undefined): UnreadAnswer => {
+  const read = wordAlone(email, mailTemplateAnswerWords(template), seen);
+  return read.kind === 'signed' ? { value: read.value, signature: read.signature } : read.kind === 'only_thanks' ? { only_thanks: true } : {};
+};
 
 const lower = (text: string): string => text.toLowerCase();
 
@@ -280,6 +338,21 @@ const afterLabel = (text: string, label: string): string | null => {
   return null;
 };
 
+/** A letter of an alphabet that parts its words with spaces: "know" doesn't say "no", and 我同意 says 同意. */
+const PARTED = '[\\p{Script=Latin}\\p{Script=Cyrillic}\\p{Script=Greek}\\p{N}]';
+
+/** Whether these words are in the text, and not only inside longer ones of the same list: "Not approved" says nothing of
+ *  "Approved", whichever of the two the owner showed first. In what a person wrote (`whole`), as words of their own. */
+const saysWords = (text: string, words: string, all: readonly string[], whole: boolean): boolean => {
+  const rest = all
+    .filter((other) => other.length > words.length && other.includes(words))
+    .sort((a, b) => b.length - a.length)
+    .reduce((left, longer) => left.replaceAll(longer, '\n'), text);
+  return whole
+    ? new RegExp(`(?<!${PARTED}(?=${PARTED}))${words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!(?<=${PARTED})${PARTED})`, 'u').test(rest)
+    : rest.includes(words);
+};
+
 type Found =
   | { readonly kind: 'text'; readonly text: string; readonly fromEmail: boolean }
   | { readonly kind: 'file'; readonly fileId: string }
@@ -290,9 +363,16 @@ const find = (
   email: MailFactSourceEmail,
   template: MailTemplateDefinition,
   block: { readonly source: 'body' | 'html'; readonly text: string } | undefined,
+  /** The value is one of a list: what the email answers, not what it is about. */
+  answer: boolean,
+  seen: SignatureSeen | undefined,
 ): Found => {
   const finder = rule.find;
   if (finder.kind === 'constant') return { kind: 'text', text: finder.value, fromEmail: false };
+  if (finder.kind === 'word_alone') {
+    const read = wordAlone(email, finder.cases, seen);
+    return read.kind === 'word' ? { kind: 'text', text: read.value, fromEmail: true } : null;
+  }
   if (finder.kind === 'attachment') {
     const picked = email.attachments.find((attachment) =>
       finder.by === 'type'
@@ -303,6 +383,18 @@ const find = (
   }
   const text = sourceText(rule, email, template, block);
   if (text === null || text.length === 0) return null;
+  const own = rule.source === 'body' && block?.source !== 'body' && finder.kind !== 'whole' ? replyWords(email) : null;
+  if (own === null) return findIn(finder, text, false);
+  // An answer counts only where its sender wrote it. Any other value too, before the same in the email they answer.
+  return findIn(finder, own, true) ?? (answer || finder.kind === 'keyword_map' ? null : findIn(finder, text, false));
+};
+
+const findIn = (
+  finder: Exclude<MailTemplateRule['find'], { readonly kind: 'constant' | 'attachment' | 'word_alone' }>,
+  text: string,
+  /** The text is what a person wrote in a reply. */
+  own: boolean,
+): Found => {
   switch (finder.kind) {
     case 'whole':
       return { kind: 'text', text: text.trim(), fromEmail: true };
@@ -318,13 +410,13 @@ const find = (
         : { kind: 'text', text: group.trim(), fromEmail: true };
     }
     case 'keyword_map': {
-      const haystack = lower(text);
-      const hit = finder.cases.find((c) => {
-        // A case of nothing is found nowhere, not in every email.
-        const wanted = lower(canonicalMailFactText(c.contains));
-        return wanted.trim().length > 0 && haystack.includes(wanted);
-      });
-      return hit === undefined ? null : { kind: 'text', text: hit.value, fromEmail: true };
+      // Words are the same words however an email spaces them, or breaks its lines between them.
+      const spaced = (written: string): string => lower(written).replace(/\s+/g, ' ');
+      const said = spaced(text); const words = finder.cases.map((c) => spaced(canonicalMailFactText(c.contains)));
+      // A case of nothing is found nowhere, not in every email.
+      const hits = finder.cases.filter((_, i) => words[i]!.trim().length > 0 && saysWords(said, words[i]!, words, own)).map((c) => c.value);
+      // A person who says two of the answers has given none.
+      return hits.length === 0 || (own && new Set(hits).size > 1) ? null : { kind: 'text', text: hits[0]!, fromEmail: true };
     }
   }
 };
@@ -393,6 +485,7 @@ const readFact = (
   email: MailFactSourceEmail,
   position: number,
   block: { readonly source: 'body' | 'html'; readonly text: string } | undefined,
+  seen: SignatureSeen | undefined,
 ): { readonly fact: RulesPassFact; readonly readFromEmail: ReadonlySet<string> } => {
   const variables: Record<string, MailFactValue | null> = {};
   for (const name of variableSpecs.keys()) variables[name] = null;
@@ -407,7 +500,7 @@ const readFact = (
     if (filled.has(key)) continue; // the first rule that reads a target wins
     let found: Found;
     try {
-      found = find(rule, email, template, block);
+      found = find(rule, email, template, block, 'variable' in rule.target && variableSpecs.get(rule.target.variable)?.kind === 'enum', seen);
     } catch (error) {
       if (!(error instanceof TemplatePatternTimeout)) throw error;
       refused.push({ variable: key, reason: error.message });
@@ -457,7 +550,9 @@ const readFact = (
     }
   }
 
-  return { fact: finishFact(spec, { position, variables, passes, data, refused }), readFromEmail };
+  const fact = finishFact(spec, { position, variables, passes, data, refused });
+  const unread = template.ask_owner !== undefined && variables[template.ask_owner] === null;
+  return { fact: unread ? { ...fact, unread_answer: unreadAnswer(template, email, seen) } : fact, readFromEmail };
 };
 
 /** The finishing every pass shares (§9): a full card number anywhere in the
@@ -553,6 +648,7 @@ export const runRulesPass = (
   template: MailTemplateDefinition,
   spec: MailFactTypeSpec,
   source: MailFactSourceEmail,
+  seen?: SignatureSeen,
 ): RulesPassOutcome => {
   const email = canonicalEmail(source);
   const warnings: string[] = [];
@@ -592,7 +688,7 @@ export const runRulesPass = (
   const facts: RulesPassFact[] = [];
   const unread = new Set<string>();
   blocks.forEach((block, i) => {
-    const { fact, readFromEmail } = readFact(template, spec, variableSpecs, email, i, block);
+    const { fact, readFromEmail } = readFact(template, spec, variableSpecs, email, i, block, seen);
     const lacking = template.entrance.variables.filter((name) => !readFromEmail.has(name));
     if (lacking.length > 0) {
       for (const name of lacking) unread.add(name);

@@ -240,9 +240,10 @@ export interface OpStep extends BaseStep {
   timeout_ms?: number;
   on_timeout?: 'fail' | 'approve' | 'reject';
   prompt?: string;
-  /** Read a Records search page by page, up to `RECORDS_MAX_SEARCH_ROWS` rows.
-   *  See `StepPages` in `steps.ts`. */
+  /** Read a Records search page by page, up to `RECORDS_MAX_SEARCH_ROWS` rows, or one part of a vendor's list.
+   *  See `StepPages` and `StepListPart` in `steps.ts`. */
   pages?: StepPages;
+  from?: string;
 }
 
 /** Round-12 audit fix (T2 Q1) — the ONE list of step-level knobs an op-step
@@ -276,6 +277,7 @@ export const OP_STEP_PASSTHROUGH_KNOBS = [
   'on_timeout',
   'prompt',
   'pages',
+  'from',
 ] as const satisfies readonly (keyof OpStep)[];
 
 /** The non-knob keys of `OpStep` — consumed structurally by each lowering
@@ -618,6 +620,8 @@ export const HTTP_UPLOAD_MAX_BYTES_CEILING = 25 * 1024 * 1024;
 export const HTTP_UPLOAD_WIRE_KIND_KEY = '__rc_upload_kind';
 export const HTTP_UPLOAD_WIRE_FIELD_KEY = '__rc_upload_field';
 export const HTTP_UPLOAD_WIRE_MAX_BYTES_KEY = '__rc_upload_max_bytes';
+/** `HttpOneShotUploadSpec.tus` with the values in place, as JSON: metadata name → value. */
+export const HTTP_UPLOAD_WIRE_TUS_KEY = '__rc_upload_tus';
 
 /** Engine-owned carrier for a binding's `auth_body_fields` opt-in. JSON array
  *  of credential NAMES (never values) — the adapter looks each up in the
@@ -643,7 +647,21 @@ export interface HttpOneShotUploadSpec {
    *  the same direction-of-travel rule the trust ceiling uses, so a pack can
    *  tighten its own egress but never widen it. */
   max_bytes?: number;
+  /** `binary` only. The target takes files by tus (https://tus.io, 1.0.0), an open protocol, and gets the whole file with
+   *  the request that opens the upload (`creation-with-upload`). The engine writes the protocol's headers: the file's
+   *  length, its name (`filename`, always the stored one, so that nobody sends a file under another name) and what
+   *  `metadata` adds: the target's name for a value → the op arg that holds it.
+   *
+   *  A recipe can't do this by itself: the length has to be that of the bytes that are sent, and the body's type is the
+   *  protocol's, not the file's. ⚠ A server older than 26.12.29 doesn't know the field and sends a plain file, which such
+   *  a target refuses: a pack that uses it needs `min_recued_version`. */
+  tus?: { metadata?: Readonly<Record<string, string>> };
 }
+
+/** What a tus metadata name may look like: it stands bare in a header, before its base64 value. */
+export const TUS_METADATA_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+/** So many metadata entries for one upload, besides the name of the file. */
+export const TUS_METADATA_MAX = 8;
 
 // ────────────────────────────────────────────────────────────────
 // D-217 slice 1 — the CHUNKED upload declaration

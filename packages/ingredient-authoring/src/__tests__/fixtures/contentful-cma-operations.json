@@ -24,30 +24,30 @@
         "sha256": "5f05ff9fb685c3f5019d80c95dd9580e9305ee1a01bf707903ad4f41da6fda51"
       },
       "retrieved_on": "2026-08-04",
-      "mutability": "The official documentation URLs are mutable. Generation fails closed unless the index, overview, root reference, and aggregate hash of all 320 endpoint pages match this reviewed corpus."
+      "mutability": "The official documentation URLs are mutable. Generation fails closed unless the index, overview, root reference, and aggregate hash of the 321 original pages match this reviewed corpus. The additional usage page is checked separately."
     },
-    "official_operation_count": 321,
-    "official_unique_route_count": 321,
-    "admitted_unique_route_count": 320,
-    "declared_operation_count": 321,
-    "excluded_operation_count": 1,
+    "official_operation_count": 322,
+    "official_unique_route_count": 322,
+    "admitted_unique_route_count": 319,
+    "declared_operation_count": 320,
+    "excluded_operation_count": 3,
     "official_method_counts": {
       "DELETE": 50,
-      "GET": 151,
+      "GET": 152,
       "PATCH": 5,
       "POST": 56,
       "PUT": 59
     },
     "admitted_unique_method_counts": {
       "DELETE": 50,
-      "GET": 151,
+      "GET": 150,
       "PATCH": 5,
       "POST": 55,
       "PUT": 59
     },
     "declared_method_counts": {
       "DELETE": 50,
-      "GET": 151,
+      "GET": 150,
       "PATCH": 5,
       "POST": 55,
       "PUT": 60
@@ -57,7 +57,7 @@
       "contentful-content-modeling": 65,
       "contentful-content-lifecycle": 61,
       "contentful-automation-collaboration": 59,
-      "contentful-access-governance": 66,
+      "contentful-access-governance": 65,
       "contentful-app-platform": 49
     },
     "compatibility_operation_count": 21,
@@ -94,31 +94,31 @@
     "risk_counts": {
       "admin": 80,
       "destructive": 56,
-      "read": 155,
+      "read": 154,
       "write": 30
     },
     "approval_counts": {
       "always": 162,
       "ask": 4,
-      "never": 155
+      "never": 154
     },
     "idempotency_counts": {
       "idempotent": 110,
       "non_idempotent": 56,
-      "safe": 155
+      "safe": 154
     },
     "pagination_counts": {
       "next_path": 14,
       "none": 256,
-      "offset": 51
+      "offset": 50
     },
     "result_path_counts": {
-      "items": 79,
+      "items": 78,
       "none": 242
     },
     "body_mode_counts": {
       "compatibility_body_object": 4,
-      "none": 201,
+      "none": 200,
       "optional_raw_json": 19,
       "required_raw_json": 97
     },
@@ -167,6 +167,22 @@
         "authority_url": "https://contentful.com/developers/docs/references/content-management-api/uploads/create-an-upload-resource.md",
         "category": "binary_request",
         "reason": "The official CMA route requires an application/octet-stream binary file body. The current REST binding can preserve JSON or UTF-8 body_raw but cannot encode arbitrary binary bytes without corruption."
+      },
+      {
+        "title": "Get organization usage",
+        "method": "GET",
+        "path": "/organizations/{organization_id}/organization_periodic_usages",
+        "authority_url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-organization-usage.md",
+        "category": "withdrawn",
+        "reason": "Contentful sunsets this read on 28 February 2027. Use get_usage_aggregated with one metric and both dates. It returns grouped series instead of daily values keyed by date. https://www.contentful.com/developers/docs/references/content-management-api/usage-migration-guide.md"
+      },
+      {
+        "title": "Get space usage",
+        "method": "GET",
+        "path": "/organizations/{organization_id}/space_periodic_usages",
+        "authority_url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-space-usage.md",
+        "category": "withdrawn",
+        "reason": "Contentful sunsets this read on 28 February 2027. Use get_usage_aggregated with one metric and both dates. It returns grouped series instead of daily values keyed by date. https://www.contentful.com/developers/docs/references/content-management-api/usage-migration-guide.md"
       }
     ],
     "auth": {
@@ -1792,6 +1808,12 @@
       "url": "https://contentful.com/developers/docs/references/content-management-api/workflows-changelog/get-all-workflow-changelog-records.md",
       "bytes": 6814,
       "sha256": "6604d4c8db305dbbb396237ef1ef895c7b7290c3bf4254fa3e560b4bc4eece30"
+    },
+    {
+      "url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-usage-aggregated.md",
+      "bytes": 16983,
+      "sha256": "cd583004bb973140ec1023ca67a4d503b4c77fd4771c06a45edf49fa8aa159a2",
+      "retrieved_on": "2026-12-30"
     }
   ],
   "official_operations": [
@@ -7226,10 +7248,9 @@
       "request_content_type": null,
       "request_example": false,
       "response_example": true,
-      "selected": true,
-      "operations": [
-        "contentful-access-governance.get_organization_usage"
-      ]
+      "selected": false,
+      "operations": [],
+      "exclusion": "withdrawn"
     },
     {
       "document_index": 302,
@@ -7244,10 +7265,9 @@
       "request_content_type": null,
       "request_example": false,
       "response_example": true,
-      "selected": true,
-      "operations": [
-        "contentful-access-governance.get_space_usage"
-      ]
+      "selected": false,
+      "operations": [],
+      "exclusion": "withdrawn"
     },
     {
       "document_index": 303,
@@ -7571,6 +7591,24 @@
       "selected": true,
       "operations": [
         "contentful-automation-collaboration.get_all_workflow_changelog_records"
+      ]
+    },
+    {
+      "document_index": 321,
+      "section": "Usage",
+      "title": "Get aggregated usage",
+      "method": "GET",
+      "path": "/organizations/{organization_id}/usages/{metric_key}",
+      "operation_id": "getUsageAggregated",
+      "authority_url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-usage-aggregated.md",
+      "authority_bytes": 16983,
+      "authority_sha256": "cd583004bb973140ec1023ca67a4d503b4c77fd4771c06a45edf49fa8aa159a2",
+      "request_content_type": null,
+      "request_example": false,
+      "response_example": true,
+      "selected": true,
+      "operations": [
+        "contentful-access-governance.get_usage_aggregated"
       ]
     }
   ],
@@ -9520,78 +9558,6 @@
         "unsafe_integers": "string"
       }
     },
-    "contentful-access-governance.get_organization_usage": {
-      "pack": "contentful-access-governance",
-      "ingredient": "contentful-access-governance",
-      "op": "get_organization_usage",
-      "document_index": 301,
-      "section": "Usage",
-      "title": "Get organization usage",
-      "authority_url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-organization-usage.md",
-      "method": "GET",
-      "path": "/organizations/{organization_id}/organization_periodic_usages",
-      "wire_path": "/organizations/{{organization_id}}/organization_periodic_usages",
-      "compatibility": false,
-      "body_mode": "none",
-      "content_type": "application/vnd.contentful.management.v1+json",
-      "args": [
-        {
-          "key": "organization_id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.metric",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.startAt",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.endAt",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.order",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.limit",
-          "type": "number"
-        },
-        {
-          "key": "query.skip",
-          "type": "number"
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "items",
-      "pagination": {
-        "style": "offset",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100
-        },
-        "param": {
-          "placement": "query",
-          "param": "skip"
-        },
-        "start": 0,
-        "increment": "by_page_size"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      }
-    },
     "contentful-access-governance.get_space_add_ons": {
       "pack": "contentful-access-governance",
       "ingredient": "contentful-access-governance",
@@ -9611,78 +9577,6 @@
           "key": "space_id",
           "type": "string",
           "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.limit",
-          "type": "number"
-        },
-        {
-          "key": "query.skip",
-          "type": "number"
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "result_path": "items",
-      "pagination": {
-        "style": "offset",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 100
-        },
-        "param": {
-          "placement": "query",
-          "param": "skip"
-        },
-        "start": 0,
-        "increment": "by_page_size"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      }
-    },
-    "contentful-access-governance.get_space_usage": {
-      "pack": "contentful-access-governance",
-      "ingredient": "contentful-access-governance",
-      "op": "get_space_usage",
-      "document_index": 302,
-      "section": "Usage",
-      "title": "Get space usage",
-      "authority_url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-space-usage.md",
-      "method": "GET",
-      "path": "/organizations/{organization_id}/space_periodic_usages",
-      "wire_path": "/organizations/{{organization_id}}/space_periodic_usages",
-      "compatibility": false,
-      "body_mode": "none",
-      "content_type": "application/vnd.contentful.management.v1+json",
-      "args": [
-        {
-          "key": "organization_id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.metric",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.startAt",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.endAt",
-          "type": "string",
-          "affects_target": true
-        },
-        {
-          "key": "query.order",
-          "type": "string",
           "affects_target": true
         },
         {
@@ -9798,6 +9692,153 @@
       "idempotency": "safe",
       "result_path": null,
       "pagination": null,
+      "response_json": {
+        "unsafe_integers": "string"
+      }
+    },
+    "contentful-access-governance.get_usage_aggregated": {
+      "pack": "contentful-access-governance",
+      "ingredient": "contentful-access-governance",
+      "op": "get_usage_aggregated",
+      "document_index": 321,
+      "section": "Usage",
+      "title": "Get aggregated usage",
+      "authority_url": "https://contentful.com/developers/docs/references/content-management-api/usage/get-usage-aggregated.md",
+      "method": "GET",
+      "path": "/organizations/{organization_id}/usages/{metric_key}",
+      "wire_path": "/organizations/{{organization_id}}/usages/{{metric_key}}",
+      "compatibility": false,
+      "body_mode": "none",
+      "content_type": "application/vnd.contentful.management.v1+json",
+      "args": [
+        {
+          "key": "organization_id",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "metric_key",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "query.date[gte]",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "query.date[lte]",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "query.granularity",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.group",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.order",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.space.sys.id]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.space.sys.id][in]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.app.sys.id]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.app.sys.id][in]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.function.sys.id]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.function.sys.id][in]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.asset.sys.id]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.asset.sys.id][in]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.ai_action.sys.id]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.ai_action.sys.id][in]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.model.sys.id]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.model.sys.id][in]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.model.sys.provider]",
+          "type": "string",
+          "affects_target": true
+        },
+        {
+          "key": "query.filter[sys.dimensions.model.sys.provider][in]",
+          "type": "string",
+          "affects_target": true
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "result_path": "items",
+      "pagination": {
+        "style": "offset",
+        "page_size": {
+          "placement": "query",
+          "param": "limit",
+          "value": 100
+        },
+        "param": {
+          "placement": "query",
+          "param": "skip"
+        },
+        "start": 0,
+        "increment": "by_page_size"
+      },
       "response_json": {
         "unsafe_integers": "string"
       }

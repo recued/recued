@@ -6,7 +6,7 @@
 
 import {
   AI_AUTOMATION_NOTIFY_FIRST_ASK_KIND, AI_AUTOMATION_PLAYBOOKS, aiAutomationOf, coversWholeRecipe, goalAutomationKey, goalWakeOf, isEphemeralDishId,
-  sameTrigger, stallReasonWords, type AiAutomationPlaybookId, type Checkpoint, type Dish, type DishAiAutomation, type ExecutionSource,
+  sameTrigger, stallReasonWords, startsOnItsOwn, type AiAutomationPlaybookId, type Checkpoint, type Dish, type DishAiAutomation, type ExecutionSource,
   type GoalAutomationChoice, type GoalAutomationLink, type GoalAutomationRef, type GoalUses, type PromptSchedule, type PromptScheduleRunOutcome,
   type RecipeDefinition, type RunDecision, type RunExit, type TriggerPreapprovalChoiceWrite, type TriggerPreapprovalTrigger,
   type TriggerPreapprovalView, type WorkflowStall,
@@ -227,6 +227,19 @@ export const createGoalFacts = (deps: GoalFactsDeps) => {
         ref: { kind: 'prompt', schedule_id: prompt.schedule_id }, name: prompt.title, on: prompt.enabled,
       }));
       return [...dishes, ...prompts].sort((a, b) => Number(b.on) - Number(a.on) || a.name.localeCompare(b.name));
+    },
+    /** Whether a recipe is an automation of the owner's: one that runs by itself now, one that would once it is switched on,
+     *  or none. Read once for all of them. ⛔ Never from whether their Chat may call it: that is a switch of its own, and it
+     *  is off for nearly every recipe that starts by itself. */
+    runsByItself: (): ((recipe_id: string) => 'on' | 'off' | undefined) => {
+      const startsOf = deps.startsNow();
+      const dishes = deps.dishes.list().filter((dish) => startsOf(dish.dish_id).length > 0);
+      return (recipe_id) => {
+        const own = dishes.filter((dish) => dish.recipe_id === recipe_id);
+        if (own.some((dish) => dishNow(dish, startsOf).on)) return 'on';
+        const recipe = deps.recipeOf(recipe_id);
+        return own.length > 0 || (recipe !== null && startsOnItsOwn(recipe)) ? 'off' : undefined;
+      };
     },
     /** What one of the owner's automations is for and whether anything starts it on its own, for whoever has to tell
      *  which of them serve a goal (slice 2). Read once for all of them. */

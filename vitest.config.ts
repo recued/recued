@@ -1,7 +1,38 @@
 import { defineConfig } from 'vitest/config';
+import { parseCLI } from 'vitest/node';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join, relative, resolve, sep } from 'path';
+import { basename, join, relative, resolve, sep } from 'path';
+
+/** ⛔ A RUN THAT NAMES NO TEST FILE IS REFUSED, unless it says that it means every test (`RECUED_ALL_TESTS=1`, as
+ *  `npm test`, `npm run test:ci` and the shared run do).
+ *
+ *  `npx vitest run $(cat list)` with an empty list is a run of everything: eight times between 2026-12-22 and
+ *  2026-12-29, three at once in three of them, up to ten minutes each. A pattern had matched nothing, macOS lacked an
+ *  option, a title stood on two lines. The hook that stops a bare run reads the command before the shell fills it in,
+ *  so only the runner sees what is left of it (the owner, 2026-12-30: "yes for both").
+ *  An empty name (`"$file"`) or this folder itself (`$PWD/`) is everything too, also beside real names: vitest runs
+ *  what matches any of them. And it passes over every name after `--` (`vitest run -- a.test.ts`).
+ *  ⚠ Not in the public repository: it has no shared run, and there a run of everything is the usual one.
+ *  ⚠ `npm test -- $(cat list)` still runs everything: nothing tells it from a plain `npm test`. */
+const refuseRunWithoutFiles = (): void => {
+  const [program = '', ...args] = process.argv.slice(1);
+  if (process.env.RECUED_ALL_TESTS === '1' || !existsSync(resolve(__dirname, 'scripts/suite.mjs'))) return;
+  // Not started from the command line (an editor), or no run: `list` only lists, `related` with no file runs nothing.
+  if (!/^vitest(?:\.mjs)?$/.test(basename(program)) || args[0] === 'list' || args[0] === 'related') return;
+  const { filter, options } = parseCLI(['vitest', ...args]);
+  const everything = filter.length === 0 || filter.some((name) => resolve(__dirname, name.trim()) === __dirname);
+  if (!everything || options.changed !== undefined) return;
+  const refusal = new Error([
+    'This would have run every test: it names no test file, or one of the names is empty. Nothing was started.',
+    args.includes('--') ? 'vitest passes over every name after `--`: leave it out.'
+      : 'Did a list come out empty? Build it in one command, look at it, and run it in the next.',
+    'Every test, on purpose: `npm run suite -- wait` (one run that all sessions share), or RECUED_ALL_TESTS=1 before the command.',
+  ].join('\n'));
+  refusal.stack = refusal.message; // Where it was thrown says nothing here.
+  throw refusal;
+};
+refuseRunWithoutFiles();
 
 /** ⛔ EVERY RUN GETS A TEMP FOLDER OF ITS OWN, AND DELETES IT WHEN IT ENDS.
  *
@@ -302,6 +333,11 @@ export default defineConfig({
      *  One that runs from source has no feed anyway (`SERVER_IS_BUILT`); this is for the built ones,
      *  which inherit it (`helpers/server-bundle.ts`). A test about the feed passes its own `env`. */
     env: { RECUED_RELEASE_MANIFEST_URL: '' },
+    /** A line that a test printed was still on its way to the report when the test's process ended. vitest counts that as an
+     *  error of the whole run: the release rehearsal of 2027-01-01 failed on one, with all of its 95,333 tests passed, and the
+     *  release's step 5 would have. ⛔ Only this message. Any other error outside the tests still fails the run. */
+    onUnhandledError: (error) => !(error.name === 'EnvironmentTeardownError'
+      && error.message === '[vitest-worker]: Closing rpc while "onUserConsoleLog" was pending'),
     // The five test roots are named in `projects` below.
     exclude: [
       '**/node_modules/**',

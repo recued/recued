@@ -34,6 +34,7 @@ import {
   type PreapprovalBrowsers,
   type RunQuestionBrowser,
   gatherRunQuestions,
+  hidesAValue,
   isEmptiesDetail,
   isCatalogForm,
   runQuestionMessage,
@@ -54,6 +55,7 @@ import {
   type RunQuestionStill,
   type RunQuestionWrite,
   type WriteRecipients,
+  withHiddenValuesShown,
 } from '@recued/contracts';
 import type { SettledSteps } from '@recued/engine';
 import { ASK_MESSAGE_ROOM, runQuestionRowLines, type PreflightNotifier, type PreflightResumer } from '@recued/gateway';
@@ -237,6 +239,8 @@ const boundOf = (ref: unknown, steps: Map<string, Record<string, unknown>>, dept
   return undefined;
 };
 
+const hidesOne = (rows: readonly RunQuestionRow[]): boolean => rows.some(({ value }) => hidesAValue(value));
+
 /** The question's lines for the steps that ask, in the owner's words: what each does (as D-341's page
  *  names it), a browser action by its site, the same line once with its count. D-402 slice D5 — a
  *  step run for each item of a list counts the most its list can hold, as "up to". */
@@ -244,7 +248,7 @@ const linesOf = (
   asks: readonly RecipeStepAsk[],
   recipe: RecipeDefinition,
   input: Pick<RunQuestionPlanInput, 'opDeps' | 'lookups' | 'browserOfStep' | 'settled' | 'callRows' | 'sayStep' | 'asksAtSend'>,
-): { covers: RunQuestionWrite[]; still: RunQuestionStill[]; calls: RunQuestionCall[]; unseen: boolean } => {
+): { covers: RunQuestionWrite[]; still: RunQuestionStill[]; calls: RunQuestionCall[]; open_calls: RunQuestionCall[]; unseen: boolean } => {
   const byRecipe = new Map<string, { ops: Map<string, string>; labels: Map<string, string>; steps: Map<string, Record<string, unknown>>;
     concrete: Map<string, Record<string, unknown>>; reach: Map<string, WriteRecipients>; settled: ReadonlyMap<string, unknown> }>();
   const lookup = (recipe_id: string) => {
@@ -264,7 +268,7 @@ const linesOf = (
     return known;
   };
   const tally = new Map<string, { write: RunQuestionWrite & { reason?: string }; count: number; bounded: boolean }>();
-  const calls: RunQuestionCall[] = [];
+  const calls: RunQuestionCall[] = [], open_calls: RunQuestionCall[] = [];
   let unseen = false;
   for (const ask of asks) {
     if (ask.verdict === 'never') continue;
@@ -299,7 +303,11 @@ const linesOf = (
     if (unfinished || ask.verdict !== 'ahead' || input.callRows === undefined) continue;
     const rows = call === undefined ? null : input.callRows(call);
     if (call === undefined) unseen = true;
-    else if (rows !== null && rows.length > 0) calls.push({ label, rows: rows.map((row) => isEmptiesDetail(row) ? row : ({ label: row.label, value: row.value, ...(row.detail === true ? { detail: true as const } : {}) })) });
+    else if (rows !== null && rows.length > 0) {
+      const kept = (of: readonly RunQuestionRow[]): RunQuestionCall => ({ label, rows: of.map((row) => isEmptiesDetail(row) ? row : ({ label: row.label, value: row.value, ...(row.detail === true ? { detail: true as const } : {}) })) });
+      calls.push(kept(rows));
+      open_calls.push(kept(hidesOne(rows) ? withHiddenValuesShown(() => input.callRows!(call)) ?? rows : rows));
+    }
   }
   const covers: RunQuestionWrite[] = [];
   const still: RunQuestionStill[] = [];
@@ -311,7 +319,7 @@ const linesOf = (
       covers.push(plain);
     }
   }
-  return { covers, still, calls, unseen };
+  return { covers, still, calls, open_calls, unseen };
 };
 
 /** D-402 slices F3 and H4 — whether this caller holds a standing "Always" for this recipe version and for
@@ -446,7 +454,7 @@ export const planRunQuestion = (input: RunQuestionPlanInput): RunQuestionHold | 
   if (uncovered.length === 0) return undefined;
   const asking = asks.filter((ask) => ask.verdict !== 'never' && !covered(ask));
   if (endsBefore(recipe, input.settled?.ends_at, asking)) return undefined;
-  const { covers, still, calls, unseen } = linesOf(asking, recipe, input);
+  const { covers, still, calls, open_calls, unseen } = linesOf(asking, recipe, input);
   if (covers.length === 0) return undefined;
   // Ruling 17 — the recipes it runs, at their versions now: what an answer's pre-approval covers too.
   const nested = nestedRecipeVersions(asks, recipe, input.lookups.recipeOf);
@@ -473,7 +481,8 @@ export const planRunQuestion = (input: RunQuestionPlanInput): RunQuestionHold | 
     ...(input.browsers !== undefined && Object.keys(input.browsers).length > 0 ? { browsers: input.browsers } : {}),
     ...(nested.size > 0 ? { nested: Object.fromEntries(nested) } : {}),
     // Ruling 17 — an inner run cannot stop to ask, so "Ask me at each step" is not offered when one would.
-    ...(uncovered.some((ask) => ask.via.length > 0) ? { each_step: false as const } : {}) };
+    ...(uncovered.some((ask) => ask.via.length > 0) ? { each_step: false as const } : {}),
+    ...(calls.some(({ rows }) => hidesOne(rows)) ? { open_calls } : {}) };
 };
 
 /** The step a held run names as where it begins: the first of its first phase. */

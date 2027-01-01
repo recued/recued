@@ -25,8 +25,8 @@
   "inventory": {
     "resource_groups": 615,
     "public_operations": 2863,
-    "selected_operations": 2836,
-    "excluded_operations": 27,
+    "selected_operations": 2833,
+    "excluded_operations": 30,
     "leaf_packs": 41,
     "workflows": 41,
     "by_pack": {
@@ -42,11 +42,11 @@
       "procore-budgets": 53,
       "procore-work-breakdown-structure": 71,
       "procore-prime-contracts": 66,
-      "procore-change-cost-payments": 75,
+      "procore-change-cost-payments": 73,
       "procore-financial-configuration": 33,
       "procore-action-plans": 74,
       "procore-action-plan-templates": 86,
-      "procore-inspections": 87,
+      "procore-inspections": 86,
       "procore-inspection-schedules": 18,
       "procore-inspection-templates": 63,
       "procore-incidents": 61,
@@ -96,14 +96,14 @@
     "selected_by_risk": {
       "admin": 99,
       "destructive": 381,
-      "read": 1410,
-      "write": 946
+      "read": 1408,
+      "write": 945
     },
     "selected_by_approval": {
-      "always": 1426,
-      "never": 1410
+      "always": 1425,
+      "never": 1408
     },
-    "paginated_operations": 555,
+    "paginated_operations": 554,
     "captured_downloads": 17,
     "exact_integer_request_operations": 10,
     "raw_json_request_bodies": 209,
@@ -117,6 +117,8 @@
     "POST /rest/v1.1/punch_items/add_punch_item_attachments": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
     "POST /rest/v1.0/companies/{company_id}/form_templates": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
     "POST /rest/v1.1/projects/{project_id}/drawing_uploads": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
+    "GET /rest/v2.0/companies/{company_id}/change_event/types": "Procore no longer publishes the Change Event Types resource in its reference index. The resource description now returns 404.",
+    "PATCH /rest/v2.0/companies/{company_id}/change_event/types/{id}": "Procore no longer publishes the Change Event Types resource in its reference index. The resource description now returns 404.",
     "PATCH /rest/v1.0/task_items/{id}": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
     "POST /rest/v1.0/projects/{project_id}/inspection_templates/{inspection_template_id}/item_references": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
     "POST /rest/v1.0/companies/{company_id}/inspection_templates/{inspection_template_id}/item_references": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
@@ -125,6 +127,7 @@
     "POST /rest/v1.0/companies/{company_id}/action_plans/plan_template_references": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
     "POST /rest/v1.0/projects/{project_id}/checklist/schedules/{schedule_id}/attachments": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
     "POST /rest/v1.0/checklist/lists/{list_id}/items/{item_id}/item_attachments": "The current REST adapter cannot faithfully emit this multipart-only request (multipart/form-data).",
+    "GET /rest/v1.0/checklist/default_distribution": "Procore ends List Default Distribution Members on 2027-03-18. List Inspection Users includes other people too. Check default_distribution_member on each person.",
     "POST /rest/v1.0/bim_mint_tokens": "BIM mint-token issuance creates a secondary credential and remains connection-owned.",
     "GET /oauth/authorize": "OAuth authorization, token issuance, token inspection, and revocation belong to the connection lifecycle, not recipe-callable business operations.",
     "POST /oauth/revoke": "OAuth authorization, token issuance, token inspection, and revocation belong to the connection lifecycle, not recipe-callable business operations.",
@@ -77235,7 +77238,7 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "8dc25366b4a79f6e53ed37f24d684ac87af6c4eaed8dc13825dcf06a672c32ea",
-      "response_schema_sha256": "17bc1e670d1dda9012bf6721ff290b97dc810a14a2af3b0e1b0b81223f96f597"
+      "response_schema_sha256": "e602459211dd5dc36e77e23a0125b3924a8ed33a0214a0741574cfa5d4b2f0ad"
     },
     {
       "resource": "financial-markups",
@@ -77367,8 +77370,8 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "b2c0ede232fbd7f5046965f76e93939e0ed51448066361107aba3abe17737eb4",
-      "response_schema_sha256": "6974da442f4bfc80ce62e06f2971484018a362baaa502f429f777ff476f8464b"
+      "request_schema_sha256": "edb5aa45b21d332289eb6959bed3c3f4262cb6886410a4eec7ed7079e3007d88",
+      "response_schema_sha256": "ede472ab882bc996538b72f86cf3a9854cbcbc38914b018f03324b60ff1bc987"
     },
     {
       "resource": "financial-markups",
@@ -77512,7 +77515,7 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "5f635d2ddba7e5877e50af4dbc9dafbb810caa45400506634e5224bc96a85014",
-      "response_schema_sha256": "6974da442f4bfc80ce62e06f2971484018a362baaa502f429f777ff476f8464b"
+      "response_schema_sha256": "ede472ab882bc996538b72f86cf3a9854cbcbc38914b018f03324b60ff1bc987"
     },
     {
       "resource": "financial-markups",
@@ -77664,8 +77667,8 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "221c129dee0b73b6f900e83814dabcb46f1b68641e1781f16964c1ad034aa226",
-      "response_schema_sha256": "6974da442f4bfc80ce62e06f2971484018a362baaa502f429f777ff476f8464b"
+      "request_schema_sha256": "d07110d9d62b889390c51e08c56693b1438a7bf6c1afe7acda6159284a8f348f",
+      "response_schema_sha256": "ede472ab882bc996538b72f86cf3a9854cbcbc38914b018f03324b60ff1bc987"
     },
     {
       "resource": "financial-markups",
@@ -123401,64 +123404,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "Procore-Company-Id",
-          "in": "header",
-          "required": true,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "header.Procore-Company-Id"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "company_id",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "company_id"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "page",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "query.page"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "per_page",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "query.per_page"
-          ],
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -123466,57 +123412,21 @@
       "success_status": "200",
       "response_schema_type": "object",
       "response_schema_format": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "procore-change-cost-payments",
-      "op": "change_event_types.list_change_event_types",
-      "emitted_args": [
-        {
-          "key": "header.Procore-Company-Id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "company_id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.page",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "query.per_page",
-          "type": "number",
-          "required": false
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "pagination": {
-        "style": "link_header",
-        "page_size": {
-          "placement": "query",
-          "param": "per_page",
-          "value": 100,
-          "max": 100
-        },
-        "header": "Link"
-      },
+      "selected": false,
+      "exclusion_reason": "Procore no longer publishes the Change Event Types resource in its reference index. The resource description now returns 404.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "pagination": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
+      "static_headers": null,
       "request_json": null,
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "d99aae92c1a64016b9a72754f1bd6a274e87949f6d96eb6b3692384857d232c3",
-      "response_schema_sha256": "fdf8643a95a6ea4f2bdd7b8a511c109775aa52f0524f90541ffb1b95e7c6ed7f"
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "resource": "change-event-types",
@@ -123533,51 +123443,8 @@
       "selected_request_media": "application/json",
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "projected_top_level",
-      "parameters": [
-        {
-          "name": "Procore-Company-Id",
-          "in": "header",
-          "required": true,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "header.Procore-Company-Id"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "company_id",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "company_id"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "id"
-          ],
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -123585,51 +123452,21 @@
       "success_status": "200",
       "response_schema_type": "object",
       "response_schema_format": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "procore-change-cost-payments",
-      "op": "change_event_types.update_a_change_event_type",
-      "emitted_args": [
-        {
-          "key": "header.Procore-Company-Id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "company_id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body.change_type",
-          "type": "object",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "write",
-      "approval": "always",
-      "idempotency": "idempotent",
+      "selected": false,
+      "exclusion_reason": "Procore no longer publishes the Change Event Types resource in its reference index. The resource description now returns 404.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "pagination": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
+      "static_headers": null,
       "request_json": null,
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "7f02095f8dff1fea6346eae7ee134d75966d0270b1ce4ae8ba909119e3dbc409",
-      "response_schema_sha256": "fdf8643a95a6ea4f2bdd7b8a511c109775aa52f0524f90541ffb1b95e7c6ed7f"
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "resource": "change-event-statuses",
@@ -124459,7 +124296,7 @@
         {
           "key": "body.comment",
           "type": "object",
-          "required": false,
+          "required": true,
           "affects_target": true
         }
       ],
@@ -124476,7 +124313,7 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "7d365b71082ae6d6ab69934c3e0e48bf77a01a14ae19cd5fc80d9da7defc2e55",
+      "request_schema_sha256": "efa120eb4d38977102edc588269166956f50d20b5f1444f857918d798f3f1546",
       "response_schema_sha256": "773019017bb990ccc9275a4873dee1b30e079717af46b457fd444dc6721652f7"
     },
     {
@@ -279196,78 +279033,7 @@
       "request_body_required": false,
       "request_body_schema_type": null,
       "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "Procore-Company-Id",
-          "in": "header",
-          "required": true,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "header.Procore-Company-Id"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "project_id",
-          "in": "query",
-          "required": true,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "query.project_id"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "page",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "query.page"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "per_page",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "query.per_page"
-          ],
-          "omitted_reason": null
-        },
-        {
-          "name": "vendor_id",
-          "in": "query",
-          "required": false,
-          "schema_type": "number",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "serialization": "scalar",
-          "emitted_keys": [
-            "query.vendor_id"
-          ],
-          "omitted_reason": null
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
@@ -279275,53 +279041,21 @@
       "success_status": "200",
       "response_schema_type": "array",
       "response_schema_format": null,
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "procore-inspections",
-      "op": "checklist_default_distribution.list_default_distribution_members",
-      "emitted_args": [
-        {
-          "key": "header.Procore-Company-Id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.project_id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.page",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "query.per_page",
-          "type": "number",
-          "required": false
-        },
-        {
-          "key": "query.vendor_id",
-          "type": "string",
-          "required": false
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
+      "selected": false,
+      "exclusion_reason": "Procore ends List Default Distribution Members on 2027-03-18. List Inspection Users includes other people too. Check default_distribution_member on each person.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "pagination": null,
       "response_capture": null,
-      "static_headers": {
-        "Accept": "application/json"
-      },
+      "static_headers": null,
       "request_json": null,
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "350e9622b16b81b1b7cfb9afc1a98ce3130abf9adc10100f708550bd5d7d1885",
-      "response_schema_sha256": "1a3cf49a5dc8bc96d34ecc1f89dada593770c1b3bcef89acefe30ca1106dd64a"
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "resource": "checklist-comments",
@@ -404955,12 +404689,12 @@
     {
       "slug": "procore-prime-contracts",
       "operations": 66,
-      "composition_bytes": 181695
+      "composition_bytes": 182307
     },
     {
       "slug": "procore-change-cost-payments",
-      "operations": 75,
-      "composition_bytes": 223553
+      "operations": 73,
+      "composition_bytes": 219960
     },
     {
       "slug": "procore-financial-configuration",
@@ -404979,8 +404713,8 @@
     },
     {
       "slug": "procore-inspections",
-      "operations": 87,
-      "composition_bytes": 211516
+      "operations": 86,
+      "composition_bytes": 209899
     },
     {
       "slug": "procore-inspection-schedules",

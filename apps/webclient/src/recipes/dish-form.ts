@@ -21,10 +21,12 @@ import {
   aiAutomationCanBeSales,
   CRON_PRESETS,
   describeCron,
+  fileSettingsOf,
   isChatModelSourceId,
   newDishAiAutomation,
   aiAutomationUsesModel, recipeAiAutomationWorks,
   SALES_REQUIRED_DEFAULT,
+  startsOnItsOwn,
   type Dish,
   type DishListRow,
   type ServerRecipeListEntry,
@@ -200,19 +202,31 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
     : mode === 'settings' && (dishes.length > 1 || dish!.name !== '')
       ? { value: dish!.name, required: dishes.length > 1 }
       : undefined;
+  // D-427 §3.5 — a recipe the owner starts, by hand or from a file that arrives, needs no file saved here.
+  const filesLater = !startsOnItsOwn(entry.recipe);
+  const files = filesLater
+    ? fileSettingsOf(entry.recipe).filter(({ key }) => (entry.recipe.variables![key] as { optional?: unknown }).optional !== true)
+    : [];
+  const copy = [
+    mode === 'settings'
+      ? inherited === undefined
+        ? 'Every run of this dish uses these settings, from its next run. Each run keeps the settings it ran with.'
+        : 'Group values are prefilled. Edit one here to override it for this dish.'
+      : mode === 'save-settings'
+        ? 'Every run and schedule of this recipe uses these settings. You can still change them for one run.'
+        : '',
+    files.length === 0 ? ''
+      : `You can leave ${files.map(({ label }) => `“${label}”`).join(' and ')} empty: ${files.length === 1
+        ? 'pick a file for each run, or let one that arrives start it. A schedule needs one saved here.'
+        : 'pick the files for each run. One that arrives fills in only one of them, so save the rest here for it. A schedule needs them all.'}`,
+  ].filter((said) => said !== '').join(' ');
   return wireConfigEditorOverlay({
     document: args.document,
     title: mode === 'switch-on' ? `Switch on “${recipeName}”`
       : mode === 'save-settings' ? `Settings for “${recipeName}”`
         : mode === 'add' ? `Add another “${recipeName}”`
           : `Settings of “${dish!.name !== '' ? dish!.name : recipeName}”`,
-    ...(mode === 'settings'
-      ? { copy: inherited === undefined
-        ? 'Every run of this dish uses these settings, from its next run. Each run keeps the settings it ran with.'
-        : 'Group values are prefilled. Edit one here to override it for this dish.' }
-      : mode === 'save-settings'
-        ? { copy: 'Every run and schedule of this recipe uses these settings. You can still change them for one run.' }
-        : {}),
+    ...(copy !== '' ? { copy } : {}),
     confirmLabel: mode === 'switch-on' ? 'Switch on' : mode === 'add' ? 'Add' : 'Save',
     compactDesktop: mode === 'save-settings',
     confirmingLabel: mode === 'switch-on' ? 'Switching on…' : 'Saving…',
@@ -226,6 +240,7 @@ export const openDishForm = (args: OpenDishFormArgs): ConfigEditorOverlayHandle 
       ? {}
       : { schedules: SWITCH_ON_SCHEDULES }),
     requireSettings: true,
+    filesLater,
     ...(slots !== undefined && slots.length > 0
       ? { connections: { lines, hidden: connectionSettings(slots) } }
       : {}),

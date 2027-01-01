@@ -361,6 +361,15 @@ export const RUNTIME_SCHEMA = [
       'IP address the LAN listener binds to. Leave empty to auto-detect (the default): the server follows your default route to pick an interface and binds 0.0.0.0, so it answers on both 127.0.0.1 and your network address, and falls back to 127.0.0.1 alone when it cannot tell which interface is the real one. Set an address to bind exactly that — e.g. 192.168.1.121 for one network, or 127.0.0.1 to serve only this machine. Takes effect on restart. An address this machine does not have is ignored, with the reason logged at boot.',
   },
   {
+    key: 'network.trusted_proxies',
+    section: 'Network',
+    label: 'Proxies believed about who visits',
+    type: 'string',
+    default: 'own network',
+    description:
+      'Behind a proxy, every visitor reaches Recued from the proxy\'s address. Recued counts each visitor by the address that a proxy named here passes on, so that one busy visitor does not use up what the others may do, and tells it to a program that it opens to the internet. It gives nobody a right in Recued. Write "own network" (this computer and private addresses, the default), "this computer", "cloudflare", addresses or ranges such as 203.0.113.0/24, with commas between, or "none". Changes apply without a restart.',
+  },
+  {
     // R26.2 Delta 2 — what the public listener serves at the bare root
     // `GET /`. Resolved per-request by the root handler (hot, no restart).
     // The setter is cross-validated against the live exposure resolution

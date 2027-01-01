@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { HIDDEN_SECRET_VALUE } from '@recued/contracts';
 import { FIXED_NOW, HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { invalidateTriage, openTriage, triage, triageApprove, triageCard, triageClear, triageDrain, triageFilter,
   triageNote, triageRefresh, triageSearch, triageSummary } from './helpers/approval-triage-fixture.js';
@@ -71,6 +72,32 @@ test('real-app triage keeps native reasons and Undo through filters, updates and
   await triageDrain(page); await expect(triageSearch(page)).toBeFocused();
   await triageClear(page).click(); await expect(note).toHaveValue(''); await expect(triageNote(page, 'ask-b')).toHaveValue('Keep this separate.');
   await expect(triageSearch(page)).toBeFocused();
+});
+
+test('what an approval hides is shown from the keyboard beside the reason being typed, and hidden again on the way back', async ({ page }) => {
+  await openTriage(page, { width: 390 });
+  await page.evaluate(({ hidden, long }) => { const f = window.__approvalTriage, ask = f.asks[0]!;
+    ask.text = '"Set up the till" is waiting for your approval.\nWrite actions change data outside Recued, so Recued held it for you.\nTechnical: recipe set-up, step write, action setting.add.\n\nApprove?';
+    ask.details = [{ label: 'Key', value: 'LEDGER_PASSWORD' }, { label: 'Value', value: hidden }];
+    f.open = { 'ask-a': [{ label: 'Key', value: 'LEDGER_PASSWORD' }, { label: 'Value', value: long }] };
+  }, { hidden: HIDDEN_SECRET_VALUE, long: `sesame-${'1'.repeat(120)}` });
+  await invalidateTriage(page);
+  const card = triageCard(page, 'ask-a'), button = (name: string) => card.getByRole('button', { name, exact: true });
+  await expect(card).toContainText(HIDDEN_SECRET_VALUE);
+  await expect(triageCard(page, 'ask-b').getByRole('button', { name: 'Show hidden values' })).toHaveCount(0);
+  await triageNote(page).fill('Checked the sign-in.');
+  await button('Show hidden values').press('Enter');
+  await expect(card).toContainText('sesame-1');
+  await expect(card).not.toContainText(HIDDEN_SECRET_VALUE);
+  await expect(button('Hide them again')).toBeFocused();
+  await expect(triageNote(page)).toHaveValue('Checked the sign-in.');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+  // Another page, and back: covered, as it was.
+  await page.evaluate(() => { location.hash = '#settings'; });
+  await expect(triage(page)).toHaveCount(0);
+  await page.evaluate(() => { location.hash = '#approvals'; });
+  await expect(card).toContainText(HIDDEN_SECRET_VALUE);
+  await expect(card).not.toContainText('sesame-1');
 });
 
 test('required reasons and held answer recovery preserve the shell navigation owner and exact retry', async ({ page }) => {

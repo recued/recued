@@ -1,6 +1,6 @@
 /** Current installed requirements drive reminders; an acknowledgement grants nothing. */
 import { createHash } from 'node:crypto';
-import { scopeCoverage, UNECHOED_AUTHORIZATION_SCOPES, RpcError,
+import { currentConnectionAddress, scopeCoverage, UNECHOED_AUTHORIZATION_SCOPES, RpcError,
   type PackReconnectGroup, type PackReconnectItem,
   type PackReconnectRequest, type PackReconnectResponse } from '@recued/contracts';
 import type { PackInstallRpcDeps } from './pack-install-handler.js';
@@ -16,7 +16,7 @@ const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 const union = (...lists: readonly (readonly string[])[]): string[] => [...new Set(lists.flat().map(s => s.trim()).filter(Boolean))].sort();
 const scope = 'pack_reconnect_review';
 const origin = (value: string | undefined): string | undefined => {
-  try { return value ? new URL(value).origin : undefined; } catch { return undefined; }
+  try { return value ? new URL(currentConnectionAddress('service', value)).origin : undefined; } catch { return undefined; }
 };
 type InternalItem = PackReconnectItem & { connection_name?: string; authentication: PackReconnectGroup['authentication'];
   display_name: string; requirement_fingerprint: string; source_id?: string; compatible: boolean };

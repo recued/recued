@@ -1245,7 +1245,8 @@ const orderStatus = (order: SellerOrder): string => {
 
 const orderGuidance = (order: SellerOrder): string | null => {
   if (order.phase === 'needs_owner' && order.error_code === 'claim_mail_undelivered') {
-    return 'Check sent mail and confirm the customer has access before closing this order.';
+    return 'Check sent mail and confirm the customer has access before closing this order. '
+      + 'To send a new link, open the customer and choose Message customer.';
   }
   switch (order.phase) {
     case 'pricing': return 'Review the request before quoting a price.';
@@ -1327,7 +1328,7 @@ const renderOrderList = (
 
 type OrderCloseState =
   | 'pending' | 'approval' | 'waiting' | 'accepted' | 'refused'
-  | 'uncertain' | 'checked' | 'complete';
+  | 'uncertain' | 'checked' | 'complete' | 'missing';
 interface OrderClose {
   readonly handle: string;
   readonly customerId: string | null;
@@ -1463,7 +1464,7 @@ const renderOfferList = (
   const section = append(doc, parent, 'div', 'offer-rows');
   section.setAttribute(SELLER_OFFERS_ATTR, '');
   if (!rows.length) {
-    appendText(doc, section, 'p', 'No one-off offers yet. Use a Recipe to create an offer.', 'seller-empty');
+    appendText(doc, section, 'p', 'No one-off offers yet. Run the recipe Create an offer to make one.', 'seller-empty');
     return;
   }
   for (const offer of rows) {
@@ -2281,6 +2282,14 @@ const reapplyErrorCopy = (err: unknown): string =>
     ? 'This server can’t re-apply a package yet. Update the server, then try again.'
     : humanizeRpcError(err);
 
+/** D-443 — what a refused "Give someone access" says. ⚠ Like the re-apply above, this
+ *  page can be ahead of its server, and one from before D-443 refuses a customer whose
+ *  earlier access is closed, in words about extending it. */
+const issueErrorCopy = (err: unknown): string =>
+  err instanceof Error && err.message.includes('cannot modify closed customer')
+    ? 'This server can’t give a former customer new access yet. Update the server, then try again.'
+    : humanizeRpcError(err);
+
 const REAPPLY_WHO_OPTIONS: ReadonlyArray<readonly [SellerReapplyWho, string]> = [
   ['everyone', 'Everyone still active'],
   ['unchanged', 'Everyone you haven’t changed by hand'],
@@ -2291,8 +2300,8 @@ const lengthHint = (tier: SellerOverview['tiers'][number] | undefined): string =
   tier?.pass_duration_seconds === null || tier?.pass_duration_seconds === undefined
     ? 'This package has no end date, so re-applying its length means their access does not end.'
     : 'Each pass ends the package’s length after they got access: their last purchase or '
-      + 'enrollment, or when they joined. A pass that should already have ended ends now, and '
-      + 'your grace period applies.';
+      + 'enrollment, or when they joined. One bought while another still ran starts when that '
+      + 'one ends. A pass that should already have ended ends now, and your grace period applies.';
 
 /** D-309 — re-apply a package to the people on it. The owner chooses what (its
  *  permissions, its length) and who (everyone still active, everyone nobody changed
@@ -2937,7 +2946,7 @@ const renderManualCustomerForm = (
       for (const field of controls) field.disabled = false;
       update();
       status.setAttribute('role', 'alert');
-      status.textContent = humanizeRpcError(err);
+      status.textContent = issueErrorCopy(err);
     }).finally(action.finish);
   }, [[SELLER_CUSTOMER_FORM_SUBMIT_ATTR, '']]);
 
@@ -2945,24 +2954,27 @@ const renderManualCustomerForm = (
     const selected = tier();
     if (sending) return;
     const target = manualTiers.find(t => t.door_id === door.value.trim() && t.entitlement_key === key.value.trim());
-    const existing = overview.customers.find(c => c.lifecycle_source === 'manual'
+    // The server's rule (D-443): go on with their open access, the one to this package
+    // first. A closed one stays closed, and giving access makes a new one beside it.
+    const theirs = overview.customers.filter(c => c.lifecycle_source === 'manual'
       && c.source_customer_id === source.value.trim() && c.door_id === door.value.trim());
-    const closed = existing?.access_state === 'closed';
+    const open = theirs.filter(c => c.access_state !== 'closed');
+    const existing = open.find(c => c.tier_id === target?.tier_id) ?? open[0];
     const changed = existing && target && existing.tier_id !== target.tier_id;
     duration.textContent = target?.pass_duration_seconds != null
       ? `Duration · ${formatDuration(target.pass_duration_seconds)}` : target ? 'No default end date' : 'Custom package';
     hint.textContent = !selected
       ? 'The selected package changed or is unavailable. Review the package before continuing.'
-      : closed ? 'This customer’s access is closed. Review their record before continuing.'
       : changed ? 'This ID already has another package. Open the customer to move them.'
-      : existing ? 'This updates existing access. No new link or email will be sent.' : '';
+      : existing ? 'This updates existing access. No new link or email will be sent.'
+      : theirs.length ? 'Their earlier access is closed and stays closed. They get a new one, with a new link.' : '';
     send.disabled = !!existing || (!mailReady && !send.checked);
     delivery.hidden = !!existing;
     deliveryHint.textContent = send.checked && !mailReady ? 'The sender is unavailable. Uncheck email to deliver manually.'
       : send.checked ? 'Recued will email the customer when access is created.'
       : 'Copy and share the link yourself after creating access.';
     submit.textContent = existing ? 'Update access' : 'Give someone access';
-    submit.disabled = !selected || closed || !!changed || (!existing && send.checked && !mailReady);
+    submit.disabled = !selected || !!changed || (!existing && send.checked && !mailReady);
   };
   picker.addEventListener('change', () => {
     const chosen = tier();
@@ -3147,7 +3159,10 @@ const renderManualCustomerLifecycleControls = (
     customer.lifecycle_source === 'manual');
   const openManualCustomers = manualCustomers.filter((customer) =>
     customer.access_state !== 'closed');
-  if (manualCustomers.length === 0) return;
+  // A new link is the seller's to send to anyone. The rest a provider decides for its own customers.
+  const openCustomers = overview.customers.filter((customer) => customer.access_state !== 'closed');
+  const person = overview.customers[0];
+  if (person === undefined) return;
   if (
     callers.runExtendManualCustomer === undefined
     && callers.runSwapManualCustomerTier === undefined
@@ -3187,8 +3202,12 @@ const renderManualCustomerLifecycleControls = (
   const canSwap = callers.runSwapManualCustomerTier !== undefined
     && swapCustomerOptions.length > 0;
   const canClose = callers.runCloseManualCustomer !== undefined && openCustomerOptions.length > 0;
+  const linkCustomerOptions = openCustomers.map((customer) => [
+    customer.customer_id,
+    `${customer.source_customer_id} (${customer.door_id})`,
+  ] as const);
   const canReissue = callers.runReissueManualCustomerToken !== undefined
-    && openCustomerOptions.length > 0;
+    && linkCustomerOptions.length > 0;
   // "Message customer" rides the reissue caller (re-mint + email); it needs a
   // send-capable mail sender to actually deliver.
   const canMessage = canReissue;
@@ -3209,10 +3228,10 @@ const renderManualCustomerLifecycleControls = (
   const section = append(doc, parent, 'section', 'seller-section');
   section.setAttribute(SELLER_CUSTOMER_LIFECYCLE_FORM_ATTR, '');
   appendText(doc, section, 'h4', 'Look after someone’s access');
-  const person = manualCustomers[0]!;
   const currentTier = overview.tiers.find(t => t.tier_id === person.tier_id);
   const packageName = currentTier ? `${currentTier.display_name} · ${currentTier.entitlement_key}` : person.tier_id;
-  const identity = [person.email, person.source_customer_id, 'Manual', packageName].filter(Boolean).join(' · ');
+  const identity = [person.email, person.source_customer_id, titleCase(person.lifecycle_source), packageName]
+    .filter(Boolean).join(' · ');
   const status = append(doc, section, 'div', 'seller-form-status');
   status.setAttribute(SELLER_CUSTOMER_LIFECYCLE_STATUS_ATTR, '');
   if (formMessage !== null) {
@@ -3463,7 +3482,7 @@ const renderManualCustomerLifecycleControls = (
       fields,
       'Customer',
       'reissue.customer_id',
-      openCustomerOptions,
+      linkCustomerOptions,
     ), 'Customer to reissue');
     appendText(doc, action, 'strong', identity);
     appendText(doc, action, 'p', 'The current token will stop working. Share the replacement link privately.', 'seller-form-intro');
@@ -3500,7 +3519,7 @@ const renderManualCustomerLifecycleControls = (
       fields,
       'Customer',
       'message.customer_id',
-      openCustomerOptions,
+      linkCustomerOptions,
     ), 'Customer to message');
     const footer = append(doc, action, 'div', 'seller-form-footer');
     if (!claimEmailReady) {
@@ -3518,20 +3537,20 @@ const renderManualCustomerLifecycleControls = (
       () => {
         if (pending) return;
         const id = requiredFieldValue(customerId, 'Customer');
-        const customer = openManualCustomers.find((row) => row.customer_id === id);
+        const customer = openCustomers.find((row) => row.customer_id === id);
         const email = customer?.email ?? null;
         if (email === null || email.length === 0) {
           status.setAttribute('role', 'alert');
           status.setAttribute('data-kind', 'error');
           status.textContent =
-            'This customer has no email on file. Set one before messaging.';
+            'This customer has no email on file. Choose Reissue token, then send them the link yourself.';
           return;
         }
         appendConfirmModal(doc, parent, {
           title: 'Message customer',
           body:
             `Email a fresh one-time access link to ${email} from your seller `
-            + 'sender. This replaces any earlier link that has not been claimed yet.',
+            + 'sender. This replaces any earlier link, and the token they use now stops working.',
           confirmLabel: 'Confirm & send',
           onConfirm: () =>
             runAction(
@@ -3729,16 +3748,19 @@ const renderCustomers = (
     fact('Customer ID', customer.customer_id);
     fact('Category', customer.door_id);
     fact('Tier ID', customer.tier_id);
+    if (customer.external_subscription_id) fact('Subscription', customer.external_subscription_id);
     fact('Source status', formatOptional(customer.source_status));
     fact('Grace until', formatTimestamp(customer.grace_until));
     appendText(doc, facts, 'dt', 'Contract');
     // A customer contract is managed here, never through the template editor.
     appendContractId(doc, append(doc, facts, 'dd'), customer.contract_id);
     fact('Credentials', customer.inbound_token_id || customer.mcp_token_id ? 'Issued' : 'Not issued');
+    fact('Access link emailed', customer.claim_email_sent_at === null
+      ? 'Not by Recued' : formatTimestamp(customer.claim_email_sent_at));
     if (customer.inbound_token_id) fact('Inbound token ID', customer.inbound_token_id);
     if (customer.mcp_token_id) fact('MCP token ID', customer.mcp_token_id);
     if (!linkRows && customer.lifecycle_source !== 'manual') {
-      appendText(doc, row, 'p', `${source} manages this customer’s access.`, 'customer-meta');
+      appendText(doc, row, 'p', `${source} decides how long this customer has access.`, 'customer-meta');
     }
   }
 };
@@ -4608,10 +4630,10 @@ export const mountSellerPage = (
         recipe_id: SELLER_ORDER_CLOSE_RECIPE_ID,
         config: { order_handle: operation.handle },
       });
-    } catch {
+    } catch (err) {
       if (disposed) return;
-      // A transport failure says nothing about whether the write landed.
-      operation.state = 'uncertain';
+      // A transport failure says nothing about whether the write landed. A recipe that is not here never ran.
+      operation.state = classifyRpcError(err).code === 'recipe_not_found' ? 'missing' : 'uncertain';
       render();
       return;
     }
@@ -4664,8 +4686,10 @@ export const mountSellerPage = (
       uncertain: 'The close request could not be confirmed. Check the order before trying again.',
       checked: 'The previous request could not be confirmed. The latest check still shows this order open.',
       complete: 'Order confirmed complete.',
+      missing: 'Nothing was changed. Closing an order takes the recipe “Close a resolved access order”. '
+        + 'Install it from the marketplace, then try again.',
     };
-    const alert = state === 'refused' || state === 'uncertain' || (state === 'accepted' && phase !== 'loading');
+    const alert = state === 'refused' || state === 'uncertain' || state === 'missing' || (state === 'accepted' && phase !== 'loading');
     const result = appendText(doc, dynamicHost, 'p', messages[state], 'order-result');
     if (state === 'approval') {
       const link = append(doc, result, 'a');
@@ -4910,7 +4934,7 @@ export const mountSellerPage = (
         if (selected) {
           const view = orderView;
           const readyForAction = !ordersError
-            && (!orderClose || orderClose.state === 'refused' || orderClose.state === 'checked');
+            && (!orderClose || ['refused', 'checked', 'missing'].includes(orderClose.state));
           const canClose = readyForAction && opts.runRecipe && isCloseableStrandedOrder(selected);
           renderOrderDetail(doc, section, overview, selected,
             canClose ? () => { void closeOrder(selected, view); } : null, readyForAction);
@@ -5266,7 +5290,7 @@ export const mountSellerPage = (
             // so clearing the query always returns to the original slice.
             const matches = source.customers.filter(c =>
               [c.email, c.customer_id, c.source_customer_id, c.door_id, c.contract_id, c.lifecycle_source,
-                c.access_state, c.tier_id, packages.get(c.tier_id)].some(value => value?.toLowerCase().includes(query)));
+                c.external_subscription_id, c.access_state, c.tier_id, packages.get(c.tier_id)].some(value => value?.toLowerCase().includes(query)));
             count.textContent = `${matches.length} of ${source.customers.length}`;
             if (!matches.length) {
               appendText(doc, results, 'p', 'No matching customers. Try another ID, email or package.', 'seller-empty');

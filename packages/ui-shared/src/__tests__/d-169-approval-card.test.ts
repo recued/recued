@@ -12,7 +12,7 @@
  *  path, the success path, the structural hooks, and textContent inertness. */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { EVENT_PICKED_NOTES, MAIL_FACT_PICKED_NOTE, TRIGGER_PREAPPROVAL_AI_NOTE, UNCONFIRMED_SENDER_NOTES } from '@recued/contracts';
+import { EVENT_PICKED_NOTES, HIDDEN_SECRET_VALUE, MAIL_FACT_PICKED_NOTE, TRIGGER_PREAPPROVAL_AI_NOTE, UNCONFIRMED_SENDER_NOTES } from '@recued/contracts';
 
 import {
   formatAskAge,
@@ -46,6 +46,7 @@ import {
   ASK_CARD_AI_NOTE_ATTR,
   ASK_CARD_EMAIL_NOTE_ATTR,
   ASK_CARD_SENDER_NOTE_ATTR,
+  ASK_CARD_SHOW_HIDDEN_ATTR,
   ASK_CARD_BROWSER_ATTR,
   ASK_CARD_TYPED_FROM_ATTR,
   type AskCardModel,
@@ -2034,5 +2035,109 @@ describe('two quick clicks on one spot', () => {
     expect(answered.mock.calls).toEqual([['first', 'approve']]);
     clickAfter(700, next);
     expect(answered.mock.calls).toEqual([['first', 'approve'], ['second', 'approve']]);
+  });
+});
+
+/** The owner, 2026-12-28: "it is actually a must because we cannot hide anything for user unless we are permitted to". */
+describe('an approval that hides a value offers to show it', () => {
+  type Rows = NonNullable<AskCardModel['details']>;
+  const NAME = { label: 'name', value: 'DOOR' }, HIDDEN = { label: 'value', value: HIDDEN_SECRET_VALUE }, OPEN = { label: 'value', value: 'sesame-1' };
+  const OWN = '"Set up" is waiting for your approval.\nWrite actions change data outside Recued, so Recued held it for you.\nTechnical: recipe set-up, step write, action setting.add.\n\nApprove?';
+  const draw = (over: Partial<AskCardModel>, shownDetails?: Rows, onHiddenValues: (() => Promise<string | void>) | null = vi.fn(async () => {})) => {
+    const onAnswer = vi.fn(), doc = Object.assign(makeFakeDocument(), { querySelector: () => collectByAttr(again.card, ASK_CARD_SHOW_HIDDEN_ATTR)[0] ?? null }), again = { card: undefined as unknown as FakeEl };
+    const card = renderAskCard(doc as unknown as Document, model({ text: OWN, details: [NAME, HIDDEN], ...over }), { onAnswer, ...(onHiddenValues !== null ? { onHiddenValues } : {}) },
+      shownDetails !== undefined ? { shownDetails } : {}) as unknown as FakeEl;
+    return { card, doc, onAnswer, onHiddenValues, again, button: collectByAttr(card, ASK_CARD_SHOW_HIDDEN_ATTR)[0],
+      rows: (collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]?.children ?? []).map((row) => row.children.map((cell) => cell.textContent)),
+      bits: collectByAttr(card, ASK_CARD_DETAILS_ATTR)[0] as (FakeEl & { open?: boolean }) | undefined };
+  };
+  const settled = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+
+  it('with a button after the rows and before the answers, which answers nothing; none where nothing is hidden, or where the host cannot show it', async () => {
+    const { card, button, rows, onAnswer, onHiddenValues } = draw({});
+    expect(button!.textContent).toBe('Show hidden values');
+    expect(rows).toEqual([['Name', 'DOOR'], ['Value', HIDDEN_SECRET_VALUE]]);
+    const order = card.children.map((el) => (el === button ? 'button' : collectByAttr(el, ASK_CARD_SUMMARY_ATTR).length > 0 ? 'rows' : optionButtons(el).length > 0 ? 'answers' : '')).filter((one) => one !== '');
+    expect(order).toEqual(['rows', 'button', 'answers']);
+    button!.click();
+    button!.click();
+    await settled();
+    expect(onHiddenValues).toHaveBeenCalledTimes(1);
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(draw({ details: [NAME, OPEN] }).button).toBeUndefined();
+    expect(draw({}, undefined, null).button).toBeUndefined();
+    // Only its text says so: steps in the browser, whose rows count them.
+    const typed = 'Types into the password field “Password”. The text is not shown here, because the field is for a password, a sign-in code or a card.';
+    expect(draw({ text: OWN.replace('Approve?', typed), details: [{ label: 'steps', value: '2 steps, listed below' }] }).button).toBeDefined();
+  });
+
+  it('shown: the rows as they are, and a button to hide them again', () => {
+    const { button, rows } = draw({}, [NAME, OPEN]);
+    expect(rows).toEqual([['Name', 'DOOR'], ['Value', 'sesame-1']]);
+    expect(button!.textContent).toBe('Hide them again');
+  });
+
+  it('says that it could not, and can be tried again', async () => {
+    const { button, onHiddenValues } = draw({}, undefined, vi.fn(async () => { throw new Error('offline'); }));
+    button!.click();
+    await settled();
+    expect(button!.textContent).toBe('Recued could not show them. Try again.');
+    button!.click();
+    await settled();
+    expect(onHiddenValues).toHaveBeenCalledTimes(2);
+  });
+
+  it('says why it cannot, where the page knows that trying again would not help', async () => {
+    const { button, onHiddenValues } = draw({}, undefined, vi.fn(async () => 'This needs a newer Recued server.'));
+    button!.click();
+    await settled();
+    expect(button!.textContent).toBe('This needs a newer Recued server.');
+    button!.click();
+    await settled();
+    expect(onHiddenValues).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the keyboard on the button of the card drawn anew', async () => {
+    const { button, doc, again } = draw({}), next = draw({}, [NAME, OPEN]);
+    again.card = next.card;
+    const focus = vi.spyOn(next.button!, 'focus');
+    button!.click();
+    await settled();
+    expect(focus).not.toHaveBeenCalled();
+    const second = draw({});
+    second.again.card = next.card; second.doc.activeElement = second.button!;
+    second.button!.click();
+    await settled();
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(doc.activeElement).toBeNull();
+  });
+
+  it('⛔ a key that looks like an id of Recued\'s stays where it was hidden, and what is folded away opens with it', () => {
+    const key = { label: 'value', value: '5f2b9c0d1e3a4b5c6d7e8f90', detail: true as const };
+    expect(draw({}, [NAME, key])).toMatchObject({ rows: [['Name', 'DOOR'], ['Value', key.value]], bits: { open: false } });
+    const folded = { ...HIDDEN, label: 'note', detail: true as const };
+    expect(draw({ details: [NAME, folded] }).bits!.open).toBe(false);
+    const { bits, rows } = draw({ details: [NAME, folded] }, [NAME, { ...folded, value: 'sesame-2' }]);
+    expect(bits!.open).toBe(true);
+    expect(JSON.stringify(collectByAttr(bits!, '')) + bits!.children.flatMap((el) => el.children.flatMap((row) => row.children.map((cell) => cell.textContent))).join()).toContain('sesame-2');
+    expect(rows).toEqual([['Name', 'DOOR']]);
+  });
+
+  it('⛔ an app\'s own call, whose text says its values: they come below it once asked for, and not before', () => {
+    const text = `An AI agent wants to run setting.add.\nWrite actions change data outside Recued, so Recued held it for you.\n\n  name: DOOR\n  value: ${HIDDEN_SECRET_VALUE}\n\nApprove?`;
+    const said = (card: FakeEl) => card.children.filter((el) => el.className === 'rx-ask-card-text').map((el) => el.textContent);
+    const before = draw({ text }), after = draw({ text }, [NAME, OPEN]);
+    expect([before.rows, before.button!.textContent]).toEqual([[], 'Show hidden values']);
+    expect([after.rows, after.button!.textContent]).toEqual([[['Name', 'DOOR'], ['Value', 'sesame-1']], 'Hide them again']);
+    expect([said(before.card), said(after.card)]).toEqual([[text], [text]]);
+  });
+
+  it('⛔ the question before several runs keeps its layout, though two values that both read as hidden were one row', () => {
+    const text = `Claude asks to run it 2 times. Without asking, it will: save 2 values.\n\n- Value: ${HIDDEN_SECRET_VALUE}\n\nWhat “Always” means.`;
+    const options = [{ id: 'run_once', label: 'Yes, this time' }, { id: 'run_no', label: 'No' }];
+    const { card, rows } = draw({ text, options, details: [HIDDEN] }, [{ label: '1 · value', value: 'sesame-1' }, { label: '2 · value', value: 'sesame-2' }]);
+    expect(rows.map(([, value]) => value)).toEqual(['sesame-1', 'sesame-2']);
+    expect(card.children.filter((el) => el.className === 'rx-ask-card-text').map((el) => el.textContent))
+      .toEqual(['Claude asks to run it 2 times. Without asking, it will: save 2 values.', 'What “Always” means.']);
   });
 });

@@ -24,7 +24,7 @@ export interface HeldBatchHoldDeps {
   readonly block: PreflightNotifier & Pick<NotificationBlock, 'listUnresolvedAsks'>;
 }
 
-export const createHeldBatchHold = (deps: HeldBatchHoldDeps): HeldBatchHold => async (members) => {
+export const createHeldBatchHold = (deps: HeldBatchHoldDeps): HeldBatchHold => async (members, how) => {
   const unresolved = await deps.block.listUnresolvedAsks();
   let failed: unknown;
   for (const member of members) {
@@ -46,7 +46,8 @@ export const createHeldBatchHold = (deps: HeldBatchHoldDeps): HeldBatchHold => a
       const own = unresolved.find((ask) =>
         ask.handler_kind === PREFLIGHT_HANDLER_KIND && preflightAskHoldsCheckpoint(ask, checkpoint_id));
       const ask_id = own?.ask_id ?? (await raisePreflightAsk(
-        deps.block, { checkpoint, context: rawHoldAskContext(checkpoint, raw) }, { listed_only: true },
+        // D-433 — a card answered "One by one" sends each as any approval; a line answered in the app is only listed.
+        deps.block, { checkpoint, context: rawHoldAskContext(checkpoint, raw) }, how?.sent === true ? undefined : { listed_only: true },
       )).ask_id;
       if (action !== null) await deps.gatedActionStore?.linkApproval(action.action_ref, action.action_ref, ask_id);
     } catch (error) {

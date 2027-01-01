@@ -33,7 +33,7 @@
       }
     ],
     "official_operation_count": 488,
-    "admitted_operation_count": 426,
+    "admitted_operation_count": 390,
     "deprecated_operation_count": 62,
     "official_method_counts": {
       "DELETE": 71,
@@ -43,11 +43,11 @@
       "PUT": 49
     },
     "admitted_method_counts": {
-      "DELETE": 61,
-      "GET": 189,
-      "PATCH": 16,
-      "POST": 118,
-      "PUT": 42
+      "DELETE": 55,
+      "GET": 173,
+      "PATCH": 15,
+      "POST": 107,
+      "PUT": 40
     },
     "official_tag_counts": {
       "Account": 36,
@@ -88,11 +88,11 @@
       "Users": 36
     },
     "admitted_tag_counts": {
-      "Account": 13,
+      "Account": 12,
       "Application_Users": 8,
       "Authentication_Methods": 3,
       "Billing": 5,
-      "BillingGroup": 5,
+      "BillingGroup": 4,
       "Cloud_platforms": 4,
       "Custom_Cloud": 7,
       "Domains": 5,
@@ -105,14 +105,13 @@
       "OrganizationPaymentMethod": 9,
       "Organizations": 32,
       "Permissions": 3,
-      "Project": 24,
+      "Project": 23,
       "Project_Key_Management": 1,
       "Secrets": 8,
-      "Service": 56,
+      "Service": 55,
       "Service_Integrations": 12,
       "Service:_Application": 1,
       "Service:_ClickHouse": 13,
-      "Service:_Flink": 32,
       "Service:_Kafka": 48,
       "Service:_Kafka_MirrorMaker": 5,
       "Service:_MySQL": 5,
@@ -125,51 +124,49 @@
     },
     "pack_operation_counts": {
       "aiven-organization-access": 58,
-      "aiven-account-users": 47,
-      "aiven-billing-payments": 30,
-      "aiven-projects-networking": 68,
-      "aiven-services-integrations": 69,
+      "aiven-account-users": 46,
+      "aiven-billing-payments": 29,
+      "aiven-projects-networking": 67,
+      "aiven-services-integrations": 68,
       "aiven-kafka": 70,
-      "aiven-flink": 32,
       "aiven-data-services": 52
     },
     "composition_bytes": {
-      "aiven-organization-access": 101099,
-      "aiven-account-users": 74866,
-      "aiven-billing-payments": 54137,
-      "aiven-projects-networking": 143724,
-      "aiven-services-integrations": 132002,
+      "aiven-organization-access": 101454,
+      "aiven-account-users": 73292,
+      "aiven-billing-payments": 52615,
+      "aiven-projects-networking": 142215,
+      "aiven-services-integrations": 129768,
       "aiven-kafka": 131928,
-      "aiven-flink": 78786,
       "aiven-data-services": 98400
     },
     "body_mode_counts": {
-      "none": 282,
-      "raw_json": 144
+      "none": 255,
+      "raw_json": 135
     },
     "success_status_counts": {
-      "200": 401,
+      "200": 365,
       "204": 25
     },
     "selected_response_media_counts": {
-      "application/json": 397,
+      "application/json": 361,
       "application/pdf": 1,
       "none": 25,
       "text/csv": 3
     },
     "risk_counts": {
-      "admin": 120,
-      "destructive": 97,
-      "read": 209
+      "admin": 110,
+      "destructive": 86,
+      "read": 194
     },
     "approval_counts": {
-      "always": 217,
-      "never": 209
+      "always": 196,
+      "never": 194
     },
     "idempotency_counts": {
-      "idempotent": 119,
-      "non_idempotent": 98,
-      "safe": 209
+      "idempotent": 110,
+      "non_idempotent": 86,
+      "safe": 194
     },
     "pagination": {
       "automatic_operation_count": 2,
@@ -200,7 +197,7 @@
     "auth": {
       "selected": "Complete Authorization value in the documented aivenv1 TOKEN format, supplied only by the enrolled aiven connection",
       "official_documentation_model": "Authorization: aivenv1 TOKEN over https://api.aiven.io/v1",
-      "token_or_oauth_operation_count": 404,
+      "token_or_oauth_operation_count": 368,
       "no_auth_requirement_operation_count": 22,
       "no_auth_requirement_operation_keys": [
         "GET /clouds",
@@ -255,10 +252,11 @@
         "POST /mysql/query/metadata-validate",
         "POST /mysql/query/validate",
         "POST /organization/{organization_id}/billing-report",
+        "POST /organization/{organization_id}/event-logs",
+        "POST /organization/{organization_id}/project/{project_id}/event-logs",
         "POST /pg/query/metadata-validate",
         "POST /pg/query/validate",
         "POST /project/{project}/service/{service_name}/backup_to_another_region/report",
-        "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version/validate",
         "POST /project/{project}/service/{service_name}/kafka/rest/topics/{topic_name}/messages",
         "POST /project/{project}/service/{service_name}/kafka/schema/compatibility/subjects/{subject_name}/versions/{version_id}",
         "POST /project/{project}/service/{service_name}/logs",
@@ -271,7 +269,6 @@
         "POST /userauth/login_options"
       ],
       "destructive_policy_overrides": [
-        "PATCH /project/{project}/service/{service_name}/service_type",
         "PATCH /project/{project}/service/{service_name}/tags",
         "PATCH /project/{project}/tags",
         "POST /project/{project}/service/{service_name}/clickhouse/query",
@@ -284,8 +281,8 @@
         "PUT /project/{project}/service/{service_name}/user/{service_username}",
         "PUT /project/{project}/tags"
       ],
-      "optional_request_body_count": 144,
-      "unsafe_integer_response_union_operation_count": 53,
+      "optional_request_body_count": 135,
+      "unsafe_integer_response_union_operation_count": 35,
       "nullable_response_union_operation_count": 0
     },
     "source_decision": {
@@ -295,7 +292,7 @@
         "note",
         "project"
       ],
-      "reason": "Aiven projects are infrastructure tenancy containers and Kafka or Flink jobs are runtime executions, not canonical user work items. The OpenAPI also does not prove a durable entity version plus deletion/tombstone contract for a task, note, or user-work project mirror."
+      "reason": "Aiven projects are infrastructure tenancy containers and Kafka jobs are runtime executions, not canonical user work items. The OpenAPI also does not prove a durable entity version plus deletion/tombstone contract for a task, note, or user-work project mirror."
     },
     "workflows": [
       {
@@ -475,36 +472,6 @@
         "approval": "never"
       },
       {
-        "recipe_id": "flink-application-inventory-aiven",
-        "key": "GET /project/{project}/service/{service_name}/flink/application",
-        "pack": "aiven-flink",
-        "op": "service_flink.service_flink_list_applications",
-        "required_args": [
-          "project",
-          "service_name"
-        ],
-        "supplied_args": [
-          "project",
-          "service_name"
-        ],
-        "approval": "never"
-      },
-      {
-        "recipe_id": "flink-job-inventory-aiven",
-        "key": "GET /project/{project}/service/{service_name}/flink/job",
-        "pack": "aiven-flink",
-        "op": "service_flink.service_flink_jobs_list",
-        "required_args": [
-          "project",
-          "service_name"
-        ],
-        "supplied_args": [
-          "project",
-          "service_name"
-        ],
-        "approval": "never"
-      },
-      {
         "recipe_id": "opensearch-index-inventory-aiven",
         "key": "GET /project/{project}/service/{service_name}/index",
         "pack": "aiven-data-services",
@@ -535,7 +502,7 @@
         "approval": "never"
       }
     ],
-    "operation_ids_sha256": "9ded49313fd0cbcf8a478473e8ec9142c4a03ccb6546c85e3c035ab7f2ec820c"
+    "operation_ids_sha256": "b51754664ae8efdf24ddd45af92a0ce8afbf8f7c714cc44b37344c3e5986229b"
   },
   "official_operations": [
     {
@@ -562,7 +529,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -590,7 +557,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -762,7 +729,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -926,11 +893,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-account-users",
-      "op": "account.account_event_list"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends this list on 2027-03-03. Use organizations.organization_event_logs_get in aiven-organization-access with organization_id and the account ID in asset_filters.unit_id.",
+      "pack": null,
+      "op": null
     },
     {
       "key": "PUT /account/{account_id}/parent_account",
@@ -985,7 +952,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1013,7 +980,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1041,7 +1008,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1068,7 +1035,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1095,7 +1062,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1122,7 +1089,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1151,7 +1118,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1178,7 +1145,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1205,7 +1172,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1232,7 +1199,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1252,7 +1219,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1279,7 +1246,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1306,7 +1273,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1333,7 +1300,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1363,7 +1330,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1393,7 +1360,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1421,7 +1388,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1449,7 +1416,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1504,7 +1471,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1533,7 +1500,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1864,7 +1831,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1893,7 +1860,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -1976,7 +1943,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2005,7 +1972,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2032,7 +1999,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2057,11 +2024,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-billing-payments",
-      "op": "billing_group.billing_group_event_list"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends this list on 2027-03-03. Use organizations.organization_event_logs_get in aiven-organization-access with organization_id and asset_filters.billing_group_id.",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /organization/{organization_id}/billing-group/{billing_group_id}/fee-breakdown",
@@ -2135,7 +2102,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2155,7 +2122,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2182,7 +2149,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2209,7 +2176,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2236,7 +2203,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2263,7 +2230,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2290,7 +2257,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2317,7 +2284,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -2344,7 +2311,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -4383,7 +4350,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5379,7 +5346,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5406,7 +5373,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5433,7 +5400,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5460,7 +5427,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5625,7 +5592,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5654,7 +5621,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5681,7 +5648,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5710,7 +5677,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5737,7 +5704,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5810,11 +5777,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-projects-networking",
-      "op": "project.project_get_event_logs"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends this list on 2027-03-03. Use organizations.project_event_logs_get in aiven-organization-access with organization_id and project_id.",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/invite",
@@ -5839,7 +5806,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5859,7 +5826,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -5886,7 +5853,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6160,7 +6127,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6187,7 +6154,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6214,7 +6181,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6518,7 +6485,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6546,7 +6513,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6566,7 +6533,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -6594,7 +6561,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -7250,11 +7217,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_cancel_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/cancel",
@@ -7277,11 +7244,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_cancel_jar_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/application",
@@ -7304,11 +7271,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_applications"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/application",
@@ -7333,11 +7300,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
@@ -7360,11 +7327,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_application_deployments"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
@@ -7389,11 +7356,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version",
@@ -7418,11 +7385,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/jar_application",
@@ -7445,11 +7412,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_jar_applications"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/jar_application",
@@ -7474,11 +7441,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_jar_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
@@ -7501,11 +7468,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_jar_application_deployments"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
@@ -7530,11 +7497,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_jar_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version",
@@ -7557,11 +7524,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_jar_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}",
@@ -7584,11 +7551,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "PUT /project/{project}/service/{service_name}/flink/application/{application_id}",
@@ -7613,11 +7580,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_update_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}",
@@ -7640,11 +7607,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
@@ -7667,11 +7634,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
@@ -7694,11 +7661,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
@@ -7721,11 +7688,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
@@ -7748,11 +7715,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}",
@@ -7775,11 +7742,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_jar_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "PUT /project/{project}/service/{service_name}/flink/jar_application/{application_id}",
@@ -7804,11 +7771,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_update_jar_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}",
@@ -7831,11 +7798,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_jar_application"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
@@ -7858,11 +7825,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_jar_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
@@ -7885,11 +7852,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_jar_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
@@ -7912,11 +7879,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_jar_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
@@ -7939,11 +7906,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_jar_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/job/{job_id}",
@@ -7966,11 +7933,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_job_details"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/job",
@@ -7993,11 +7960,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_jobs_list"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/flink/overview",
@@ -8020,11 +7987,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_overview"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/stop",
@@ -8047,11 +8014,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_stop_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/stop",
@@ -8074,11 +8041,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_stop_jar_application_deployment"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version/validate",
@@ -8103,11 +8070,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_validate_application_version"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven ends its Apache Flink service on 25 January 2027. The service and its data will no longer be accessible. https://aiven.io/docs/platform/reference/end-of-life",
+      "pack": null,
+      "op": null
     },
     {
       "key": "GET /project/{project}/service/{service_name}/acl",
@@ -9429,7 +9396,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -10537,7 +10504,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -11998,11 +11965,11 @@
       "response_media": [
         "application/json"
       ],
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "aiven-services-integrations",
-      "op": "service.service_service_type_update"
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Aiven marked service type changes for removal on 2026-11-05 in /doc/openapi.json. Service type inventory is still available.",
+      "pack": null,
+      "op": null
     },
     {
       "key": "POST /project/{project}/service/{service_name}/task",
@@ -13439,7 +13406,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -13467,7 +13434,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -13495,7 +13462,7 @@
       ],
       "selected": false,
       "exclusion": "provider_deprecated",
-      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated; the full current pack admits every nondeprecated operation instead.",
+      "exclusion_reason": "The official Aiven OpenAPI marks this operation deprecated.",
       "pack": null,
       "op": null
     },
@@ -16142,524 +16109,6 @@
         }
       ]
     },
-    "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}": {
-      "key": "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}",
-      "operation_id": "ServiceFlinkDeleteApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_application",
-      "method": "DELETE",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}": {
-      "key": "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
-      "operation_id": "ServiceFlinkDeleteApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_application_deployment",
-      "method": "DELETE",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}": {
-      "key": "DELETE /project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
-      "operation_id": "ServiceFlinkDeleteApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_application_version",
-      "method": "DELETE",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_version_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_version_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}": {
-      "key": "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "operation_id": "ServiceFlinkDeleteJarApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_jar_application",
-      "method": "DELETE",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}": {
-      "key": "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
-      "operation_id": "ServiceFlinkDeleteJarApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_jar_application_deployment",
-      "method": "DELETE",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}": {
-      "key": "DELETE /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
-      "operation_id": "ServiceFlinkDeleteJarApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_delete_jar_application_version",
-      "method": "DELETE",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_version_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_version_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
     "DELETE /project/{project}/service/{service_name}/index/{index_pattern}": {
       "key": "DELETE /project/{project}/service/{service_name}/index/{index_pattern}",
       "operation_id": "ServiceOpenSearchIndexDelete",
@@ -18446,55 +17895,6 @@
         }
       ]
     },
-    "GET /account/{account_id}/events": {
-      "key": "GET /account/{account_id}/events",
-      "operation_id": "AccountEventList",
-      "pack": "aiven-account-users",
-      "op": "account.account_event_list",
-      "method": "GET",
-      "path": "/account/{account_id}/events",
-      "wire_path": "/v1/account/{account_id}/events",
-      "tag": "Account",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "account_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "account_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "events",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "accounts:read"
-          ]
-        }
-      ]
-    },
     "GET /account/{account_id}/user/{user_id}/projects": {
       "key": "GET /account/{account_id}/user/{user_id}/projects",
       "operation_id": "AccountUserProjectsList",
@@ -18596,55 +17996,6 @@
       ],
       "selected_response_media": "application/json",
       "result_path": "credits",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "billing:read"
-          ]
-        }
-      ]
-    },
-    "GET /billing-group/{billing_group_id}/events": {
-      "key": "GET /billing-group/{billing_group_id}/events",
-      "operation_id": "BillingGroupEventList",
-      "pack": "aiven-billing-payments",
-      "op": "billing_group.billing_group_event_list",
-      "method": "GET",
-      "path": "/billing-group/{billing_group_id}/events",
-      "wire_path": "/v1/billing-group/{billing_group_id}/events",
-      "tag": "BillingGroup",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "billing_group_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "billing_group_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "events",
       "pagination": null,
       "pagination_contract_gap": null,
       "response_capture": null,
@@ -23401,55 +22752,6 @@
       },
       "security": null
     },
-    "GET /project/{project}/events": {
-      "key": "GET /project/{project}/events",
-      "operation_id": "ProjectGetEventLogs",
-      "pack": "aiven-projects-networking",
-      "op": "project.project_get_event_logs",
-      "method": "GET",
-      "path": "/project/{project}/events",
-      "wire_path": "/v1/project/{project}/events",
-      "tag": "Project",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "projects:read"
-          ]
-        }
-      ]
-    },
     "GET /project/{project}/generate-sbom-download-url/{file_format}": {
       "key": "GET /project/{project}/generate-sbom-download-url/{file_format}",
       "operation_id": "ProjectGenerateSbomDownloadUrl",
@@ -25649,1007 +24951,6 @@
           "param": "after"
         }
       },
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/application": {
-      "key": "GET /project/{project}/service/{service_name}/flink/application",
-      "operation_id": "ServiceFlinkListApplications",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_applications",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/application",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "applications",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/application/{application_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}",
-      "operation_id": "ServiceFlinkGetApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_application",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/application/{application_id}/deployment": {
-      "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
-      "operation_id": "ServiceFlinkListApplicationDeployments",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_application_deployments",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "deployments",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
-      "operation_id": "ServiceFlinkGetApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_application_deployment",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
-      "operation_id": "ServiceFlinkGetApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_application_version",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/version/{application_version_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_version_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_version_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/jar_application": {
-      "key": "GET /project/{project}/service/{service_name}/flink/jar_application",
-      "operation_id": "ServiceFlinkListJarApplications",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_jar_applications",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "applications",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "operation_id": "ServiceFlinkGetJarApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_jar_application",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment": {
-      "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
-      "operation_id": "ServiceFlinkListJarApplicationDeployments",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_list_jar_application_deployments",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "deployments",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
-      "operation_id": "ServiceFlinkGetJarApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_jar_application_deployment",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
-      "operation_id": "ServiceFlinkGetJarApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_get_jar_application_version",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/version/{application_version_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_version_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_version_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/job": {
-      "key": "GET /project/{project}/service/{service_name}/flink/job",
-      "operation_id": "ServiceFlinkJobsList",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_jobs_list",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/job",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/job",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": "jobs",
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/job/{job_id}": {
-      "key": "GET /project/{project}/service/{service_name}/flink/job/{job_id}",
-      "operation_id": "ServiceFlinkJobDetails",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_job_details",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/job/{job_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/job/{job_id}",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "job_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "job_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:read"
-          ]
-        }
-      ]
-    },
-    "GET /project/{project}/service/{service_name}/flink/overview": {
-      "key": "GET /project/{project}/service/{service_name}/flink/overview",
-      "operation_id": "ServiceFlinkOverview",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_overview",
-      "method": "GET",
-      "path": "/project/{project}/service/{service_name}/flink/overview",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/overview",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
       "pagination_contract_gap": null,
       "response_capture": null,
       "security": [
@@ -30883,71 +29184,6 @@
         }
       ]
     },
-    "PATCH /project/{project}/service/{service_name}/service_type": {
-      "key": "PATCH /project/{project}/service/{service_name}/service_type",
-      "operation_id": "ServiceServiceTypeUpdate",
-      "pack": "aiven-services-integrations",
-      "op": "service.service_service_type_update",
-      "method": "PATCH",
-      "path": "/project/{project}/service/{service_name}/service_type",
-      "wire_path": "/v1/project/{project}/service/{service_name}/service_type",
-      "tag": "Service",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
     "PATCH /project/{project}/service/{service_name}/tags": {
       "key": "PATCH /project/{project}/service/{service_name}/tags",
       "operation_id": "ProjectServiceTagsUpdate",
@@ -32170,9 +30406,9 @@
       "path": "/organization/{organization_id}/event-logs",
       "wire_path": "/v1/organization/{organization_id}/event-logs",
       "tag": "Organizations",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
       "parameters": [
         {
           "in": "path",
@@ -32486,9 +30722,9 @@
       "path": "/organization/{organization_id}/project/{project_id}/event-logs",
       "wire_path": "/v1/organization/{organization_id}/project/{project_id}/event-logs",
       "tag": "Organizations",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
       "parameters": [
         {
           "in": "path",
@@ -34378,893 +32614,6 @@
             "string"
           ],
           "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/application": {
-      "key": "POST /project/{project}/service/{service_name}/flink/application",
-      "operation_id": "ServiceFlinkCreateApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_application",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/application",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment": {
-      "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
-      "operation_id": "ServiceFlinkCreateApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_application_deployment",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/deployment",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/cancel": {
-      "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/cancel",
-      "operation_id": "ServiceFlinkCancelApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_cancel_application_deployment",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/cancel",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/cancel",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/stop": {
-      "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/stop",
-      "operation_id": "ServiceFlinkStopApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_stop_application_deployment",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/stop",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/deployment/{deployment_id}/stop",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version": {
-      "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version",
-      "operation_id": "ServiceFlinkCreateApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_application_version",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/version",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/version",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version/validate": {
-      "key": "POST /project/{project}/service/{service_name}/flink/application/{application_id}/version/validate",
-      "operation_id": "ServiceFlinkValidateApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_validate_application_version",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}/version/validate",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}/version/validate",
-      "tag": "Service:_Flink",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/jar_application": {
-      "key": "POST /project/{project}/service/{service_name}/flink/jar_application",
-      "operation_id": "ServiceFlinkCreateJarApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_jar_application",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment": {
-      "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
-      "operation_id": "ServiceFlinkCreateJarApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_jar_application_deployment",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/cancel": {
-      "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/cancel",
-      "operation_id": "ServiceFlinkCancelJarApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_cancel_jar_application_deployment",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/cancel",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/cancel",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/stop": {
-      "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/stop",
-      "operation_id": "ServiceFlinkStopJarApplicationDeployment",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_stop_jar_application_deployment",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/stop",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/deployment/{deployment_id}/stop",
-      "tag": "Service:_Flink",
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "deployment_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "deployment_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [],
-      "request_body_required": false,
-      "request_body_mode": "none",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version": {
-      "key": "POST /project/{project}/service/{service_name}/flink/jar_application/{application_id}/version",
-      "operation_id": "ServiceFlinkCreateJarApplicationVersion",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_create_jar_application_version",
-      "method": "POST",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}/version",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}/version",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
           "admitted_type": "string",
           "serialization": "scalar",
           "authority": "official_openapi_parameter",
@@ -39857,164 +37206,6 @@
             "string"
           ],
           "admitted_key": "connector_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "PUT /project/{project}/service/{service_name}/flink/application/{application_id}": {
-      "key": "PUT /project/{project}/service/{service_name}/flink/application/{application_id}",
-      "operation_id": "ServiceFlinkUpdateApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_update_application",
-      "method": "PUT",
-      "path": "/project/{project}/service/{service_name}/flink/application/{application_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/application/{application_id}",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        }
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "request_body_required": false,
-      "request_body_mode": "raw_json",
-      "success_status": "200",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "result_path": null,
-      "pagination": null,
-      "pagination_contract_gap": null,
-      "response_capture": null,
-      "security": [
-        {
-          "tokenAuth": [],
-          "oauth2": [
-            "services:write"
-          ]
-        }
-      ]
-    },
-    "PUT /project/{project}/service/{service_name}/flink/jar_application/{application_id}": {
-      "key": "PUT /project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "operation_id": "ServiceFlinkUpdateJarApplication",
-      "pack": "aiven-flink",
-      "op": "service_flink.service_flink_update_jar_application",
-      "method": "PUT",
-      "path": "/project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "wire_path": "/v1/project/{project}/service/{service_name}/flink/jar_application/{application_id}",
-      "tag": "Service:_Flink",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "project",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "project",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "service_name",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "service_name",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "numeric_string_bounds_as_lengths": false,
-          "untyped_array_items_as_strings": false
-        },
-        {
-          "in": "path",
-          "wire_name": "application_id",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "application_id",
           "admitted_type": "string",
           "serialization": "scalar",
           "authority": "official_openapi_parameter",

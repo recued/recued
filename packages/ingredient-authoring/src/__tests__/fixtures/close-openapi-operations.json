@@ -5180,7 +5180,7 @@
           "in": "query",
           "type": "string",
           "required": false,
-          "exposed": true
+          "exposed": false
         },
         {
           "name": "id",
@@ -5501,11 +5501,6 @@
         {
           "key": "query._order_by",
           "type": "string"
-        },
-        {
-          "key": "query.format",
-          "type": "string",
-          "affects_target": true
         },
         {
           "key": "query.id",

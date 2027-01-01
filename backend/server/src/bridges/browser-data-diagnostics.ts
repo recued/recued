@@ -1,9 +1,10 @@
-import { BROWSER_DATA_LATEST_REF, browserItemReferences, browserRowOperands, parseBrowserItemPath, parseBrowserRowExpression, CSV_TRANSFORM_ARGUMENT_VARIANTS, UNARY_OPS, isBrowserDataFailure, isBrowserDataLatest, isBrowserNumericReport,
+import { BROWSER_DATA_LATEST_REF, browserItemReferences, browserRowOperands, parseBrowserItemPath, parseBrowserRowExpression, CSV_TRANSFORM_ARGUMENT_VARIANTS, UNARY_OPS, isBrowserDataFailure, isBrowserDateIssue, isBrowserDataLatest, isBrowserNumericReport,
   type BrowserComparisonIssue, type BrowserCompletedData, type BrowserDataFailure, type BrowserDataOperation, type BrowserDataStep, type BrowserDataTransform,
   type BrowserSourceIssue, type ConditionOp } from '@recued/contracts';
 import { evaluateOp, getField, getTransform, getTransformSchema, type TransformContext } from '@recued/transforms';
 import { IngredientError } from '@recued/ingredients';
 import { browserDataError, browserDataShape } from './browser-data-store.js';
+import { browserDateRangeSchema } from './browser-data-dates.js';
 import { browserNumericSchema } from './browser-data-numeric.js';
 import { browserDataField } from './browser-data-fields.js';
 
@@ -341,7 +342,7 @@ export const browserDataFailureError = (error: unknown, at: {
   const kind = at.transform.startsWith('table.') ? at.transform.slice(6) : '';
   const table = Object.hasOwn(CSV_TRANSFORM_ARGUMENT_VARIANTS, kind)
     ? CSV_TRANSFORM_ARGUMENT_VARIANTS[kind as keyof typeof CSV_TRANSFORM_ARGUMENT_VARIANTS] : undefined;
-  const schema = browserNumericSchema(at.transform, getTransformSchema(at.transform));
+  const schema = at.transform === 'date_range' ? browserDateRangeSchema : browserNumericSchema(at.transform, getTransformSchema(at.transform));
   const definitions: Array<[string, { type?: unknown; required?: unknown }]> = table
     ? Object.entries(table.properties).filter(([name]) => name !== 'other_delimiter')
       .map(([name, definition]) => [name === 'other_source' ? 'other' : name,
@@ -365,6 +366,7 @@ export const browserDataFailureError = (error: unknown, at: {
     ...(at.map_input ? { map_input: at.map_input } : {}),
     ...(at.source_repair ? { source_repair: at.source_repair } : {}),
     ...(at.projection_input ? { projection_input: at.projection_input } : {}), ...(at.join_input ? { join_input: at.join_input } : {}) };
+  if (record(error) && isBrowserDateIssue(error.browser_date_issue)) failure.date_issue = error.browser_date_issue;
   if (record(error) && isBrowserNumericReport(error.browser_numeric_issue)) failure.numeric = error.browser_numeric_issue;
   if (at.source_issues?.length) failure.source_issues = at.source_issues;
   if (at.source_issues_truncated) failure.source_issues_truncated = true;

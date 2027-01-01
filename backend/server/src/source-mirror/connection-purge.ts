@@ -29,8 +29,11 @@ import {
   CONNECTION_VENDOR_ENTITIES,
   composeConnectionTargetIdPrefix,
   type ConnectionDataPurgeSummary,
+  type ConnectionVendorEntity,
 } from '@recued/contracts';
 
+import { reconciliationTaskId } from '../housekeeping/reconciliation/vendor-reconciler.js';
+import type { HousekeepingStateStore } from '../housekeeping/state-store.js';
 import { sourceIdConnectionName } from '../work-entity-source-boot.js';
 import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import type { FileMetaStore } from '../storage/file-meta-store.js';
@@ -53,12 +56,29 @@ export interface PurgeConnectionDataDeps extends PurgeSourceDataDeps {
     Pick<EnrichmentStore, 'deleteForScopeAndTargetPrefix'>;
   /** D-192 slice 3b — the D-190 CRM platform-reference mirror. Optional: a
    *  connection with no CRM mirror (non-vendor api / dbless) skips the CRM leg. */
-  crmRecordMirror?: Pick<CrmRecordMirrorStore, 'deleteForConnection'>;
+  crmRecordMirror?: Pick<CrmRecordMirrorStore, 'deleteForConnection' | 'scopesOfVendor'>;
+  /** The CRMs of the built-in list and of the installed packs (`liveVendorRegistry`). Without it, the built-in ones. */
+  resolveVendorRegistry?: () => ReadonlyArray<ConnectionVendorEntity>;
+  /** D-437 — how far each of the connection's lists has been read. It goes with the records it stands for: left behind,
+   *  a connection made again under the same name gets back only what has changed since. */
+  readingState?: Pick<HousekeepingStateStore, 'clear'>;
   /** D-192 slice 4 — the D-138 contact store, for the messenger contact-link
    *  retract leg. Optional: absent (dbless) or a non-messenger connection skips
    *  it. */
   contactStore?: Pick<ContactStore, 'retractPlatformLinksForConnection'>;
 }
+
+/** Every kind of record that may have been copied from this vendor, once each: what the copy holds, also of a CRM whose
+ *  pack is no longer installed, and what the list and the packs declare (several packs of one vendor may declare the
+ *  same kind). */
+const copiedKinds = (
+  vendor: string,
+  mirror: Pick<CrmRecordMirrorStore, 'scopesOfVendor'>,
+  registry: ReadonlyArray<ConnectionVendorEntity> = CONNECTION_VENDOR_ENTITIES,
+): Iterable<Pick<ConnectionVendorEntity, 'scope' | 'entity' | 'engagement'>> => new Map([
+  ...mirror.scopesOfVendor(vendor).map((scope) => [scope, { scope, entity: scope.split('.').at(-1)! }] as const),
+  ...registry.filter((entry) => entry.vendor === vendor).map((entry) => [entry.scope, entry] as const),
+]).values();
 
 const emptySummary = (): ConnectionDataPurgeSummary => ({
   sources_purged: 0,
@@ -117,14 +137,14 @@ export const purgeConnectionData = (
   // `<vendor>_<entity>_<connection_name>_` target_id prefix — the whole-scope
   // delete would irreversibly wipe a sibling same-vendor connection.
   if (input.vendor !== undefined && input.vendor.length > 0 && deps.crmRecordMirror) {
-    for (const entry of CONNECTION_VENDOR_ENTITIES) {
-      if (entry.vendor !== input.vendor) continue;
-      const prefix = composeConnectionTargetIdPrefix(input.vendor, entry.entity, input.connection_name);
-      summary.crm_records_deleted += deps.crmRecordMirror.deleteForConnection(entry.scope, prefix);
-      summary.crm_enrichments_deleted += deps.enrichmentStore.deleteForScopeAndTargetPrefix(
-        entry.scope,
-        prefix,
-      );
+    for (const { scope, entity, engagement } of copiedKinds(input.vendor, deps.crmRecordMirror, deps.resolveVendorRegistry?.())) {
+      const prefix = composeConnectionTargetIdPrefix(input.vendor, entity, input.connection_name);
+      summary.crm_records_deleted += deps.crmRecordMirror.deleteForConnection(scope, prefix);
+      summary.crm_enrichments_deleted += deps.enrichmentStore.deleteForScopeAndTargetPrefix(scope, prefix);
+      // Not an engagement's: those stay (tombstoned, see the header), so their position still holds.
+      if (engagement === undefined) {
+        deps.readingState?.clear(reconciliationTaskId(input.vendor, entity, input.connection_name));
+      }
     }
   }
 
@@ -159,7 +179,9 @@ export interface PreviewConnectionPurgeCountDeps {
   fileMetaStore: Pick<FileMetaStore, 'countForScope'>;
   /** The D-190 CRM platform-reference mirror. Optional — a connection with no
    *  CRM mirror (non-vendor api / dbless) skips the CRM leg (mirrors the purge). */
-  crmRecordMirror?: Pick<CrmRecordMirrorStore, 'countForConnection'>;
+  crmRecordMirror?: Pick<CrmRecordMirrorStore, 'countForConnection' | 'scopesOfVendor'>;
+  /** As for the purge. */
+  resolveVendorRegistry?: () => ReadonlyArray<ConnectionVendorEntity>;
   /** D-192 slice 4 — the D-138 contact store, for the messenger contact-link
    *  count leg (mirrors the purge's retract leg). Optional. */
   contactStore?: Pick<ContactStore, 'countPlatformLinksForConnection'>;
@@ -196,10 +218,10 @@ export const previewConnectionPurgeCount = (
   // `<vendor>_<entity>_<connection_name>_` target_id prefix — the same
   // per-connection scoping the purge's CRM leg deletes by.
   if (input.vendor !== undefined && input.vendor.length > 0 && deps.crmRecordMirror) {
-    for (const entry of CONNECTION_VENDOR_ENTITIES) {
-      if (entry.vendor !== input.vendor) continue;
-      const prefix = composeConnectionTargetIdPrefix(input.vendor, entry.entity, input.connection_name);
-      count += deps.crmRecordMirror.countForConnection(entry.scope, prefix);
+    for (const { scope, entity } of copiedKinds(input.vendor, deps.crmRecordMirror, deps.resolveVendorRegistry?.())) {
+      count += deps.crmRecordMirror.countForConnection(
+        scope, composeConnectionTargetIdPrefix(input.vendor, entity, input.connection_name),
+      );
     }
   }
 

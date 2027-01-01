@@ -4,7 +4,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
-  MAIL_UNDO_SEND_MS, PREAPPROVAL_LIMITS, RpcError, preapprovalInList, preapprovalNeedsChecking, readReminderMailReference, safeGoogleCalendarEventUrl,
+  answerWithoutSecrets, MAIL_UNDO_SEND_MS, PREAPPROVAL_LIMITS, RpcError, preapprovalInList, preapprovalNeedsChecking, readReminderMailReference, safeGoogleCalendarEventUrl,
   type Checkpoint, type MailDraft, type PreparePreapproval, type PreapprovalContinuationRequest,
   type PreapprovalDecisionReceipt, type PreapprovalDecisionRequest,
   type PreapprovalExecutionStatus, type PreapprovalGrantStatus, type PreapprovalHistoryView,
@@ -22,6 +22,7 @@ import {
   preapprovalEffectHash, isPreapprovalMemberEligible, selectPreapprovalMembers, validatePreparedFutureExecution,
   verifyPreparedFutureExecutionSnapshot,
 } from '../preapproval-invocations.js';
+import type { PreapprovalRunSaid } from '../preapproval-ends.js';
 import type { PreapprovalCodec } from './preapproval-codec.js';
 import type { PreapprovalWorkerAuthority } from './preapproval-workers.js';
 import { invalidatePreapprovalLineage } from './preapproval-lineage.js';
@@ -30,7 +31,7 @@ import { createPreapprovalCheckpointParticipant, preapprovalCheckpointHash } fro
 import { createPreapprovalLimits, type PreapprovalRequestLimits } from '../preapproval-limits.js';
 import { canonicalJSONStringifyStrict } from '@recued/crypto';
 import { GATED_ACTION_TERMINAL_RETENTION_MS } from '../gated-action-store.js';
-import { initializePreapprovalLifecycle } from './preapproval-lifecycle.js';
+import { AUTOMATION_LEFT_OFF, initializePreapprovalLifecycle } from './preapproval-lifecycle.js';
 import { continuationShapeReason, effectiveContinuationOutcome } from '../preapproval-continuation.js';
 import { createLocalMutationReceipts, type LocalMutationReceipt } from './local-mutation-receipts.js';
 import { preapprovalLocalMutationBinding, preapprovalLocalMutationKind } from '../preapproval-local-mutations.js';
@@ -62,6 +63,8 @@ export interface PreapprovalRepositoryOptions {
   workers: PreapprovalWorkerAuthority;
   now?: () => number;
   limits?: Partial<PreapprovalRequestLimits>;
+  /** One of these runs changed: a page that shows it reads it again. */
+  onChanged?: (proposalId: string) => void;
 }
 interface ExecutionRow {
   future_ref: string; proposal_id: string; origin_key: string;
@@ -172,6 +175,7 @@ export class PreapprovalRepository {
   private readonly codec: PreapprovalCodec;
   private readonly hooks: PreapprovalAtomicHooks;
   private readonly workers: PreapprovalWorkerAuthority;
+  private readonly onChanged: PreapprovalRepositoryOptions['onChanged'];
   private readonly checkpoints: ReturnType<typeof createPreapprovalCheckpointParticipant>;
   private readonly localMutations: ReturnType<typeof createLocalMutationReceipts>;
   private lineageStatement: Database.Statement | undefined;
@@ -184,6 +188,7 @@ export class PreapprovalRepository {
     this.codec = options.codec;
     this.hooks = options.hooks;
     this.workers = options.workers;
+    this.onChanged = options.onChanged;
     this.checkpoints = createPreapprovalCheckpointParticipant(db);
     this.localMutations = createLocalMutationReceipts(db, this.now);
     this.limits = createPreapprovalLimits(db, options.limits);
@@ -648,6 +653,14 @@ export class PreapprovalRepository {
   private enqueue(futureRef: string, revision: number, kind: string, payload: Record<string, string | number>): void {
     this.db.prepare('INSERT OR IGNORE INTO preapproval_outbox(event_id, future_ref, kind, payload_json) VALUES(?, ?, ?, ?)')
       .run(`${futureRef}:${revision}:${kind}`, futureRef, kind, JSON.stringify(payload));
+    this.announce(futureRef);
+  }
+  /** Says that a run changed, while the change is being saved: a page asks for the run in a request of its own, which comes after.
+   *  ⛔ A listener that fails must not undo what is being saved. */
+  announce(futureRef: string): void {
+    if (!this.onChanged) return;
+    const run = this.db.prepare('SELECT proposal_id FROM preapproval_executions WHERE future_ref=?').get(futureRef) as { proposal_id: string } | undefined;
+    try { if (run) this.onChanged(run.proposal_id); } catch { /* The page has "Refresh". */ }
   }
   private live(plan: PreparedFutureExecution, stage: PreapprovalValidationStage, member?: PreparedInvocation): void {
     assertSync(this.hooks.validateLive(plan, stage, member));
@@ -1228,6 +1241,9 @@ export class PreapprovalRepository {
   private stopRow(execution: ExecutionRow, reason: string,
     status: 'cancelled' | 'expired' | 'invalidated'): void {
     if (['succeeded', 'partial', 'failed', 'cancelled', 'expired', 'invalidated'].includes(execution.state)) return;
+    // 2026-12-31 — what stopped it first is why. A run stopped on its way is refused its next action as no longer runnable, and
+    // that read "It was taken back" of one whose time had run out.
+    const why = execution.stop_requested ? execution.status_reason ?? reason : reason;
     const now = this.now();
     const inFlight = this.db.prepare(`SELECT COUNT(*) AS count FROM preapproval_members
       WHERE future_ref = ? AND state IN ('dispatching', 'in_doubt')`).get(execution.future_ref) as { count: number };
@@ -1238,7 +1254,7 @@ export class PreapprovalRepository {
     // or expire it now; a dead worker is not needed to retire a waiting ask.
     const state = inFlight.count > 0 || hasBoundRun ? execution.state : completed ? 'partial' : status;
     this.db.prepare(`UPDATE preapproval_executions SET stop_requested = 1, state = ?, status_reason = ?,
-      revision = revision + 1, updated_at = ? WHERE future_ref = ?`).run(state, reason, now, execution.future_ref);
+      revision = revision + 1, updated_at = ? WHERE future_ref = ?`).run(state, why, now, execution.future_ref);
     this.db.prepare(`UPDATE preapproval_proposals SET status = ?, updated_at = ?
       WHERE future_ref = ? AND status = 'awaiting_owner'`).run(status, now, execution.future_ref);
     this.db.prepare(`UPDATE preapproval_grants SET status = ?, revision = revision + 1
@@ -1246,7 +1262,7 @@ export class PreapprovalRepository {
     this.db.prepare(`UPDATE preapproval_members SET state = ?, revision = revision + 1, updated_at = ?
       WHERE future_ref = ? AND state = 'available'`).run(status, now, execution.future_ref);
     this.db.prepare('DELETE FROM preapproval_challenges WHERE proposal_id = ? AND consumed_decision_id IS NULL').run(execution.proposal_id);
-    this.enqueue(execution.future_ref, execution.revision + 1, 'execution_stopped', { reason });
+    this.enqueue(execution.future_ref, execution.revision + 1, 'execution_stopped', { reason: why });
   }
 
   /** A failed admission invalidates the still-unused plan even if a policy or
@@ -1899,8 +1915,10 @@ export class PreapprovalRepository {
   async settleMember(claim: PreapprovalMemberClaim,
     outcome: { status: 'succeeded' | 'failed' | 'in_doubt'; message: string; result: unknown;
       mail_follow_up_stop?: PreapprovalMailFollowUpStop }): Promise<void> {
-    const ciphertext = await this.codec.seal(outcome);
     const loaded = await this.load(this.execution(claim.future_execution_ref).proposal_id);
+    // Only its words are read again, so the passwords and keys in the answer are not kept (D-443, 2026-12-31).
+    const ciphertext = await this.codec.seal({ ...outcome,
+      result: answerWithoutSecrets(outcome.result, loaded.plan.members.find(item => item.member_id === claim.member_id)?.op_id) });
     this.db.transaction(() => {
       const { execution } = this.current(loaded);
       this.checkRun(execution, claim, true);
@@ -2070,13 +2088,26 @@ export class PreapprovalRepository {
     });
   }
 
-  async finishRun(binding: PreapprovalExecutionBinding, reported: 'succeeded' | 'failed' | 'in_doubt'): Promise<PreapprovalExecutionStatus> {
+  async finishRun(binding: PreapprovalExecutionBinding, reported: 'succeeded' | 'failed' | 'in_doubt',
+    said?: PreapprovalRunSaid): Promise<PreapprovalExecutionStatus> {
     const loaded = await this.load(this.execution(binding.future_execution_ref).proposal_id);
     return this.db.transaction(() => {
       const { execution } = this.current(loaded);
       this.checkRun(execution, binding, true);
-      return this.finishRunRow(execution, reported, loaded.plan);
+      return this.finishRunRow(execution, reported, loaded.plan, said);
     }).immediate();
+  }
+  /** What the run said of its end, until that is settled. */
+  runSaid(futureRef: string): PreapprovalRunSaid | undefined {
+    const row = this.db.prepare("SELECT payload_json FROM preapproval_outbox WHERE event_id=? AND kind='end_said'")
+      .get(`${futureRef}:end`) as { payload_json: string } | undefined;
+    try { return row && this.codec.openSync?.(row.payload_json) as PreapprovalRunSaid | undefined; }
+    catch { return undefined; } // The rest of its record says enough.
+  }
+  /** True once for each run: the owner has been told of its end, or there is nothing to tell. */
+  settleEnd(futureRef: string): boolean {
+    return this.db.prepare(`INSERT INTO preapproval_outbox(event_id, future_ref, kind, payload_json, state) VALUES(?, ?, 'end_settled', '{}', 'done')
+      ON CONFLICT(event_id) DO UPDATE SET kind='end_settled', payload_json='{}' WHERE kind<>'end_settled'`).run(`${futureRef}:end`, futureRef).changes === 1;
   }
 
   /** Nothing the owner approved was sent. A member is claimed for dispatch —
@@ -2151,7 +2182,8 @@ export class PreapprovalRepository {
     this.enqueue(futureRef, execution.revision + 1, 'execution_recovered', { state: 'partial' });
   }
 
-  private finishRunRow(execution: ExecutionRow, reported: 'succeeded' | 'failed' | 'in_doubt', plan?: PreparedFutureExecution): PreapprovalExecutionStatus {
+  private finishRunRow(execution: ExecutionRow, reported: 'succeeded' | 'failed' | 'in_doubt', plan?: PreparedFutureExecution,
+    said?: PreapprovalRunSaid): PreapprovalExecutionStatus {
       if (!this.db.inTransaction) throw new Error('Run completion requires the realm transaction.');
       if (execution.state !== 'running' && execution.state !== 'held') return execution.state;
       const members = this.db.prepare('SELECT * FROM preapproval_members WHERE future_ref = ?')
@@ -2171,6 +2203,8 @@ export class PreapprovalRepository {
       this.db.prepare(`UPDATE preapproval_grants SET status = 'exhausted', revision = revision + 1
         WHERE future_ref = ? AND status = 'active'`).run(execution.future_ref);
       this.enqueue(execution.future_ref, execution.revision + 1, 'execution_finished', { state });
+      if (said) this.db.prepare(`INSERT OR IGNORE INTO preapproval_outbox(event_id, future_ref, kind, payload_json, state)
+        VALUES(?, ?, 'end_said', ?, 'done')`).run(`${execution.future_ref}:end`, execution.future_ref, this.codec.sealSync(said));
       return state;
   }
 
@@ -2382,6 +2416,8 @@ export class PreapprovalRepository {
   cancelExecution(futureRef: string, reason = 'preapproval_cancelled'): void {
     this.db.transaction(() => this.stopRow(this.execution(futureRef), reason, 'cancelled')).immediate();
   }
+  /** ⛔ Only those that can still run. One that nobody can tell the end of is over, and would say "Something it depends on changed"
+   *  of itself from the next change on: its own automation is changed by its end (`retire`). */
   invalidateDependency(kind: string, key: string, incarnation?: string): number {
     return this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT DISTINCT e.* FROM preapproval_executions e
@@ -2389,7 +2425,7 @@ export class PreapprovalRepository {
         WHERE ((e.target_kind = ? AND e.target_key = ? AND (? IS NULL OR e.target_incarnation = ?))
           OR (d.kind = ? AND d.key = ? AND (? IS NULL OR d.incarnation = ?)
             AND (d.until_phase = 'terminal' OR e.state = 'prepared')))
-          AND e.state IN ('prepared','active','running','held','in_doubt')`)
+          AND e.state IN ('prepared','active','running','held')`)
         .all(kind, key, incarnation ?? null, incarnation ?? null, kind, key, incarnation ?? null, incarnation ?? null) as ExecutionRow[];
       for (const execution of rows) this.stopRow(execution, 'preapproval_stale', 'invalidated');
       return rows.length;
@@ -2494,6 +2530,9 @@ export class PreapprovalRepository {
       ? this.undoneMail(execution.future_ref) ?? (this.pendingScheduledMail(execution)
         ? { send_at: execution.not_before, server_now: this.now() } : undefined) : undefined;
     return { ...this.result(proposal, loaded.plan), execution_status: execution.state,
+      ...(execution.occurrence_key !== null ? { begun: true as const } : {}),
+      ...(execution.state === 'in_doubt' && this.db.prepare('SELECT 1 FROM preapproval_outbox WHERE event_id = ?')
+        .get(`${execution.future_ref}:${AUTOMATION_LEFT_OFF}`) ? { automation_left_off: true as const } : {}),
       ...(undoSend ? { mail_undo_send: undoSend } : {}),
       ...(recovery ? { recovery } : {}),
       ...(editable ? { scheduled_mail_edit: { original: { proposal_id: proposalId, expected_execution_revision: execution.revision },

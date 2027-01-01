@@ -6,24 +6,28 @@
  *  automations keep their own triggers and their own approvals (§5.4, §5.11). */
 
 import {
-  GOAL_MOMENTS_DAYS, GOAL_TOLD_KEPT, GOAL_TOLD_MAX, GOAL_USE_WORDS, RpcError, goalAmountText, goalAutomationDraftOf, goalAutomationKey, parseGoalDraft, parseGoalNumber,
-  type Goal, type GoalAutomationLink, type GoalAutomationRef, type GoalAutomationStanding, type GoalChoices, type GoalConfigValue,
+  GOAL_COUNTED_SHOWN, GOAL_FINDS_WORDS, GOAL_MOMENTS_DAYS, GOAL_TOLD_KEPT, GOAL_TOLD_MAX, GOAL_USE_WORDS, RpcError, assetDateAt, calendarDayMs, goalAmountText, goalAutomationDraftOf, goalAutomationKey, goalMailKindName, goalUsesBeyond, isAssetDate, parseGoalDraft, parseGoalNumber,
+  type Goal, type GoalAgain, type GoalAutomationLink, type GoalAutomationRef, type GoalAutomationStanding, type GoalChoices, type GoalConfigValue,
   type GoalDraft, type GoalNumber, type GoalNumberOption, type GoalPackChoice, type GoalPage, type GoalReading, type GoalStanding, type GoalSummary, type GoalEntry,
-  type PromptModelOptions,
+  type GoalUses, type PromptModelOptions,
 } from '@recued/contracts';
+import type { WarehouseEvent } from '@recued/warehouse-events';
 
 import { goalAnswersBack, goalRefusals, goalSentEmails, settleGoalActs, type GoalActsNow } from './goal-acts.js';
 import type { GoalMail } from './goal-email.js';
 import { goalOfOwnKey, type GoalAutomationNow, type GoalFacts, type GoalFactsNow, type GoalWaitNow } from './goal-facts.js';
+import { createGoalFindings, type GoalFindingsDeps } from './goal-findings.js';
 import {
-  goalAnswerDueSince, goalAwaitsLast, goalDateText, goalDayText, goalEndText, goalReadingDue, goalRemindText, goalToldLine, lookAtGoal, supersededReadings,
+  GOAL_FOUND_EVERY_MS, goalAnswerDueSince, goalAwaitsLast, goalDateText, goalDayText, goalEndText, goalReadingDue, goalRemindText, goalToldLine, lookAtGoal, supersededReadings,
   type GoalLine, type GoalWaitOutcome, type GoalWatch,
 } from './goal-look.js';
+import type { GoalMailNumbers, GoalMailRead } from './goal-mail-number.js';
 import type { GoalNumberRead } from './goal-number.js';
 import { withAtBest } from './goal-reach.js';
 import { goalDaysLeft, goalStanding, goalTargetMet } from './goal-standing.js';
-import { GOAL_WORK_BEGUN, withoutReach, type GoalActKept, type GoalStore, type GoalWorkState } from './goal-store.js';
-import type { GoalSeen } from './goal-turn-text.js';
+import { GOAL_WORK_BEGUN, withoutReach, type GoalActKept, type GoalCounted, type GoalKept, type GoalStore, type GoalWorkState } from './goal-store.js';
+import { goalTargetPack } from './goal-targets.js';
+import { listed, type GoalSeen } from './goal-turn-text.js';
 import { createGoalWork, goalWorks, type GoalWorkDeps } from './goal-work.js';
 
 const DAY = 86_400_000;
@@ -36,6 +40,8 @@ const LOOK_EVERY_MS = 3_600_000;
  *  minutes, and who ticks one thing off often ticks the next. */
 const CHANGED_LOOK_MS = 60_000;
 export const GOAL_TRAIL_PAGE = 100;
+/** How many of what an owner ticked or unticked at once its trail names; the rest are counted. */
+const USES_NAMED = 5;
 
 export interface GoalServiceDeps {
   readonly store: GoalStore;
@@ -44,12 +50,16 @@ export interface GoalServiceDeps {
     readonly list: () => Promise<GoalNumberOption[]>;
     /** Why a recipe may not give a goal its number, or nothing when it may. */
     readonly problem: (recipe_id: string) => Promise<string | undefined>;
+    /** Which of its settings says from which day it counts, when one does. */
+    readonly firstDay: (number: { readonly recipe_id: string; readonly measure: string }) => string | undefined;
     readonly read: (input: { readonly recipe_id: string; readonly measure: string; readonly config: Readonly<Record<string, GoalConfigValue>>;
       readonly target_on: string }) => Promise<GoalNumberRead>;
     /** How often the records a recipe reads have changed so far, by the pack that keeps them here. Nothing for one that
      *  reads a connected app: what changes there is not known here. */
     readonly records: (recipe_id: string) => Readonly<Record<string, number>>;
   };
+  /** The emails its number can count and that can wake it (D-444). */
+  readonly mail: GoalMailNumbers;
   readonly timeZone: () => string;
   /** Its content can be opened: not while Recued is locked. */
   readonly unlocked: () => boolean;
@@ -62,11 +72,15 @@ export interface GoalServiceDeps {
   readonly question: { readonly ask: (goal: Goal) => Promise<void>; readonly close: (goal_id: string) => Promise<void> };
   /** Its own work (slice 3): its turns, what holds them back, and the question whether to go on past its quota. */
   readonly work: Pick<GoalWorkDeps, 'reads' | 'web' | 'silentSince' | 'runTurn' | 'stopTurn' | 'modelIssue' | 'aiPaused' | 'question' | 'withdraw' | 'takeTask'>;
+  /** The answers of a scheduled prompt's last runs, from its own Chat (§5.13). */
+  readonly promptAnswers: GoalFindingsDeps['answers'];
   /** The newest that came back to an email it sent. */
   readonly cameBack: GoalMail['cameBack'];
   readonly answers: GoalMail['answers'];
   /** Where the tasks it gave its owner stand, by their ids. */
   readonly tasks: (ids: readonly string[]) => ReadonlyMap<string, 'open' | 'done' | 'gone'>;
+  /** Whether they have a pack. */
+  readonly packHere: (slug: string) => boolean;
   /** The packs a goal can be let use, and what any of them is called. */
   readonly packs: () => Promise<GoalPackChoice[]>;
   readonly packNames: (packs: readonly string[]) => Promise<readonly string[]>;
@@ -87,14 +101,18 @@ const refuse = (message: string): never => { throw new RpcError('bad_request', m
 /** What a number leaves out, after the sentence that says it. */
 const notCounted = (reading: Extract<GoalReading, { state: 'read' }>): string => (reading.not_counted === undefined ? '' : ` ${reading.not_counted}`);
 const conflict = (): never => { throw new RpcError('conflict', 'This goal changed. Look at it again before you change it.', 409); };
+const dayAfter = (date: string): string => assetDateAt(calendarDayMs(date)! + DAY, 'UTC');
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const draftOf = (goal: Goal): GoalDraft => ({
   words: goal.words, number: goal.number, target: goal.target, target_on: goal.target_on,
   automations: goal.automations.map(goalAutomationDraftOf),
   ...(goal.work !== undefined ? { work: goal.work } : {}),
 });
-/** What a turn plans from: a change of how many turns it gets or of its model leaves the plan as it was. */
-const plannedFrom = ({ work, ...draft }: GoalDraft): unknown => [draft, work?.uses];
+/** The emails a number counts, whatever days it counts them in; nothing for a number of another kind. */
+const mailOf = (number: GoalNumber | undefined): unknown =>
+  (number?.kind === 'mail' ? [number.type, number.where ?? null, number.add_up ?? null] : undefined);
+/** What a turn plans from: a change of how many turns it gets, of its model or of what starts one leaves the plan as it was. */
+const plannedFrom = ({ work, automations, ...draft }: GoalDraft): unknown => [draft, automations.map(({ wakes: _wakes, ...link }) => link), work?.uses];
 
 const OWNER_ANSWERS: readonly (GoalWaitOutcome['outcome'] | undefined)[] = ['yes', 'no', 'answered'];
 /** What the last look saw, with the steps the owner answered before another look could see them wait. */
@@ -131,6 +149,8 @@ export const createGoalService = (deps: GoalServiceDeps) => {
   const looked = new Map<string, number>();
   /** The packs whose records each running goal's number is read from, as its last look found them. */
   const readFrom = new Map<string, readonly string[]>();
+  /** The Chats of the scheduled prompts whose answers can start each running goal's work, as its last look found them. */
+  const chats = new Map<string, readonly string[]>();
   /** The steps that began to wait since each goal's last look, by their approvals. Most are answered before the next. */
   const began = new Map<string, Map<string, GoalWaitNow>>();
   const have = (goal_id: string): Goal => deps.store.get(goal_id) ?? (() => { throw new RpcError('not_found', 'This goal is not here any more.', 404); })();
@@ -144,14 +164,23 @@ export const createGoalService = (deps: GoalServiceDeps) => {
   const ownAct = (goal_id: string, is: (act: GoalActKept) => boolean): GoalActKept | undefined =>
     deps.store.acts(goal_id, 'waiting').find((act) => act.kind === 'ask' && is(act));
   const day = (at: number): string => goalDayText(at, deps.timeZone());
+  const today = (): string => assetDateAt(now(), deps.timeZone());
+  const dateText = (date: string, beside?: string): string => goalDateText(date, today(), beside);
   /** Where it stands, by its own days, and by what its work said cannot come in time. */
   const standingOf = (goal: Goal, readings: readonly GoalReading[], at: number, { out_of_reach }: Pick<GoalWorkState, 'out_of_reach'> = {}): GoalStanding =>
     withAtBest(goal, goalStanding(goal, readings, at, deps.timeZone(), deps.quiet), out_of_reach, deps.timeZone(), deps.quiet);
 
-  const readNumber = async (number: Extract<GoalNumber, { kind: 'recipe' }>, target_on: string): Promise<GoalReading> => {
+  type Taken = { readonly reading: GoalReading; readonly counted?: readonly GoalCounted[] };
+  /** `goal_id`: whose number it is, or was before a change. What it counted of the same emails is not lost with them. */
+  const readNumber = async (number: Exclude<GoalNumber, { kind: 'owner' }>, target_on: string, goal_id?: string): Promise<Taken> => {
+    if (number.kind === 'mail') {
+      const before = goal_id !== undefined && same(mailOf(deps.store.get(goal_id)?.number), mailOf(number)) ? deps.store.counted(goal_id) : [];
+      const { reading, counted }: GoalMailRead = deps.mail.read(number, target_on, before);
+      return { reading: { at: now(), ...reading }, ...(counted !== undefined ? { counted } : {}) };
+    }
     if (!deps.mayRun()) throw new RpcError('server_paused', 'Recued is paused, so its number cannot be read. Resume it first.', 409);
     const read = await deps.numbers.read({ recipe_id: number.recipe_id, measure: number.measure, config: number.config, target_on });
-    return { at: now(), ...read };
+    return { reading: { at: now(), ...read } };
   };
 
   /** When work that counts last ended in its automations: a run the store noted, a case that moved, a prompt that ran. */
@@ -173,33 +202,47 @@ export const createGoalService = (deps: GoalServiceDeps) => {
   const showLinks = async (facts: GoalFactsNow, goal: Goal): Promise<GoalAutomationNow[]> =>
     (await readLinks(facts, goal)).map((one) => (goal.state === 'running' ? one : { ...one, waiting: [] }));
 
+  /** Each of its automations, with what it found that no turn has read, where its owner lets that start the goal's work (§5.13). */
+  const withFound = async (goal: Goal, automations: readonly GoalAutomationNow[]): Promise<readonly GoalAutomationNow[]> => {
+    const wakes = goalWorks(goal) ? goal.automations.filter((link) => link.wakes === true) : [];
+    if (wakes.length === 0) { chats.delete(goal.goal_id); return automations; }
+    const found = await findings.since({ ...goal, automations: wakes }, deps.store.workOf(goal.goal_id).answers_read)
+      .catch((error: unknown) => { unsaid('what a goal\'s automations found is not known to its look', goal.goal_id)(error); return undefined; });
+    if (found !== undefined) chats.set(goal.goal_id, found.chats);
+    const starts = new Set(wakes.map(({ ref }) => goalAutomationKey(ref)));
+    return automations.map((one) => (starts.has(one.key) ? { ...one, found: (found?.by.get(one.key) ?? []).map(({ id }) => id) } : one));
+  };
+
   /** One look. `turn`: a turn of its own starts from it, so its number is read whatever was read before, and what it finds
    *  to decide is that turn's. Nothing comes back from a goal that is over, or that changed while it was looked at. */
   const lookAt = async (goal_id: string, cause: { readonly answer?: number; readonly changed?: true; readonly turn?: true } = {}): Promise<GoalSeen | undefined> => {
     const goal = deps.store.get(goal_id);
-    if (goal === undefined || goal.state !== 'running') { readFrom.delete(goal_id); return undefined; }
+    if (goal === undefined || goal.state !== 'running') { readFrom.delete(goal_id); chats.delete(goal_id); return undefined; }
     looked.set(goal_id, now());
     const zone = deps.timeZone();
     const watch = deps.store.watchOf(goal_id);
     // Asked before anything is read: what changes meanwhile is for the next look.
-    const records = goal.number.kind === 'recipe' ? deps.numbers.records(goal.number.recipe_id) : {};
-    readFrom.set(goal_id, Object.keys(records));
+    const { number } = goal;
+    const records = number.kind === 'recipe' ? deps.numbers.records(number.recipe_id) : number.kind === 'mail' ? deps.mail.state(number) : {};
+    readFrom.set(goal_id, number.kind === 'recipe' ? Object.keys(records) : []);
     const facts = await deps.facts.now(); const factsAt = now();
-    const automations = await readLinks(facts, goal);
+    const automations = await withFound(goal, await readLinks(facts, goal));
     // What it asked and gave to do itself: what became of each is news like any other.
     const acts = deps.store.acts(goal_id, 'waiting'); const asks = new Map(facts.own(goal_id).map((wait) => [wait.id, wait]));
     const answered = acts.filter((act) => act.kind === 'ask' && !asks.has(act.ref));
     const settled = settleGoalActs(acts, {
-      now: factsAt, asks, tasks: deps.tasks(acts.filter((act) => act.kind === 'task').map((act) => act.ref)),
+      now: factsAt, asks, tasks: deps.tasks(acts.filter((act) => act.kind === 'task').map((act) => act.ref)), packHere: deps.packHere,
       outcomes: answered.length === 0 ? {} : await deps.facts.outcomes(answered.map((act) => ({ id: act.ref, ask_id: act.ask_id ?? '' }))),
     });
     const back = answersBack(goal, settled.acts);
     const kept = deps.store.readings(goal_id, sinceOf(goal));
     // Its first look comes right after the reading it started from.
     const moved = watch !== undefined && !same(records, watch.records ?? {});
-    const reading: GoalReading | undefined = cause.answer !== undefined ? { at: now(), state: 'read', value: cause.answer, by: 'owner' }
-      : goal.number.kind === 'recipe' && deps.mayRun() && (cause.turn === true || goalReadingDue(goal, kept, now(), zone, { endedAt: endedAt(goal_id, automations), moved, quiet: deps.quiet }))
-        ? await readNumber(goal.number, goal.target_on) : undefined;
+    const { reading, counted }: Partial<Taken> = cause.answer !== undefined ? { reading: { at: now(), state: 'read', value: cause.answer, by: 'owner' } }
+      // Counting emails is no run: a pause of Recued does not hold it.
+      : number.kind !== 'owner' && (number.kind === 'mail' || deps.mayRun())
+        && (cause.turn === true || goalReadingDue(goal, kept, now(), zone, { endedAt: endedAt(goal_id, automations), moved, quiet: deps.quiet }))
+        ? await readNumber(number, goal.target_on, goal_id) : {};
     const at = now();
     const readings = reading === undefined ? kept : [...kept, reading];
     const waits = new Set(automations.flatMap((one) => one.waiting.map((wait) => wait.id)));
@@ -220,7 +263,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       awaits_last: goalAwaitsLast(goal, readings, at, zone),
       // Of a step no look saw waiting, only the owner's answer is news.
       ...(watch !== undefined ? { watch: withAnswered(watch, since.filter(({ id }) => OWNER_ANSWERS.includes(outcomes[id]?.outcome))) } : {}),
-      ...(reading !== undefined ? { reading } : {}), ...(reading?.by === 'recipe' || watch === undefined ? { records } : {}), ...(cause.changed === true ? { changed: true } : {}),
+      ...(reading !== undefined ? { reading } : {}), ...((reading !== undefined && reading.by !== 'owner') || watch === undefined ? { records } : {}), ...(cause.changed === true ? { changed: true } : {}),
     });
     const ended: Goal | undefined = result.end === undefined ? undefined
       : { ...goal, state: 'ended', ended_at: at, ended_why: result.end, updated_at: at, revision: goal.revision + 1 };
@@ -230,7 +273,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     const works: GoalWorkState = { ...(result.replan ? planless : state), ...(refused.length > 0 || state.refused !== undefined ? { refused } : {}) };
     const held = deps.store.looked(goal, {
       at, watch: result.watch, lines: end === undefined ? result.lines : [...result.lines, end],
-      ...(reading !== undefined ? { reading, drop: supersededReadings(readings, at, zone) } : {}), ...(ended !== undefined ? { ended } : {}),
+      ...(reading !== undefined ? { reading, drop: supersededReadings(readings, at, zone) } : {}), ...(counted !== undefined ? { counted } : {}), ...(ended !== undefined ? { ended } : {}),
       // One whose email just went out can have its answer already: the later of the two has both.
       work: { ...(settled.acts.length + back.acts.length > 0 ? { acts: [...settled.acts, ...back.acts] } : {}), ...(same(works, state) ? {} : { state: works }) },
     });
@@ -258,11 +301,13 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     }
     if (result.remind !== undefined) await deps.tell(goal_id, { title: goal.words, text: goalRemindText(result.remind, zone) });
     if (cause.turn !== true) work.woken(goal, result.turn);
+    if (result.found_waits === true) lookFound(goal_id);
     return { goal, at, standing, automations, reasons: result.turn, ...(reading !== undefined && reading.state !== 'read' ? { unread: reading.why } : {}) };
   };
   const look = (goal_id: string, cause?: Parameters<typeof lookAt>[1]): Promise<GoalSeen | undefined> => inTurn(goal_id, () => lookAt(goal_id, cause));
+  const findings = createGoalFindings({ store: deps.store, answers: deps.promptAnswers, works: (goal_id) => goalWorks(deps.store.get(goal_id)), ...(deps.log !== undefined ? { log: deps.log } : {}) });
   const work = createGoalWork({
-    ...deps.work, store: deps.store, look: (goal_id) => look(goal_id, { turn: true }), alone: inTurn, mayRun: deps.mayRun, unlocked: deps.unlocked,
+    ...deps.work, store: deps.store, found: findings.since, whoFound: findings.whoFound, look: (goal_id) => look(goal_id, { turn: true }), alone: inTurn, mayRun: deps.mayRun, unlocked: deps.unlocked,
     timeZone: deps.timeZone, quiet: deps.quiet, tell: deps.tell, changed: deps.changed, now, ...(deps.log !== undefined ? { log: deps.log } : {}),
   });
   /** A look nobody waits for: what fails is said in the log, and the next one tries again. */
@@ -284,17 +329,28 @@ export const createGoalService = (deps: GoalServiceDeps) => {
 
   /** Something of its owner's changed that it follows: it looks within seconds, and once a minute at most. */
   const lookChanged = (goal_id: string): void => { lookSoon(goal_id, Math.max(soonMs, (looked.get(goal_id) ?? 0) + CHANGED_LOOK_MS - now())); };
+  const lookWhoseTask = (is: (act: GoalActKept) => boolean): void => {
+    if (closed || !deps.unlocked()) return;
+    for (const { goal_id, state } of deps.store.states()) if (state === 'running' && deps.store.acts(goal_id, 'waiting').some(is)) lookChanged(goal_id);
+  };
 
-  /** The running goals a step serves, by name: what an approval says it is for. One a goal asked itself serves that goal. */
-  const servedBy = (automation: string, playbook: string | undefined): { readonly goal_id: string; readonly words: string }[] => {
+  /** One of its automations may have found something that starts its work: it looks within seconds, or as soon as that may start
+   *  a turn again. */
+  const lookFound = (goal_id: string): void => { lookSoon(goal_id, Math.max(soonMs, (deps.store.watchOf(goal_id)?.found_at ?? 0) + GOAL_FOUND_EVERY_MS - now())); };
+
+  /** The running goals whose link to a step's automation has it `counted`, by name. One a goal asked itself serves that goal. */
+  const goalsOf = (automation: string, counted: (counts: GoalAutomationLink['counts']) => boolean): { readonly goal_id: string; readonly words: string }[] => {
     const own = goalOfOwnKey(automation);
     return (!deps.unlocked() ? [] : deps.store.states()).filter(({ state, goal_id }) => state === 'running' && (own === undefined || goal_id === own)).flatMap(({ goal_id }) => {
       const goal = deps.store.get(goal_id);
-      const serves = goal !== undefined && (own !== undefined || goal.automations.some((link) => goalAutomationKey(link.ref) === automation
-        && (link.counts.kind === 'all' || link.counts.playbook === playbook)));
+      const serves = goal !== undefined && (own !== undefined || goal.automations.some((link) => goalAutomationKey(link.ref) === automation && counted(link.counts)));
       return serves ? [{ goal_id, words: goal.words }] : [];
     });
   };
+  const servedBy = (automation: string, playbook: string | undefined) => goalsOf(automation, (counts) => counts.kind === 'all' || counts.playbook === playbook);
+  /** What an approval says it is for (§5.14). ⛔ Not of a case, where the goal counts all its automation does: that asks about
+   *  whatever comes in, a sign-in alert too, and nothing says which of it is the goal's. The goal's page lists them all. */
+  const namedOn = (automation: string, playbook: string | undefined) => goalsOf(automation, (counts) => (counts.kind === 'all' ? playbook === undefined : counts.playbook === playbook));
 
   /** What its owner tells it, as it is kept. `read`: whether Recued works on the goal, or will from its start on. */
   const toldAs = (text: string, read: boolean): string => {
@@ -329,6 +385,29 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     return { ...link, since: was?.since ?? at, ...(was?.switched_on_by_goal === true ? { switched_on_by_goal: true as const } : {}) };
   });
 
+  /** What starting it again can mean (§5.14). ⛔ TRIED, 2026-12-29: a goal of 12 quotes in a year that ended at 9 began the next year
+   *  at 9, and one that had reached 12 could not be started again. */
+  const againOf = ({ state, number, target, target_on, ended_target_on }: Goal, { now: stood }: GoalStanding): GoalAgain | undefined => {
+    if (state !== 'ended') return undefined;
+    const setting = number.kind === 'recipe' ? deps.numbers.firstDay(number) : undefined;
+    const first = number.kind === 'mail' ? number.since : setting === undefined || number.kind !== 'recipe' ? undefined : number.config[setting];
+    const last = ended_target_on ?? target_on; const anew_from = last < today() ? dayAfter(last) : today();
+    // A day that is not before its last one is no first day of it, and one its owner has moved on already leaves nothing to choose.
+    if (!isAssetDate(first) || first >= last || first >= anew_from) return undefined;
+    return { anew_from, ...(stood !== undefined && goalTargetMet(target, stood.value) ? {} : { go_on_from: first }) };
+  };
+
+  /** Its trail, whose emails can be looked at while they are here. */
+  const trailOf = (goal_id: string, before?: string): GoalEntry[] => deps.store.trail(goal_id, GOAL_TRAIL_PAGE, before).map((entry) => {
+    const { email, ...rest } = entry;
+    return email === undefined || deps.mail.isHere(email.thing_id) ? entry : rest;
+  });
+
+  /** What it may read, as a line of its trail names it: an owner can tick or untick many packs at once. */
+  const usesText = async ({ kinds, packs }: GoalUses): Promise<string> => {
+    const names = [...kinds.map((kind) => `${GOAL_USE_WORDS[kind].charAt(0).toLowerCase()}${GOAL_USE_WORDS[kind].slice(1)}`), ...await deps.packNames(packs)];
+    return listed(names.length <= USES_NAMED + 1 ? names : [...names.slice(0, USES_NAMED), `${String(names.length - USES_NAMED)} others`]);
+  };
   /** What the owner changed, in lines for its trail. */
   const changeLines = async (prior: Goal, next: Goal): Promise<GoalLine[]> => {
     const lines: GoalLine[] = [];
@@ -338,7 +417,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     if (prior.words !== next.words) line(`You changed its words. They were “${prior.words}”.`);
     if (!same(prior.number, next.number)) line('You changed what it is measured by.');
     if (!same(prior.target, next.target)) line(`You changed its target from ${amount(prior.target.value)} to ${amount(next.target.value)}.`);
-    if (prior.target_on !== next.target_on) line(`You moved its date from ${goalDateText(prior.target_on)} to ${goalDateText(next.target_on)}.`);
+    if (prior.target_on !== next.target_on) line(`You moved its date from ${dateText(prior.target_on, next.target_on)} to ${dateText(next.target_on, prior.target_on)}.`);
     const facts = await deps.facts.now();
     const nameOf = async (link: GoalAutomationLink): Promise<string> => `“${(await facts.of(link)).name ?? 'An automation that was deleted'}”`;
     const before = new Map(prior.automations.map((link) => [goalAutomationKey(link.ref), link]));
@@ -347,15 +426,20 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       const was = before.get(key);
       if (was === undefined) line(`You added ${await nameOf(link)}.`, key);
       else if (!same(was.counts, link.counts)) line(`You changed what counts of ${await nameOf(link)}.`, key);
+      if (link.wakes === true && was?.wakes !== true) line(`What ${await nameOf(link)} finds now starts its work.`, key);
+      else if (link.wakes !== true && was?.wakes === true) line(`What ${await nameOf(link)} finds does not start its work any more.`, key);
     }
     for (const [key, link] of before) if (!after.has(key)) line(`You took out ${await nameOf(link)}.`, key);
     if (prior.work === undefined && next.work !== undefined) line('You let Recued work on it.');
     else if (prior.work !== undefined && next.work === undefined) line('You set it to only watch.');
     else if (prior.work !== undefined && next.work !== undefined) {
-      if (!same(prior.work.uses, next.work.uses)) line('You changed what it may use.');
+      const opens = await usesText(goalUsesBeyond(next.work.uses, prior.work.uses)); const closes = await usesText(goalUsesBeyond(prior.work.uses, next.work.uses));
+      if (opens !== '') line(`You let it read ${opens}.`);
+      if (closes !== '') line(`It may not read ${closes} any more.`);
       if (prior.work.quota.turns !== next.work.quota.turns) line(`You changed its AI turns a day from ${String(prior.work.quota.turns)} to ${String(next.work.quota.turns)}.`);
       if (prior.work.quota.past !== next.work.quota.past) line(next.work.quota.past === 'ask' ? 'Past its AI turns for a day, it now asks you.' : 'Past its AI turns for a day, it now keeps going.');
       if (prior.work.model !== next.work.model) line('You changed its AI model.');
+      if (!same(prior.work.wakes_on ?? [], next.work.wakes_on ?? [])) line('You changed which emails wake it.');
     }
     return lines;
   };
@@ -367,10 +451,19 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       const problem = await deps.numbers.problem(draft.number.recipe_id);
       if (problem !== undefined) refuse(problem);
     }
-    const known = new Set((await deps.facts.choices()).map((choice) => goalAutomationKey(choice.ref)));
+    const mails = [...(draft.number.kind === 'mail' && !same(mailOf(draft.number), mailOf(prior?.number)) ? [draft.number] : []),
+      ...(draft.work?.wakes_on ?? []).filter((kind) => prior?.work?.wakes_on?.some((one) => same(one, kind)) !== true)];
+    for (const mail of mails) {
+      const problem = deps.mail.problem(mail);
+      if (problem !== undefined) refuse(problem);
+    }
+    const choices = await deps.facts.choices(); const known = new Set(choices.map((choice) => goalAutomationKey(choice.ref)));
     const missing = draft.automations.find((link) => !known.has(goalAutomationKey(link.ref))
       && prior?.automations.some((one) => goalAutomationKey(one.ref) === goalAutomationKey(link.ref)) !== true);
     if (missing !== undefined) refuse('An automation you chose is not here any more. Choose again.');
+    const cases = draft.automations.find((link) => link.wakes === true && choices.some((choice) => choice.cases !== undefined && goalAutomationKey(choice.ref) === goalAutomationKey(link.ref))
+      && prior?.automations.some((one) => one.wakes === true && goalAutomationKey(one.ref) === goalAutomationKey(link.ref)) !== true);
+    if (cases !== undefined) refuse('Recued’s AI works one of these automations, and what it finds cannot start the goal’s work. Take that tick off.');
     const chosen = (draft.work?.uses.packs ?? []).filter((pack) => prior?.work?.uses.packs.includes(pack) !== true);
     if (chosen.length > 0) {
       const packs = new Set((await deps.packs()).map((choice) => choice.pack));
@@ -386,15 +479,19 @@ export const createGoalService = (deps: GoalServiceDeps) => {
 
   /** The number read once before a goal starts from it, or goes on with another: a goal without one has nothing to be
    *  measured by (G2), and one already there has nothing left to do. */
-  const firstReading = async (goal: Pick<Goal, 'number' | 'target' | 'target_on'>, value: number | undefined): Promise<GoalReading | undefined> => {
-    if (goal.number.kind === 'owner' && goal.number.answer === 'yes_no') return undefined;
+  const firstReading = async (goal: Pick<Goal, 'number' | 'target' | 'target_on'>, value: number | undefined, goal_id?: string): Promise<Partial<Taken>> => {
+    if (goal.number.kind === 'owner' && goal.number.answer === 'yes_no') return {};
     if (goal.number.kind === 'owner' && value === undefined) return refuse('Say what the number is today, so there is something to compare with.');
-    const reading: GoalReading = goal.number.kind === 'owner' ? { at: now(), state: 'read', value: value!, by: 'owner' }
-      : await readNumber(goal.number, goal.target_on);
+    const taken: Taken = goal.number.kind === 'owner' ? { reading: { at: now(), state: 'read', value: value!, by: 'owner' } }
+      : await readNumber(goal.number, goal.target_on, goal_id);
+    const { reading } = taken;
     if (reading.state !== 'read') return refuse(`Its number cannot be read yet, so the goal cannot start. ${reading.why}`);
     if (goalTargetMet(goal.target, reading.value)) return refuse(`It is there already: ${goalAmountText(reading.value, reading.unit)}.${notCounted(reading)} Set another target.`);
-    return reading;
+    return taken;
   };
+  /** What is kept with it: a number that counts other emails from now on has nothing left of those before. */
+  const taking = ({ reading, counted }: Partial<Taken>): Pick<GoalKept, 'reading' | 'counted'> =>
+    ({ ...(reading !== undefined ? { reading } : {}), ...(counted !== undefined ? { counted } : {}) });
 
   return {
     /** Every goal that is not over, then those that are, each group the latest changed first. */
@@ -420,9 +517,11 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       const runs = deps.store.runEnds(goal_id);
       const watch = deps.store.watchOf(goal_id);
       const own = goal.state === 'running' ? facts.own(goal_id) : [];
-      const summary = summaryOf(goal, readings, automations, own); const uses = goal.work?.uses;
+      const summary = summaryOf(goal, readings, automations, own); const uses = goal.work?.uses; const again = againOf(goal, summary.standing);
+      const wakes = goal.work?.wakes_on; const types = wakes === undefined ? [] : deps.mail.choices()?.types ?? [];
+      const counted = goal.number.kind === 'mail' ? deps.store.counted(goal_id).filter((one) => one.out !== true) : undefined;
       return {
-        ...summary, readings, trail: deps.store.trail(goal_id, GOAL_TRAIL_PAGE),
+        ...summary, readings, trail: trailOf(goal_id),
         automations: automations.map((one): GoalAutomationStanding => {
           const ran = runs.get(one.key); const also = goalsWith(one.key).flatMap((other) => (other.goal_id === goal_id ? [] : [other.words]));
           return {
@@ -436,20 +535,26 @@ export const createGoalService = (deps: GoalServiceDeps) => {
           ...own.map((wait) => ({ ask_id: wait.ask_id, text: wait.text, since: wait.since }))].sort((a, b) => a.since - b.since),
         moments: (watch?.turns ?? []).filter((turn) => turn.at > now() - GOAL_MOMENTS_DAYS * DAY).length,
         ...(watch !== undefined ? { looked_at: watch.looked_at } : {}), ...(working !== undefined ? { work: working } : {}),
-        ...(uses !== undefined ? { reads: [...uses.kinds.map((kind) => GOAL_USE_WORDS[kind]), ...await deps.packNames(uses.packs)] } : {}),
+        ...(uses !== undefined ? { reads: [...uses.kinds.map((kind) => GOAL_USE_WORDS[kind]), ...await deps.packNames(uses.packs),
+          ...(automations.some((one) => one.name !== undefined && one.cases === undefined) ? [GOAL_FINDS_WORDS] : [])] } : {}),
+        ...(wakes !== undefined ? { wakes: wakes.map((kind) => goalMailKindName(kind, types)) } : {}),
+        ...(again !== undefined ? { again } : {}),
+        ...(counted !== undefined ? { counted: { total: counted.length, latest: counted.slice(0, GOAL_COUNTED_SHOWN).map(({ thing_id, at, amount }) => ({
+          at, ...(amount !== undefined ? { amount } : {}), ...(deps.mail.isHere(thing_id) ? { thing_id } : {}) })) } } : {}),
       };
     },
     /** The trail's entries before one of them, for "Show older". */
-    trail: (goal_id: string, before: string): GoalEntry[] => { have(goal_id); return deps.store.trail(goal_id, GOAL_TRAIL_PAGE, before); },
+    trail: (goal_id: string, before: string): GoalEntry[] => { have(goal_id); return trailOf(goal_id, before); },
     choices: async (): Promise<GoalChoices> => {
-      const models = deps.models(); const web = await deps.work.web();
-      return { numbers: await deps.numbers.list(), automations: await deps.facts.choices(), packs: await deps.packs(), ...(web !== undefined ? { web: true as const } : {}), ...(models !== undefined ? { models } : {}) };
+      const models = deps.models(); const web = await deps.work.web(); const mail = deps.mail.choices();
+      return { numbers: await deps.numbers.list(), automations: await deps.facts.choices(), packs: await deps.packs(), ...(web !== undefined ? { web: true as const } : {}), ...(models !== undefined ? { models } : {}),
+        ...(mail !== undefined ? { mail } : {}), finds: true };
     },
     /** Read a number once, for the form: what it is today, before the owner starts from it. */
     tryNumber: (raw: { readonly number: unknown; readonly target_on: string }): Promise<GoalReading> => inTurn('try', async () => {
       const number = parseGoalNumber(raw.number);
       if ('error' in number) return refuse(number.error);
-      return number.value.kind === 'recipe' ? readNumber(number.value, raw.target_on) : refuse('Only you can give this number.');
+      return number.value.kind === 'owner' ? refuse('Only you can give this number.') : (await readNumber(number.value, raw.target_on)).reading;
     }),
 
     /** Every refusal that keeping and starting this new goal would meet, with its number as it is today and nothing kept:
@@ -459,7 +564,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       if ('error' in parsed) return refuse(parsed.error);
       await checkChosen(parsed.value, undefined);
       checkDay(parsed.value.target_on);
-      const reading = await firstReading(parsed.value, value);
+      const { reading } = await firstReading(parsed.value, value);
       return { draft: parsed.value, ...(reading !== undefined ? { reading } : {}) };
     }),
 
@@ -477,16 +582,17 @@ export const createGoalService = (deps: GoalServiceDeps) => {
         await checkChosen(draft, prior);
         const measured = prior?.state === 'running' && (!same(prior.number, draft.number) || !same(prior.target, draft.target) || prior.target_on !== draft.target_on);
         if (measured) checkDay(draft.target_on);
-        const reading = measured ? await firstReading(draft, input.value) : undefined;
+        const taken = measured ? await firstReading(draft, input.value, input.goal_id) : {}; const { reading } = taken;
         const at = reading?.at ?? now();
         const { work: _work, paused, ...kept } = prior ?? { goal_id: input.goal_id, state: 'draft' as const, created_at: at, work: undefined, paused: undefined };
         const goal: Goal = {
           ...kept, ...draft, automations: linksOf(draft, prior, at), updated_at: at, revision: (prior?.revision ?? 0) + 1,
           ...(measured ? { paced_from: at } : {}), ...(paused !== undefined && draft.work !== undefined ? { paused } : {}),
+          ...(prior?.state === 'ended' && prior.target_on !== draft.target_on ? { ended_target_on: prior.ended_target_on ?? prior.target_on } : {}),
         };
         const lines: GoalLine[] = prior === undefined ? [{ kind: 'set', text: 'You set this goal.' }] : await changeLines(prior, goal);
         // What could not come by the old day, or toward another target, is no news of this one.
-        deps.store.save(goal, prior?.revision ?? null, { at, lines, ...(reading !== undefined ? { reading } : {}),
+        deps.store.save(goal, prior?.revision ?? null, { at, lines, ...(prior !== undefined && !same(mailOf(prior.number), mailOf(goal.number)) ? { counted: [] } : {}), ...taking(taken),
           ...(measured ? { work: { state: withoutReach(deps.store.workOf(goal.goal_id)) } } : {}) });
         deps.changed(goal.goal_id);
         if (prior !== undefined && !same(prior.number, goal.number)) await closeQuestion(goal.goal_id);
@@ -499,24 +605,31 @@ export const createGoalService = (deps: GoalServiceDeps) => {
         }
         return have(goal.goal_id);
       }),
-    /** Start it, or start one that ended again: from its number as it is now. `told`: what its owner said of it in Chat, in
-     *  its record before its first turn reads that.
+    /** Start it, or start one that ended again: from its number as it is now. `count_from`: its number counts anew, from this day.
+     *  `told`: what its owner said of it in Chat, in its record before its first turn reads that.
      *  ⛔ LIVE, 2026-12-28: a goal whose date had passed was given a later one, and began without anything its owner had told it.
      *  What they said, and what they said no to, holds on. */
-    start: (goal_id: string, revision: number, value?: number, told?: string): Promise<Goal> => inTurn(goal_id, async () => {
-      const prior = have(goal_id);
-      if (prior.revision !== revision || prior.state === 'running') return conflict();
+    start: (goal_id: string, revision: number, { value, count_from, told }: { readonly value?: number; readonly count_from?: string; readonly told?: string } = {}): Promise<Goal> => inTurn(goal_id, async () => {
+      const before = have(goal_id);
+      if (before.revision !== revision || before.state === 'running') return conflict();
+      const { number } = before;
+      const first = count_from !== undefined && number.kind === 'recipe' ? deps.numbers.firstDay(number) : undefined;
+      // Its recipe may have changed since its page offered this.
+      if (count_from !== undefined && first === undefined && number.kind !== 'mail') return conflict();
+      const prior: Goal = count_from === undefined || number.kind === 'owner' ? before
+        : { ...before, number: number.kind === 'mail' ? { ...number, since: count_from } : { ...number, config: { ...number.config, [first!]: count_from } } };
       checkDay(prior.target_on);
       const said = told === undefined ? undefined : toldAs(told, prior.work !== undefined);
-      const reading = await firstReading(prior, value);
+      const taken = await firstReading(prior, value, goal_id); const { reading } = taken;
       const at = reading?.at ?? now();
-      const { ended_at: _at, ended_why: _why, paused: _paused, ...rest } = prior;
-      const { chat_session_id, refused, told: before = [] } = deps.store.workOf(goal_id);
-      const holds = [...before, ...(said !== undefined ? [{ at, text: said }] : [])].slice(-GOAL_TOLD_KEPT);
+      const { ended_at: _at, ended_why: _why, ended_target_on: _last, paused: _paused, ...rest } = prior;
+      const { chat_session_id, refused, told: heard = [] } = deps.store.workOf(goal_id);
+      const holds = [...heard, ...(said !== undefined ? [{ at, text: said }] : [])].slice(-GOAL_TOLD_KEPT);
       const goal: Goal = { ...rest, state: 'running', started_at: at, paced_from: at, updated_at: at, revision: prior.revision + 1 };
-      const from = reading?.state === 'read' ? ` ${goalAmountText(reading.value, reading.unit)} on ${day(at)}, to ${goalAmountText(goal.target.value, reading.unit)} by ${goalDateText(goal.target_on)}.${notCounted(reading)}` : '';
+      const from = reading?.state === 'read' ? ` ${goalAmountText(reading.value, reading.unit)} on ${day(at)}, to ${goalAmountText(goal.target.value, reading.unit)} by ${dateText(goal.target_on)}.${notCounted(reading)}` : '';
+      const anew = count_from === undefined ? '' : `, counting anew from ${dateText(count_from)}`;
       deps.store.save(goal, prior.revision, {
-        at, watch: null, lines: [{ kind: 'started', text: `You started it.${from}` }, ...(said !== undefined ? [goalToldLine(said, true)] : [])], ...(reading !== undefined ? { reading } : {}),
+        at, watch: null, lines: [{ kind: 'started', text: `You started it${anew}.${from}` }, ...(said !== undefined ? [goalToldLine(said, true)] : [])], ...taking(taken),
         work: { state: { ...GOAL_WORK_BEGUN, ...(chat_session_id !== undefined ? { chat_session_id } : {}), ...(refused !== undefined ? { refused } : {}), ...(holds.length > 0 ? { told: holds } : {}) } },
       });
       deps.changed(goal_id);
@@ -567,8 +680,23 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       await deps.work.question.close(goal_id).catch(unsaid('a goal\'s question could not be closed', goal_id));
     },
     /** What only its owner knows, told on its page or passed on by Chat: kept in its record, and read by a turn that
-     *  starts for it. `call`: Chat's, which tells it once however often it runs. */
-    tell: (goal_id: string, text: string, call?: string): Promise<void> => inTurn(goal_id, async () => { work.told(goal_id, toTell(goal_id, text), call); }),
+     *  starts for it. `call`: Chat's, which tells it once however often it runs. `uses`: what it may read from then on, where
+     *  what they told Chat names it (§5.13); the turn that starts for it has that already. */
+    tell: (goal_id: string, text: string, call?: string, uses?: (has: GoalUses) => GoalUses): Promise<void> => inTurn(goal_id, async () => {
+      toTell(goal_id, text); const prior = have(goal_id);
+      if (call !== undefined && deps.store.workOf(goal_id).told?.some((one) => one.call === call) === true) return;
+      const { uses: has, wakes_on, ...own } = prior.work!; const next = uses?.(has) ?? has;
+      if (!same(has, next)) {
+        const at = now();
+        // No email wakes a goal that may not read its owner's mail.
+        const goal: Goal = { ...prior, work: { uses: next, ...own, ...(wakes_on !== undefined && next.kinds.includes('mail') ? { wakes_on } : {}) }, updated_at: at, revision: prior.revision + 1 };
+        await checkChosen(draftOf(goal), prior);
+        deps.store.save(goal, prior.revision, { at, lines: await changeLines(prior, goal) });
+        deps.changed(goal_id);
+      }
+      // Its owner may have ended it while that was checked.
+      work.told(goal_id, toTell(goal_id, text), call);
+    }),
     /** What `tell` would keep, or its refusal, asked before the owner is. */
     toTell,
     /** The owner deletes something it made for them. */
@@ -581,7 +709,7 @@ export const createGoalService = (deps: GoalServiceDeps) => {
     remove: async (goal_id: string): Promise<boolean> => {
       // What it asked and its Chat are read before they are gone: neither outlives it.
       const acts = deps.unlocked() ? deps.store.acts(goal_id, 'waiting') : []; const chat = deps.unlocked() ? deps.store.workOf(goal_id).chat_session_id : undefined;
-      const removed = deps.store.remove(goal_id); looked.delete(goal_id); began.delete(goal_id);
+      const removed = deps.store.remove(goal_id); looked.delete(goal_id); began.delete(goal_id); chats.delete(goal_id);
       if (!removed) return false;
       deps.changed(goal_id);
       await closeQuestion(goal_id);
@@ -647,14 +775,29 @@ export const createGoalService = (deps: GoalServiceDeps) => {
         if (packs.includes(pack)) lookChanged(goal_id);
       }
     },
-    /** One of the owner's tasks was changed or taken off their list: the goal that gave it looks soon. ⛔ LIVE, 2026-12-24: one
-     *  they had ticked off stood on its page as still to do for an hour. */
-    taskChanged: (task_id: string): void => {
+    /** What was read from the owner's emails changed: by a new one, by one that was read again, or because its owner deleted it.
+     *  The goals that count such emails look soon. Whether anything of theirs changed, their look finds out. */
+    mailRead: (): void => {
       if (closed || !deps.unlocked()) return;
       for (const { goal_id, state } of deps.store.states()) {
-        if (state === 'running' && deps.store.acts(goal_id, 'waiting').some((act) => act.ref === task_id)) lookChanged(goal_id);
+        if (state === 'running' && deps.store.get(goal_id)?.number.kind === 'mail') lookChanged(goal_id);
       }
     },
+    /** An email of a kind that somebody named came to say something: the goals that wait for it start a turn. */
+    mailFact: (event: WarehouseEvent): void => {
+      if (closed || !deps.unlocked()) return;
+      for (const { goal_id, state } of deps.store.states()) {
+        const goal = state === 'running' ? deps.store.get(goal_id) : undefined;
+        if (!goalWorks(goal) || goal.work.wakes_on === undefined) continue;
+        const came = deps.mail.came(event, goal.work.wakes_on);
+        if (came !== undefined) work.emailCame(goal, came);
+      }
+    },
+    /** One of the owner's tasks was changed or taken off their list: the goal that gave it looks soon. ⛔ LIVE, 2026-12-24: one
+     *  they had ticked off stood on its page as still to do for an hour. */
+    taskChanged: (task_id: string): void => { lookWhoseTask((act) => act.ref === task_id); },
+    /** A pack was added: the goal that asked for it looks soon, and need not wait until its owner ticks the task off (§5.14). */
+    packAdded: (slug: string): void => { lookWhoseTask((act) => goalTargetPack(act.targets) === slug); },
     /** Whether an email the owner got came back to one that such a goal sent: it answers it then, and nobody else does (§5.4). */
     handlesMail: (ref: { readonly slug: string; readonly record_id: string; readonly received_at?: number }): boolean => writing()
       // A mailbox read for the first time brings years of mail: what came before a goal began answers nothing of it.
@@ -667,7 +810,20 @@ export const createGoalService = (deps: GoalServiceDeps) => {
       const goals = deps.store.runEnded(automation, failed, at);
       if (failed) for (const goal_id of goals) lookSoon(goal_id);
     },
-    servedBy,
+    /** One of them ended well, and this is what it showed: kept for the goals whose next turn reads it (§5.13). */
+    runShown: (dish_id: string, at: number, text: () => string): void => {
+      if (closed || !deps.unlocked()) return;
+      const key = goalAutomationKey({ kind: 'dish', dish_id });
+      for (const goal_id of findings.ran(dish_id, at, text)) {
+        if (deps.store.get(goal_id)?.automations.some((link) => link.wakes === true && goalAutomationKey(link.ref) === key) === true) lookFound(goal_id);
+      }
+    },
+    /** A turn in a Chat began or ended: a scheduled prompt may have answered in its own. */
+    chatMoved: (chat_session_id: string): void => {
+      if (closed || !deps.unlocked()) return;
+      for (const [goal_id, mine] of chats) if (mine.includes(chat_session_id)) lookFound(goal_id);
+    },
+    servedBy, namedOn,
     /** Whether any goal runs: without one, nobody follows what waits. */
     anyRunning: (): boolean => !closed && deps.unlocked() && deps.store.states().some(({ state }) => state === 'running'),
     /** A step began to wait for the owner: the goals it serves keep it until they look, so an answer before that look

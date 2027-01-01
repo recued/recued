@@ -63,6 +63,7 @@ import {
   ALLOW_SESSION_OPTION_ID,
   ASK_TITLE_CANNOT_BE_UNDONE,
   ASK_TITLE_CHANGES_ACCESS,
+  ASK_TITLE_NOT_ALWAYS_UNDONE,
   NEVER_ASK_OPERATION_OPTION_ID,
   RELAX_OPERATION_TO_ASK_OPTION_ID,
   browserPassKindOfOption,
@@ -127,10 +128,14 @@ import {
   getMessengerVendorDeclaration,
   MAIL_CHAT_DOOR_VENDOR,
   WRITE_STAYS_IN_RECUED_CLAUSE,
+  GOAL_LOOK_UP_TOOL,
   GOAL_SUGGEST_TOOL,
   aiAutomationOf,
   isGoalTurnSource,
   madePackTool,
+  actionNameFromId,
+  actionNameOrId,
+  nameSaysItDeletes,
 } from '@recued/contracts';
 import type {
   ApprovalValueLabels,
@@ -180,7 +185,8 @@ export const PREFLIGHT_GATHERED_HANDLER_KIND: AskHandlerKind = 'gateway.prefligh
 /** 2026-12-26 — an answer a held call offers: a plain yes or no, or one of contracts' `LASTING_ANSWER_IDS`, before which
  *  every place the owner answers in asks again. ⛔ An id that is neither does not compile here: decide which it is. */
 type HeldAnswer = AskOption & {
-  readonly id: 'approve' | 'deny' | typeof HELD_BATCH_RELEASE_OPTION_ID | typeof HELD_BATCH_HOLD_OPTION_ID | LastingAnswerId;
+  readonly id: 'approve' | 'deny' | typeof HELD_BATCH_RELEASE_OPTION_ID | typeof HELD_BATCH_HOLD_OPTION_ID
+    | typeof CARD_ONE_BY_ONE_OPTION_ID | LastingAnswerId;
 };
 
 /** The two answers a preflight ask always offers (A.2):
@@ -217,6 +223,18 @@ export const HELD_BATCH_HOLD_WORDS = 'Hold keeps each one waiting for you in App
 export const isHeldBatchAsk = (
   ask: { readonly handler_kind: string; readonly handler_payload: Record<string, unknown> },
 ): boolean => ask.handler_kind === PREFLIGHT_GATHERED_HANDLER_KIND && ask.handler_payload.held_batch === true;
+
+/** D-433 — the card of everything a reply asked for is answered for all its changes, or one by one: then none is answered,
+ *  and each gets an approval of its own, sent as any is (`holdEach`). */
+export const CARD_ONE_BY_ONE_OPTION_ID = 'one_by_one';
+const CARD_YES: HeldAnswer = { id: 'approve', label: 'Yes to all' };
+const CARD_NO: HeldAnswer = { id: 'deny', label: 'No to all' };
+const CARD_EACH: HeldAnswer = { id: CARD_ONE_BY_ONE_OPTION_ID, label: 'One by one' };
+const CARD_EACH_WORDS = '“One by one” asks you about each of them on its own.';
+/** D-433 — is this ask a card's? Read off its payload. */
+export const isCardAsk = (
+  ask: { readonly handler_kind: string; readonly handler_payload: Record<string, unknown> },
+): boolean => ask.handler_kind === PREFLIGHT_GATHERED_HANDLER_KIND && ask.handler_payload.card === true;
 
 /** D-177 P3 (N.5) — the third answer: approve AND mint a session grant so
  *  the exact same call repeats without re-asking for the rest of the channel
@@ -402,6 +420,9 @@ export interface PreflightAskContext {
      *  (`PREFLIGHT_HELD_BATCH_OPTIONS`), in its own words, offering nothing that stands. Its members are the
      *  automation's own calls, each a raw hold (a Tier-1 write of its case's chat), so a recipe's words never read it. */
     held?: true;
+    /** D-433 — a reply's card (`CARD_ONE_BY_ONE_OPTION_ID`). `mixed`: its changes are of different kinds, so each line says
+     *  what it does, and no answer stands for a kind; `clause` is then what they all do. */
+    card?: { readonly mixed?: { readonly clause: string | undefined } };
   };
   /** A held `foreach` step: every call this ONE approval covers. The engine
    *  approves the step's remaining same-target items together, so an ask that
@@ -547,9 +568,11 @@ const TIER_CLAUSE: Record<RiskTier, string> = {
   read: 'Your policy gates read actions here',
   write: 'Write actions change data outside Recued',
   admin: 'Admin actions change account settings or access',
-  destructive:
-    'Destructive actions permanently remove data and cannot be undone',
+  destructive: 'Destructive actions can’t always be undone',
 };
+/** …and of one whose own name says that it deletes (`nameSaysItDeletes`). ⚠ A newer clause for this level begins with "Destructive
+ *  actions" too: clients know by these words that a yes takes a second click (`statedRisk`). */
+const DELETE_CLAUSE = 'Destructive actions permanently remove data and cannot be undone';
 
 /** `PreflightAskContext.risk_tier` is a widened `string` (it round-trips
  *  through JSON persistence), so it can NOT index `TIER_CLAUSE` directly —
@@ -557,8 +580,9 @@ const TIER_CLAUSE: Record<RiskTier, string> = {
  *  "undefined" into the sentence the owner is deciding on. Membership is
  *  checked against the tier list itself before the lookup; an unrecognized
  *  tier degrades to no clause at all, never to a broken one. */
-const tierClause = (tier: string | undefined): string | undefined =>
-  tier !== undefined && (RISK_TIERS as readonly string[]).includes(tier)
+const tierClause = (tier: string | undefined, name = ''): string | undefined =>
+  tier === 'destructive' && nameSaysItDeletes(name) ? DELETE_CLAUSE
+    : tier !== undefined && (RISK_TIERS as readonly string[]).includes(tier)
     ? TIER_CLAUSE[tier as RiskTier]
     : undefined;
 
@@ -572,6 +596,10 @@ const LOCAL_WRITE_CLAUSE = WRITE_STAYS_IN_RECUED_CLAUSE;
 /** The write clause for what a goal suggests about an automation (D-419 §5.12). It changes nothing outside Recued, and to
  *  say that it stays there would be false too: from then on the automation does what it does. */
 const AUTOMATION_WRITE_CLAUSE = 'Write actions change your automations';
+/** What a yes to a goal's question for the web does (D-419 §5.8): it changes nothing, and somebody else gets to read it. */
+const WEB_QUESTION_CLAUSE = 'Questions for the web go to your search service';
+/** D-433 — a card with changes that stay in Recued beside one that does not. */
+const MIXED_WRITES_CLAUSE = 'Some of these write actions change data outside Recued';
 
 const isArgsRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -618,7 +646,7 @@ const heldConsequence = (
     || (named !== undefined && kernelWriteStaysInRecued(named, args))))
     || (riskTier === 'destructive' && named !== undefined && kernelWriteKeepsHistory(named))
     ? LOCAL_WRITE_CLAUSE
-    : tierClause(riskTier);
+    : tierClause(riskTier, named === undefined ? undefined : actionNameOrId(named));
 
 /** D-335 slice B — what a held browser click or typing does, on the page the
  *  Bridge read while the run was held (`preflight_context.browser_target`):
@@ -945,16 +973,17 @@ const tier1HoldOf = (checkpoint: Checkpoint, riskTier: string | undefined) => {
   const tool = checkpoint.raw_op?.tier1_tool;
   if (tool === undefined) return undefined;
   const args = checkpoint.raw_op!.op_args;
+  const title = oneLine(tier1CallTitle(tool, args, checkpoint.preflight_context?.value_labels) ?? tool);
   return {
     tool,
     // The kind of thing a work tool adds or changes, so the owner reads "Change a thing you
     // own", not "Change a task, note or more". 2026-12-16 (D-342 §81) — and what its record is, by the names its
     // ask was given: "Mark a milestone reached".
-    title: oneLine(tier1CallTitle(tool, args, checkpoint.preflight_context?.value_labels) ?? tool),
+    title,
     proposer: tier1Proposer(checkpoint.raw_op!.execution_source, aiAutomationNamesOf(checkpoint).automation),
     args,
-    clause: riskTier !== 'write' ? tierClause(riskTier)
-      : tool === GOAL_SUGGEST_TOOL ? AUTOMATION_WRITE_CLAUSE : tier1WriteStaysInRecued(tool, args) ? LOCAL_WRITE_CLAUSE : tierClause(riskTier),
+    clause: riskTier !== 'write' ? tierClause(riskTier, title)
+      : tool === GOAL_SUGGEST_TOOL ? AUTOMATION_WRITE_CLAUSE : tool === GOAL_LOOK_UP_TOOL ? WEB_QUESTION_CLAUSE : tier1WriteStaysInRecued(tool, args) ? LOCAL_WRITE_CLAUSE : tierClause(riskTier),
   };
 };
 const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text.slice(1);
@@ -964,9 +993,12 @@ const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text
 const PLAIN_CLAUSES = new Map<string, readonly [string, string]>([
   [LOCAL_WRITE_CLAUSE, ['This changes your data in Recued', 'These change your data in Recued']],
   [AUTOMATION_WRITE_CLAUSE, ['This changes your automations', 'These change your automations']],
+  [WEB_QUESTION_CLAUSE, ['This goes to your search service', 'These go to your search service']],
   [TIER_CLAUSE.write, ['This changes data outside Recued', 'These change data outside Recued']],
+  [MIXED_WRITES_CLAUSE, ['This changes data outside Recued', 'Some of these change data outside Recued']],
   [TIER_CLAUSE.admin, ['This changes account settings or access', 'These change account settings or access']],
-  [TIER_CLAUSE.destructive, ['This permanently removes data and cannot be undone', 'These permanently remove data and cannot be undone']],
+  [DELETE_CLAUSE, ['This permanently removes data and cannot be undone', 'These permanently remove data and cannot be undone']],
+  [TIER_CLAUSE.destructive, ['This can’t always be undone', 'These can’t always be undone']],
   [TIER_CLAUSE.read, ['Your policy asks before this read', 'Your policy asks before these reads']],
 ]);
 /** `goesUnlessStopped` (D-410 slice 10): the notice of a call that goes on its own says what the call changes and no
@@ -990,6 +1022,13 @@ const plainItemParts = (args: Readonly<Record<string, unknown>>, labels: Approva
       return at > 0 && isTier1RecordLabel(line.slice(0, at)) ? line.slice(at + 2) : line;
     });
 };
+
+/** D-433 — a card's changes, one line each: what it does, then all it writes. */
+const cardLines = (items: readonly ListedCall[], labels: ApprovalValueLabels | undefined, value_max?: number): string =>
+  items.map((item, i) => {
+    const parts = plainItemParts(item.args_preview as Record<string, unknown>, labels, value_max);
+    return `\n  ${String(i + 1)}. ${item.summary}${parts.length === 0 ? '' : `: ${parts.join(' · ')}`}`;
+  }).join('');
 
 /** The origin unit, in words. `turn` / `burst` / `fire` / `run` are the
  *  aggregation-key vocabulary (`deriveOriginUnit`) — precise internally,
@@ -1338,15 +1377,23 @@ const connectionPhrase = (
  *  queued ask from another. A publisher handle tells them nothing: it is
  *  the same `recued-core/` on every first-party op, and it costs the front
  *  of the line, which is the part that survives truncation on a phone. The
- *  full id stays in the body sentence, which is where identity belongs. */
+ *  full id stays in the body, which is where identity belongs. */
 const titleOperation = (named: string): string =>
   named.slice(named.indexOf('/') + 1);
+
+/** An action inside a sentence, by its name in words, in quotes (the owner, 2026-12-29: "turn them into plain words"). An MCP
+ *  server's tool goes by its own name (D-418: the rest of its id is a code, and the connection says which server); what has no
+ *  words, by its id. */
+const spokenAction = (named: string): string => {
+  const words = actionNameFromId(named);
+  return madePackTool(named) ?? (words === undefined ? named : `“${words}”`);
+};
 
 /** What a title names when it has no words of its own: the operation. D-418 — an MCP server's tool also names its
  *  connection, since two servers can each have a `search`. */
 const titleSubject = (named: string | undefined, onConnection: string): string | undefined => {
   const madeTool = named === undefined ? undefined : madePackTool(named);
-  return madeTool !== undefined ? `${madeTool}${onConnection}` : named === undefined ? undefined : titleOperation(named);
+  return madeTool !== undefined ? `${madeTool}${onConnection}` : named === undefined ? undefined : actionNameFromId(named) ?? titleOperation(named);
 };
 
 /** The held recipe's own title, when the run recorded one. Read defensively off
@@ -1367,7 +1414,7 @@ const tierTitleWords = (tier: string | undefined, clause: string | undefined): s
   clause === LOCAL_WRITE_CLAUSE
     ? ''
     : tier === 'destructive'
-    ? ASK_TITLE_CANNOT_BE_UNDONE
+    ? clause === DELETE_CLAUSE ? ASK_TITLE_CANNOT_BE_UNDONE : ASK_TITLE_NOT_ALWAYS_UNDONE
     : tier === 'admin'
       ? ASK_TITLE_CHANGES_ACCESS
       : '';
@@ -1488,6 +1535,9 @@ export const buildPreflightAsk = (args: {
     ? context.gathered : undefined;
   // D-410 slice 10, part 3 — a batch held past its automation's limits: Release or Hold, and nothing that stands.
   const heldBatch = gathered?.held === true;
+  // D-433 — a reply's card, and one of different kinds: no standing answer covers those.
+  const card = gathered?.card;
+  const mixed = card?.mixed;
   const cover = batch === undefined && gathered === undefined ? readForeachCover(context.foreach_cover) : undefined;
   const listed = batch ?? gathered;
   const count = listed?.items.length ?? cover?.total ?? 1;
@@ -1499,9 +1549,10 @@ export const buildPreflightAsk = (args: {
   // whose gate origin can't be classified: say that, rather than name
   // something we don't know.
   const named = context.raw_op?.op_id ?? context.tool_slug;
-  // D-418 — an MCP server's tool by its own name: the rest of its id is a code, and the connection says which server.
   const madeTool = named === undefined ? undefined : madePackTool(named);
-  const action = madeTool ?? named ?? 'a boundary-crossing call';
+  const action = named === undefined ? 'a boundary-crossing call' : spokenAction(named);
+  // An older recipe hold's sentence carries the id: the card reads it there (`askIdentity`).
+  const actionId = madeTool ?? named ?? action;
   // A bound customer acceptance always needs a fresh owner decision.
   const freshReview = named !== undefined && isApprovalWorkflowOperation(named)
     || ['core.work-entity.customer-account-payment.correct','customer-account-payment-correct','core-customer-account-payment-correct','core.work-entity.customer-account-payment.apply','customer-account-payment-apply','core-customer-account-payment-apply','core.work-entity.customer-refund.correct','customer-refund-correct','core-customer-refund-correct','core.work-entity.customer-refund.apply','customer-refund-apply','core-customer-refund-apply','core.work-entity.customer-payment.correct','customer-payment-correct','core-customer-payment-correct','core.work-entity.customer-invoice.credit','customer-invoice-credit','core-customer-invoice-credit','core.work-entity.customer-invoice.credit.correct','customer-invoice-credit-correct','core-customer-invoice-credit-correct'].includes(named ?? '')
@@ -1526,12 +1577,12 @@ export const buildPreflightAsk = (args: {
   // next post, morning or event brings new ones. One call only, as a site pass; or a round's
   // gathered calls of one op (D-177 §N.15.9), whose trigger and op are every member's: a
   // scheduled prompt's gathered writes keep the one answer that stops it asking next time.
-  const triggerOffer = freshReview || uploads || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const triggerOffer = freshReview || uploads || heldBatch || mixed !== undefined || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readTriggerPreapprovalOffer(checkpoint.preflight_context?.trigger_preapproval);
   // D-409 ruling 16 — a recipe's held call the learner now holds offers "Always allow (30 days / 100 uses)", beside a
   // trigger's forever one: one call only, never a gathered round, a loop's cover, a review or a site answer.
-  const chainOffer = freshReview || uploads || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const chainOffer = freshReview || uploads || heldBatch || mixed !== undefined || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readChainRuleAskOffer(checkpoint.preflight_context?.chain_rule_offer);
   // D-177 N.15 — a held write the owner's own conversation made offers "Allow in this chat" in
@@ -1539,7 +1590,7 @@ export const buildPreflightAsk = (args: {
   // only, and never on a review the owner gives each time. A send is no exception (§N.15.6: Q7's
   // "never an hour of sending" went with the by-name send lift; every op follows its setting).
   // D-423 P3b — nor for a sign-in code that has just come: "in this chat" would let the next ones go too.
-  const kindOffer = freshReview || uploads || heldBatch || batch !== undefined || cover !== undefined || browserPass !== undefined
+  const kindOffer = freshReview || uploads || heldBatch || mixed !== undefined || batch !== undefined || cover !== undefined || browserPass !== undefined
     || triggerOffer !== undefined || typedFrom?.sign_in_code === true || reviewedEachTime(context.authorization_provenance?.lift_reason)
     ? undefined
     : readKindGrantOffer(checkpoint.preflight_context?.kind_grant);
@@ -1565,10 +1616,12 @@ export const buildPreflightAsk = (args: {
   // hold with no recorded title (an older checkpoint) keeps its old sentence.
   const recipeTitle = context.raw_op === undefined ? recipeTitleOf(checkpoint) : undefined;
   const own = tier1HoldOf(checkpoint, context.risk_tier);
-  const tier1 = own === undefined || gathered?.title === undefined ? own : { ...own, title: oneLine(gathered.title) };
+  const tier1 = own !== undefined && mixed !== undefined ? { ...own, clause: mixed.clause }
+    : own === undefined || gathered?.title === undefined ? own : { ...own, title: oneLine(gathered.title) };
   const opening =
     tier1 !== undefined
-      ? count > 1 && gathered !== undefined
+      ? mixed !== undefined ? `${tier1.proposer} wants to make ${count} changes.`
+      : count > 1 && gathered !== undefined
         // D-410 slice 10, part 3 — a held batch's calls came from its cases, past its limits, never from one turn.
         ? heldBatch
           ? `${tier1.proposer} wants to ${lowerFirst(tier1.title)} ${count} times, past its limits.`
@@ -1590,14 +1643,14 @@ export const buildPreflightAsk = (args: {
             : `"${recipeTitle}" is waiting for your approval${onConnection}.`
       : count > 1 && listed !== undefined
         ? `Recipe ${clipRecipeId(context.recipe_id)} wants to run ${count} `
-          + `${action} actions${onConnection}, all from `
+          + `${actionId} actions${onConnection}, all from `
           + `${UNIT_PHRASE[batch?.unit.kind ?? 'turn']}.`
         : cover !== undefined
           ? `Recipe ${clipRecipeId(context.recipe_id)} wants to run `
-            + `${action}${onConnection} for ${upTo}${count} items (step `
+            + `${actionId}${onConnection} for ${upTo}${count} items (step `
             + `${context.gated_step_id}). One approval covers them all.`
           : `Recipe ${clipRecipeId(context.recipe_id)} wants to run `
-            + `${action}${onConnection} (step ${context.gated_step_id}).`;
+            + `${actionId}${onConnection} (step ${context.gated_step_id}).`;
 
   // Sentence 2 — why it stopped here. The tier IS the reason; naming the
   // consequence answers "should I care?" in a way `risk_tier='write'`
@@ -1628,12 +1681,12 @@ export const buildPreflightAsk = (args: {
   // and lets the card claim it with a rule of its own.
   // Line 3 when the opening is in the owner's words: the ids, for reference and
   // for the card, which reads them from exactly this line.
-  const technicalLine = tier1 !== undefined
+  const technicalLine = mixed !== undefined ? '' : tier1 !== undefined
     ? `\nTechnical: tool ${tier1.tool}.`
     : recipeTitle !== undefined
     ? `\nTechnical: recipe ${clipRecipeId(context.recipe_id)}, step ${context.gated_step_id}, `
       + `action ${named ?? action}${onConnection}.`
-    : '';
+    : context.raw_op !== undefined && action !== actionId ? `\nTechnical: action ${actionId}.` : '';
 
   const startedBy = startedByPhrase(checkpoint.preflight_context?.origin_actor);
   // D-410 ruling 23, step 23d — a newer version of the record replaced an earlier run's ask (spec §20.4).
@@ -1733,12 +1786,15 @@ export const buildPreflightAsk = (args: {
   const recorded = renderHeldDetailsBlock(rows, LONG_VALUE_IN_MESSAGE_MAX, true);
   // 2026-12-26 — with the action it is: what goes into one that makes a secret is hidden (`withoutSecretsOf`).
   const callsOf = (items: readonly ListedCall[]): readonly ListedCall[] =>
-    items.map((item) => ({ ...item, ...(named !== undefined ? { action: named } : {}) }));
+    items.map((item) => ({ ...item, ...(named !== undefined ? { action: named } : {}),
+      // A call with nothing to show is its action's id.
+      ...(item.summary === named ? { summary: actionNameFromId(named) ?? named } : {}) }));
   const listedBlock = (): string => {
     // A hold recorded before its rows were. 2026-12-16 (D-342) — by the card's names for them ("Ended as", not "ended_as").
     if (tier1Shown !== undefined && gathered === undefined) {
       return `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels, undefined, tier1DetailLabel)}`;
     }
+    if (mixed !== undefined) return `\n${cardLines(gathered!.items, valueLabels)}`;
     // D-410 slice 10, part 3 — a held batch's tail says its answer covers every call: it is answered Release or Hold.
     if (listed !== undefined) return `\n\n${renderBatchItemsBlock(callsOf(listed.items), valueLabels, heldBatch ? 'your answer' : undefined)}`;
     return cover?.items !== undefined ? `\n\n${renderBatchItemsBlock(callsOf(cover.items), valueLabels)}` : '';
@@ -1796,6 +1852,7 @@ export const buildPreflightAsk = (args: {
   // D-410 slice 10, part 3 — a held batch says why its calls waited and what Hold does, then asks.
   const question = heldBatch
     ? `${HELD_BATCH_WHY}\n\n${HELD_BATCH_HOLD_WORDS}\n\nRelease all ${count}, or hold them?`
+    : card !== undefined ? `${CARD_EACH_WORDS}\n\nYes to all ${count}?`
     : count > 1
       ? upTo !== '' ? 'Approve all of them?' : `Approve all ${count}?`
       : 'Approve?';
@@ -1813,11 +1870,13 @@ export const buildPreflightAsk = (args: {
   // reached the owner as an email subject (live, 2026-10-18): an operation's
   // internal name and a risk tier they see nowhere else. A recipe's hold is
   // titled by the recipe's own title, recorded on its checkpoint when it was
-  // held; any other by its operation. The tier is said in words only where it
-  // changes the decision. The approval card reads it from the body's second
-  // line, which states it in full (`askConsequence`, `@recued/ui-shared`).
-  const subject = tier1?.title ?? recipeTitleOf(checkpoint) ?? titleSubject(named, onConnection);
-  const scope = count > 1 ? `, ${upTo}${count} ${listed !== undefined ? 'actions' : 'items'}` : '';
+  // held; any other by what it does ("Void invoice · QuickBooks Accounting").
+  // The tier is said in words only where it changes the decision. The approval
+  // card reads it from the body's second line, which states it in full
+  // (`askConsequence`, `@recued/ui-shared`).
+  const subject = mixed !== undefined ? `${count} changes`
+    : tier1?.title ?? recipeTitleOf(checkpoint) ?? titleSubject(named, onConnection);
+  const scope = mixed !== undefined ? '' : count > 1 ? `, ${upTo}${count} ${listed !== undefined ? 'actions' : 'items'}` : '';
   // D-410 slice 10, part 3 — a held batch is titled by its two answers.
   const verb = heldBatch ? 'Release or hold' : 'Approve';
   const title =
@@ -1857,11 +1916,12 @@ export const buildPreflightAsk = (args: {
   });
   const plainFor = (rowsBlock: string, value_max?: number): { title: string; text: string } => tier1 !== undefined && tier1Shown !== undefined ? (() => {
     const many = count > 1 && gathered !== undefined;
-    const titled = many ? tier1CallsTitle(tier1.title, count) : tier1.title;
+    const titled = mixed !== undefined ? `make ${count} changes` : many ? tier1CallsTitle(tier1.title, count) : tier1.title;
     const items = (gathered !== undefined ? gathered.items.map((item) => item.args_preview) : [tier1Shown.args])
       .map((itemArgs) => plainItemParts(itemArgs as Record<string, unknown>, gathered !== undefined ? valueLabels : tier1Shown.labels, value_max));
     const list = recorded !== ''
       ? rowsBlock.replace(/^\n\n/u, '\n')
+      : mixed !== undefined ? warning + cardLines(gathered!.items, valueLabels, value_max)
       : many
         ? warning + items.map((parts, i) => `\n  ${String(i + 1)}. ${parts.join(' · ') || '(no details)'}`).join('')
         : (items[0] ?? []).map((part) => `\n  ${part}`).join('');
@@ -1869,16 +1929,16 @@ export const buildPreflightAsk = (args: {
     // buttons answer, so a single call's message ends without asking a third time.
     const answers = count > 1 ? plainAnswers : `${changeBlock}${caseBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}`;
     return {
-      title: `${verb}: ${titled}${tierTitleWords(context.risk_tier, clause)}`,
+      title: `${verb}: ${mixed !== undefined ? subject : titled}${tierTitleWords(context.risk_tier, clause)}`,
       text: `${tier1.proposer} wants to ${lowerFirst(titled)}${list === '' ? '.' : `:${list}`}${automationBlock}`
         + `${plainHeldBlock}${plainRest}${answers}`,
     };
   })() : (() => {
-    // A recipe's hold, or an outside agent's call: the recipe by its title, a built-in operation by
-    // its name on the Grant switches page ("Send an email"), any other by its own short name. The
+    // A recipe's hold, or an outside agent's call: the recipe by its title, the call in words. The
     // listed items in words, with "For all 3:" for what they share (2026-12-24, `renderBatchItemsPlainly`).
     const opName = named !== undefined ? grantSwitchText(named)?.title : undefined;
-    const rawName = opName ?? madeTool ?? checkpoint.raw_op?.operation ?? (named !== undefined ? titleOperation(named) : undefined);
+    const rawName = madeTool ?? (named === undefined ? undefined
+      : actionNameFromId(named) ?? checkpoint.raw_op?.operation ?? titleOperation(named));
     const who = recipeTitle !== undefined ? `"${recipeTitle}" wants to go ahead`
       : context.raw_op !== undefined && rawName !== undefined
         ? `An AI agent wants to ${opName !== undefined ? lowerFirst(opName) : `use “${rawName}”`}` : undefined;
@@ -1917,6 +1977,8 @@ export const buildPreflightAsk = (args: {
     const max = greatestThatFits(LIST_VALUE_AT_LEAST, LONG_VALUE_IN_MESSAGE_MAX, (length) => overBy(plainFor(itemsBlock, length)) <= 0);
     plain = plainFor(itemsBlock, max);
   }
+  // D-433 §5 — a yes covers what was shown: where a message has no room for every change, it can only be answered one by one.
+  const allShown = card === undefined || overBy(plain) <= 0;
   const message: NotificationMessage = {
     title,
     text:
@@ -1934,6 +1996,7 @@ export const buildPreflightAsk = (args: {
         typeof member.checkpoint_id === 'string' ? [member.checkpoint_id] : []),
       // D-410 slice 10, part 3 — answered Release or Hold (`createGatheredPreflightAnswerHandler`).
       ...(heldBatch ? { held_batch: true } : {}),
+      ...(card !== undefined ? { card: true } : {}),
     },
   } : {
     kind: PREFLIGHT_HANDLER_KIND,
@@ -1977,6 +2040,8 @@ export const buildPreflightAsk = (args: {
     },
   };
   const options: readonly HeldAnswer[] = heldBatch ? PREFLIGHT_HELD_BATCH_OPTIONS
+    : card !== undefined
+      ? allShown ? [CARD_YES, ...(kindOffer !== undefined ? [kindGrantOption()] : []), CARD_NO, CARD_EACH] : [CARD_EACH]
     : overrideOffer === undefined && browserPass === undefined && triggerOffer === undefined && kindOffer === undefined
       && chainOffer === undefined
       ? sessionGrant !== undefined
@@ -2198,7 +2263,7 @@ export const createPreflightAnswerHandler = (deps: {
   batchApprovals?: PreflightBatchAnswerHooks;
   upsertOverride?: PreflightOverrideWriter;
 }): AskHandlerFn => {
-  return async (payload: Record<string, unknown>, answer: Answer) => {
+  const answerOne = async (payload: Record<string, unknown>, answer: Answer): Promise<void> => {
     // D-177 P5a — batch-registered asks route through the batch flow.
     if (typeof payload.batch_id === 'string' && payload.batch_id.length > 0) {
       // codex MEDIUM fold — a batch payload with NO batch hooks wired
@@ -2406,6 +2471,25 @@ export const createPreflightAnswerHandler = (deps: {
     // host's callbacks MUST be safe to call again on the same input.
     await deps.checkpointStore.delete(checkpointId);
   };
+  return (payload, answer) => typeof payload.raw_op_id === 'string' && typeof payload.checkpoint_id === 'string'
+    ? afterItsOtherAnswer(deps.checkpointStore, payload.checkpoint_id, () => answerOne(payload, answer))
+    : answerOne(payload, answer);
+};
+
+/** D-433 — a change on a card has two approvals once its line is answered alone: the card's, and its own. Their answers to
+ *  that one change wait for each other, so the later one finds its hold used up and does nothing. Without this a no that
+ *  came while a yes was making the change wrote "refused" over it. Never for another change's answer. */
+const answering = new WeakMap<object, Map<string, Promise<void>>>();
+export const afterItsOtherAnswer = async (store: object, checkpoint_id: string, answer: () => Promise<void>): Promise<void> => {
+  const running = answering.get(store) ?? new Map<string, Promise<void>>();
+  answering.set(store, running);
+  const mine = (running.get(checkpoint_id) ?? Promise.resolve()).catch(() => undefined).then(answer);
+  running.set(checkpoint_id, mine);
+  try {
+    await mine;
+  } finally {
+    if (running.get(checkpoint_id) === mine) running.delete(checkpoint_id);
+  }
 };
 
 /** Register the `gateway.preflight` `on_answer` handler with the
@@ -2468,12 +2552,21 @@ export const createGatheredPreflightAnswerHandler = (
       await deps.holdEach(members);
       return;
     }
+    if (payload.card === true && answer.option === CARD_ONE_BY_ONE_OPTION_ID) {
+      if (deps.holdEach === undefined) throw new Error('a card\'s "One by one" has no host to raise each change\'s own ask');
+      await deps.holdEach(members, { sent: true });
+      return;
+    }
     let failed: unknown;
-    for (const [index, member] of members.entries()) {
-      const standing = answer.option === KIND_GRANT_OPTION_ID || answer.option === TRIGGER_PREAPPROVAL_OPTION_ID
-        || answer.option === CHAIN_RULE_OPTION_ID;
-      const option = release || (standing && index > 0) ? PREFLIGHT_ASK_OPTIONS[0].id : answer.option;
+    let standing = answer.option === KIND_GRANT_OPTION_ID || answer.option === TRIGGER_PREAPPROVAL_OPTION_ID
+      || answer.option === CHAIN_RULE_OPTION_ID;
+    let first = true;
+    for (const member of members) {
       try {
+        // D-433 — a line answered alone before is passed over, so what stands is given with the first that still waits.
+        if (payload.card === true && await deps.checkpointStore.get(String(member.checkpoint_id)) === null) continue;
+        const option = release || (standing && !first) ? PREFLIGHT_ASK_OPTIONS[0].id : answer.option;
+        first = false;
         await answerOne(member, { ...answer, option });
       } catch (error) {
         failed ??= error;
@@ -2522,7 +2615,11 @@ export const preflightAskHoldsCheckpoint = (
 /** D-410 slice 10, part 3 — a held batch's Hold, as the host does it: each member (its own answer payload, as the
  *  batch's ask keeps it) given an approval of its own with no notice of its own, recorded on its hold. Throws to have the
  *  answer replayed; a member already given its own is never given another. */
-export type HeldBatchHold = (members: ReadonlyArray<Record<string, unknown>>) => Promise<void>;
+export type HeldBatchHold = (
+  members: ReadonlyArray<Record<string, unknown>>,
+  /** D-433 — `sent`: each one's approval goes out as any does, for a card answered "One by one". */
+  how?: { readonly sent?: true },
+) => Promise<void>;
 
 /** D-177 §N.15.9 — one held call of a round's gathered approval: its checkpoint and the ask its
  *  hold would have raised, and what it does, for the approval's list (its arguments as resolved,
@@ -2540,8 +2637,9 @@ export interface GatheredHoldAsk {
 export const buildGatheredPreflightAsk = (
   members: ReadonlyArray<GatheredHoldAsk>,
   /** D-410 slice 10, part 3 — `held`: a batch an AI automation held past its limits, answered Release or Hold. One
-   *  member is still its own ask, with Approve and Deny: all Hold would leave of it. */
-  opts?: { readonly held?: true },
+   *  member is still its own ask, with Approve and Deny: all Hold would leave of it.
+   *  D-433 — `card`: a reply's card; `mixed` where its changes are of different kinds. One change alone asks as ever. */
+  opts?: { readonly held?: true; readonly card?: { readonly mixed: boolean } },
 ): PreflightAsk => {
   const [lead] = members;
   if (lead === undefined) throw new Error('a gathered approval needs at least one held call');
@@ -2552,7 +2650,12 @@ export const buildGatheredPreflightAsk = (
   // title, and its arguments as the owner reads them, the records by their names.
   const calls = members.flatMap(({ checkpoint: { raw_op, preflight_context } }) => raw_op?.tier1_tool === undefined ? []
     : [{ tool: raw_op.tier1_tool, args: raw_op.op_args, labels: preflight_context?.value_labels, conflicts: preflight_context?.memory_conflicts }]);
-  const { title, each } = calls.length === members.length ? tier1CallsDetails(calls) : { title: undefined, each: undefined };
+  const mixed = opts?.card?.mixed === true;
+  const { title, each } = calls.length !== members.length ? { title: undefined, each: undefined }
+    // Each line of a mixed card has its own kind's title, so its rows need say nothing a shared one leaves out.
+    : mixed ? { title: undefined, each: calls.map((call) => tier1CallDetails(call.tool, call.args, call.labels, call.conflicts)) }
+      : tier1CallsDetails(calls);
+  const clauses = [...new Set(members.map(({ checkpoint: held, context }) => tier1HoldOf(held, context.risk_tier)?.clause))];
   const listed = members.map((member, index) => {
     const shown = each?.[index];
     const tier1 = tier1HoldOf(member.checkpoint, member.context.risk_tier);
@@ -2586,6 +2689,8 @@ export const buildGatheredPreflightAsk = (
         members: answers,
         ...(title !== undefined ? { title } : {}),
         ...(opts?.held === true ? { held: true as const } : {}),
+        ...(opts?.card !== undefined
+          ? { card: mixed ? { mixed: { clause: clauses.length === 1 ? clauses[0] : MIXED_WRITES_CLAUSE } } : {} } : {}),
       },
     },
   });
@@ -2596,7 +2701,7 @@ export const buildGatheredPreflightAsk = (
 export const raiseGatheredPreflightAsk = async (
   notifier: PreflightNotifier,
   members: ReadonlyArray<GatheredHoldAsk>,
-  opts?: { readonly held?: true },
+  opts?: Parameters<typeof buildGatheredPreflightAsk>[1],
 ): Promise<{ ask_id: string }> => {
   const { message, options, handler, extras } = buildGatheredPreflightAsk(members, opts);
   return extras ? notifier.ask(message, options, handler, undefined, extras)
@@ -2669,7 +2774,7 @@ export const raisePreflightNotify = async (
   // Same vocabulary the ask body uses, so the two surfaces name the same
   // call the same way.
   const named = context.raw_op?.op_id ?? context.tool_slug;
-  const action = (named === undefined ? undefined : madePackTool(named)) ?? named ?? 'a boundary-crossing call';
+  const action = named === undefined ? 'a boundary-crossing call' : spokenAction(named);
   const onConnection = connectionPhrase(context.connection_name, named);
   const recipeTitle = context.raw_op === undefined ? recipeTitleOf(checkpoint) : undefined;
   const tier1 = tier1HoldOf(checkpoint, context.risk_tier);

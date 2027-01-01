@@ -61,7 +61,7 @@ describe('D-410 slice 8, part 3 — a payout that read back different, in an AI 
         title: 'Front desk is paused: a payout read back different',
         text: 'Recued read a payout back from the vendor after it went through for the order ORDER_95, and the amount and the'
           + ' payee are not what Recued checked before it went. It went through'
-          + ' recued-core/stripe-connect-platform.stripe_api.post_transfers on the connection stripe; the vendor says it paid'
+          + ' “Submit transfers · Stripe Connect Platform” on the connection stripe; the vendor says it paid'
           + ' 999.99 USD. Recued paused Front desk: it does nothing more until you resume it on the Automation page. Look at'
           + ' the payout at the vendor first.',
         link_url: 'https://ana.recued.example/#automation/reply-desk',

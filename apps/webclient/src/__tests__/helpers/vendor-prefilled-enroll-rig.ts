@@ -18,8 +18,10 @@ import {
   type ConnectionsEnrollCaller,
   type ConnectionsEnrollListCaller,
   type ConnectionsProbeCaller,
+  type ConnectionsRotateCredentialsCaller,
   type ConnectionsUpdateCaller,
 } from '../../settings/connections-enroll-panel.js';
+import { createCredentialRotationContinuityStore } from '../../connections/credential-rotation-continuity.js';
 import type { PacksResolveCaller } from '../../settings/packs-panel.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -275,6 +277,7 @@ export interface MountOpts {
   runList?: ConnectionsEnrollListCaller;
   runPacksList?: () => Promise<Pick<PacksListResult, 'packs' | 'installed_versions'>>;
   runResolvePack?: PacksResolveCaller;
+  runRotateCredentials?: ConnectionsRotateCredentialsCaller;
 }
 
 export const makeEnrollCallers = (opts: MountOpts = {}) => {
@@ -303,6 +306,12 @@ export const makeEnrollCallers = (opts: MountOpts = {}) => {
   return { runList, runEnroll, runUpdate, runDelete, runProbe };
 };
 
+const notes = () => {
+  const kept = new Map<string, string>();
+  return { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => { kept.set(key, value); },
+    removeItem: (key: string) => { kept.delete(key); } };
+};
+
 export const mountPanel = (opts: MountOpts = {}) => {
   const doc = makeFakeDocument();
   const host = doc.createElement('div');
@@ -317,6 +326,9 @@ export const mountPanel = (opts: MountOpts = {}) => {
     runProbe: callers.runProbe,
     ...(opts.runPacksList !== undefined ? { runPacksList: opts.runPacksList } : {}),
     ...(opts.runResolvePack !== undefined ? { runResolvePack: opts.runResolvePack } : {}),
+    // The panel notes each replacement before it sends one, and sends none it could not note.
+    ...(opts.runRotateCredentials !== undefined ? { runRotateCredentials: opts.runRotateCredentials,
+      credentialRotationContinuity: createCredentialRotationContinuityStore({ storage: notes(), scopeId: 'rig', now: () => 1_700_000_000_000 }) } : {}),
     ...(opts.initialVendor !== undefined ? { initialVendor: opts.initialVendor } : {}),
     ...(opts.initialPack !== undefined ? { initialPack: opts.initialPack } : {}),
   });

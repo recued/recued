@@ -40,17 +40,18 @@ import { subscriberContractSnapshot } from '../../situations/subscriber-snapshot
  *  `not_configured`, mirroring every other db-gated handler family. */
 
 import type Database from 'better-sqlite3';
-import { deriveRunYield, ledgerRecordOfEvent, runYieldIsTotalRefusal } from '@recued/contracts';
+import { configFilledBy, deriveRunYield, ledgerRecordOfEvent, preapprovalEndReason, RpcError, runYieldIsTotalRefusal } from '@recued/contracts';
 import type { AuditLogStore } from '@recued/storage';
 import type { WarehouseEvent, WarehouseEventBus } from '@recued/warehouse-events';
-import { triggerEventRejection } from '../../automation-start-decisions.js';
+import { selectTriggerEvent, triggerEventRejection } from '../../automation-start-decisions.js';
+import type { FolderFileSettleDeps } from '../../collections/file/folder-file-settle.js';
 
 import type { LocalManifestStore } from '../../ingredient-authoring/local-manifest-store.js';
 import { liveVendorRegistry } from '../../recipe-runnability-handler.js';
 import { createInstanceStore } from '../../collections/instance-store.js';
 import type { EventBus } from '../../events/bus.js';
 import { emitAutomationRule, emitReactiveFire } from '../../events/emit-sites.js';
-import { automatedMailSkipReason, automationNameOf, filesUnsavedOf } from '../../automation-failure-reporter.js';
+import { automatedMailSkipReason, automationNameOf, describeFileShortfallNotice, filesUnsavedOf, firstErrorOf } from '../../automation-failure-reporter.js';
 import { handleExecute, type ExecuteHandlerDeps } from '../../execute-handler.js';
 import type { ExecuteResponse, InternalExecuteOverrides } from '../../types.js';
 import type { TriggersRpcDeps } from '../../triggers/handler.js';
@@ -64,6 +65,8 @@ import {
   type EventTriggerDispatcherDeps,
   type TriggerRunOutcome,
 } from '../../triggers/dispatcher.js';
+import { createArrivedFiles } from '../../triggers/arrived-files.js';
+import { triggerEventContext } from '../../triggers/event-context.js';
 import { createEventTriggersStore, type EventTriggersStore } from '../../triggers/store.js';
 import { joinWorkflow } from '../../workflow-knots.js';
 
@@ -111,6 +114,9 @@ export interface ComposeEventTriggersInput {
   onAutomationFailure?: EventTriggerDispatcherDeps['onAutomationFailure'];
   /** D-315 §6.4 — told of every fire the dispatcher records. */
   onFired?: EventTriggerDispatcherDeps['onFired'];
+  /** D-427 §3.5 — the connected folders' files, for a start that hands its recipe the one that arrived. Absent ⇒ taken as
+   *  it is. */
+  folderFiles?: Omit<FolderFileSettleDeps, 'stopping'>;
   situations?: EventTriggerDispatcherDeps['situations'];
   /** D-315 §5.1 — the kinds of email the owner made on this server, which
    *  the rows `triggers.create` / `update` make are checked against. */
@@ -227,16 +233,23 @@ export const composeEventTriggers = (
     recipe_id: string,
     result: ExecuteResponse | null,
     run_id: string | undefined,
+    /** D-427 §3.5 — of the file it was handed, whose name may have changed since its event. */
+    filename?: unknown,
   ): TriggerRunOutcome => {
     if (!result) return { skipped: true };
     emitReactiveFire(eventBus, recipe_id);
     const ran = run_id !== undefined ? { run_id } : {};
+    // Approved in advance, and nobody can tell how it ended, whatever its recipe made of that: the trigger is off by now (`retire`),
+    // and a run that went well would take the reason off its page.
+    if (executeDeps.preapprovalEnds?.unclear(run_id) === true) {
+      throw Object.assign(new Error(preapprovalEndReason('preapproval_in_doubt', true)), { code: 'ACTION_DELIVERY_UNCERTAIN', ...ran });
+    }
     if (automatedMailSkipReason(result) !== undefined) return { mail_paused: true, ...ran };
     // A trigger-gate skip is a successful evaluation, not a
     // failure — only real execution errors feed the dispatcher's
     // 24h error cap.
     if (!result.success && !result.trigger_skipped && !result.awaiting_approval && !result.awaiting_peer) {
-      const first = result.errors[0] as { message?: string; code?: string } | undefined;
+      const first = firstErrorOf(result);
       // ⛔⛔ D-268 — THE CODE HAS TO SURVIVE THE THROW. This raised a bare
       // `new Error(message)`, which was harmless while the only consumer
       // COUNTED failures — and became a live defect the moment the count
@@ -246,8 +259,9 @@ export const composeEventTriggers = (
       // whole difference between "wait, it may pass" and "waiting buys
       // nothing".
       const error = new Error(first?.message ?? 'execution failed') as Error & {
-        code?: string; run_id?: string; run_needs?: ExecuteResponse['run_needs'];
+        code?: string; run_id?: string; run_needs?: ExecuteResponse['run_needs']; filename?: unknown;
       };
+      if (filename !== undefined) error.filename = filename;
       if (typeof first?.code === 'string') error.code = first.code;
       if (run_id !== undefined) error.run_id = run_id;
       // D-346 follow-up — what the run needed, so the failure notice says how to fix it.
@@ -259,7 +273,7 @@ export const composeEventTriggers = (
     // REPORTED, never thrown — the run did complete, and throwing would make
     // the dispatcher write a `last_error` for a run that had none.
     if (result.success && runYieldIsTotalRefusal(deriveRunYield(result.steps))) {
-      return { total_refusal: true, ...ran };
+      return { total_refusal: true, ...ran, filename };
     }
     if (result.awaiting_approval || result.awaiting_peer) return { held: true, ...ran };
     if (result.trigger_skipped) return { declined: true, ...ran };
@@ -268,6 +282,13 @@ export const composeEventTriggers = (
     return files_unsaved > 0 ? { ...ran, files_unsaved } : ran;
   };
 
+  /** Of a run approved in advance, the approvals' queue then says nothing more (`preapproval-ends.ts`). */
+  const tellOwner: typeof onAutomationFailure = onAutomationFailure && ((notice, unit, run_id) => {
+    if (executeDeps.preapprovalEnds?.unclear(run_id)) return;
+    onAutomationFailure(notice, unit);
+    executeDeps.preapprovalEnds?.told(run_id);
+  });
+  const arrivedFile = input.folderFiles === undefined ? undefined : createArrivedFiles({ bus: warehouseBus, ...input.folderFiles });
   const dispatcher = createEventTriggerDispatcher({
     bus: warehouseBus,
     store,
@@ -286,7 +307,23 @@ export const composeEventTriggers = (
       ...(trigger.read_contract_id ? { contract_id: trigger.read_contract_id } : {}),
     }),
     runtime: {
-      runRecipe: async ({ recipe_id, context, dish_id, trigger_id, candidate, origin, beforeRunStart, subscriber_contract_id }) => {
+      runRecipe: async ({ recipe_id, context: started, dish_id, trigger_id, candidate, origin, beforeRunStart, subscriber_contract_id, stopping }) => {
+        type Event = { topic?: string[]; kind?: string; payload?: Parameters<typeof ledgerRecordOfEvent>[0] };
+        let context = started;
+        const own = store.get(trigger_id);
+        if (own?.fills !== undefined) {
+          // D-427 §3.5 — first of all, the whole file, under the name it has now: what is checked below is what holds once
+          // it is there.
+          const { event: { payload } } = started as { event: { payload: Omit<WarehouseEvent, 'event_kind'> } };
+          const arrival: WarehouseEvent = { ...payload, event_kind: 'created' };
+          const file = arrivedFile === undefined ? arrival : await arrivedFile(arrival, (event) => selectTriggerEvent(own, event), stopping);
+          // Refused before its event is claimed below: one claimed would start nothing when it is handed back.
+          if (stopping?.() === true) throw new RpcError('draining', 'The server is restarting; try again in a moment.', 503);
+          if (file === null) return { skipped: true };
+          if (file !== arrival) context = triggerEventContext(trigger_id, file);
+        }
+        const event = (context as { event?: Event }).event;
+        const filled = configFilledBy(own?.fills, event?.payload);
         if ((store.get(trigger_id)?.read_contract_id ?? null) !== (subscriber_contract_id ?? null)) throw new Error('Subscriber contract changed before dispatch');
         const driver = executeDeps.preapprovalDriver;
         // A queued legacy event cannot acquire a newly composed/accepted
@@ -308,13 +345,13 @@ export const composeEventTriggers = (
             return { skipped: true, skip_reason: 'dish_off' };
           }
         }
+        // D-427 §3.5 — the recipe still takes a file there, and has what else its form asks for: either may have changed
+        // since the trigger was added, in its settings, its group's or the recipe itself.
+        if (own?.fills !== undefined) triggersDeps.unattendedSettings?.assertStart({ recipe_id, dish_id, fills: own.fills });
         // The dispatcher built `context.event` with the canonical
         // topic path — surface it as the execution source's
         // `event_kind` so audit rows say WHICH event fired the run,
         // not just "an event did".
-        const event = (context as {
-          event?: { topic?: string[]; kind?: string; payload?: Parameters<typeof ledgerRecordOfEvent>[0] };
-        }).event;
         const event_kind =
           event?.topic?.join('.') ?? event?.kind ?? 'event_trigger';
         const request: Parameters<typeof handleExecute>[1] = {
@@ -335,6 +372,8 @@ export const composeEventTriggers = (
             // into a bound door that would require an impossible snapshot.
           },
           context,
+          // D-427 §3.5 — the file that arrived, over the dish's own.
+          ...(filled !== undefined ? { config: filled } : {}),
           // D-179 P2 / D-319 — the trigger fires as its dish, with its
           // settings (resolved inside handleExecute).
           ...(dish_id !== null ? { dish_id } : {}),
@@ -368,7 +407,7 @@ export const composeEventTriggers = (
         const result = driver
           ? await driver.executeTrigger(request, candidate!, observe)
           : await handleExecute(executeDeps, request, observe);
-        return outcomeOf(recipe_id, result, run_id);
+        return outcomeOf(recipe_id, result, run_id, (event?.payload as WarehouseEvent | undefined)?.record?.filename);
       },
     },
     ...(auditLog ? { auditLog } : {}),
@@ -378,7 +417,7 @@ export const composeEventTriggers = (
     ...(isChatOnlyMailbox ? { isChatOnlyMailbox } : {}),
     ...(isChatConversationRecord ? { isChatConversationRecord } : {}),
     ...(aiAutomationThreadWorker ? { threadWorker: threadWorkerOver(store, aiAutomationThreadWorker) } : {}),
-    ...(onAutomationFailure ? { onAutomationFailure } : {}),
+    ...(tellOwner ? { onAutomationFailure: tellOwner } : {}),
     // D-268 — its notices name the automation as the app does, not by its recipe id.
     automationName: (trigger) => automationNameOf(() => ({
       recipe: executeDeps.recipeStore.get(trigger.recipe_id),
@@ -386,6 +425,23 @@ export const composeEventTriggers = (
     })),
     ...(onFired ? { onFired } : {}),
   });
+  const triggersDeps: TriggersRpcDeps = {
+    store,
+    dispatcher,
+    ...(eventBus ? { eventBus } : {}),
+    // D-319 — the dish a trigger belongs to: create/update-time binding
+    // validation, and the recipe's main dish for a trigger that names none.
+    ...(executeDeps.dishStore ? { dishStore: executeDeps.dishStore } : {}),
+    ...(input.mailFactTypes ? { mailFactTypes: input.mailFactTypes } : {}),
+  };
+  // D-427 §3.5 — an import that left out part of the file whose arrival started it.
+  executeDeps.onImportShortfall = (trigger_id, filename, shortfall, went_through) => {
+    const trigger = store.get(trigger_id);
+    if (trigger?.fills === undefined) return;
+    dispatcher.tellOwner(trigger_id, (unit) => describeFileShortfallNotice({ unit, filename, shortfall, still_on: trigger.enabled && went_through }));
+  };
+  // D-268 amendment 4 — how a run ended that had waited for the owner's yes or for a peer.
+  (executeDeps.waitedRunEnded ??= {}).trigger = dispatcher.waitedRunEnded;
   // G6 — materialize installed recipes' declarative `event_triggers`
   // into store rows BEFORE the first rebuild, so boot subscribes them
   // in the same pass. Reconcile-then-rebuild is the same closure the
@@ -436,15 +492,7 @@ export const composeEventTriggers = (
     ...(executeDeps.dishStore
       ? { dishesOf: (recipe_id: string) => executeDeps.dishStore!.listByRecipe(recipe_id).map((dish) => dishTriggerSettings(dish, groupOverlay)) }
       : {}),
-    triggersDeps: {
-      store,
-      dispatcher,
-      ...(eventBus ? { eventBus } : {}),
-      // D-319 — the dish a trigger belongs to: create/update-time binding
-      // validation, and the recipe's main dish for a trigger that names none.
-      ...(executeDeps.dishStore ? { dishStore: executeDeps.dishStore } : {}),
-      ...(input.mailFactTypes ? { mailFactTypes: input.mailFactTypes } : {}),
-    },
+    triggersDeps,
     dispatcher,
     store,
     reconcile,

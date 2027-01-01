@@ -13,6 +13,7 @@ import { createPreapprovalDriver } from '../../preapproval-driver.js';
 import { createPreapprovalNotifications } from '../../preapproval-notifications.js';
 import { createPreapprovalTelegramDelivery } from '../../preapproval-telegram-delivery.js';
 import { createPreapprovalOutbox } from '../../preapproval-outbox.js';
+import { createPreapprovalEnds } from '../../preapproval-ends.js';
 import type { PreapprovalStorage } from '../../storage/preapproval-storage.js';
 import type { ClientTokenStore } from '../../pairing/client-tokens.js';
 import type { ContractDefinitionStore } from '../../storage/contract-definition-store.js';
@@ -55,8 +56,14 @@ export const composePreapproval = (deps: {
   const authority = createPreapprovalOriginAuthority({ realm: deps.ownerId, clientTokens: deps.clientTokens,
     resumeAuthority: deps.execution.approvalResumeAuthority, opAdmissionGate: deps.execution.opAdmissionGate,
     connections: deps.profiles.connectionStore });
+  // `isDraining` is bound late, where the lifecycle exists, so it is read on
+  // every check rather than captured here.
+  const isStopping = (): boolean => deps.execution.isDraining?.() === true;
+  const ends = createPreapprovalEnds({ db: deps.sources.db, repository: deps.storage.repository,
+    asked: deps.execution.gatedActionStore, notify: message => deps.notifications.notify(message), isStopping, now: deps.now });
   const activations = createPreapprovalActivations({ ...deps.sources, circuits: deps.circuits, now: deps.now,
-    serverTimeZone: deps.serverTimeZone });
+    serverTimeZone: deps.serverTimeZone, reasonOf: futureRef => deps.storage.repository.runSaid(futureRef)?.reason,
+    announce: futureRef => deps.storage.repository.announce(futureRef) });
   const mail = deps.mail ? createPreapprovalMail({ ...deps.mail, db: deps.sources.db,
     manifest: slug => deps.execution.executorConfig.manifests.get(slug) }) : undefined;
   const calendar = deps.calendar ? createPreapprovalCalendar({ ...deps.calendar, db: deps.sources.db }) : undefined;
@@ -104,16 +111,13 @@ export const composePreapproval = (deps: {
       child_calls: mail ? ['mail_attachments', 'ai_input', 'http_upload'] : [], decision_channels: deps.keys ? ['webclient', 'telegram'] : ['webclient'],
     } : { activation_kinds: [], bindings: [], child_calls: [], decision_channels: [] },
   });
-  // `isDraining` is bound late, where the lifecycle exists, so it is read on
-  // every check rather than captured here.
-  const runtime = createPreapprovalExecutionRuntime({ storage: deps.storage, service,
-    isStopping: () => deps.execution.isDraining?.() === true });
+  const runtime = createPreapprovalExecutionRuntime({ storage: deps.storage, service, isStopping });
   const notifications = createPreapprovalNotifications({ repository: deps.storage.repository,
     block: deps.notifications, gatedActions: deps.execution.gatedActionStore, reviewLink: deps.reviewLink });
   const telegram = deps.keys ? createPreapprovalTelegramDelivery({ repository: deps.storage.repository,
     connectionStore: deps.profiles.connectionStore, block: deps.notifications, keys: deps.keys,
     reviewLink: deps.reviewLink }) : undefined;
-  const outbox = createPreapprovalOutbox({ storage: deps.storage, activations, notifications, ...(telegram ? { telegram } : {}),
+  const outbox = createPreapprovalOutbox({ storage: deps.storage, activations, notifications, ends, ...(telegram ? { telegram } : {}),
     ...(deps.onActivationChanged ? { onActivationChanged: deps.onActivationChanged } : {}),
     maintain: async () => { mail?.releaseExpired(deps.now?.() ?? Date.now()); localUndo?.prune(); localChanges?.prune(); await runtime.maintain(); } });
   const driver = createPreapprovalDriver({ storage: deps.storage, activations, runtime,
@@ -121,6 +125,7 @@ export const composePreapproval = (deps: {
     ...(deps.isDealPaused ? { isDealPaused: deps.isDealPaused } : {}),
     ...(deps.settleRecoveredTrigger ? { settleRecovered: deps.settleRecoveredTrigger } : {}) });
   deps.execution.preapprovalRuntime = runtime;
+  deps.execution.preapprovalEnds = ends;
   deps.execution.mailDraftForApproval = drafts.contentForUpdate;
   deps.execution.mailDraft = async (method, raw, meta) => drafts.kernel(method, raw, meta);
   deps.execution.mailDraftSends = createMailDraftSends({ store: deps.storage.drafts, ownerId: deps.ownerId });

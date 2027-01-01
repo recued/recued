@@ -66,6 +66,13 @@ describe('D-247 D10 — the consent copy', () => {
     expect(line).toContain('(admin)');
   });
 
+  it('names the action in words', () => {
+    const line = recipeConsentLine({
+      ...base, grant_class: 'open_adapter', top_risk: 'destructive', operation_ids: ['acme.shop-orders.order.void'],
+    } as never);
+    expect(line).toContain('lets the AI destroy via “Void order · Shop Orders” (destructive)');
+  });
+
   it('an open adapter says the call STILL ASKS — the grant is ACCESS, not approval', () => {
     // Without the trailing clause, "grants destructive" is read as consent to the
     // act by exactly the owner this copy exists for.

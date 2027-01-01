@@ -152,7 +152,7 @@ const pinParts = (view: ChainCallView, pins: Readonly<Record<string, readonly st
 };
 
 /** One call, as the owner reads it: its name (or, without one, its operation), then whom it
- *  reaches and what it changes ("Send mail · To: ann@example.com"). A recipe's delete is only of what the same run
+ *  reaches and what it changes ("Send an email · To: ann@example.com"). A recipe's delete is only of what the same run
  *  found (`recipe`). */
 export const chainCallLine = (view: ChainCallView, opts: { readonly recipe?: boolean } = {}): string => {
   const signature = view.signature;

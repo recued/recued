@@ -11,7 +11,7 @@
  *  vocabulary is one more copy to fall behind. `AUTH_TYPES` derives from
  *  `CONNECTION_AUTH_TYPES`. */
 
-import { API_FORM_AUTH_TYPES, CONNECTION_SIGNING_SCHEMES } from '@recued/contracts';
+import { API_FORM_AUTH_TYPES, CONNECTION_SIGNING_SCHEMES, accountHandsOutKeys } from '@recued/contracts';
 
 import type { ConnectionSchema } from './types.js';
 
@@ -204,7 +204,9 @@ export const apiSchema: ConnectionSchema = {
       key: 'auth.token_endpoint',
       label: 'Token Endpoint',
       type: 'url',
-      showWhen: ifAuth('oauth2_refresh', 'oauth2_client_credentials'),
+      // D-443 — Zendesk and Shopify hand out keys at the account's own address: Recued knows it.
+      showWhen: (v) => ifAuth('oauth2_refresh')(v)
+        || (ifAuth('oauth2_client_credentials')(v) && !accountHandsOutKeys(v['config.vendor'])),
       placeholder: 'https://oauth.example.com/token',
     },
     // D-218 — AT Protocol session exchange (Bluesky, or any PDS).
@@ -245,7 +247,7 @@ export const apiSchema: ConnectionSchema = {
       type: 'text',
       optional: true,
       showWhen: ifAuth('oauth2_client_credentials'),
-      help: 'What to ask permission for. You can leave this empty.',
+      help: 'What to ask permission for. Left empty, the service decides, and some then allow everything.',
     },
     // R14 — the two fields that let the in-app "Authorize" consent dance run
     // for ANY vendor (not just the registered ones). Optional: leave blank and

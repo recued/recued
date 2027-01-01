@@ -43,6 +43,8 @@ export const createPreapprovalRecipeSources = (deps: PreapprovalRecipeSourceDeps
       // D-319 — a timer is keyed by its dish.
       : target.kind === 'next_auto_run' ? target.key
       : target.kind === 'next_trigger' ? deps.triggers.get(target.key)?.dish_id : null;
+    // D-427 §3.5 — its file is known once it arrives, and a review ahead of the run binds every setting.
+    if (target.kind === 'next_trigger' && deps.triggers.get(target.key)?.fills !== undefined) return null;
     if (boundId) {
       const dish = deps.dishes.get(boundId);
       if (!dish || !dish.enabled || dish.recipe_id !== recipeId || dish.publisher_id !== publisherId) return null;

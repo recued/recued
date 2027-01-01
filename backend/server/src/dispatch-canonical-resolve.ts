@@ -40,6 +40,7 @@ import { CanonicalOpResolutionError, opStepConnectionSlots } from '@recued/recip
 import { fanOutCanonicalSearches, type FanoutConnection } from './canonical-search-fanout.js';
 import type { LiveCatalogVendors } from './connection-convention-families.js';
 import { lowerTwoTierOpSteps, resolvePerSlotOpStepRecipe } from './ingredient-authoring/install-composition.js';
+import { catalogServing, parseCanonicalOp } from './pick-candidates.js';
 import type { ConnectionOperationProfile } from '@recued/contracts';
 import type { PackOpResolution } from '@recued/recipes';
 
@@ -104,6 +105,9 @@ export type DispatchResolveResult =
        *  FIRST unbound variable in slot-derivation order; a multi-slot
        *  recipe converges one ask at a time (doc §1.3 re-run loop). */
       unbound_slot?: { variable: string };
+      /** `reason` is a whole message for the person, with what to do: a pack that is not
+       *  installed, or an operation it no longer has. No connection could change that. */
+      whole?: true;
     };
 
 /** D-320 ruling 20 — the slot variables holding a connection name in `config`. */
@@ -137,7 +141,7 @@ export const resolveCanonicalRecipeForDispatch = (
   try {
     recipe = lowerTwoTierOpSteps(inputRecipe, deps.packs);
   } catch (e) {
-    if (e instanceof CanonicalOpResolutionError) return { ok: false, reason: e.message };
+    if (e instanceof CanonicalOpResolutionError) return { ok: false, reason: e.message, whole: true };
     throw e;
   }
   // D-320 ruling 20 — searches nobody pointed at a connection become one leg per
@@ -179,7 +183,8 @@ export const resolveCanonicalRecipeForDispatch = (
   const catalogBySlotVariable = new Map<string, IngredientManifest>();
   const catalogSlugs: string[] = [];
   for (const variable of slots.variables) {
-    const given = deps.config[variable];
+    // A list read in parts keeps its step, with the setting its one connection was given (`fanOutCanonicalSearches`).
+    const given = deps.config[variable] ?? withFanned.settings?.[variable];
     const connection = typeof given === 'string' && given.length > 0 ? given : deps.recordRouted?.get(variable);
     if (typeof connection !== 'string' || connection.length === 0) {
       return {
@@ -195,15 +200,21 @@ export const resolveCanonicalRecipeForDispatch = (
         reason: `connection '${connection}' has no bound catalog (operation profile) to resolve canonical op-steps against`,
       };
     }
-    const manifest = deps.manifests.get(profile.catalog_slug);
+    const ops = recipe.steps.filter(isCanonicalOpStep)
+      .filter((step) => slots.slotByStepId.get(step.id) === variable)
+      .map((step) => parseCanonicalOp(step.op));
+    // None serves them all: the vendor's own pack, so that the resolve below names what it lacks.
+    const catalogSlug = (catalogServing(profile, ops, deps) ?? catalogServing(profile, [], deps))?.catalog_slug
+      ?? profile.catalog_slug;
+    const manifest = deps.manifests.get(catalogSlug);
     if (manifest === null) {
       return {
         ok: false,
-        reason: `catalog '${profile.catalog_slug}' for connection '${connection}' is not registered`,
+        reason: `catalog '${catalogSlug}' for connection '${connection}' is not registered`,
       };
     }
     catalogBySlotVariable.set(variable, manifest);
-    if (!catalogSlugs.includes(profile.catalog_slug)) catalogSlugs.push(profile.catalog_slug);
+    if (!catalogSlugs.includes(catalogSlug)) catalogSlugs.push(catalogSlug);
   }
 
   // Reuse the install-path ctx-building + rewrite, one context per slot.

@@ -93,6 +93,11 @@ export interface WorkEntitySourceMirrorStore {
     kind: WorkEntitySourceDeclarableKind,
     source_id: string,
   ): Map<string, string>;
+  /** The open tasks of a Source that were neither written nor seen in their app since `before`, the longest ago first. None
+   *  with an edit still to be sent. */
+  listOpenTasksNotSeenSince(source_id: string, before: number): string[];
+  /** The app showed this row just now. Written rows say so by themselves. */
+  markSeen(kind: WorkEntitySourceDeclarableKind, source_id: string, source_record_id: string, now?: number): void;
   /** Tombstone a mirrored row by Source identity (vendor-side delete).
    *  Routes through the store's tombstoning delete so events fire.
    *  False when no live row matched. */
@@ -145,13 +150,22 @@ export const createWorkEntitySourceMirrorStore = (
       `SELECT source_record_id, pending_write_blob FROM ${table}
         WHERE source_id = ? AND source_record_id IS NOT NULL AND pending_write_blob IS NOT NULL`,
     );
+  const seenStmt = (table: string) =>
+    db.prepare(`UPDATE ${table} SET last_seen_at = ? WHERE source_id = ? AND source_record_id = ?`);
+  const openTasksStmt = db.prepare(
+    `SELECT source_record_id FROM ${workEntitySourceRuntimeAdapter('task').table}
+      WHERE source_id = ? AND last_seen_at < ? AND done = 0 AND source_record_id IS NOT NULL
+        AND deleted_at IS NULL AND pending_write_blob IS NULL
+      ORDER BY last_seen_at, source_record_id`,
+  ).pluck();
   const stmts = Object.fromEntries(WORK_ENTITY_SOURCE_RUNTIME_ADAPTER_KINDS.map((kind) => [kind, {
     id: idStmt(workEntitySourceRuntimeAdapter(kind).table),
     hash: hashStmt(workEntitySourceRuntimeAdapter(kind).table),
     pending: pendingStmt(workEntitySourceRuntimeAdapter(kind).table),
+    seen: seenStmt(workEntitySourceRuntimeAdapter(kind).table),
   }])) as Record<
     WorkEntitySourceDeclarableKind,
-    { id: Database.Statement; hash: Database.Statement; pending: Database.Statement }
+    { id: Database.Statement; hash: Database.Statement; pending: Database.Statement; seen: Database.Statement }
   >;
 
   const localRowOf = (
@@ -200,6 +214,12 @@ export const createWorkEntitySourceMirrorStore = (
         }
       }
       return out;
+    },
+
+    listOpenTasksNotSeenSince: (source_id, before) => openTasksStmt.all(source_id, before) as string[],
+
+    markSeen(kind, source_id, source_record_id, now = Date.now()) {
+      stmts[kind].seen.run(now, source_id, source_record_id);
     },
 
     tombstoneBySourceIdentity(kind, source_id, source_record_id, now = Date.now()) {

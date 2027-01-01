@@ -17,6 +17,7 @@ import { PAUSE_LOCAL_METHODS } from '../pause-rpc-local-methods.js';
 import { PAUSE_REFUSED_METHODS } from '../pause-rpc-gate.js';
 import { MCP_RESERVED_RPC_PREFIXES } from '@recued/contracts';
 import { createGoalStore } from '../goals/goal-store.js';
+import { createImportStore } from '../imports/import-store.js';
 import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
 import { createOwnerStorage, dayIn, dayStartIn, type OwnerStorage } from '../owner-storage.js';
 import { KeepFromError } from '../storage/copies-purge.js';
@@ -111,6 +112,14 @@ describe('D-403 slice 1 — what takes space, by kind', () => {
     w.setClock(NOW + 60_001);
     const row = w.storage.read().kinds.find((kind) => kind.kind === 'goals');
     expect(row).toEqual({ kind: 'goals', group: 'yours', label: 'Your goals', items: 1, item_words: 'goals', hold: 'yours' });
+  });
+
+  it('D-437 — lists what imports hold while they are under way, with its size', () => {
+    const imports = createImportStore(w.db, () => NOW), now = () => w.storage.read().kinds.find((kind) => kind.kind === 'imports');
+    expect(now()).toBeUndefined();
+    imports.keep(1, [{ entity: 'client', id: 'c-1', body: '{"name":"Zoë"}' }, { entity: 'client', id: 'c-2', body: '{"name":"Bo"}' }]);
+    w.setClock(NOW + 60_001);
+    expect(now()).toEqual({ kind: 'imports', group: 'activity', label: 'Imports under way', items: 2, item_words: 'records', bytes: 28, hold: 'import' });
   });
 
   it('lists each kind in the owner\'s words, with its items, size, oldest item and growth over 30 days', async () => {

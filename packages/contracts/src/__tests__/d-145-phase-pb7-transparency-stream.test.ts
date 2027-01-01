@@ -1186,11 +1186,11 @@ describe('D-145 PB7 — engine.decoder_unavailable failure event', () => {
     expect(validateTransparencyEvent(missing)).toEqual([]);
     expect(renderTransparencyTemplate(missing))
       .toBe('the provider does not have this AI model — choose another in Settings → AI / Models');
-    // Nor is a model that spent its whole output allowance before answering: its thinking is the lever.
+    // The event records no thinking setting and the provider may have ignored a request to turn it off.
     const outOfRoom = { kind: 'engine.decoder_unavailable', reason: 'output_limit', site: 'initial' } as const;
     expect(validateTransparencyEvent(outOfRoom)).toEqual([]);
-    expect(renderTransparencyTemplate(outOfRoom)).toBe('the AI model used its whole output allowance before it answered, '
-      + 'most likely on thinking — if it keeps happening, turn its thinking off in Settings → AI / Models');
+    expect(renderTransparencyTemplate(outOfRoom)).toBe('the AI model reached its output limit before it could answer'
+      + ' — if this keeps happening, try another model in Settings → AI / Models');
 
     expect(
       renderTransparencyTemplate({

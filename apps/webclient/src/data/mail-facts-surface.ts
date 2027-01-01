@@ -29,6 +29,7 @@ import {
   mailFactTypeVariables,
   type MailFactEmailRef,
   type MailFactEmailStatus,
+  type MailFactNotAskedReason,
   type MailFactPass,
   type MailFactRow,
   type MailFactRowsCursor,
@@ -209,12 +210,14 @@ const PASS_LABEL: Readonly<Record<MailFactPass, string>> = {
   standard: 'Standard',
   rule: 'Your rule',
   ai: 'AI',
+  owner: 'You',
 };
 
 const PASS_HINT: Readonly<Record<MailFactPass, string>> = {
   standard: 'Read from markup or a pattern every sender uses',
   rule: 'Read by a rule in your template',
   ai: 'Filled in by AI',
+  owner: 'You chose it when Recued asked',
 };
 
 /** A run's status now when the run log has it, else how its fire ended. */
@@ -476,6 +479,26 @@ const renderAi = (row: MailFactRow, owned: readonly MailFactTypeSpec[]): string 
   return '';
 };
 
+/** D-444 §10.2 — an email that gave no clear answer: whether the owner is asked, and why not. Nothing is left out unsaid. */
+const NOT_ASKED: Readonly<Record<MailFactNotAskedReason, string>> = {
+  not_a_reply: 'it answers no email',
+  automatic: 'it is an automatic reply',
+  only_thanks: 'it only says thank you',
+  after_the_answer: 'the answer came before it, and the email it answers asks for none of the words',
+  answered_since: 'the same person gave a clear answer after it',
+  template_off: 'its template is off or gone, or no longer asks',
+};
+
+const renderOwnerAsk = ({ fact }: MailFactRow): string => {
+  const owner = fact.owner;
+  if (owner === undefined || owner.state === 'chosen') return '';
+  const text = owner.state === 'asked' ? 'No clear answer. Recued asked you which one it is, and nothing starts until you choose. <a href="#approvals">Open Approvals</a>'
+    : owner.state === 'waiting' ? 'No clear answer. Recued is about to ask you which one it is.'
+      : owner.state === 'none' ? 'No clear answer. You said it is none of them.'
+        : `No clear answer. Recued did not ask you: ${NOT_ASKED[owner.reason]}.`;
+  return `<p class="mail-facts-ai" data-owner-ask="${owner.state}"${owner.state === 'asked' || owner.state === 'waiting' ? ' role="status"' : ''}>${text}</p>`;
+};
+
 const factState = (row: MailFactRow) =>
   row.thing?.variables[MAIL_FACT_STATE_VARIABLE] ?? row.fact.variables[MAIL_FACT_STATE_VARIABLE];
 
@@ -508,6 +531,7 @@ const renderFactValues = (
       : ''}
     ${renderValues(row, owned)}
     ${renderAi(row, owned)}
+    ${renderOwnerAsk(row)}
     ${unpaired(row)
       ? `<p class="mail-facts-unpaired">Unpaired: not joined to a ${e(typeName(row.fact.type, owned).toLowerCase())} and not used by recipes. It may be the same one a template of yours read from this email, and Recued cannot tell which.</p>`
       : ''}
@@ -569,7 +593,7 @@ const renderRuns = (row: MailFactRow): string => {
 const renderCompactRow = (row: MailFactRow, state: FactsState, actionAttr: string, selected: boolean): string => {
   const id = e(row.fact.fact_id);
   const status = factState(row);
-  const statusLabel = waitingForAi(row) ? 'Reading with AI' : unpaired(row) ? 'Unpaired'
+  const statusLabel = waitingForAi(row) ? 'Reading with AI' : row.fact.owner?.state === 'asked' ? 'Waiting for you' : unpaired(row) ? 'Unpaired'
     : typeof status === 'string' ? humanize(status) : '';
   const subject = row.email === null ? 'Email unavailable' : row.email.subject || '(no subject)';
   const at = row.email?.at ?? row.fact.email_at;

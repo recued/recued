@@ -115,11 +115,11 @@
   ],
   "inventory": {
     "operations": 86,
-    "selected_operations": 72,
-    "excluded_operations": 14,
-    "leaf_packs": 8,
-    "workflows": 8,
-    "connections": 6,
+    "selected_operations": 65,
+    "excluded_operations": 21,
+    "leaf_packs": 7,
+    "workflows": 7,
+    "connections": 5,
     "by_source": {
       "control": 56,
       "envd": 6,
@@ -139,44 +139,51 @@
       "PUT": 2
     },
     "by_pack": {
-      "e2b-sandboxes-snapshots": 16,
+      "e2b-sandboxes-snapshots": 18,
       "e2b-templates-tags": 13,
       "e2b-volumes": 4,
       "e2b-volume-content": 6,
-      "e2b-account": 9,
       "e2b-admin": 7,
       "e2b-envd": 4,
       "e2b-envd-rpc": 13
     },
     "selected_by_connection": {
-      "e2b": 33,
-      "e2b_account": 9,
+      "e2b": 35,
       "e2b_admin": 7,
       "e2b_envd": 4,
       "e2b_envd_rpc": 13,
       "e2b_volume": 6
     },
     "selected_by_risk": {
-      "admin": 8,
-      "destructive": 13,
-      "read": 34,
+      "admin": 5,
+      "destructive": 11,
+      "read": 32,
       "write": 17
     },
     "selected_by_approval": {
-      "always": 38,
-      "never": 34
+      "always": 33,
+      "never": 32
     },
-    "raw_json_request_bodies": 32,
-    "exact_decimal_parameters": 20,
+    "raw_json_request_bodies": 29,
+    "exact_decimal_parameters": 21,
     "csv_query_parameters": 2,
-    "synthetic_team_scope_headers": 6,
+    "synthetic_team_scope_headers": 0,
     "binary_get_captures": 2,
-    "json_responses_with_exact_integer_mode": 53,
+    "json_responses_with_exact_integer_mode": 49,
     "unary_connect_json_operations": 13,
     "streaming_connect_exclusions": 4,
     "work_entity_sources": 0
   },
   "exclusion_categories": {
+    "retired_account_token": [
+      "control GET /teams",
+      "control POST /access-tokens",
+      "control DELETE /access-tokens/{accessTokenID}",
+      "control GET /api-keys",
+      "control POST /api-keys",
+      "control PATCH /api-keys/{apiKeyID}",
+      "control DELETE /api-keys/{apiKeyID}"
+    ],
     "deprecated_operation": [
       "control GET /sandboxes/{sandboxID}/logs",
       "control POST /sandboxes/{sandboxID}/resume",
@@ -201,8 +208,15 @@
     ]
   },
   "exclusions": {
+    "control POST /access-tokens": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+    "control DELETE /access-tokens/{accessTokenID}": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+    "control GET /api-keys": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+    "control POST /api-keys": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+    "control PATCH /api-keys/{apiKeyID}": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+    "control DELETE /api-keys/{apiKeyID}": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
     "control GET /sandboxes/{sandboxID}/logs": "The pinned official contract marks this endpoint deprecated and provides a current replacement; advertising both would create an ambiguous stale capability.",
     "control POST /sandboxes/{sandboxID}/resume": "The pinned official contract marks this endpoint deprecated and provides a current replacement; advertising both would create an ambiguous stale capability.",
+    "control GET /teams": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
     "control POST /templates": "The pinned official contract marks this endpoint deprecated and provides a current replacement; advertising both would create an ambiguous stale capability.",
     "control POST /templates/{templateID}": "The pinned official contract marks this endpoint deprecated and provides a current replacement; advertising both would create an ambiguous stale capability.",
     "control PATCH /templates/{templateID}": "The pinned official contract marks this endpoint deprecated and provides a current replacement; advertising both would create an ambiguous stale capability.",
@@ -222,7 +236,8 @@
     "envd_bootstrap": "POST /init is a host-controlled bootstrap seam that can replace envd authentication and routing metadata. Exposing it as a user operation would cross the official public/runtime boundary and weaken fail-closed credential handling.",
     "connect_json": "The official JavaScript SDK creates a Connect transport with useBinaryFormat false. Thirteen unary methods are therefore emitted as POST application/json with Connect-Protocol-Version: 1; four streaming methods remain excluded.",
     "envd_routing": "The official SDK uses https://sandbox.e2b.app with E2b-Sandbox-Id and E2b-Sandbox-Port routing headers in supported server runtimes. Envd connections are deliberately sandbox-scoped and require X-Access-Token even where the envd OpenAPI also permits anonymous access.",
-    "account_auth": "Account operations select the official AuthProvider bearer alternative. Team-scoped operations additionally expose a required X-Team-ID header argument instead of storing a mutable team selector inside the bearer connection.",
+    "account_auth": "The public account token stopped working on 2026-08-01. The two team metrics requests also accept X-API-Key and use the team ID in the path.",
+    "template_list": "The E2B API description checked on 2026-12-30 marks GET /templates deprecated and says it fails above 5,000 templates. GET /v2/templates returns X-Next-Token for the next page.",
     "volume_auth": "The control-plane create/get volume response returns the volume-scoped token that the official SDK stores on Volume and sends as the VolumeJWT bearer at https://api.e2b.app. It remains a distinct connection because this is not the control-plane X-API-Key.",
     "rpc_user_scope": "Authorization is a gateway-locked credential header, so it cannot honestly be exposed as an operation argument. The dedicated e2b_envd_rpc connection carries the official SDK Basic base64(username:) user scope alongside the sandbox ID and envd access token; Basic dXNlcjo= selects the default user.",
     "exact_request_integers": "Every admitted JSON or Connect body is sent as literal body_raw, and scalar path/query integers are emitted from exact decimal-string arguments. Neither route converts an integer literal through JavaScript Number.",
@@ -272,7 +287,7 @@
       "selected_request_media": "application/json",
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
+      "request_body_mode": null,
       "vendor_request_schema_sha256": "53f51b61247668489179bc7bee44171691fc83e6698a299bd6cdb7cdaf66e928",
       "parameters": [],
       "response_media": [
@@ -281,35 +296,23 @@
       "selected_response_media": "application/json",
       "success_status": "201",
       "response_schema_type": "object",
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "access_tokens.post_access_tokens",
-      "emitted_args": [
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "67f6e6e5b109cc91227149be83bb16470ed1108058c717627fe8ff48489acf72"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "control DELETE /access-tokens/{accessTokenID}",
@@ -332,49 +335,27 @@
       "request_body_schema_type": null,
       "request_body_mode": null,
       "vendor_request_schema_sha256": null,
-      "parameters": [
-        {
-          "name": "accessTokenID",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": false,
-          "serialization": "scalar",
-          "emitted_key": "accessTokenID"
-        }
-      ],
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "success_status": "204",
       "response_schema_type": null,
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "access_tokens.delete_access_tokens_access_token_id",
-      "emitted_args": [
-        {
-          "key": "accessTokenID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "static_headers": {
-        "Accept": "application/json"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "3cf14716e440871df9382efbbef02d0dd3da876d18c0833f82a6835b8764b804",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -697,54 +678,30 @@
       "request_body_schema_type": null,
       "request_body_mode": null,
       "vendor_request_schema_sha256": null,
-      "parameters": [
-        {
-          "name": "X-Team-ID",
-          "in": "header",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": true,
-          "serialization": "scalar",
-          "emitted_key": "header.X-Team-ID"
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "array",
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "api_keys.get_api_keys",
-      "emitted_args": [
-        {
-          "key": "header.X-Team-ID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "859b4a89dc83d8f1a8ea5e1bfeb82450fa48903aa1c7ac186f7dcb665f0baefc",
-      "response_schema_sha256": "e10b02aeadb011bf6a4d134e63b293d77d79c2821b61455a1eb524c2d41c90cd"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "control POST /api-keys",
@@ -767,63 +724,32 @@
       "selected_request_media": "application/json",
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
+      "request_body_mode": null,
       "vendor_request_schema_sha256": "b97e71d12d448ed379fb7976c29f1ea0197080be6b6cbf69a23a2582e2f552af",
-      "parameters": [
-        {
-          "name": "X-Team-ID",
-          "in": "header",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": true,
-          "serialization": "scalar",
-          "emitted_key": "header.X-Team-ID"
-        }
-      ],
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "201",
       "response_schema_type": "object",
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "api_keys.post_api_keys",
-      "emitted_args": [
-        {
-          "key": "header.X-Team-ID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "12ef9e1f2ff772cc7dd325a9bf6aaaa6994f07a30c23a8c7239fbc27cb0f21a8",
-      "response_schema_sha256": "c51a6b004a3d07ed944d274792138591e1ca5244b2b9c822d9e4611ad2dd2de4"
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "control PATCH /api-keys/{apiKeyID}",
@@ -846,76 +772,29 @@
       "selected_request_media": "application/json",
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
+      "request_body_mode": null,
       "vendor_request_schema_sha256": "065cda7402e6a17e2b4d44759730f702797796c2cf7002fe58b2e2dda29ed98c",
-      "parameters": [
-        {
-          "name": "apiKeyID",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": false,
-          "serialization": "scalar",
-          "emitted_key": "apiKeyID"
-        },
-        {
-          "name": "X-Team-ID",
-          "in": "header",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": true,
-          "serialization": "scalar",
-          "emitted_key": "header.X-Team-ID"
-        }
-      ],
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "success_status": "200",
       "response_schema_type": null,
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "api_keys.patch_api_keys_api_key_id",
-      "emitted_args": [
-        {
-          "key": "apiKeyID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.X-Team-ID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "02f37945bcbe24149d02f9cf35a4dbdd3f9f2b282d4512d08f5401eb836e0b42",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -939,67 +818,27 @@
       "request_body_schema_type": null,
       "request_body_mode": null,
       "vendor_request_schema_sha256": null,
-      "parameters": [
-        {
-          "name": "apiKeyID",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": false,
-          "serialization": "scalar",
-          "emitted_key": "apiKeyID"
-        },
-        {
-          "name": "X-Team-ID",
-          "in": "header",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": true,
-          "serialization": "scalar",
-          "emitted_key": "header.X-Team-ID"
-        }
-      ],
+      "parameters": [],
       "response_media": [],
       "selected_response_media": null,
       "success_status": "204",
       "response_schema_type": null,
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "api_keys.delete_api_keys_api_key_id",
-      "emitted_args": [
-        {
-          "key": "apiKeyID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "header.X-Team-ID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "static_headers": {
-        "Accept": "application/json"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
       "response_json": null,
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "82f464aea4b4e6d427959e569ba96f734167f1e228172e42c42b721164dbdcc0",
+      "request_schema_sha256": null,
       "response_schema_sha256": null
     },
     {
@@ -2410,27 +2249,23 @@
       "selected_response_media": "application/json",
       "success_status": "200",
       "response_schema_type": "array",
-      "selected": true,
-      "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "op": "auth.get_teams",
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "E2B stopped accepting E2B_ACCESS_TOKEN on 2026-08-01. The operation has no ordinary API key alternative.",
+      "exclusion_category": "retired_account_token",
+      "pack": null,
+      "connection": null,
+      "op": null,
       "emitted_args": [],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
       "request_schema_sha256": null,
-      "response_schema_sha256": "3ddbdf14b96a03a824adcf571ebc167ee2a775afdc1c4179e78c35518ba38ba4"
+      "response_schema_sha256": null
     },
     {
       "key": "control GET /teams/{teamID}/metrics",
@@ -2490,18 +2325,6 @@
           "synthetic": false,
           "serialization": "decimal_string",
           "emitted_key": "query.end"
-        },
-        {
-          "name": "X-Team-ID",
-          "in": "header",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": true,
-          "serialization": "scalar",
-          "emitted_key": "header.X-Team-ID"
         }
       ],
       "response_media": [
@@ -2514,8 +2337,8 @@
       "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
       "exclusion_reason": null,
       "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
+      "pack": "e2b-sandboxes-snapshots",
+      "connection": "e2b",
       "op": "auth.get_teams_team_id_metrics",
       "emitted_args": [
         {
@@ -2533,12 +2356,6 @@
           "key": "query.end",
           "type": "string",
           "required": false
-        },
-        {
-          "key": "header.X-Team-ID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
         }
       ],
       "risk": "read",
@@ -2552,7 +2369,7 @@
       },
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "175642944816390e3a7c7d3854e72a1fed8dc7be1b9cd6e16befba5a679f8cf9",
+      "request_schema_sha256": "ee86f9caa3857ac38d4b15c8ab8799dd2e3a8a9612efa6fab2bb3c285ee8bb45",
       "response_schema_sha256": "018602594777f5db385754f37b87d502b1a264044d28c32b470a5c004f088d38"
     },
     {
@@ -2625,18 +2442,6 @@
           "synthetic": false,
           "serialization": "scalar",
           "emitted_key": "query.metric"
-        },
-        {
-          "name": "X-Team-ID",
-          "in": "header",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "synthetic": true,
-          "serialization": "scalar",
-          "emitted_key": "header.X-Team-ID"
         }
       ],
       "response_media": [
@@ -2649,8 +2454,8 @@
       "admission_reason": "Official finite E2B REST operation with a buildable request, response, origin, and credential channel.",
       "exclusion_reason": null,
       "exclusion_category": null,
-      "pack": "e2b-account",
-      "connection": "e2b_account",
+      "pack": "e2b-sandboxes-snapshots",
+      "connection": "e2b",
       "op": "auth.get_teams_team_id_metrics_max",
       "emitted_args": [
         {
@@ -2673,12 +2478,6 @@
           "key": "query.metric",
           "type": "string",
           "required": true
-        },
-        {
-          "key": "header.X-Team-ID",
-          "type": "string",
-          "required": true,
-          "affects_target": true
         }
       ],
       "risk": "read",
@@ -2692,7 +2491,7 @@
       },
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "8659335a495181643b54c4b0f0aac1193c5affcf67267361ea5b36493910e93d",
+      "request_schema_sha256": "d1be46cb3ac53e6e263b15e902dc50077b7841f9bdfe3965cbbb175e19492e56",
       "response_schema_sha256": "8bd4b8389d3c90652962581db693bf55b76a02501f45e54448b1b88080264c02"
     },
     {
@@ -2701,7 +2500,7 @@
       "protocol": "openapi_rest",
       "method": "GET",
       "contract_path": "/templates",
-      "wire_path": "/templates",
+      "wire_path": "/v2/templates",
       "operation_id": "get_templates",
       "tag": "templates",
       "deprecated": false,
@@ -2730,6 +2529,30 @@
           "synthetic": false,
           "serialization": "scalar",
           "emitted_key": "query.teamID"
+        },
+        {
+          "name": "nextToken",
+          "in": "query",
+          "required": false,
+          "schema_type": "string",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "synthetic": false,
+          "serialization": "scalar",
+          "emitted_key": "query.nextToken"
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "schema_type": "integer",
+          "schema_format": "int32",
+          "style": null,
+          "explode": null,
+          "synthetic": false,
+          "serialization": "decimal_string",
+          "emitted_key": "query.limit"
         }
       ],
       "response_media": [
@@ -2750,6 +2573,16 @@
           "key": "query.teamID",
           "type": "string",
           "required": false
+        },
+        {
+          "key": "query.nextToken",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "query.limit",
+          "type": "string",
+          "required": false
         }
       ],
       "risk": "read",
@@ -2763,7 +2596,7 @@
       },
       "response_capture": null,
       "result_path": null,
-      "request_schema_sha256": "c3ab574430f0dd7a64fab3c86740f93c2ba0a224209f62d21b35fe9985e4013f",
+      "request_schema_sha256": "b275552a518ec25ecd481424c01d4e1405136661ffc1043a8cfc94c0018b4849",
       "response_schema_sha256": "4793d215e5893aa217381ba7b678b330a4ebac45baeb67163f3e0e3966959d07"
     },
     {
@@ -6642,12 +6475,19 @@
       "connection": "e2b",
       "key": "control GET /templates",
       "method": "GET",
-      "path": "/templates",
+      "path": "/v2/templates",
       "op": "templates.get_templates",
       "required_args": [],
-      "configured_args": [],
-      "static_args": {},
-      "supplied_args": [],
+      "configured_args": [
+        "query.nextToken"
+      ],
+      "static_args": {
+        "query.limit": "100"
+      },
+      "supplied_args": [
+        "query.limit",
+        "query.nextToken"
+      ],
       "approval": "never"
     },
     {
@@ -6685,20 +6525,6 @@
         "volumeID",
         "query.path"
       ],
-      "approval": "never"
-    },
-    {
-      "recipe_id": "team-inventory-e2b",
-      "pack": "e2b-account",
-      "connection": "e2b_account",
-      "key": "control GET /teams",
-      "method": "GET",
-      "path": "/teams",
-      "op": "auth.get_teams",
-      "required_args": [],
-      "configured_args": [],
-      "static_args": {},
-      "supplied_args": [],
       "approval": "never"
     },
     {
@@ -6753,13 +6579,13 @@
   "generated": [
     {
       "slug": "e2b-sandboxes-snapshots",
-      "operations": 16,
-      "composition_bytes": 21721
+      "operations": 18,
+      "composition_bytes": 24539
     },
     {
       "slug": "e2b-templates-tags",
       "operations": 13,
-      "composition_bytes": 17129
+      "composition_bytes": 17408
     },
     {
       "slug": "e2b-volumes",
@@ -6770,11 +6596,6 @@
       "slug": "e2b-volume-content",
       "operations": 6,
       "composition_bytes": 9467
-    },
-    {
-      "slug": "e2b-account",
-      "operations": 9,
-      "composition_bytes": 11698
     },
     {
       "slug": "e2b-admin",

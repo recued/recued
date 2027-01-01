@@ -1249,6 +1249,9 @@ const ownerSaves = (opts: ContactWriteOptions): boolean =>
 /** Manual writes can defer their events until a surrounding import commits. */
 export interface ManualContactWriteOptions extends ContactWriteOptions {
   deferNotifications?: (notify: () => void) => void;
+  /** One of the many contacts an import brings (D-437 ruling 3): its event starts no automation
+   *  (`WarehouseEvent.in_drain`); everything else on the bus still hears it. */
+  in_drain?: true;
 }
 
 /** D-138 P1 — input shape for inserting a confirmed-linked platform
@@ -1560,7 +1563,9 @@ export interface ContactStore {
    *  ⛔ Refuses `source: 'manual'` — an import may never claim the user typed it
    *  (that would park a vendor's value at the TOP of the C-2a ladder, where the
    *  user's own typing could never correct it). */
-  createImportedContact(input: ImportedContactInput, now?: number): ContactRecord;
+  createImportedContact(
+    input: ImportedContactInput, now?: number, opts?: Pick<ManualContactWriteOptions, 'in_drain'>,
+  ): ContactRecord;
   /** § A.4.6 — promotion flow. Input is `(contact_id, real email)`;
    *  storage rewrites the email column from the synthetic placeholder
    *  to the real value AND flips `identity_status` to `'verified'`.
@@ -1972,6 +1977,7 @@ export const createContactStore = (
     record_id: string,
     kind: 'created' | 'updated' | 'deleted',
     prev?: Record<string, unknown>,
+    in_drain?: true,
   ): void => {
     if (!bus) return;
     bus.emit({
@@ -1982,6 +1988,7 @@ export const createContactStore = (
       record_id,
       at: nowFn(),
       ...(prev !== undefined ? { prev } : {}),
+      ...(in_drain ? { in_drain } : {}),
     });
   };
 
@@ -1989,7 +1996,7 @@ export const createContactStore = (
     const publish = () => {
       const row = record.contact_id ? getByContactIdStmt.get(record.contact_id) as ContactRow | undefined : undefined;
       const current = row ? rowToRecord(row) : record;
-      if (!opts.silent) emitEvent(current.email, kind, prev);
+      if (!opts.silent) emitEvent(current.email, kind, prev, opts.in_drain);
       if (storeOpts.onContactUpserted) {
         try { storeOpts.onContactUpserted(current); } catch { /* best-effort observer */ }
       }
@@ -3875,6 +3882,7 @@ export const createContactStore = (
   const createImportedContact = (
     input: ImportedContactInput,
     nowOpt?: number,
+    opts: Pick<ManualContactWriteOptions, 'in_drain'> = {},
   ): ContactRecord => {
     const trimmedName = input.name?.trim();
     if (!trimmedName) throw new Error('imported_contact_name_required');
@@ -3945,7 +3953,7 @@ export const createContactStore = (
     // half-written contribution set.
     const row = getStmt.get(email) as ContactRow;
     const record = rowToRecord(row);
-    emitEvent(email, 'created');
+    emitEvent(email, 'created', undefined, opts.in_drain);
     if (storeOpts.onContactUpserted) {
       try { storeOpts.onContactUpserted(record); } catch { /* best-effort */ }
     }

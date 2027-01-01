@@ -243,9 +243,12 @@ describe('records outbox during a restart drain', () => {
   it('holds every delivery while the server is paused, and delivers it once resumed', async () => {
     job('a');
     let paused = true;
+    const listed = vi.spyOn(store, 'listPendingDeliveries');
     await compose({ isServerPaused: () => paused });
     await flush();
     await flush();
+    expect(listed).not.toHaveBeenCalled();
+    listed.mockRestore();
     expect(run.calls).toBe(0);
     expect(store.listOutbox(OWNER, 'pending')).toHaveLength(1);
     expect(store.listPendingDeliveries()[0]!.retry_count).toBe(0);
@@ -303,7 +306,7 @@ describe('records outbox during a restart drain', () => {
     expect(store.listPendingDeliveries()[0]!.retry_count).toBe(0);
   });
 
-  it('a watcher run the restart stopped leaves its delivery pending, with no retry counted', async () => {
+  it.each([false, true])('a watcher run the restart stopped leaves its delivery pending, with no retry counted (paused too: %s)', async (paused) => {
     job('a');
     let draining = false;
     run.impl = async () => {
@@ -311,17 +314,23 @@ describe('records outbox during a restart drain', () => {
       draining = true;
       return { success: false, run_terminated: 'killed', errors: [{ code: 'run_killed', message: 'The run was stopped.' }] };
     };
-    await compose({ isDraining: () => draining });
+    await compose({ isDraining: () => draining, isServerPaused: () => draining && paused });
     await vi.waitFor(() => expect(run.calls).toBe(1));
     await flush();
     expect(store.listOutbox(OWNER, 'pending')).toHaveLength(1);
     expect(store.listPendingDeliveries()[0]!.retry_count).toBe(0);
   });
 
-  it('an owner\'s kill outside a restart still counts as a failed delivery', async () => {
-    job('a');
-    run.impl = async () => ({ success: false, run_terminated: 'killed', errors: [{ code: 'run_killed', message: 'The run was stopped.' }] });
-    await compose({ isDraining: () => false });
-    await vi.waitFor(() => expect(store.listPendingDeliveries()[0]?.retry_count).toBe(1));
+  it('⛔ one the owner stopped is over, in doubt what it did or with Recued paused since: the change does not start it again', async () => {
+    let paused = false;
+    for (const [id, errors] of [['a', []], ['b', [{ code: 'ACTION_DELIVERY_UNCERTAIN', message: 'It may have been sent.' }]], ['c', []]] as const) {
+      job(id);
+      run.impl = async () => { paused = id === 'c'; return { success: false, run_terminated: 'killed', errors }; };
+      await compose({ isDraining: () => false, isServerPaused: () => paused });
+      await vi.waitFor(() => expect(store.listOutbox(OWNER, 'pending')).toEqual([]));
+    }
+    expect(run.calls).toBe(3);
+    const over = [{ recipe_id: watcher.recipe_id, status: 'delivered', last_attempt: { outcome: 'failed' } }];
+    expect(store.listChanges({ owner: OWNER }).changes.map(({ triggered_runs }) => triggered_runs)).toEqual([over, over, over]);
   });
 });

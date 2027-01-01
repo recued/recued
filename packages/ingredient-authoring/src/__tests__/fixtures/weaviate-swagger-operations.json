@@ -1,6 +1,14 @@
 {
   "source": {
     "vendor": "Weaviate",
+    "search": {
+      "stable_tag": "v1.41.3",
+      "commit": "1f4003d784f4902ad66c5a800a6ce8d7064ddaae",
+      "url": "https://raw.githubusercontent.com/weaviate/weaviate/1f4003d784f4902ad66c5a800a6ce8d7064ddaae/openapi-specs/schema.json",
+      "sha256": "70a2025c12a1631cd9dff5c3bb031ca6831fd89f651fd95deb829a801035b03a",
+      "bytes": 494091,
+      "retrieved_on": "2026-12-30"
+    },
     "product": "Weaviate REST API",
     "official_repository": "https://github.com/weaviate/weaviate",
     "stable_tag": "v1.38.4",
@@ -27,24 +35,25 @@
       "swagger_security": "The pinned Swagger declares optional OIDC because deployments are configurable; the pack deliberately requires a secured generic connection.",
       "official_docs": "https://docs.weaviate.io/deploy/configuration/oidc"
     },
-    "documentary_posture": "Every generated leaf points directly at the immutable raw Swagger document from the pinned official Weaviate repository commit. A wire_prefix proof alias removes /v1 because Swagger 2.0 carries that segment in basePath rather than in each path key. The root carries dependencies rather than a second composition."
+    "documentary_posture": "Only the six REST Search requests use the search pin. This newer document proves every route of the query pack. All other requests come from the original pin. A wire_prefix proof alias removes /v1 because Swagger 2.0 carries that segment in basePath rather than in each path key. The root carries dependencies rather than a second composition."
   },
   "inventory": {
-    "paths": 73,
-    "operations": 114,
-    "selected_operations": 108,
-    "excluded_operations": 6,
+    "paths": 79,
+    "operations": 120,
+    "selected_operations": 113,
+    "excluded_operations": 7,
     "leaf_packs": 6,
-    "workflows": 6,
+    "workflows": 7,
     "by_pack": {
       "weaviate-data": 20,
-      "weaviate-query-classification": 5,
-      "weaviate-schema": 23,
+      "weaviate-query-classification": 11,
+      "weaviate-schema": 22,
       "weaviate-backup-replication": 20,
       "weaviate-access-namespaces": 31,
       "weaviate-cluster-service": 9
     },
     "by_tag": {
+      "aggregate": 1,
       "authz": 18,
       "backups": 7,
       "batch": 3,
@@ -61,6 +70,7 @@
       "objects": 19,
       "replication": 10,
       "schema": 24,
+      "search": 5,
       "tokenize": 1,
       "users": 8,
       "well-known": 1
@@ -70,27 +80,28 @@
       "GET": 44,
       "HEAD": 3,
       "PATCH": 2,
-      "POST": 36,
+      "POST": 42,
       "PUT": 10
     },
     "selected_by_risk": {
-      "admin": 22,
+      "admin": 21,
       "destructive": 26,
-      "read": 49,
+      "read": 55,
       "write": 11
     },
     "selected_by_approval": {
-      "always": 59,
-      "never": 49
+      "always": 58,
+      "never": 55
     },
-    "raw_json_request_bodies": 48,
-    "raw_json_object_bodies": 41,
+    "raw_json_request_bodies": 47,
+    "typed_search_bodies": 6,
+    "raw_json_object_bodies": 40,
     "raw_json_array_bodies": 7,
     "exact_decimal_parameters": 3,
-    "csv_query_parameters": 1,
+    "csv_query_parameters": 0,
     "pagination_transport_gaps": 1,
-    "json_responses_with_exact_integer_mode": 108,
-    "non_get_read_operations": 6
+    "json_responses_with_exact_integer_mode": 113,
+    "non_get_read_operations": 12
   },
   "exclusions": {
     "GET /mcp": "The endpoint opens a long-lived text/event-stream MCP transport, not a finite JSON REST response. Use a protocol-aware MCP connection rather than pretending this is an ordinary static REST call.",
@@ -98,13 +109,14 @@
     "DELETE /mcp": "The endpoint terminates an MCP session, but the Swagger operation declares no session identifier or header contract that a static REST binding can prove. Use a protocol-aware MCP connection rather than pretending this is an ordinary static REST call.",
     "HEAD /objects/{className}/{id}": "The REST composition method set does not admit HEAD; the same documented resource has a selected GET operation, so no feature family is lost.",
     "HEAD /objects/{id}": "The REST composition method set does not admit HEAD; the same documented resource has a selected GET operation, so no feature family is lost.",
+    "PUT /schema/{className}/indexes/{propertyName}": "Weaviate v1.41.3 replaced this update with an upsert that requires an index name and can create an index.",
     "HEAD /schema/{className}/tenants/{tenantName}": "The REST composition method set does not admit HEAD; the same documented resource has a selected GET operation, so no feature family is lost."
   },
   "contract_gaps": {
     "mcp_protocol": "GET /mcp is a long-lived SSE transport, POST /mcp is MCP Streamable HTTP/JSON-RPC without a documentary body/session contract, and DELETE /mcp lacks its session identifier in Swagger. All three require a protocol-aware MCP connection and are excluded from static REST.",
     "head_aliases": "Three HEAD existence checks are excluded because the composition REST method set does not admit HEAD. Each exact resource has a selected GET companion, so object and tenant reads remain available.",
     "object_pagination": "GET /objects documents mutually incompatible offset and UUID-after modes; after also conflicts with sort. The operation exposes after, offset, limit, and sort explicitly and does not claim an automatic paginator that would silently choose or combine modes.",
-    "exact_request_integers": "Every admitted JSON body is sent as literal body_raw, and every scalar query integer is emitted from an exact decimal-string argument. Neither route converts the value through JavaScript Number.",
+    "exact_request_integers": "Search bodies use typed fields and safe integers. All other JSON bodies use literal body_raw. Scalar query integers use exact decimal strings.",
     "exact_response_integers": "Every admitted application/json response uses unsafe_integers=string so int64 timestamps, totals, task IDs, and other large integer literals remain exact.",
     "csv_query_array": "Swagger 2.0 defaults the optional tenants array query parameter to CSV serialization. The operation exposes one comma-separated string so the REST adapter does not incorrectly repeat the parameter.",
     "dynamic_origin": "Weaviate Cloud cluster URLs and self-hosted origins vary. The connection is per-org and uses an HTTPS placeholder solely as an enrollment example.",
@@ -6805,91 +6817,27 @@
       "selected_request_media": "application/json",
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "className",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "className",
-          "omitted_reason": null
-        },
-        {
-          "name": "propertyName",
-          "in": "path",
-          "required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "scalar",
-          "emitted_key": "propertyName",
-          "omitted_reason": null
-        },
-        {
-          "name": "tenants",
-          "in": "query",
-          "required": false,
-          "schema_type": "array",
-          "schema_format": null,
-          "collection_format": null,
-          "serialization": "csv_string",
-          "emitted_key": "query.tenants",
-          "omitted_reason": null
-        }
-      ],
+      "request_body_mode": null,
+      "parameters": [],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
       "success_status": "202",
       "response_schema_type": "object",
-      "selected": true,
-      "exclusion_reason": null,
-      "pack": "weaviate-schema",
-      "op": "schema.schema_objects_indexes_update",
-      "emitted_args": [
-        {
-          "key": "className",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "propertyName",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "query.tenants",
-          "type": "string",
-          "required": false,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
+      "selected": false,
+      "exclusion_reason": "Weaviate v1.41.3 replaced this update with an upsert that requires an index name and can create an index.",
+      "pack": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
       "pagination_transport_gap": null,
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "a8c48330a66e3e4a52304c9b2d17b89caa061cf12212c13d9aecffcc2e29b0ca",
-      "response_schema_sha256": "994d76b4ea3870a692e48b19689550707f64f20555b08d636864df49c33850d9"
+      "static_headers": null,
+      "response_json": null,
+      "request_schema_sha256": null,
+      "response_schema_sha256": null
     },
     {
       "key": "POST /schema/{className}/properties",
@@ -8408,6 +8356,745 @@
       },
       "request_schema_sha256": null,
       "response_schema_sha256": "319919a9669f7d0e5c4729d3807bbad191f50e8883df6fdfb0c303ab7676cd27"
+    },
+    {
+      "key": "POST /aggregate/{collection}",
+      "method": "POST",
+      "swagger_path": "/aggregate/{collection}",
+      "wire_path": "/v1/aggregate/{collection}",
+      "document_operation_id": "aggregate",
+      "operation_id": "aggregate",
+      "tags": [
+        "aggregate"
+      ],
+      "tag": "aggregate",
+      "summary": "Aggregate over a collection",
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fields",
+      "parameters": [
+        {
+          "name": "collection",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "collection",
+          "omitted_reason": null
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "exclusion_reason": null,
+      "pack": "weaviate-query-classification",
+      "op": "aggregate.aggregate",
+      "emitted_args": [
+        {
+          "key": "collection",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "body.groupBy",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.returnMetrics",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.where",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "body.limit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.tenant",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "pagination_transport_gap": null,
+      "static_headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "e7f637f1b1bd775601cb4af7ae4a5e1da85d9b084dafecfad5a6018680492afc",
+      "response_schema_sha256": "586491d78aea126db06a575a8411c327376f72f46ce590caff785af8d3a3b177"
+    },
+    {
+      "key": "POST /search/{collection}/bm25",
+      "method": "POST",
+      "swagger_path": "/search/{collection}/bm25",
+      "wire_path": "/v1/search/{collection}/bm25",
+      "document_operation_id": "search.bm25",
+      "operation_id": "search.bm25",
+      "tags": [
+        "search"
+      ],
+      "tag": "search",
+      "summary": "Search a collection with bm25",
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fields",
+      "parameters": [
+        {
+          "name": "collection",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "collection",
+          "omitted_reason": null
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "exclusion_reason": null,
+      "pack": "weaviate-query-classification",
+      "op": "search.search_bm25",
+      "emitted_args": [
+        {
+          "key": "collection",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "body.where",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "body.limit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.offset",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.autoLimit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.returnProperties",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnReferences",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnMetadata",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.tenant",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.consistencyLevel",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.query",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "body.queryProperties",
+          "type": "array",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "pagination_transport_gap": null,
+      "static_headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "d24b4230d5521f3410d116514e2389e5087601056039f53693bca0b31801056d",
+      "response_schema_sha256": "246b1e0ad8b269a8c6585c5a39c3234a35969247cacaa46fc4942e3c57bb6880"
+    },
+    {
+      "key": "POST /search/{collection}/hybrid",
+      "method": "POST",
+      "swagger_path": "/search/{collection}/hybrid",
+      "wire_path": "/v1/search/{collection}/hybrid",
+      "document_operation_id": "search.hybrid",
+      "operation_id": "search.hybrid",
+      "tags": [
+        "search"
+      ],
+      "tag": "search",
+      "summary": "Search a collection with hybrid",
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fields",
+      "parameters": [
+        {
+          "name": "collection",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "collection",
+          "omitted_reason": null
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "exclusion_reason": null,
+      "pack": "weaviate-query-classification",
+      "op": "search.search_hybrid",
+      "emitted_args": [
+        {
+          "key": "collection",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "body.where",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "body.limit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.offset",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.autoLimit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.returnProperties",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnReferences",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnMetadata",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.tenant",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.consistencyLevel",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.query",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "body.alpha",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.fusionType",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.maxVectorDistance",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.queryProperties",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.targetVector",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.vector",
+          "type": "array",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "pagination_transport_gap": null,
+      "static_headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "f77a228f57ec1e095f8f35b6a62edbab685d22cde34e6d6492daa55988d04edd",
+      "response_schema_sha256": "246b1e0ad8b269a8c6585c5a39c3234a35969247cacaa46fc4942e3c57bb6880"
+    },
+    {
+      "key": "POST /search/{collection}/near-object",
+      "method": "POST",
+      "swagger_path": "/search/{collection}/near-object",
+      "wire_path": "/v1/search/{collection}/near-object",
+      "document_operation_id": "search.nearObject",
+      "operation_id": "search.nearObject",
+      "tags": [
+        "search"
+      ],
+      "tag": "search",
+      "summary": "Search a collection with near-object",
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fields",
+      "parameters": [
+        {
+          "name": "collection",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "collection",
+          "omitted_reason": null
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "exclusion_reason": null,
+      "pack": "weaviate-query-classification",
+      "op": "search.search_near_object",
+      "emitted_args": [
+        {
+          "key": "collection",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "body.where",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "body.limit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.offset",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.autoLimit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.returnProperties",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnReferences",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnMetadata",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.tenant",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.consistencyLevel",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "body.certainty",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.distance",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.targetVector",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "pagination_transport_gap": null,
+      "static_headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "8b2c7f4a8506580eaa3aed544cc8aa50855d7ab4ec5a3ead5d0603dd026b277d",
+      "response_schema_sha256": "246b1e0ad8b269a8c6585c5a39c3234a35969247cacaa46fc4942e3c57bb6880"
+    },
+    {
+      "key": "POST /search/{collection}/near-text",
+      "method": "POST",
+      "swagger_path": "/search/{collection}/near-text",
+      "wire_path": "/v1/search/{collection}/near-text",
+      "document_operation_id": "search.nearText",
+      "operation_id": "search.nearText",
+      "tags": [
+        "search"
+      ],
+      "tag": "search",
+      "summary": "Search a collection with near-text",
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fields",
+      "parameters": [
+        {
+          "name": "collection",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "collection",
+          "omitted_reason": null
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "exclusion_reason": null,
+      "pack": "weaviate-query-classification",
+      "op": "search.search_near_text",
+      "emitted_args": [
+        {
+          "key": "collection",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "body.where",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "body.limit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.offset",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.autoLimit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.returnProperties",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnReferences",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnMetadata",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.tenant",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.consistencyLevel",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.query",
+          "type": "array",
+          "required": true
+        },
+        {
+          "key": "body.certainty",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.distance",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.targetVector",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "pagination_transport_gap": null,
+      "static_headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "55c8356ef70566ea26982b53da4e874501efdd880fe46b3858cc8a7be44f111d",
+      "response_schema_sha256": "246b1e0ad8b269a8c6585c5a39c3234a35969247cacaa46fc4942e3c57bb6880"
+    },
+    {
+      "key": "POST /search/{collection}/near-vector",
+      "method": "POST",
+      "swagger_path": "/search/{collection}/near-vector",
+      "wire_path": "/v1/search/{collection}/near-vector",
+      "document_operation_id": "search.nearVector",
+      "operation_id": "search.nearVector",
+      "tags": [
+        "search"
+      ],
+      "tag": "search",
+      "summary": "Search a collection with near-vector",
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fields",
+      "parameters": [
+        {
+          "name": "collection",
+          "in": "path",
+          "required": true,
+          "schema_type": "string",
+          "schema_format": null,
+          "collection_format": null,
+          "serialization": "scalar",
+          "emitted_key": "collection",
+          "omitted_reason": null
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "exclusion_reason": null,
+      "pack": "weaviate-query-classification",
+      "op": "search.search_near_vector",
+      "emitted_args": [
+        {
+          "key": "collection",
+          "type": "string",
+          "required": true,
+          "affects_target": true
+        },
+        {
+          "key": "body.where",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "body.limit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.offset",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.autoLimit",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.returnProperties",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnReferences",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.returnMetadata",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "body.tenant",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.consistencyLevel",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "body.vector",
+          "type": "array",
+          "required": true
+        },
+        {
+          "key": "body.certainty",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.distance",
+          "type": "number",
+          "required": false
+        },
+        {
+          "key": "body.targetVector",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "pagination_transport_gap": null,
+      "static_headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "eaa77dcd727858296cffb88c1711b1bde94365fb002b592c707cac8c58922231",
+      "response_schema_sha256": "246b1e0ad8b269a8c6585c5a39c3234a35969247cacaa46fc4942e3c57bb6880"
     }
   ],
   "workflows": [
@@ -8488,6 +9175,26 @@
       "required_args": [],
       "supplied_args": [],
       "approval": "never"
+    },
+    {
+      "recipe_id": "search-collection-weaviate",
+      "pack": "weaviate-query-classification",
+      "operation_id": "search.hybrid",
+      "method": "POST",
+      "path": "/v1/search/{collection}/hybrid",
+      "op": "search.search_hybrid",
+      "required_args": [
+        "collection",
+        "body.query"
+      ],
+      "supplied_args": [
+        "collection",
+        "body.query",
+        "body.alpha",
+        "body.limit",
+        "body.returnProperties"
+      ],
+      "approval": "never"
     }
   ],
   "generated": [
@@ -8498,13 +9205,13 @@
     },
     {
       "slug": "weaviate-query-classification",
-      "operations": 5,
-      "composition_bytes": 8524
+      "operations": 11,
+      "composition_bytes": 61398
     },
     {
       "slug": "weaviate-schema",
-      "operations": 23,
-      "composition_bytes": 34378
+      "operations": 22,
+      "composition_bytes": 32611
     },
     {
       "slug": "weaviate-backup-replication",

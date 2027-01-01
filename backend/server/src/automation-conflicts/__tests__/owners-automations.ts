@@ -56,6 +56,8 @@ export interface Automation {
   readonly settings?: Record<string, unknown>;
   readonly dish?: Partial<Dish>;
   readonly filter?: Record<string, string>;
+  /** The setting its starts fill in with the file that arrived. */
+  readonly fills?: string;
 }
 
 export const recipeOf = ({ id, steps, on, variables, clock }: Automation): RecipeDefinition => ({
@@ -63,6 +65,13 @@ export const recipeOf = ({ id, steps, on, variables, clock }: Automation): Recip
   ...(on !== undefined ? { event_triggers: on.map((event) => ({ event })) } : {}), ...(clock === true ? { auto_run: { interval: 60 } } : {}),
   prefetch_steps: [], steps, output: { sections: [] },
 } as unknown as RecipeDefinition);
+
+export const FILE_ARRIVED = 'data.file.bank.file.created';
+/** Makes a task named after the file its setting holds. */
+export const taskOfFile = (id: string, more: Partial<Automation> = {}, file = '{{config.file}}'): Automation => ({
+  id, on: [FILE_ARRIVED], variables: { file: { type: 'file_ref' } }, settings: { file: 'file-picked' },
+  steps: [step('open', 'core.storage.file.get', { record_id: file }), step(`make_${id}`, 'core.work-entity.task.create', { title: '{{step.open.filename}}' })], ...more,
+});
 
 /** One that hands each new email to Recued's AI. */
 export const aiOn = (id: string, on: readonly string[], more: Partial<Automation> = {}): Automation => ({
@@ -77,7 +86,7 @@ export const worldOf = (automations: readonly Automation[]): AutomationsWorld =>
   }) as Dish),
   triggers: automations.flatMap((each, at) => (each.on ?? []).map((pattern, nth) => ({
     trigger_id: `t-${each.id}-${nth}`, recipe_id: `r-${each.copyOf ?? each.id}`, publisher_id: 'owner', dish_id: each.id, pattern, enabled: each.off !== true,
-    created_at: at, last_fired_at: null, last_error: null, origin: 'user', ...(each.filter !== undefined ? { filter: each.filter } : {}),
+    created_at: at, last_fired_at: null, last_error: null, origin: 'user', ...(each.filter !== undefined ? { filter: each.filter } : {}), ...(each.fills !== undefined ? { fills: each.fills } : {}),
   }) as unknown as EventTrigger)),
   clocks: automations.filter((each) => each.clock === true).map((each) => ({ id: each.id, dish_id: each.id, enabled: each.off !== true })),
 });

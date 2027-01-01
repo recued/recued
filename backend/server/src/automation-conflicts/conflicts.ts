@@ -55,10 +55,18 @@ export interface AutomationConflictsDeps {
   readonly rehearsalReviewed?: (target: RehearsalTarget, review_id: string) => Promise<RehearsalConfiguration | undefined>;
 }
 
+export interface AutomationChange {
+  readonly method: AutomationConflictChange;
+  readonly request: unknown;
+}
+
 export interface AutomationConflictsReader {
   /** Null: there is no such dish. */
   of(dish_id: string): AutomationConflicts | null;
   ofChange(method: AutomationConflictChange, request: unknown): Promise<AutomationConflicts[]>;
+  /** Of several that are made at once, each on what the one before it left: one yes to a goal's suggestion switches an
+   *  automation on and gives it its first times (D-419 §5.14). A dish made by one is `NEW_DISH_ID` to those after it. */
+  ofChanges(changes: readonly AutomationChange[]): Promise<AutomationConflicts[]>;
 }
 
 type Request = Readonly<Record<string, unknown>>;
@@ -163,7 +171,8 @@ export const createAutomationConflicts = (deps: AutomationConflictsDeps): Automa
         reads: {
           automation_id: dish.dish_id, recipe_id: dish.recipe_id, events, clocked,
           // Its steps hand the email to Recued's AI, which works it within its own limits.
-          touches: works_mail !== undefined ? [] : recipeTouches(recipe, settingsOf(recipe, dish, deps.simulation.groupOverlay), ops),
+          touches: works_mail !== undefined ? [] : recipeTouches(recipe, settingsOf(recipe, dish, deps.simulation.groupOverlay), ops,
+            new Set(rules.flatMap(({ fills }) => fills ?? []))),
           ...(works_mail !== undefined ? { works_mail } : {}),
         },
       };
@@ -174,6 +183,16 @@ export const createAutomationConflicts = (deps: AutomationConflictsDeps): Automa
       if (one?.on === true) others.set(dish.dish_id, one);
     }
     return { others, whole: (dish: Dish) => read(dish, true) };
+  };
+  /** The world with one more change made. Null: it changes nothing, or its handler refuses it. */
+  const changed = async (world: AutomationsWorld, { method, request: body }: AutomationChange): Promise<AutomationsWorld | null> => {
+    const request = isObject(body) ? body : {};
+    if (method !== 'automation.rehearsal.activate') return worldAfter(deps, world, method, request, undefined);
+    const { kind, id } = isObject(request.target) ? request.target : {} as Request;
+    const review_id = text(request.review_id);
+    if ((kind !== 'trigger' && kind !== 'schedule' && kind !== 'timer') || typeof id !== 'string' || review_id === undefined) return null;
+    const configuration = await deps.rehearsalReviewed?.({ kind, id }, review_id);
+    return configuration === undefined ? null : worldAfter(deps, world, method, request, { id, configuration });
   };
   const accounts = (one: One): ReadonlyMap<string, string> => deps.accountsOf?.(one.dish, one.recipe) ?? new Map(Object.entries(one.dish.connections ?? {}));
   const sameAccount = (a: One, b: One) => (): boolean => {
@@ -196,7 +215,7 @@ export const createAutomationConflicts = (deps: AutomationConflictsDeps): Automa
     return [...conflicts].sort((x, y) => at(x) - at(y));
   };
 
-  return {
+  const reader: AutomationConflictsReader = {
     of: (dish_id) => {
       const world = deps.world();
       const dish = world.dishes.find((each) => each.dish_id === dish_id);
@@ -208,27 +227,22 @@ export const createAutomationConflicts = (deps: AutomationConflictsDeps): Automa
         .flatMap((other) => between(one, other).map((conflict) => said(one, [other], conflict)));
       return { dish_id, name: one.name, conflicts: inOrder(one, conflicts) };
     },
-    ofChange: async (method, body) => {
-      const request = isObject(body) ? body : {};
-      let reviewed: { id: string; configuration: RehearsalConfiguration } | undefined;
-      if (method === 'automation.rehearsal.activate') {
-        const { kind, id } = isObject(request.target) ? request.target : {} as Request;
-        const review_id = text(request.review_id);
-        if ((kind !== 'trigger' && kind !== 'schedule' && kind !== 'timer') || typeof id !== 'string' || review_id === undefined) return [];
-        const configuration = await deps.rehearsalReviewed?.({ kind, id }, review_id);
-        if (configuration === undefined) return [];
-        reviewed = { id, configuration };
-      }
+    ofChange: (method, request) => reader.ofChanges([{ method, request }]),
+    ofChanges: async (changes) => {
       const now = deps.world();
-      const next = worldAfter(deps, now, method, request, reviewed);
-      if (next === null) return [];
+      let next = now;
+      for (const change of changes) {
+        const after = await changed(next, change);
+        if (after === null) return [];
+        next = after;
+      }
       const before = readerOf(now).others;
       const after = readerOf(next).others;
-      const changed = [...after.values()].filter((one) => {
+      const differ = [...after.values()].filter((one) => {
         const was = before.get(one.dish.dish_id);
         return was === undefined || JSON.stringify(readable(was)) !== JSON.stringify(readable(one));
       });
-      return changed.flatMap((one) => {
+      return differ.flatMap((one) => {
         const was = before.get(one.dish.dish_id);
         // What they surely did, they can do still. What they could do is told once they surely do.
         const known = new Set(was === undefined ? [] : [...before.values()].filter((other) => other.dish.dish_id !== one.dish.dish_id)
@@ -246,6 +260,7 @@ export const createAutomationConflicts = (deps: AutomationConflictsDeps): Automa
       });
     },
   };
+  return reader;
 };
 
 /** What of an automation the comparison reads, as text can hold it. */

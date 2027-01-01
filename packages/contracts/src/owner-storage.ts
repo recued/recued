@@ -24,9 +24,10 @@ export type StorageKindGroup = (typeof STORAGE_KIND_GROUPS)[number];
  *    is the sealed record an approved answer is checked against. Never purged;
  *  - `history`: what changed in each record, one entry per change (the Records outbox). The change review reads
  *    it, and payments, credits and refunds are checked against it, so it is never purged; only its delivery
- *    receipts go, 30 days after each change finished delivering (the owner, 2026-11-28: "Receipts only"). */
+ *    receipts go, 30 days after each change finished delivering (the owner, 2026-11-28: "Receipts only");
+ *  - `import` (D-437 §4.8): what an import has read and not saved yet. It goes when the import ends. */
 export type StorageKindHold =
-  | 'yours' | 'with_source' | 'resyncs' | 'only_copy' | 'from_folder' | 'not_yet' | 'once' | 'visitor_record' | 'history';
+  | 'yours' | 'with_source' | 'resyncs' | 'only_copy' | 'from_folder' | 'not_yet' | 'once' | 'visitor_record' | 'history' | 'import';
 
 /** One kind of stored data. */
 export interface StorageKindRow {

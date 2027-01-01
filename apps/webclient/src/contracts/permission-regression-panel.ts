@@ -3,6 +3,15 @@ import { parsePermissionDocument, type Conn, type ServerRpcRegistry, type Permis
   type PermissionCase, type PermissionComparison, type PermissionReview, type PermissionSave, type PermissionActivate,
   type PermissionRestore, type PermissionMutation, type PermissionCatalogEntry } from '@recued/contracts';
 
+/** What a saved example checks or a change is about, in the words of the pickers. What this server lists no more keeps its id. */
+export const permissionTargetWords = (catalog: readonly PermissionCatalogEntry[], target: PermissionCase['target'] | string): string => {
+  if (typeof target === 'string') return catalog.find(entry => entry.entry_key === target)?.label ?? target;
+  if (target.kind !== 'operation') return permissionTargetWords(catalog, target.kind === 'collection' ? `data.${target.collection}` : `enrichment.${target.topic}`);
+  // One of an app's actions is named in the example's arguments. Recued's own steps are one action each.
+  const listed = catalog.filter(entry => entry.ingredient === target.ingredient);
+  return (listed.find(entry => entry.operation === target.input.operation) ?? listed.find(entry => entry.operation === undefined))?.label ?? target.ingredient;
+};
+
 /** A kept-alive owner editor. Reads and late replies never discard working edits. */
 export const mountPermissionRegressionPanel = (options: { host: HTMLElement; contractId: string; call: Conn<ServerRpcRegistry>; beginWork?(): () => void; onActivated?(): void }) => {
   const doc = options.host.ownerDocument, root = doc.createElement('section'); root.dataset.permissionWorkbench = ''; options.host.append(root);
@@ -189,8 +198,7 @@ export const mountPermissionRegressionPanel = (options: { host: HTMLElement; con
     node('h4', root, 'Permission examples');
     for (const item of document?.cases ?? []) {
       const article = node('article', root); article.style.cssText = 'border:1px solid currentColor;padding:8px;margin:8px 0;min-width:0';
-      const target = item.target.kind === 'operation' ? item.target.ingredient : item.target.kind === 'collection' ? item.target.collection + ' collection' : item.target.topic + ' topic';
-      node('p', article, `${item.name} · ${target} · ${state.credentials.find(value => value.id === item.credential_id)?.label ?? 'Unavailable credential'}`);
+      node('p', article, `${item.name} · ${permissionTargetWords(state.catalog, item.target)} · ${state.credentials.find(value => value.id === item.credential_id)?.label ?? 'Unavailable credential'}`);
       select(article, 'Expected result for ' + item.name, item.expected, [['allow', 'Allow'], ['ask', 'Ask for approval'], ['deny', 'Deny']], value => edit(valueDoc => { valueDoc.cases.find(row => row.id === item.id)!.expected = value as PermissionCase['expected']; }));
       if (item.target.kind === 'operation') { const details = node('details', article); node('summary', details, 'Example arguments'); const pre = node('pre', details, pretty(item.target.input)); pre.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere'; }
       button(article, 'Remove ' + item.name, () => edit(value => { value.cases = value.cases.filter(row => row.id !== item.id); }));
@@ -216,7 +224,7 @@ export const mountPermissionRegressionPanel = (options: { host: HTMLElement; con
     });
     node('h4', root, 'Proposed grant changes');
     for (const change of document?.changes ?? []) {
-      const label = state.catalog.find(item => item.entry_key === change.entry_key)?.label ?? change.entry_key;
+      const label = permissionTargetWords(state.catalog, change.entry_key);
       node('p', root, `${label}: ${change.granted === null ? 'Clear explicit row; use author default' : change.granted ? 'Grant' : 'Revoke'}`);
       button(root, 'Remove change for ' + label, () => edit(value => { value.changes = value.changes.filter(item => item.entry_key !== change.entry_key); }));
     }
@@ -251,7 +259,7 @@ export const mountPermissionRegressionPanel = (options: { host: HTMLElement; con
     }
     if (review) {
       const section = node('section', root); section.dataset.permissionProof = ''; node('h4', section, 'Review exact grant changes');
-      for (const change of review.changes) node('p', section, `${change.entry_key}: ${change.before === null ? 'Author default' : change.before ? 'Granted' : 'Revoked'} → ${change.after === null ? 'Author default' : change.after ? 'Granted' : 'Revoked'}`);
+      for (const change of review.changes) node('p', section, `${permissionTargetWords(state.catalog, change.entry_key)}: ${change.before === null ? 'Author default' : change.before ? 'Granted' : 'Revoked'} → ${change.after === null ? 'Author default' : change.after ? 'Granted' : 'Revoked'}`);
       impact(section, review.impact); node('p', section, 'This changes live grant rows. It does not approve a held action or restart work.');
       button(section, 'Activate reviewed grants', () => { if (!dirty) void activate(); }, ['savedOnly', 'reviewOnly']);
     }

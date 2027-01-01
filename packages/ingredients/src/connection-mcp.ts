@@ -86,6 +86,7 @@ import type { ConnectionHandlerCtx, ConnectionKindHandler } from './connection.j
 import { IngredientError, type ResolvedCall } from './types.js';
 import { resolveTimeoutMs, isWriteRiskTier } from './timeout.js';
 import { CrossOriginRedirectError, fetchOriginPinned } from './origin-pinned-fetch.js';
+import { limitReached, vendorLimit } from './vendor-limit.js';
 import {
   createEnsureFreshAuth,
   type EnsureFreshAuthDeps,
@@ -2310,19 +2311,20 @@ export const createConnectionMcpHandler = (
       } finally {
         clearTimeout(timer);
       }
+      const limit = vendorLimit(response.status, response.headers, undefined, Date.now());
+      if (limit !== undefined) {
+        discardResponseBody(response);
+        throw limitReached(
+          `connection.mcp: ${record.name} returned ${response.status} ${response.statusText} during version negotiation`,
+          limit,
+          { status: response.status, name: record.name },
+        );
+      }
       if (response.status === 401 || response.status === 403) {
         discardResponseBody(response);
         throw new IngredientError(
           'OAUTH_EXPIRED',
           `connection.mcp: ${record.name} returned ${response.status} ${response.statusText}`,
-          { status: response.status, name: record.name },
-        );
-      }
-      if (response.status === 429) {
-        discardResponseBody(response);
-        throw new IngredientError(
-          'API_RATE_LIMITED',
-          `connection.mcp: ${record.name} rate limited during version negotiation (429)`,
           { status: response.status, name: record.name },
         );
       }
@@ -2776,17 +2778,18 @@ export const createConnectionMcpHandler = (
         if (clientPool.get(record.pk) === client) clientPool.delete(record.pk);
         return dispatch(record, params, call, ctx, true);
       }
+      const limit = vendorLimit(response.status, response.headers, undefined, Date.now());
+      if (limit !== undefined) {
+        throw limitReached(
+          `connection.mcp: ${record.name} returned ${response.status} ${response.statusText}`,
+          limit,
+          { status: response.status, name: record.name },
+        );
+      }
       if (response.status === 401 || response.status === 403) {
         throw new IngredientError(
           'OAUTH_EXPIRED',
           `connection.mcp: ${record.name} returned ${response.status} ${response.statusText}`,
-          { status: response.status, name: record.name },
-        );
-      }
-      if (response.status === 429) {
-        throw new IngredientError(
-          'API_RATE_LIMITED',
-          `connection.mcp: ${record.name} rate limited (429)`,
           { status: response.status, name: record.name },
         );
       }

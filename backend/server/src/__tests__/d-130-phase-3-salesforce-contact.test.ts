@@ -3,7 +3,7 @@
  *  Covers:
  *  - `buildContactSoql` cursor-aware SOQL composition (canonical field
  *    projection + first-run no-WHERE + subsequent-run cursor filter +
- *    monotonic ASC ordering + LIMIT cap).
+ *    monotonic ASC ordering).
  *  - `computeContactHash` determinism + sensitivity to canonical fields
  *    (email/lifecycle_stage/owner/account_id) + insensitivity to
  *    LastActivityDate (intentionally excluded — bumps shouldn't trigger
@@ -147,26 +147,22 @@ describe('D-130 P3 — canonicalizeContactEmail', () => {
 
 describe('D-130 P3 — buildContactSoql', () => {
   it('emits a SELECT projecting every canonical SALESFORCE_CONTACT_FIELDS entry', () => {
-    const soql = buildContactSoql(0, 200);
+    const soql = buildContactSoql(0);
     expect(soql).toContain(`SELECT ${SALESFORCE_CONTACT_FIELDS.join(', ')}`);
     expect(soql).toContain('FROM Contact');
   });
 
   it('omits the WHERE clause on first run (cursor=0)', () => {
-    expect(buildContactSoql(0, 200)).not.toContain('WHERE');
+    expect(buildContactSoql(0)).not.toContain('WHERE');
   });
 
   it('emits a WHERE LastModifiedDate >= <iso> filter on subsequent runs', () => {
     const cursor = Date.parse('2026-04-01T00:00:00.000Z');
-    expect(buildContactSoql(cursor, 200)).toContain('WHERE LastModifiedDate >= 2026-04-01T00:00:00.000Z');
+    expect(buildContactSoql(cursor)).toContain('WHERE LastModifiedDate >= 2026-04-01T00:00:00.000Z');
   });
 
   it('orders ASC by LastModifiedDate so the harness can advance the cursor monotonically', () => {
-    expect(buildContactSoql(0, 200)).toContain('ORDER BY LastModifiedDate ASC');
-  });
-
-  it('caps to LIMIT <pageLimit> for budget-bounded paging', () => {
-    expect(buildContactSoql(0, 50)).toContain('LIMIT 50');
+    expect(buildContactSoql(0)).toContain('ORDER BY LastModifiedDate ASC');
   });
 });
 
@@ -334,7 +330,7 @@ describe('D-130 P3 — SalesforceContactReconciler.listUpdatedSince', () => {
     });
 
     const out: Array<{ id: string; modified_at: number }> = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
       out.push({ id: slim.id, modified_at: slim.modified_at });
     }
 
@@ -364,7 +360,7 @@ describe('D-130 P3 — SalesforceContactReconciler.listUpdatedSince', () => {
     });
 
     const ids: string[] = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
       ids.push(slim.id);
     }
     expect(ids).toEqual(['salesforce_contact_acme-salesforce_good']);
@@ -383,7 +379,7 @@ describe('D-130 P3 — SalesforceContactReconciler.listUpdatedSince', () => {
       },
     });
     const cursor = Date.parse('2026-04-15T12:00:00.000Z');
-    for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), cursor, 200)) {
+    for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), cursor)) {
       // exhaust
     }
     expect(seenUrls[0]).toContain(encodeURIComponent('WHERE LastModifiedDate >= 2026-04-15T12:00:00.000Z'));
@@ -423,7 +419,7 @@ describe('D-130 P3 — SalesforceContactReconciler.listUpdatedSince', () => {
 
     const conn = sampleSalesforceConnection();
     let firstSlim: SalesforceContactSlimRecord | undefined;
-    for await (const slim of reconciler.listUpdatedSince(conn, 0, 10)) {
+    for await (const slim of reconciler.listUpdatedSince(conn, 0)) {
       firstSlim = slim;
       break;
     }
@@ -560,7 +556,7 @@ describe('D-338 §10 — a Salesforce contact\'s birthday, where the org shows i
   /** SOQL's answer for a column the connected user may not see: a 400, which echoes the query
    *  first (so it names `Birthdate` whenever it was asked for; its words are never read). */
   const refusedFor = (column: string): Response => new Response(JSON.stringify([{
-    message: `\n${buildContactSoql(0, 200, { birthdate: true })}\n${' '.repeat(40)}^\nERROR at Row:1:Column:200\n`
+    message: `\n${buildContactSoql(0, { birthdate: true })}\n${' '.repeat(40)}^\nERROR at Row:1:Column:200\n`
       + `No such column '${column}' on entity 'Contact'. If you are attempting to use a custom field, be sure to `
       + "append the '__c' after the custom field name. Please reference your WSDL or the describe call for the "
       + 'appropriate names.',
@@ -570,9 +566,9 @@ describe('D-338 §10 — a Salesforce contact\'s birthday, where the org shows i
     new Response(JSON.stringify({ records, done: true }), { status: 200 });
 
   it('asks for Birthdate beyond the canonical fields, which the PushTopic Query is made from too', () => {
-    expect(buildContactSoql(0, 200, { birthdate: true }))
+    expect(buildContactSoql(0, { birthdate: true }))
       .toContain(`SELECT ${SALESFORCE_CONTACT_FIELDS.join(', ')}, Birthdate FROM Contact`);
-    expect(buildContactSoql(0, 200)).not.toContain('Birthdate');
+    expect(buildContactSoql(0)).not.toContain('Birthdate');
     expect(SALESFORCE_CONTACT_FIELDS).not.toContain('Birthdate');
   });
 
@@ -600,7 +596,7 @@ describe('D-338 §10 — a Salesforce contact\'s birthday, where the org shows i
       },
     });
     const metas: unknown[] = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) metas.push(reconciler.toMeta(slim));
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) metas.push(reconciler.toMeta(slim));
     expect(urls).toHaveLength(1);
     expect(decodeURIComponent(urls[0]!)).toContain(', Birthdate FROM Contact');
     expect(metas).toMatchObject([{ birthday: BIRTHDAY }]);
@@ -622,7 +618,7 @@ describe('D-338 §10 — a Salesforce contact\'s birthday, where the org shows i
     });
     const walk = async (): Promise<string[]> => {
       const ids: string[] = [];
-      for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) ids.push(slim.id);
+      for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) ids.push(slim.id);
       return ids;
     };
     expect(await walk()).toEqual(['salesforce_contact_acme-salesforce_003A0000005XYZAB']);
@@ -648,7 +644,7 @@ describe('D-338 §10 — a Salesforce contact\'s birthday, where the org shows i
       },
     });
     const walk = async (): Promise<void> => {
-      for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+      for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
         // exhaust
       }
     };
@@ -669,7 +665,7 @@ describe('D-338 §10 — a Salesforce contact\'s birthday, where the org shows i
       },
     });
     const walk = async (): Promise<void> => {
-      for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+      for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
         // exhaust
       }
     };

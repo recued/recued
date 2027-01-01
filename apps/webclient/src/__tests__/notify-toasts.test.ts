@@ -55,7 +55,7 @@ interface FakeElement {
   closest(selector: string): FakeElement | null;
   contains(candidate: FakeElement): boolean;
   focus?: () => void;
-  click(): void;
+  click(event?: object): void;
 }
 
 const makeFakeElement = (tagName: string): FakeElement => {
@@ -124,8 +124,8 @@ const makeFakeElement = (tagName: string): FakeElement => {
       if (candidate === el) return true;
       return el.children.some((child) => child.contains(candidate));
     },
-    click() {
-      for (const fn of el.listeners.get('click') ?? []) fn({ target: el });
+    click(event = {}) {
+      for (const fn of el.listeners.get('click') ?? []) fn({ target: el, ...event });
     },
   };
   return el;
@@ -784,6 +784,20 @@ describe('D-325 reminder toasts', () => {
   });
 });
 
+
+// 2027-01-01, the owner: *"yes fix"*. Until then "Open" did nothing on the page it leads to.
+it('closes on "Open" when its page is the one that is shown, and stays when it leads elsewhere or to another tab', () => {
+  const asked: string[] = [], onClose = vi.fn(), here = '#approvals/preapproval/run-1';
+  const { host, toasts } = mount({ openedHere: href => { asked.push(href); return href === here; } });
+  const press = (link_url: string, event: object = {}) => {
+    const id = toasts.push({ text: 'It failed.', sticky: true, link_url, onClose })!;
+    findAllByAttr(host, 'href')[0]!.click({ button: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...event });
+    const open = toasts.getToasts().some(toast => toast.id === id); toasts.dismiss(id); return open ? 'stays' : 'closes';
+  };
+  expect([press(here), press('#approvals/preapproval/run-2'), press(here, { metaKey: true }), press(here, { button: 1 })])
+    .toEqual(['closes', 'stays', 'stays', 'stays']);
+  expect([asked, onClose.mock.calls.length]).toEqual([[here, '#approvals/preapproval/run-2'], 1]);
+});
 
 describe('a question the app itself asks', () => {
   const ask = (over: Partial<Parameters<ReturnType<typeof mountNotifyToasts>['push']>[0]> = {}) => ({

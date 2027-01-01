@@ -110,10 +110,10 @@ describe('records import — csv_ref', () => {
     (db.prepare('SELECT count(*) AS n FROM core_records').get() as { n: number }).n;
 
   describe('the temp backing is admitted, end to end', () => {
-    it('a same-run temp CSV imports, and the RESULT carries counts, not the file', () => {
+    it('a same-run temp CSV imports, and the RESULT carries counts, not the file', async () => {
       const id = freshRun('happy');
       const ref = produceTempCsv(id);
-      const r = run(id)(call({ csv_ref: ref, spec: SPEC })) as RecordsImportResult;
+      const r = await run(id)(call({ csv_ref: ref, spec: SPEC })) as RecordsImportResult;
       expect(r.rows_read).toBe(2);
       expect(r.written).toBe(2);
       expect(r.failed).toBe(0);
@@ -134,14 +134,14 @@ describe('records import — csv_ref', () => {
       expect(JSON.stringify(r)).not.toContain('coffee');
     });
 
-    it('⚠ the result does not grow with the file — 100x the rows, same size back', () => {
+    it('⚠ the result does not grow with the file — 100x the rows, same size back', async () => {
       const small = freshRun('small');
       const large = freshRun('large');
       const body = ['Date,Detail,Amt', ...Array.from(
         { length: 200 }, (_, i) => `0${(i % 9) + 1}-Jan,row${i},${i}.50`,
       )].join('\n');
-      const a = run(small)(call({ csv_ref: produceTempCsv(small), spec: SPEC })) as RecordsImportResult;
-      const b = run(large)(
+      const a = await run(small)(call({ csv_ref: produceTempCsv(small), spec: SPEC })) as RecordsImportResult;
+      const b = await run(large)(
         call({ csv_ref: produceTempCsv(large, body, 'big.csv'), spec: SPEC }),
       ) as RecordsImportResult;
       expect(b.rows_read).toBe(200);
@@ -152,15 +152,15 @@ describe('records import — csv_ref', () => {
       expect(JSON.stringify(b)).not.toContain('row17');
     });
 
-    it('reports source_sha256 of the exact bytes, because the audit row cannot', () => {
+    it('reports source_sha256 of the exact bytes, because the audit row cannot', async () => {
       const id = freshRun('sha');
-      const r = run(id)(call({ csv_ref: produceTempCsv(id), spec: SPEC })) as RecordsImportResult;
+      const r = await run(id)(call({ csv_ref: produceTempCsv(id), spec: SPEC })) as RecordsImportResult;
       expect(r.source_sha256).toBe(createHash('sha256').update(CSV, 'utf8').digest('hex'));
     });
 
-    it('⚠ a dry run still dereferences, writes nothing, and still reports the hash', () => {
+    it('⚠ a dry run still dereferences, writes nothing, and still reports the hash', async () => {
       const id = freshRun('dry');
-      const r = run(id)(
+      const r = await run(id)(
         call({ csv_ref: produceTempCsv(id), spec: SPEC, dry_run: true }),
       ) as RecordsImportResult;
       expect(r.dry_run).toBe(true);
@@ -171,88 +171,88 @@ describe('records import — csv_ref', () => {
       expect(r.source_sha256).toBe(createHash('sha256').update(CSV, 'utf8').digest('hex'));
     });
 
-    it('csv text still works and reports NO hash — the two paths stay distinguishable', () => {
+    it('csv text still works and reports NO hash — the two paths stay distinguishable', async () => {
       const id = freshRun('text');
-      const r = run(id)(call({ csv: CSV, spec: SPEC })) as RecordsImportResult;
+      const r = await run(id)(call({ csv: CSV, spec: SPEC })) as RecordsImportResult;
       expect(r.written).toBe(2);
       expect(r.source_sha256).toBeUndefined();
     });
   });
 
   describe('⛔⛔ the backings that are REFUSED, each for its own reason', () => {
-    it('refuses a durable data.file record id and names the route that works', () => {
+    it('refuses a durable data.file record id and names the route that works', async () => {
       const id = freshRun('cas');
       // The exact value every shipped import recipe holds in `{{config.file}}`.
-      expect(() => run(id)(call({ csv_ref: 'file_01HZY3QK', spec: SPEC })))
-        .toThrow(/not a data\.file record id/);
-      expect(() => run(id)(call({ csv_ref: 'file_01HZY3QK', spec: SPEC })))
-        .toThrow(/core\.storage\.data-file-read/);
+      await expect(run(id)(call({ csv_ref: 'file_01HZY3QK', spec: SPEC })))
+        .rejects.toThrow(/not a data\.file record id/);
+      await expect(run(id)(call({ csv_ref: 'file_01HZY3QK', spec: SPEC })))
+        .rejects.toThrow(/core\.storage\.data-file-read/);
       expect(rowCount()).toBe(0);
     });
 
-    it('refuses a {slug, path} instance address — ambient reach over any enrolled instance', () => {
+    it('refuses a {slug, path} instance address — ambient reach over any enrolled instance', async () => {
       const id = freshRun('slug');
-      expect(() => run(id)(call({ csv_ref: { slug: 'drop', path: 'in/statement.csv' }, spec: SPEC })))
-        .toThrow(/not a \{slug, path\} instance address/);
+      await expect(run(id)(call({ csv_ref: { slug: 'drop', path: 'in/statement.csv' }, spec: SPEC })))
+        .rejects.toThrow(/not a \{slug, path\} instance address/);
       expect(rowCount()).toBe(0);
     });
 
-    it('refuses a half-formed temp ref rather than reading it', () => {
+    it('refuses a half-formed temp ref rather than reading it', async () => {
       const id = freshRun('half');
       // `backing` right, `mime_type` missing — `isTempFileRef` validates the FULL
       // shape precisely so a consumer gets a clean reject, not a crash downstream.
-      expect(() => run(id)(call({
+      await expect(run(id)(call({
         csv_ref: { backing: 'temp', path: '/tmp/x.csv', filename: 'x.csv' }, spec: SPEC,
-      }))).toThrow(/must be a run-scoped temp file_ref/);
+      }))).rejects.toThrow(/must be a run-scoped temp file_ref/);
     });
 
-    it('⚠ refuses csv AND csv_ref together rather than preferring one', () => {
+    it('⚠ refuses csv AND csv_ref together rather than preferring one', async () => {
       const id = freshRun('both');
       // A caller that passed both meant one of them; resolving by precedence
       // silently imports the wrong file.
-      expect(() => run(id)(call({ csv: CSV, csv_ref: produceTempCsv(id), spec: SPEC })))
-        .toThrow(/csv OR csv_ref, not both/);
+      await expect(run(id)(call({ csv: CSV, csv_ref: produceTempCsv(id), spec: SPEC })))
+        .rejects.toThrow(/csv OR csv_ref, not both/);
       expect(rowCount()).toBe(0);
     });
   });
 
   describe('⛔⛔ confinement — the input-side guard that makes the unconfined sink survivable', () => {
-    it('refuses a path outside the run scratch root', () => {
+    it('refuses a path outside the run scratch root', async () => {
       const id = freshRun('escape');
       allocateRunScratchDir(id); // the root must exist, or the earlier check fires
       const outside = join(process.cwd(), 'package.json');
-      expect(() => run(id)(call({
+      await expect(run(id)(call({
         csv_ref: { backing: 'temp', path: outside, mime_type: 'text/csv', filename: 'p.json' },
         spec: SPEC,
-      }))).toThrow(/escapes the run-scratch root/);
+      }))).rejects.toThrow(/escapes the run-scratch root/);
       expect(rowCount()).toBe(0);
     });
 
-    it("refuses another run's temp file — a ref is confined to the run that produced it", () => {
+    it("refuses another run's temp file — a ref is confined to the run that produced it", async () => {
       const mine = freshRun('mine');
       const theirs = freshRun('theirs');
       const ref = produceTempCsv(theirs);
       allocateRunScratchDir(mine);
-      expect(() => run(mine)(call({ csv_ref: ref, spec: SPEC })))
-        .toThrow(/escapes the run-scratch root/);
+      await expect(run(mine)(call({ csv_ref: ref, spec: SPEC })))
+        .rejects.toThrow(/escapes the run-scratch root/);
       expect(rowCount()).toBe(0);
     });
 
-    it('refuses a ref that outlived its run (the root is gone)', () => {
+    it('refuses a ref that outlived its run (the root is gone)', async () => {
       const id = freshRun('outlived');
       const ref = produceTempCsv(id);
       cleanupRunScratch(id);
-      expect(() => run(id)(call({ csv_ref: ref, spec: SPEC })))
-        .toThrow(/must not outlive its run/);
+      await expect(run(id)(call({ csv_ref: ref, spec: SPEC })))
+        .rejects.toThrow(/must not outlive its run/);
     });
 
-    it('⛔ FAILS CLOSED with no run scope — an empty run_id must not read the shared parent', () => {
+    it('⛔ FAILS CLOSED with no run scope — an empty run_id must not read the shared parent', async () => {
       const id = freshRun('noscope');
       const ref = produceTempCsv(id);
       // `runScratchRoot('')` is the parent under which EVERY run's files live.
       expect(runScratchRoot('')).not.toBe(runScratchRoot(id));
-      expect(() => run('')(call({ csv_ref: ref, spec: SPEC })))
-        .toThrow(/requires a run scope/);
+      await expect(run('')(call({ csv_ref: ref, spec: SPEC })))
+        .rejects.toThrow(/requires a run scope/);
     });
   });
 
@@ -266,11 +266,11 @@ describe('records import — csv_ref', () => {
      *  nothing is written when it fires. */
     const filler = (bytes: number): string => `Date,Detail,Amt\n01-Jan,${'x'.repeat(bytes - 26)},1\n`;
 
-    it('refuses a file past the ceiling before any row is planned', () => {
+    it('refuses a file past the ceiling before any row is planned', async () => {
       const id = freshRun('ceiling');
       const ref = produceTempCsv(id, filler(RECORDS_IMPORT_MAX_CSV_BYTES + 1), 'huge.csv');
-      expect(() => run(id)(call({ csv_ref: ref, spec: SPEC })))
-        .toThrow(/past the \d+-byte ceiling/);
+      await expect(run(id)(call({ csv_ref: ref, spec: SPEC })))
+        .rejects.toThrow(/past the \d+-byte ceiling/);
       expect(rowCount()).toBe(0);
     });
 
@@ -317,37 +317,37 @@ describe('records import — csv_ref', () => {
      *  reclaim ran at the pause, the bytes would be gone by the time they say
      *  yes — and every one of the tests above would still pass, because none of
      *  them holds. These two drive the real reclaim decision either way. */
-    it('survives the hold: produce → pause → owner approves → the import reads it', () => {
+    it('survives the hold: produce → pause → owner approves → the import reads it', async () => {
       const id = freshRun('held');
       const ref = produceTempCsv(id);
       // The run stops to ask. `resumablePause: true` is what the handler's
       // run-end `finally` passes for a durably-checkpointed hold.
       reclaimRunScratchUnlessResumable(id, true);
       // ... the owner approves, and the run resumes under the SAME run_id.
-      const r = run(id)(call({ csv_ref: ref, spec: SPEC })) as RecordsImportResult;
+      const r = await run(id)(call({ csv_ref: ref, spec: SPEC })) as RecordsImportResult;
       expect(r.written).toBe(2);
       expect(rowCount()).toBe(2);
     });
 
-    it('⚠ but a TERMINAL end does reclaim — so the arm above is not vacuous', () => {
+    it('⚠ but a TERMINAL end does reclaim — so the arm above is not vacuous', async () => {
       // Same shape, terminal flag. If the reclaim were a no-op the assertion
       // above would pass on a function that never cleans, and a temp ref could
       // outlive its run — the D-185 §3.4 invariant, inverted.
       const id = freshRun('terminal-import');
       const ref = produceTempCsv(id);
       reclaimRunScratchUnlessResumable(id, false);
-      expect(() => run(id)(call({ csv_ref: ref, spec: SPEC })))
-        .toThrow(/must not outlive its run/);
+      await expect(run(id)(call({ csv_ref: ref, spec: SPEC })))
+        .rejects.toThrow(/must not outlive its run/);
       expect(rowCount()).toBe(0);
     });
   });
 
   describe('⛔⛔ the store fails closed when the dereference never ran', () => {
-    it('refuses a csv_ref that reached the store, naming the missing composition', () => {
+    it('refuses a csv_ref that reached the store, naming the missing composition', async () => {
       // A host that wired the store WITHOUT the factory. Without this guard the
       // caller gets "import requires csv text" and goes looking at their args.
-      expect(() => store.execute(call({ csv_ref: { backing: 'temp' }, spec: SPEC }) as never))
-        .toThrow(/never dereferenced/);
+      await expect(store.execute(call({ csv_ref: { backing: 'temp' }, spec: SPEC }) as never))
+        .rejects.toThrow(/never dereferenced/);
       expect(rowCount()).toBe(0);
     });
   });

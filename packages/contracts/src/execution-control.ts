@@ -171,7 +171,7 @@ export interface ActiveExecutionEntry {
   risk?: RiskTier;
   effect?: string;
   step_id?: string;
-  /** What that step does, as its approval names it ("Send mail"), from its ingredient's manifest.
+  /** What that step does, as its approval names it ("Send an email").
    *  Absent between steps and for a step with no name. Display only, as `recipe_name`. */
   step_name?: string;
   /** The lane this entry occupies / waits on; absent for a detached-job. */
@@ -211,7 +211,7 @@ export const activeEntryRecipeTitle = (
 };
 
 /** A running entry as Live control and the messenger's list name it: its recipe
- *  (`activeEntryRecipeTitle`) and what the step it is on does ("Weekly digest · Send mail"). An
+ *  (`activeEntryRecipeTitle`) and what the step it is on does ("Weekly digest · Send an email"). An
  *  entry an older server sent keeps its step's id ("daily-brief · summarize"). */
 export const activeEntryTitle = (
   entry: Pick<ActiveExecutionEntry, 'recipe_id' | 'recipe_name' | 'recipe_inline' | 'intent' | 'step_id' | 'step_name'>,

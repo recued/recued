@@ -1,5 +1,5 @@
 import { withCollectionAuthenticationLock } from '../../collection-authentication-locks.js';
-import { purgeBorrowedOAuthCursors } from '../oauth-cursor-cleanup.js';
+import { OAUTH_SIGN_IN_KEYS, purgeBorrowedOAuthCursors } from '../oauth-cursor-cleanup.js';
 import { awaitCaughtUp, RESYNC_WAIT_MS } from '../resync-wait.js';
 import { collectionOAuthBinding, collectionOAuthSourceName } from '../../collection-oauth-sources.js';
 /** D-127 wire-up — `collection.mail.*` enroll rpc handlers.
@@ -1034,11 +1034,7 @@ const deleteMail = async (deps: MailEnrollDeps, slug: string): Promise<{ ok: tru
       && collectionOAuthBinding(deps.instances.get('calendar', slug)?.config ?? {}) === undefined;
     if (!sharedWithCalendar) {
       const prefix = oauthKeyPrefix(existing.adapter_type as OAuthProvider, slug);
-      await deps.accountStore.delete(`${prefix}.access_token`);
-      await deps.accountStore.delete(`${prefix}.refresh_token`);
-      await deps.accountStore.delete(`${prefix}.expires_at`);
-      await deps.accountStore.delete(`${prefix}.granted_scopes`);
-      await deps.accountStore.delete(`${prefix}.grant_generation`);
+      for (const key of OAUTH_SIGN_IN_KEYS) await deps.accountStore.delete(`${prefix}.${key}`);
     }
   }
   deps.instances.delete('mail', slug);

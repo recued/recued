@@ -558,6 +558,51 @@ describe('collection.calendar.list / update / delete', () => {
   it('delete returns not_found for unknown slug', async () => {
     await expect(handleCalendarDelete(h.deps, { slug: 'nope' })).rejects.toMatchObject({ code: 'not_found' });
   });
+
+  // "Recued stops syncing this … account and forgets its sign-in", says the question before a removal.
+  const signIn = (account: string) => Object.fromEntries(['access_token', 'refresh_token', 'expires_at', 'granted_scopes', 'grant_generation']
+    .map((key) => [`${account}.${key}`, key]));
+  const left = (): string[] => [...h.account.data.keys()].sort();
+  const keep = (account: string, more: Record<string, string> = {}): void => {
+    for (const [key, value] of Object.entries({ ...signIn(account), ...more })) h.account.data.set(key, value);
+  };
+  const account = (platform: 'mail' | 'calendar', slug: string, adapter_type: string, config: Record<string, unknown> = {}): void => {
+    h.instances.upsert({ platform, slug, adapter_type, config, caps: { ...FULL_PROBED } as CalendarCollectionCaps, auth_state: 'healthy', last_synced_at: null });
+  };
+
+  it('a removed Google calendar takes its sign-in with it, and its place in the list of changes', async () => {
+    keep('gcal.work', { 'gcal.work.sync_token.primary': 's', 'gcal.work.sync_token.primary.listed_at': '1' });
+    const others = ['gcal.work2', 'gmail.work', 'graph.work'];
+    for (const other of others) keep(other);
+    account('mail', 'work', 'graph'); // a Microsoft mailbox of the same name has a sign-in of its own
+    await handleCalendarDelete(h.deps, { slug: 'work' });
+    expect(left()).toEqual(others.flatMap((other) => Object.keys(signIn(other))).sort());
+  });
+
+  it('so does a removed Microsoft calendar, where no mailbox of its name uses the same sign-in', async () => {
+    account('calendar', 'team', 'graph'); account('calendar', 'shop', 'graph'); account('calendar', 'desk', 'graph');
+    account('mail', 'shop', 'imap');
+    account('mail', 'desk', 'graph', { oauth_connection: { type: 'direct_oauth', connection_name: 'microsoft' } });
+    for (const slug of ['team', 'shop', 'desk']) {
+      keep(`graph.${slug}`, { [`graph.${slug}.cal_delta_link.c1`]: 'd', [`graph.${slug}.grant_identity`]: '{}' });
+      await handleCalendarDelete(h.deps, { slug });
+    }
+    expect(left()).toEqual([]);
+  });
+
+  it('⛔ the mailbox that uses the same Microsoft sign-in keeps it, until it is removed too', async () => {
+    account('mail', 'team', 'graph'); account('calendar', 'team', 'graph');
+    keep('graph.team', { 'graph.team.cal_delta_link.c1': 'd', 'graph.team.delta_link.headers_v1.inbox': 'm' });
+    await handleCalendarDelete(h.deps, { slug: 'team' });
+    expect(left()).toEqual(Object.keys({ ...signIn('graph.team'), 'graph.team.delta_link.headers_v1.inbox': 'm' }).sort());
+  });
+
+  it('a store that cannot list its keys still loses the sign-in', async () => {
+    keep('gcal.work');
+    delete h.account.getAll;
+    await handleCalendarDelete(h.deps, { slug: 'work' });
+    expect(left()).toEqual([]);
+  });
 });
 
 describe('collection.calendar.resync', () => {

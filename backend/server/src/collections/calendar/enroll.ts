@@ -1,5 +1,5 @@
 import { withCollectionAuthenticationLock } from '../../collection-authentication-locks.js';
-import { purgeBorrowedOAuthCursors } from '../oauth-cursor-cleanup.js';
+import { OAUTH_SIGN_IN_KEYS, purgeBorrowedOAuthCursors } from '../oauth-cursor-cleanup.js';
 import { awaitCaughtUp, RESYNC_WAIT_MS } from '../resync-wait.js';
 import { collectionOAuthBinding, collectionOAuthSourceName } from '../../collection-oauth-sources.js';
 /** D-117 Phase 7 — collection.calendar.* enroll rpc handlers.
@@ -932,8 +932,7 @@ const deleteCalendar = async (deps: CalendarEnrollDeps, slug: string): Promise<{
   // the shared account store. Purge the whole prefix so a same-slug re-enroll
   // starts from a clean sync — stale etags would otherwise make the new instance
   // skip re-fetching events. Falls back to the exact password key for narrow
-  // store doubles that can't enumerate. (gcal/graph OAuth-token cleanup on
-  // delete is a separate pre-existing gap — same helper, `<adapter>.<slug>.`.)
+  // store doubles that can't enumerate.
   if (existing.adapter_type === 'caldav') {
     const swept = await purgeAccountStorePrefix(deps.accountStore, `caldav.${slug}.`);
     if (!swept) await deps.accountStore.delete(caldavPasswordKey(slug));
@@ -941,6 +940,14 @@ const deleteCalendar = async (deps: CalendarEnrollDeps, slug: string): Promise<{
     await deps.accountStore.delete(feedUrlKey(slug));
   } else if (collectionOAuthBinding(existing.config) !== undefined) {
     await purgeBorrowedOAuthCursors(existing, deps.accountStore);
+  } else if (existing.adapter_type === 'gcal' || existing.adapter_type === 'graph') {
+    // "Recued … forgets its sign-in", says the question before it (until 2027-01-01 it stayed).
+    // ⛔ A Microsoft mailbox of the same name signs in with the same grant ({@link handleCalendarAttachGraphGrant}):
+    // while there is one, only this calendar's place in the list of changes goes.
+    const prefix = `${oauthKeyPrefix(existing.adapter_type, slug)}.`; const mailbox = deps.instances.get('mail', slug);
+    const shared = existing.adapter_type === 'graph' && mailbox?.adapter_type === 'graph' && collectionOAuthBinding(mailbox.config) === undefined;
+    const swept = await purgeAccountStorePrefix(deps.accountStore, shared ? `${prefix}cal_delta_link.` : prefix);
+    if (!swept && !shared) for (const key of OAUTH_SIGN_IN_KEYS) await deps.accountStore.delete(prefix + key);
   }
   deps.instances.delete('calendar', slug);
   return { ok: true };

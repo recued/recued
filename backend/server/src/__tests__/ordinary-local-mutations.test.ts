@@ -265,6 +265,19 @@ describe('ordinary version-reviewed local mutation receipts', () => {
     expect(kind === 'records' ? f.row('a')!._record.revision : f.calendarUpdates.mock.calls.length).toBe(1);
   });
 
+  it.each(['records', 'calendar'] as const)('counts the one %s change a yes in a loop was for, its run stopped', async kind => {
+    const f = await ordinaryLocalFixture(); const live = new InFlightRegistry(new LaneSemaphore()); f.execution.inFlightRegistry = live;
+    f.recipe.variables!.items = ['a', 'b'];
+    const held = await f.hold([{ ...(kind === 'records' ? recordStep('edit', '{{item}}') : calendarStep()), foreach: '{{config.items}}' }], undefined, { items: ['a', 'b'] });
+    const { recordOutcome } = f.execution.commitStore!; f.clock.now = Date.now() + 60_000;
+    vi.spyOn(f.execution.commitStore!, 'recordOutcome').mockImplementation(async (...args) => { await recordOutcome(...args); live.kill(held.action.run_id); });
+    await held.resume();
+    expect(await f.execution.gatedActionStore!.get(held.action.action_ref)).toMatchObject({ observed: { items: 1, succeeded: 1, failed: 0 },
+      status_message: 'It went through. The run was stopped before it finished.' });
+    expect((await f.execution.commitStore!.listByRun(held.action.run_id))[0]!.sent_by)
+      .toEqual(kind === 'records' ? { step_id: 'edit', operation: 'update' } : { step_id: 'calendar_meeting' });
+  });
+
   it.each(['records', 'calendar'] as const)('cannot bind a %s mutation to a Commit in another store', async kind => {
     const f = await ordinaryLocalFixture(); const held = await f.hold([kind === 'records' ? recordStep('a') : calendarStep()]);
     f.execution.commitStore = createCommitStore(createInMemoryCollection<Commit>());

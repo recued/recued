@@ -8,6 +8,20 @@ import type { IngredientManifest } from '@recued/contracts';
 
 const MANIFESTS = [
   {
+    slug: 'campaign-review', name: 'Read a shared audience review', mcp_exposed: false,
+    description: 'Through the Marketing Desk recipe, list campaigns shared with this key or read the saved public finds in one campaign.',
+    author: 'recued', kind: 'storage', version: 1, category: 'data', risk_tier: 'read',
+    tags: ['kernel', 'marketing', 'review'], input: { campaign: null },
+    output: { campaigns: 'campaigns', campaign: 'campaign', name: 'name', access: 'access', revision: 'revision', finds: 'finds' },
+  },
+  {
+    slug: 'campaign-decide', name: 'Keep or dismiss a campaign find', mcp_exposed: false,
+    description: 'Through the Marketing Desk recipe, keep one public find or dismiss it with a reason at the reviewed campaign revision. Nothing is sent or posted.',
+    author: 'recued', kind: 'storage', version: 1, category: 'action', risk_tier: 'write',
+    tags: ['kernel', 'marketing', 'decision'], input: { campaign: null, revision: null, id: null, decision: null },
+    output: { accepted: 'accepted', revision: 'revision' },
+  },
+  {
     slug: 'kitchen-draft-list', name: 'List Kitchen drafts', mcp_exposed: true,
     description: 'List imported Kitchen drafts belonging to this authenticated connection. Returns bounded metadata, not source or another connection\'s drafts. Grant core.kitchen.draft.get separately to read source.',
     author: 'recued', kind: 'storage' as const, version: 1, category: 'data' as const,
@@ -2287,7 +2301,7 @@ const MANIFESTS = [
   {
     "slug": "seller-order-transition",
     "name": "Transition Seller Order",
-    "description": "Moves an order along its lifecycle: fulfilling, approved, delivering, complete, cancelled, expired, needs_owner, ambiguous, failed. It CANNOT reach paid or refunded — those assert that money moved and are writable only by seller-order-confirm-payment and seller-order-confirm-refund, which verify provider evidence. Guarded by expected_revision, so a decision made on a stale order is never applied to a current one.",
+    "description": "Moves an order along its lifecycle: fulfilling, approved, delivering, complete, cancelled, expired, needs_owner, ambiguous, failed. It CANNOT reach paid or refunded — those assert that money moved and are writable only by seller-order-confirm-payment and seller-order-confirm-refund, which verify provider evidence. Name the order by its internal order_key or by its public order_handle, exactly one. Guarded by expected_revision, so a decision made on a stale order is never applied to a current one.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -2300,7 +2314,8 @@ const MANIFESTS = [
       "commerce"
     ],
     "input": {
-      "order_key": null,
+      "order_key": "",
+      "order_handle": "",
       "expected_revision": null,
       "next_phase": null,
       "error_code": ""
@@ -2365,7 +2380,7 @@ const MANIFESTS = [
   {
     "slug": "customer-access-issue",
     "name": "Issue Customer Access",
-    "description": "Issues or extends seller-customer access for a source-qualified customer. On first issue, stamps a customer-instance contract from the configured seller tier template, mints a bound inbound token, and returns only a short-lived one-time claim capability. Newly created provider customers attempt claim delivery through the configured mail sender and return the post-commit outcome. Replays for the same customer and tier extend access without minting another token or sending another claim.",
+    "description": "Issues or extends seller-customer access for a source-qualified customer. On first issue, stamps a customer-instance contract from the configured seller tier template, mints a bound inbound token, and returns only a short-lived one-time claim capability. Newly created provider customers attempt claim delivery through the configured mail sender and return the post-commit outcome. Each purchase has its own access: name the subscription with external_subscription_id, or for a one-time pass (lifecycle_source manual) the paid order with order_key. The paid order that started a subscription may be named with order_key beside external_subscription_id, and is linked to the customer in the same write. A subscription that has no access yet gets a new one with a new token, even for a buyer who had access before. A pass paid for again adds its full length to the open access of the same package and is linked to its order, so running it again for that order adds nothing; it returns a new claim only when the last link was never opened. Replays for the same purchase extend access without minting another token or sending another claim. Closed access is never reopened.",
     "author": "recued",
     "kind": "storage",
     "version": 2,
@@ -2387,7 +2402,8 @@ const MANIFESTS = [
       "email": "",
       "period_end": null,
       "source_status": "",
-      "external_subscription_id": ""
+      "external_subscription_id": "",
+      "order_key": ""
     },
     "output": {
       "result": "result",
@@ -2399,7 +2415,7 @@ const MANIFESTS = [
   {
     "slug": "customer-access-extend",
     "name": "Extend Customer Access",
-    "description": "Extends an existing seller customer by customer_id or by lifecycle_source, source_customer_id, and door_id. Updates period, source status, and optional email metadata without changing the customer's tier or token.",
+    "description": "Extends an existing seller customer by customer_id or by lifecycle_source, source_customer_id, and door_id. Updates period, source status, and optional email metadata without changing the customer's tier or token. A buyer can hold one access per subscription: name it with external_subscription_id.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -2416,6 +2432,7 @@ const MANIFESTS = [
       "lifecycle_source": "",
       "door_id": "",
       "source_customer_id": "",
+      "external_subscription_id": "",
       "period_end": null,
       "source_status": "",
       "email": ""
@@ -2427,7 +2444,7 @@ const MANIFESTS = [
   {
     "slug": "customer-access-swap-tier",
     "name": "Swap Customer Tier",
-    "description": "Swaps an existing seller customer to another entitlement tier on the same source and door. Restamps the customer's contract grants from the target tier template while preserving the customer identity and token binding.",
+    "description": "Swaps an existing seller customer to another entitlement tier on the same source and door. Restamps the customer's contract grants from the target tier template while preserving the customer identity and token binding. A buyer can hold one access per subscription: name it with external_subscription_id.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -2444,6 +2461,7 @@ const MANIFESTS = [
       "lifecycle_source": "",
       "door_id": "",
       "source_customer_id": "",
+      "external_subscription_id": "",
       "entitlement_key": null,
       "period_end": null,
       "source_status": ""
@@ -2455,7 +2473,7 @@ const MANIFESTS = [
   {
     "slug": "customer-access-close",
     "name": "Close Customer Access",
-    "description": "Closes a seller customer by customer_id or by lifecycle_source, source_customer_id, and door_id. Revokes the bound inbound MCP token, revokes the customer-instance contract, and marks the customer closed with a supported close reason.",
+    "description": "Closes a seller customer by customer_id or by lifecycle_source, source_customer_id, and door_id. Revokes the bound inbound MCP token, revokes the customer-instance contract, and marks the customer closed with a supported close reason. A buyer can hold one access per subscription: name it with external_subscription_id. Without it, closing is refused for a buyer who has had more than one. For a one-time pass whose money went back, give order_key instead, the order that paid for it: the access it gave is closed, unless the buyer may still have time on it from another pass or from the owner. Then nothing changes and the customer comes back with an access_state that is not closed.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -2473,6 +2491,8 @@ const MANIFESTS = [
       "lifecycle_source": "",
       "door_id": "",
       "source_customer_id": "",
+      "external_subscription_id": "",
+      "order_key": "",
       "reason": null,
       "source_status": ""
     },
@@ -5673,7 +5693,7 @@ const MANIFESTS = [
   {
     "slug": "time-watcher",
     "name": "Time Watcher",
-    "description": "Pure time predicate for reactive-recipe gating. Returns `should_run: true` when the current moment falls inside the declared window (optional weekday set, optional start/end hour range in local TZ). Useful as the 'only fire during business hours' guard in a trigger_steps chain, AND-combined with a data-source watcher so reactive ticks stay quiet outside the window. Local TZ = the Recued runtime's host TZ; no data, no I/O, runs on every tick.",
+    "description": "Time gate for a timer recipe's trigger_steps: `should_run: true` when now is inside the declared window (optional `weekdays`, 0 or 7 = Sunday; optional `start_hour` / `end_hour`), on the server's time zone. Every check inside the window runs the recipe: an hourly timer with an 8-10 window runs it twice. For a daily message or report add `once_a_day: true`: the recipe then runs once on each of those days, a run that failed is tried again at the next check in the window, and when the computer slept through the window it runs later the same day. AND-combined with the other trigger steps, so a data watcher stays quiet outside the window.",
     "author": "recued",
     "kind": "storage",
     "version": 1,
@@ -5688,7 +5708,8 @@ const MANIFESTS = [
     "input": {
       "weekdays": null,
       "start_hour": null,
-      "end_hour": null
+      "end_hour": null,
+      "once_a_day": null
     },
     "output": {
       "should_run": "should_run"

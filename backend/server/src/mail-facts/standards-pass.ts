@@ -20,6 +20,7 @@
 
 import {
   canonicalMailFactText,
+  FREE_MAIL_DOMAINS,
   getMailFactBuiltinType,
   MAIL_TEMPLATE_LIMITS,
   mailFactTypeVariables,
@@ -34,7 +35,7 @@ import { countryCode } from '../situations/country-place.js';
 import { jsonLdNodes, MARKUP_MAX_DEPTH, microdataNodes, schemaTypeName, type SchemaNode } from './html-scan.js';
 import { byWhatItSays, thingGroups } from './matching.js';
 import { identityValueKey, normalizeValue } from './normalize.js';
-import { readAsSent, recognizeOwnerRequest, type MailFactEnvelope } from './owner-request.js';
+import { readAsSent, recognizeOwnerRequest, splitAddress, type MailFactEnvelope } from './owner-request.js';
 import { finishFact, setPath, type MailFactSourceEmail, type RulesPassFact } from './rules-pass.js';
 import { identityKeysOf } from './thing-fold.js';
 import { canonicalCarrierName, findTrackingNumbers } from './tracking-numbers.js';
@@ -49,8 +50,9 @@ export type { MailFactEnvelope } from './owner-request.js';
  *  than markup is read. 4: readings as undecided as one another are one fact;
  *  a value one thing's readings give two ways is none; facts in the order of
  *  what they say. 5: no fact joins readings that are not one another, however
- *  they chain. */
-export const MAIL_FACT_STANDARDS_VERSION = 5;
+ *  they chain. 6: an order or an invoice that is not the owner's to pay is
+ *  neither their purchase nor their bill. */
+export const MAIL_FACT_STANDARDS_VERSION = 6;
 
 export interface StandardsFact extends RulesPassFact {
   readonly type: MailFactBuiltinTypeId;
@@ -61,6 +63,10 @@ export interface StandardsRead {
   readonly type: MailFactBuiltinTypeId;
   readonly values: Readonly<Record<string, string | number | undefined>>;
   readonly data: Readonly<Record<string, unknown>>;
+  /** Who asks for the money and who pays it, by the email addresses the markup
+   *  gives them. */
+  readonly seller_email?: string | undefined;
+  readonly buyer_email?: string | undefined;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -118,6 +124,9 @@ const firstText = (...values: unknown[]): string | undefined => {
   }
   return undefined;
 };
+
+const emailOf = (...parties: unknown[]): string | undefined =>
+  firstText(...parties.map((party) => at(party, 'email')))?.replace(/^mailto:/i, '');
 
 /** An enumeration member's bare name: `http://schema.org/OrderDelivered` → `OrderDelivered`. */
 const enumName = (value: unknown): string | undefined => {
@@ -246,6 +255,8 @@ const orderRead = (node: SchemaNode): StandardsRead => {
       ...(items.length > 0 ? { items } : {}),
       ...(textOf(node.url) !== undefined ? { url: textOf(node.url) } : {}),
     },
+    seller_email: emailOf(node.merchant, node.seller),
+    buyer_email: emailOf(node.customer, node.billingAddress),
   };
 };
 
@@ -261,6 +272,8 @@ const invoiceRead = (node: SchemaNode): StandardsRead => ({
     state: entryOf(BILL_STATE, enumName(node.paymentStatus)),
   },
   data: { ...(textOf(node.url) !== undefined ? { url: textOf(node.url) } : {}) },
+  seller_email: emailOf(node.provider),
+  buyer_email: emailOf(node.customer),
 });
 
 const reservationRead = (node: SchemaNode, type: string): StandardsRead => {
@@ -544,10 +557,11 @@ export const combineFacts = (spec: MailFactTypeSpec, a: RulesPassFact, b: RulesP
   });
 };
 
-/** Which reading of a value wins where two readings of one thing meet: the
- *  rules the owner wrote, then the markup, then the AI (§4). */
-const PASS_RANK: Readonly<Record<string, number>> = { rule: 0, standard: 1, ai: 2 };
-const rankOf = (fact: RulesPassFact, name: string): number => PASS_RANK[fact.passes[name] ?? ''] ?? 3;
+/** Which reading of a value wins where two readings of one thing meet: what
+ *  the owner chose (D-444 §10.2), then the rules they wrote, then the markup,
+ *  then the AI (§4). */
+const PASS_RANK: Readonly<Record<string, number>> = { owner: 0, rule: 1, standard: 2, ai: 3 };
+const rankOf = (fact: RulesPassFact, name: string): number => PASS_RANK[fact.passes[name] ?? ''] ?? 4;
 
 /** Two readings of one thing as one, each value from the pass that ranks
  *  first — for a fact the AI has filled in already, whose answers must not
@@ -563,7 +577,7 @@ export const combineFactsByPass = (spec: MailFactTypeSpec, a: RulesPassFact, b: 
     }
   }
   const merged = mergeData({ ...a, passes }, b, (bPass, aPass) =>
-    (PASS_RANK[bPass ?? ''] ?? 3) < (PASS_RANK[aPass ?? ''] ?? 3));
+    (PASS_RANK[bPass ?? ''] ?? 4) < (PASS_RANK[aPass ?? ''] ?? 4));
   return finishFact(spec, {
     position: a.position,
     variables,
@@ -571,6 +585,35 @@ export const combineFactsByPass = (spec: MailFactTypeSpec, a: RulesPassFact, b: 
     data: merged.data,
     refused: [...a.refused, ...b.refused],
   });
+};
+
+/** Whose an address is: its mailbox, whatever its tag or Gmail's dots, and its
+ *  company, which a mail service is not. */
+const partyOf = (address: string | undefined): { readonly mailbox: string; readonly company: string | null } | null => {
+  const parts = address === undefined ? null : splitAddress(address);
+  return parts === null ? null
+    : { mailbox: `${parts.local}@${parts.domain}`, company: FREE_MAIL_DOMAINS.has(parts.domain) ? null : parts.domain };
+};
+
+/** An order or an invoice that is not the owner's to pay. A shop's *"New
+ *  order"* email carries the buyer's order (WooCommerce's does), and an
+ *  accounting app sends its user a copy of what it sent the customer. Read as
+ *  any other, the first was a purchase the owner made and the second a bill
+ *  they owe to themselves. Theirs to collect where a reply goes to them, or the
+ *  markup gives their address as the seller's; somebody else's where the
+ *  markup gives the buyer an address the email was not sent to. Only where the
+ *  addresses say so: a bill too many can be seen, and one left out cannot. */
+const notTheirsToPay = (read: StandardsRead, email: MailFactSourceEmail, envelope: MailFactEnvelope): boolean => {
+  if (read.type !== 'purchase' && read.type !== 'bill') return false;
+  const owner = partyOf(envelope.account_email);
+  const sellers = [read.seller_email, ...(email.headers['reply-to'] ?? '').split(',')].map(partyOf);
+  if (owner !== null && sellers.some((seller) => seller?.mailbox === owner.mailbox)) return true;
+  const buyer = partyOf(read.buyer_email);
+  const sentTo = [...envelope.to, ...envelope.cc].map(partyOf).filter((party) => party !== null);
+  if (buyer === null || sentTo.length === 0) return false;
+  // Sent to the buyer, or within their company: whoever pays there, it is not another's.
+  return ![owner, ...sentTo].some((party) => party !== null
+    && (party.mailbox === buyer.mailbox || (party.company !== null && party.company === buyer.company)));
 };
 
 export interface StandardsPassOptions {
@@ -590,7 +633,9 @@ export const runStandardsPass = (
   const isOn = options.isOn ?? (() => true);
   const reads: StandardsRead[] = [];
   const sent = envelope !== null && readAsSent(envelope);
-  if (email.html !== null && !sent) reads.push(...markupReads(email.html));
+  if (email.html !== null && !sent) {
+    reads.push(...markupReads(email.html).filter((read) => envelope === null || !notTheirsToPay(read, email, envelope)));
+  }
   if (isOn('shipment') && !sent) {
     for (const found of findTrackingNumbers(email)) {
       reads.push({

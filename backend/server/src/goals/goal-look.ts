@@ -3,7 +3,7 @@
  *  (slice 1 only counts them). Pure: `goal-service.ts` reads the facts and keeps the answer.
  *
  *  ⛔ A turn starts only when something needs deciding. A mail automation can finish a hundred times a day, so a run
- *  that ended well is counted and never a reason. */
+ *  that ended well is counted and no reason, unless the goal's owner let what it finds start its work (§5.13). */
 
 import { assetDateAt, calendarDayMs, goalAmountText, localMinuteOfDay, shouldSuppressForQuietHours, zonedWallClockToEpochMs, type Goal, type GoalEndedWhy, type GoalEntry, type GoalEntryKind,
   type GoalOutOfReach, type GoalPointer, type GoalReading, type GoalStanding, type GoalStandingKind, type GoalTurnReason, type QuietHoursPolicy } from '@recued/contracts';
@@ -19,6 +19,11 @@ export const GOAL_CHECK_EVERY_MS = 7 * DAY;
 export const GOAL_REMIND_AFTER_MS = DAY;
 /** How often a day a number that could not be read is tried again. */
 export const GOAL_READ_TRIES_A_DAY = 3;
+/** The least between two turns that only what its automations found starts. One that runs more often than its owner thought
+ *  leaves the goal its turns for the rest of the day: what it finds meanwhile comes together. */
+export const GOAL_FOUND_EVERY_MS = HOUR;
+/** The findings kept as said, of each automation: more than it has unread at once (`GOAL_FINDINGS_KEPT`). */
+const FOUND_SAID_KEPT = 50;
 /** The moments kept for the count: the quota of the slice that runs turns starts from them. */
 const TURNS_KEPT = 500;
 /** The hour a new day begins for a goal, by its owner's clock (§5.5). */
@@ -80,6 +85,8 @@ export interface GoalAutomationFacts {
   /** What the owner let it do without asking (§5.11), by its pre-approvals; `changed` where a change to the automation
    *  ended one that no other took the place of. Absent when they could not be read. */
   readonly allowed?: readonly { readonly id: string; readonly changed?: true }[];
+  /** What it found that no turn has read, by its ids. Only of one whose finds start the goal's work. */
+  readonly found?: readonly string[];
 }
 
 export interface GoalAutomationSeen {
@@ -94,6 +101,8 @@ export interface GoalAutomationSeen {
     readonly targets?: readonly string[] }>>;
   /** The pre-approvals that counted. */
   readonly allowed?: readonly string[];
+  /** What it found that was said, or that was there already when its owner let it start the goal's work. */
+  readonly found?: readonly string[];
 }
 /** What the last look saw, kept with the goal, so a restart starts nothing again. */
 export interface GoalWatch {
@@ -103,11 +112,14 @@ export interface GoalWatch {
   /** How near the goal could still come, where that was not all the way: what `standing` was held to. */
   readonly at_best?: number;
   readonly check_at: number;
+  /** When something its automations found last started a turn. */
+  readonly found_at?: number;
   /** Its owner answered something with nothing in it to decide, and no turn has read it yet: when one starts for it. */
   readonly answers_by?: number;
   /** The owner's day of its last reminder: one a day at most. */
   readonly reminded_on?: string;
-  /** How often the records its number is read from had changed when it was last tried, by the pack that keeps them. */
+  /** How often the records its number is read from had changed when it was last tried, by the pack that keeps them; for one
+   *  that counts emails, what was read from them by then (`GoalMailNumbers.state`). */
   readonly records?: Readonly<Record<string, number>>;
   readonly turns: readonly { readonly at: number; readonly reasons: readonly GoalTurnReason[] }[];
 }
@@ -119,6 +131,7 @@ export interface GoalLine {
   readonly would_start?: GoalTurnReason;
   /** An answer of its owner's with nothing in it to decide: whatever turn comes next reads it. Not kept in the trail. */
   readonly later?: true;
+  readonly email?: GoalEntry['email'];
   readonly turn?: GoalEntry['turn'];
 }
 /** What its owner told it, on its page or, `in_chat`, with their yes to a call of Chat's. */
@@ -159,6 +172,8 @@ export interface GoalLookResult {
   readonly lines: readonly GoalLine[];
   /** Why it would have started a turn, had it one: one turn a look, whatever its reasons. */
   readonly turn: readonly GoalTurnReason[];
+  /** One of its automations found something too soon after the last turn for that: a look once it may start one says so. */
+  readonly found_waits?: true;
   /** Its pointer was written for another goal, or for automations it no longer has: the next turn plans again (§5.7). */
   readonly replan: boolean;
   /** What its owner refused in its automations since the last look, and whom or what it would have reached. */
@@ -171,8 +186,12 @@ export interface GoalLookResult {
 
 export const goalDayText = (at: number, timeZone: string): string =>
   new Intl.DateTimeFormat('en-GB', { timeZone, day: 'numeric', month: 'long' }).format(at);
-/** A calendar day (YYYY-MM-DD) as its trail writes it. */
-export const goalDateText = (date: string): string => goalDayText(Date.parse(`${date}T00:00:00Z`), 'UTC');
+/** A calendar day (YYYY-MM-DD) as its trail writes it: with its year, when that is not the one of `today`, or of the day it is
+ *  said `beside`. */
+export const goalDateText = (date: string, today: string, beside = today): string => {
+  const year = date.slice(0, 4);
+  return `${goalDayText(Date.parse(`${date}T00:00:00Z`), 'UTC')}${[today, beside].every((one) => one.startsWith(year)) ? '' : ` ${year}`}`;
+};
 
 const isRead = (reading: GoalReading): reading is Extract<GoalReading, { state: 'read' }> => reading.state === 'read';
 
@@ -184,7 +203,7 @@ const isRead = (reading: GoalReading): reading is Extract<GoalReading, { state: 
  *  that happened then is of the day before ({@link goalDayOf}), so the morning reads the new day's all the same. */
 export const goalReadingDue = (goal: Goal, readings: readonly GoalReading[], now: number, timeZone: string,
   { endedAt, moved, quiet = () => false }: { readonly endedAt?: number | undefined; readonly moved?: boolean; readonly quiet?: GoalStill } = {}): boolean => {
-  if (goal.number.kind !== 'recipe') return false;
+  if (goal.number.kind === 'owner') return false;
   const since = goal.paced_from ?? goal.started_at ?? 0;
   const own = readings.filter((reading) => reading.at >= since);
   const last = own.reduce<GoalReading | undefined>((latest, reading) => (latest === undefined || reading.at > latest.at ? reading : latest), undefined);
@@ -228,12 +247,12 @@ export const goalAnswerDueSince = (goal: Goal, readings: readonly GoalReading[],
 export const goalAwaitsLast = (goal: Goal, readings: readonly GoalReading[], now: number, timeZone: string): boolean => {
   const last = calendarDayMs(goal.target_on)!;
   const past = Math.round((calendarDayMs(assetDateAt(now, timeZone))! - last) / DAY);
-  const counts = goal.number.kind === 'recipe' ? last + DAY : last;
+  const counts = goal.number.kind === 'owner' ? last : last + DAY;
   return past === 1 && !readings.some((reading) => isRead(reading) && calendarDayMs(assetDateAt(reading.at, timeZone))! >= counts);
 };
 
-/** What its number is called: its recipe's label for it, or the owner's question. */
-export const goalMeasureText = (goal: Pick<Goal, 'number'>): string => (goal.number.kind === 'recipe' ? goal.number.measure : goal.number.question);
+/** What its number is called: its recipe's label for it, the emails it counts, or the owner's question. */
+export const goalMeasureText = (goal: Pick<Goal, 'number'>): string => (goal.number.kind === 'owner' ? goal.number.question : goal.number.measure);
 
 /** Its number's name and what it is, as a sentence: "Still owed: from 3 to 2.", or after an owner's question as they
  *  wrote it, "How many have signed? From 2 to 3." */
@@ -303,6 +322,11 @@ const automationLines = (facts: GoalAutomationFacts, seen: GoalAutomationSeen, o
   return lines;
 };
 
+/** What one of them found since a look last said so. ⛔ Nothing of what was there when its owner let it start the goal's work: the
+ *  turn that starts for that change has it in its record. */
+const newlyFound = (facts: GoalAutomationFacts, seen: GoalAutomationSeen | undefined): readonly string[] =>
+  (seen?.found === undefined ? [] : (facts.found ?? []).filter((id) => seen.found?.includes(id) !== true));
+
 const numberLine = (input: GoalLookInput): GoalLine | undefined => {
   const { goal, reading } = input;
   if (reading === undefined) return undefined;
@@ -345,10 +369,19 @@ export const lookAtGoal = (input: GoalLookInput): GoalLookResult => {
   const lines: GoalLine[] = []; const turn = new Set<GoalTurnReason>();
   if (watch === undefined) turn.add('started');
   if (input.changed === true) turn.add('changed');
+  // A turn that starts now has all they found in its record, so all of it is said. Else what came too soon waits for a later look.
+  const says_found = input.for_turn === true || now - (watch?.found_at ?? 0) >= GOAL_FOUND_EVERY_MS; let found_waits = false;
   for (const facts of input.automations) {
     // One added since is taken as it is: only what happens from here on is news.
     const seen = watch?.automations[facts.key];
-    if (seen !== undefined) lines.push(...automationLines(facts, seen, input.outcomes));
+    if (seen === undefined) continue;
+    lines.push(...automationLines(facts, seen, input.outcomes));
+    const found = newlyFound(facts, seen).length;
+    if (found > 0 && !says_found) found_waits = true;
+    else if (found > 0) {
+      lines.push({ kind: 'automation', automation: facts.key, would_start: 'found',
+        text: `“${facts.name ?? seen.name}” found something${found === 1 ? '' : ` in ${String(found)} runs`}.` });
+    }
   }
   const number = numberLine(input);
   if (number !== undefined) lines.push(number);
@@ -390,6 +423,13 @@ export const lookAtGoal = (input: GoalLookInput): GoalLookResult => {
     const counts = facts.allowed?.filter((one) => one.changed !== true).map((one) => one.id) ?? watch?.automations[facts.key]?.allowed;
     return counts === undefined || counts.length === 0 ? {} : { allowed: counts };
   };
+  const found_at = turn.has('found') && input.for_turn !== true ? now : watch?.found_at;
+  const found = (facts: GoalAutomationFacts): Pick<GoalAutomationSeen, 'found'> => {
+    if (facts.found === undefined) return {};
+    const before = watch?.automations[facts.key]?.found;
+    // What was said stays said, also once a turn has read it, and while it cannot be read.
+    return { found: before !== undefined && !says_found ? before : [...new Set([...facts.found, ...before ?? []])].slice(0, FOUND_SAID_KEPT) };
+  };
   return {
     watch: {
       looked_at: now,
@@ -399,15 +439,15 @@ export const lookAtGoal = (input: GoalLookInput): GoalLookResult => {
         failing: facts.failing !== undefined, stuck: facts.stuck.map((one) => one.id),
         waiting: Object.fromEntries(facts.waiting.map((wait) => [wait.id, { text: wait.text, ask_id: wait.ask_id, since: wait.since,
           ...(wait.targets !== undefined && wait.targets.length > 0 ? { targets: wait.targets } : {}) }])),
-        ...allowed(facts),
+        ...allowed(facts), ...found(facts),
       }])),
       standing: standing.kind, ...(standing.at_best?.value !== undefined ? { at_best: standing.at_best.value } : {}),
       check_at: reasons.length > 0 || watch === undefined ? now + GOAL_CHECK_EVERY_MS : watch.check_at,
       ...(answers_by === undefined || reasons.length > 0 || input.for_turn === true ? {} : { answers_by }),
-      ...(reminded_on !== undefined ? { reminded_on } : {}), ...(records !== undefined ? { records } : {}),
+      ...(reminded_on !== undefined ? { reminded_on } : {}), ...(records !== undefined ? { records } : {}), ...(found_at !== undefined ? { found_at } : {}),
       turns: [...(watch?.turns ?? []), ...(reasons.length > 0 ? [{ at: now, reasons }] : [])].slice(-TURNS_KEPT),
     },
-    lines: lines.map(({ later: _later, ...line }) => line), turn: reasons,
+    lines: lines.map(({ later: _later, ...line }) => line), turn: reasons, ...(found_waits ? { found_waits } : {}),
     replan: input.changed === true || input.automations.some((facts) => facts.name === undefined && (watch?.automations[facts.key]?.name ?? '') !== ''
       && watch?.automations[facts.key]?.gone !== true),
     refused: Object.values(watch?.automations ?? {}).flatMap((seen) => Object.entries(seen.waiting))

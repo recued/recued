@@ -985,9 +985,9 @@ export interface SessionGrantView {
   readonly grant_mode: 'exact' | 'batch' | 'open' | 'scoped' | 'raw_op' | 'kind';
   /** What the pass lets through — op-scope axes (see {@link SessionGrantPermits}). */
   readonly permits: SessionGrantPermits;
-  /** The actions it lets through as the owner knows them ("Send mail"), one per
+  /** The actions it lets through as the owner knows them ("Send an email"), one per
    *  `permits.operation_ids` entry, or per `permits.ingredient_ids` entry when it
-   *  names no operation; an action no manifest names keeps its id. Display only,
+   *  names no operation; an action without a name keeps its id. Display only,
    *  named by the server at list time. Absent from an older server: the lists
    *  then show the ids (`passActionNames`). */
   readonly permit_names?: ReadonlyArray<string>;

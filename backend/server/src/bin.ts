@@ -200,10 +200,11 @@ const dispatch = async (): Promise<void> => {
       // so this loads nothing of the graph the next comment protects.
       const serveArgs = stripServeSubcommand(args);
       bootTrace.markImport('./cli/server-log.js');
-      const [{ resolveRealmDbPath }, { keepServerLog }] = await Promise.all([
+      const [{ resolveRealmDbPath }, { keepServerLog, outliveReaders }] = await Promise.all([
         import('./realm-db-path.js'),
         import('./cli/server-log.js'),
       ]);
+      outliveReaders();
       const dbPath = resolveRealmDbPath(
         getArg(serveArgs, 'db') ?? process.env.DB_PATH,
         // Resolution only: normal composition creates/announces a new realm.

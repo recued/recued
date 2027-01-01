@@ -6,7 +6,8 @@
  *  it. Stalled is a record's workflow with nothing moving or waiting, its record still open: it goes to Needs you with
  *  the exit that left it so, at once when that was a refusal, a failure or nobody answering, and once it has been
  *  quiet a day (the owner's setting) when its knots all went through (`stallDueAt`). The owner's Deny stalls it; it
- *  does not end it (§20.8).
+ *  does not end it (§20.8). A record that can never say it is over (`one_off`: an email of a kind without states, as a
+ *  colleague's yes) ends its workflow as one with no record does, once its knots all went through.
  *
  *  Checked when a knot ends (`knotEnded`, from a run's end, the owner's Deny and an expired approval), when a record
  *  changes, inside a workflow or outside one (`recordChanged`, from the warehouse bus: the bill became paid), when
@@ -210,8 +211,10 @@ export const createWorkflowStates = (deps: WorkflowStatesDeps): WorkflowStates =
       const at = now();
       // Ended by its record or the owner: so until its record's next event opens it as a new branch (the store's join).
       if (workflow.state === 'ended' && workflow.end !== undefined && workflow.end.by !== 'knots') return 'ended';
+      let oneOff = false;
       if (workflow.record !== undefined) {
         const standing = readWorkflowRecord(deps.records, workflow.record);
+        oneOff = standing.status === 'open' && standing.one_off === true;
         if (standing.status === 'final' || standing.status === 'gone') {
           store.setState(workflow_id, { state: 'ended', at,
             end: { at, by: 'record', state: standing.status === 'gone' ? 'deleted' : standing.state } });
@@ -231,11 +234,11 @@ export const createWorkflowStates = (deps: WorkflowStatesDeps): WorkflowStates =
         return state;
       }
       // Nothing moving or waiting.
-      if (workflow.record === undefined) {
+      const stall = workflow.record === undefined ? undefined : stallOf(store.knotsOf(workflow_id));
+      if (workflow.record === undefined || (oneOff && stall?.reason === 'done')) {
         store.setState(workflow_id, { state: 'ended', at, end: { at, by: 'knots' } });
         return 'ended';
       }
-      const stall = stallOf(store.knotsOf(workflow_id));
       store.setState(workflow_id, { state: 'stalled', at, ...(stall !== undefined ? { stall } : {}) });
       return 'stalled';
     } catch {

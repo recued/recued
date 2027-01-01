@@ -236,6 +236,28 @@ describe('D-196 S3b seller claim store', () => {
     })).toThrow(SellerClaimStoreValidationError);
   });
 
+  it('D-443 — says whether nobody ever opened a link to an agreement’s key', () => {
+    const secrets = [CLAIM_A, CLAIM_B];
+    let id = 0;
+    const store = createSellerClaimStore(db, {
+      newClaimId: () => `claim-${++id}`,
+      newClaimSecret: () => secrets.shift()!,
+    });
+    const link = (now: number) =>
+      store.issue({ customer_id: 'customer-1', contract_id: 'contract-1', payload: payload(), now, ttl_ms: 500 });
+    // Without a link the key was handed over another way.
+    expect(store.keyNeverOpened('contract-1')).toBe(false);
+    link(NOW);
+    expect(store.keyNeverOpened('contract-1')).toBe(true);
+    expect(store.keyNeverOpened('contract-2')).toBe(false);
+    // One that ran out, or that a newer one replaced, was not opened either.
+    expect(store.consume(CLAIM_A, NOW + 500)).toEqual({ status: 'expired' });
+    link(NOW + 600);
+    expect(store.keyNeverOpened('contract-1')).toBe(true);
+    expect(store.consume(CLAIM_B, NOW + 601)).toMatchObject({ status: 'claimed' });
+    expect(store.keyNeverOpened('contract-1')).toBe(false);
+  });
+
   it('supports explicit revocation and bounded cleanup', () => {
     const store = createSellerClaimStore(db, {
       newClaimId: () => 'claim-1',

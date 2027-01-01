@@ -40,6 +40,7 @@ import {
   createReceptionPortHandler,
   type ReceptionPortHandlerDeps,
 } from '../ports/reception/handler.js';
+import { createVisitorOf } from '../network/visitor.js';
 import {
   computeBearerHmac,
   deriveReceptionPepper,
@@ -1192,7 +1193,7 @@ describe('D-149 P6 § A.5.3 — POST /reception/intake/<id>', () => {
       anti_spam: { ...goodConfig.anti_spam, rate_limit_per_ip: 2 },
     };
     insertEndpoint(env, 'goodbearer', cfg);
-    const handler = buildHandler(env);
+    const handler = buildHandler(env, undefined, { visitorOf: createVisitorOf(() => 'own network') });
 
     const submitOnce = async (
       n: number,
@@ -1234,6 +1235,9 @@ describe('D-149 P6 § A.5.3 — POST /reception/intake/<id>', () => {
       .map((row) => row.source_ip_hash);
     expect(sourceHashes).not.toContain(null);
     expect(new Set(sourceHashes).size).toBe(2);
+
+    // A proxy that names nobody brings everybody who fills in the form.
+    for (let n = 5; n <= 9; n += 1) expect((await submitOnce(n, '127.0.0.1')).status, `submission ${n}`).toBe(200);
   });
 
   it('does not let the pre-verification envelope override a valid 60/hour form setting', async () => {

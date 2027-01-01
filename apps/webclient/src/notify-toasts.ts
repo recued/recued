@@ -84,6 +84,9 @@ export interface MountNotifyToastsOptions {
   subscribe: BroadcastSubscriber['on'];
   /** Paired owner's reminder answer. Dismiss never invokes this seam. */
   answerReminder?: (ask_id: string, option_id: string) => Promise<unknown>;
+  /** "Open" was pressed. True when the page at this address is the one that is shown: following the link then changes
+   *  nothing, so the app has shown that page again, and the message closes. */
+  openedHere?: (href: string) => boolean;
   /** Auto-dismiss delay (ms). Default 6000. A non-positive value disables
    *  auto-dismiss (manual / programmatic dismissal only). */
   durationMs?: number;
@@ -148,14 +151,17 @@ const NOTICE_PAGES: ReadonlySet<string> = new Set([
   '#settings/backup', '#settings/server/storage', '#settings/updates', '#settings/seller/customers', '#settings/seller/tiers',
 ]);
 /** And the page of one thing: a due follow-up's queue, a connection to sign in to, a scheduled prompt's answer, a new
- *  version of a file that somebody sent. */
+ *  version of a file that somebody sent, the email a notice is about (D-444), a run approved in advance that did not do its
+ *  job (D-261). */
 const NOTICE_PAGE_OF_ONE = new RegExp(`^#(?:${[
   `reception/followups/(?:${CUSTOMER_FOLLOWUP_QUEUES.join('|')})`,
   'connections/(?:calendar|others/review-access/api|webhooks/webhook)/ID',
+  'data/mail/record/ID/ID',
   'data/files/remote%3AID',
   'data/files/record/received/ID/new-version',
   'chat/session/ID/(?:answer|plan)/ID',
   'settings/seller/tiers/detail/ID/customers',
+  'approvals/preapproval/ID',
 ].join('|').replaceAll('ID', '(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+')})$`);
 
 /** A notice's or a question's page, when the app may open it. */
@@ -362,6 +368,11 @@ export const mountNotifyToasts = (
     }
     // The question's link leads to the setting itself: following it is an answer too.
     if (t.actions) link?.addEventListener('click', () => { dismiss_(t.id); t.onClose?.(); });
+    else link?.addEventListener('click', event => {
+      // Opened in another tab or window, it leaves this one as it is.
+      if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (opts.openedHere?.(link!.getAttribute('href')!)) { dismiss_(t.id); t.onClose?.(); }
+    });
 
     const dismiss = doc.createElement('button');
     dismiss.type = 'button';

@@ -24,7 +24,8 @@ import { MCP_INBOUND_TOKEN_PREFIX } from '@recued/contracts';
 
 export const SELLER_CUSTOMER_CLAIMS_TABLE = 'seller_customer_claims';
 export const SELLER_CLAIM_SECRET_PREFIX = 'recued_claim_';
-export const SELLER_CLAIM_DEFAULT_TTL_MS = 60 * 60 * 1000;
+/** A day, since a buyer often opens the email hours later. The email says it in words: `customer-claim-delivery.ts`. */
+export const SELLER_CLAIM_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 export const SELLER_CLAIM_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 
 const CLAIM_SECRET_BYTES = 32;
@@ -81,6 +82,10 @@ export interface SellerClaimStore {
   issue(input: SellerClaimIssueInput): SellerIssuedClaim;
   consume(claim_secret: string, now: number): SellerClaimConsumeResult;
   revokeCustomerClaims(customer_id: string, now: number): number;
+  /** D-443 — whether links were made for this agreement's key and none was ever
+   *  opened: nobody holds the key, so replacing it takes nothing from anybody.
+   *  False without any link (the key was handed over another way). */
+  keyNeverOpened(contract_id: string): boolean;
   purge(before: number): number;
 }
 
@@ -367,6 +372,11 @@ export const createSellerClaimStore = (
        AND consumed_at IS NULL
        AND revoked_at IS NULL
   `);
+  const countLinks = db.prepare(`
+    SELECT count(*) AS links, count(consumed_at) AS opened
+      FROM ${SELLER_CUSTOMER_CLAIMS_TABLE}
+     WHERE contract_id = ?
+  `);
   const purge = db.prepare(`
     DELETE FROM ${SELLER_CUSTOMER_CLAIMS_TABLE}
      WHERE expires_at <= @before
@@ -452,6 +462,10 @@ export const createSellerClaimStore = (
         throw new SellerClaimStoreValidationError('now must be a non-negative safe integer');
       }
       return revokeActiveForCustomer.run({ customer_id: cleanCustomerId, now }).changes;
+    },
+    keyNeverOpened(contract_id) {
+      const row = countLinks.get(cleanId(contract_id, 'contract_id')) as { links: number; opened: number };
+      return row.links > 0 && row.opened === 0;
     },
     purge(before) {
       if (!Number.isSafeInteger(before) || before < 0) {

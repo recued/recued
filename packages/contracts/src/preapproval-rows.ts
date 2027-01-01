@@ -3,11 +3,9 @@
  *  it here, so neither shows a value the other hides.
  *
  *  Spec: D-261. Pure. */
+import { actionNameFromId } from './action-name.js';
 import { approvalFieldLabel } from './ask-detail-label.js';
-import { grantSwitchText } from './grant-switch-guide.js';
-import { kernelOpNamed } from './kernel-op-terms.js';
 import { mailHtmlWords } from './mail-compose/html-words.js';
-import { describeCatalogOperation } from './operation-phrase.js';
 import type { PreapprovalActivation, PreapprovalJson, PreapprovalMemberReview, PreapprovalReview, PreapprovalRiskTier } from './preapproval.js';
 import { isUnseenRowLabel, readUnseenLetters, rowsWithUnseenSaid } from './unseen-letters.js';
 
@@ -112,7 +110,7 @@ export const preapprovalDetail = (member: PreapprovalMemberReview): string | und
 
 /** How far an action reaches, in words. */
 export const PREAPPROVAL_RISK_WORDS: Readonly<Record<PreapprovalRiskTier, string>> = {
-  destructive: 'This changes or deletes things for good.',
+  destructive: 'This may change or delete things for good.',
   admin: 'This changes your account or workspace settings.',
   write: 'Makes changes',
   read: 'Read only',
@@ -156,18 +154,60 @@ export const preapprovalRunComesAnyway = (kind: PreapprovalActivation['kind']): 
 export const PREAPPROVAL_NEXT_RUN_ONLY = 'This says yes to the next run only. Later runs still ask you as usual. '
   + 'If you decline, the next run still comes, and asks you then if it has to.';
 
-/** `<publisher>/<catalog>.<entity>.<action>`: the id of an app's operation. */
-const APP_OPERATION = /^[^/\s]+\/([^/.\s]+)\.([^/\s]+)$/u;
-
 /** 2026-12-25 — an action outside the yes, by a name a person knows. ⚠ The reason beside it (`PreapprovalUncoveredCall`)
  *  tells an AI what to change in what it prepares ("Supply the list in the proposal config"): it is folded for a person. */
-export const preapprovalUncoveredName = (opId: string | null): string => {
-  const unknown = 'An action Recued cannot name in advance';
-  if (opId === null) return unknown;
-  const kernel = kernelOpNamed(opId);
-  if (kernel !== undefined) return grantSwitchText(kernel.op)?.title ?? unknown;
-  const app = APP_OPERATION.exec(opId);
-  if (app === null) return unknown;
-  const said = describeCatalogOperation({ operation_key: app[2]!, operation_id: opId, catalog_slug: app[1]! });
-  return said === opId ? unknown : said;
+export const preapprovalUncoveredName = (opId: string | null): string =>
+  (opId === null ? undefined : actionNameFromId(opId)) ?? 'An action Recued cannot name in advance';
+
+/** What kept a run from starting. */
+const NOT_STARTED_WORDS: ReadonlyMap<string, string> = new Map(Object.entries({
+  denied: '', cancelled: '',
+  preapproval_expired: 'Its time passed',
+  preapproval_stale: 'Something it depends on changed after it was shown',
+  preapproval_authority_changed: 'Whoever asked for it may not do this any more',
+}));
+
+/** Of the same, what reads differently of a run that was stopped on its way. */
+const STOPPED_ON_ITS_WAY_WORDS: ReadonlyMap<string, string> = new Map(Object.entries({
+  preapproval_expired: 'Its time ran out before it was done.',
+  preapproval_cancelled: 'It was taken back before it was done.',
+}));
+
+const REASON_WORDS: ReadonlyMap<string, string> = new Map(Object.entries({
+  preapproval_cancelled: 'It was taken back before it ran.',
+  preapproval_limit_exceeded: 'It came to more than the yes covered, so it was stopped.',
+  preapproval_in_doubt: 'Recued cannot tell whether one of its actions went through, so it was stopped there.',
+  preapproval_checkpoint_missing: 'Recued could not find where it had stopped, so it does not go on.',
+  preapproval_mail_replaced: 'Replaced by an approved edit.',
+  preapproval_mail_undone: 'Sending was undone.',
+  member_failed: 'One of its actions failed, so it was stopped there.',
+  mail_recipient_paused: 'Automated email is paused for a recipient in Contacts.',
+  automation_deal_paused: 'Automations are paused for this deal.',
+  schedule_mailbox_sync_skipped: 'Skipped: the mailbox was not up to date when it was due.',
+  schedule_occurrence_changed: 'The time it was approved for has changed.',
+  applied_as_atomic_change_set: 'You had its changes made together, so the run itself did not start.',
+  local_mutation_recovered: 'Recued stopped part way. What was done by then is kept.',
+  restored_lineage: 'It came back with a backup, so it does not run.',
+}));
+
+/** Why a run stopped, and the server's own word for it where no sentence is known. `comes_anyway`: an automation's next run
+ *  no yes came for. ⛔ It is not "so it did not run" then (`preapprovalRunComesAnyway`), nor of one that had `begun`. */
+export const preapprovalReasonWords = (reason: string, comes_anyway = false, begun = false): { readonly text: string; readonly code?: string } => {
+  const on_its_way = begun ? STOPPED_ON_ITS_WAY_WORDS.get(reason) : undefined;
+  if (on_its_way !== undefined) return { text: on_its_way };
+  const why = NOT_STARTED_WORDS.get(reason);
+  if (why !== undefined) {
+    return { text: comes_anyway ? `${why && `${why}. `}The run itself comes as usual, and asks you then if it has to.`
+      : why === '' ? 'Nothing was done.' : `${why}, so it ${begun ? 'was stopped there' : 'did not run'}.` };
+  }
+  const text = REASON_WORDS.get(reason);
+  if (text !== undefined) return { text };
+  return /^[a-z0-9_.:-]+$/iu.test(reason) ? { text: 'It was stopped before it was done.', code: reason } : { text: reason };
 };
+
+/** Why a run the owner had said yes to did not do it: for the message about it and for its schedule's row, 2026-12-31. `begun`: it had started.
+ *  `said`: what the run itself gave as the reason, for one that no rule of an approval stopped. */
+export const preapprovalEndReason = (reason: string | null, begun: boolean, said?: string): string =>
+  reason === 'preapproval_expired' && !begun ? 'Recued could not start it in time, for example because the computer was asleep.'
+    : reason === null ? said ?? 'It was stopped before it was done.'
+      : reason === 'member_failed' && said !== undefined ? said : preapprovalReasonWords(reason, false, begun).text;

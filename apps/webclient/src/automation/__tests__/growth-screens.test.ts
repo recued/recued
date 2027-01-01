@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GrowthCase, GrowthProfile, GrowthView } from '@recued/contracts';
 import { covers, daily, suggestion } from '../growth-daily.js';
 import { caseDetail, schedule } from '../growth-review.js';
+import { activity, countsTable, evidenceAtSearch, sourceSummary } from '../growth-discovery.js';
 import { resultEditor } from '../growth-results.js';
 import { readSetup, setupForm } from '../growth-setup.js';
 
@@ -26,6 +27,25 @@ const view: GrowthView = {
     groups:[{cases:['1'],origins:1,reasons:['Topic · rostering'],step:'Check the project rules',shortlist:true}],attention:[] },
 };
 afterEach(()=>vi.unstubAllGlobals());
+
+it('keeps older cases readable without inventing source counts, decisions or engagement',()=>{
+  const summary=sourceSummary({...view,history:[{at,scheduled:false,checks:['discover'],added:1,activity:0,issues:[],notes:[]}]},profile.zone);
+  expect(summary).toContain('All saved finds');
+  expect(summary).not.toContain('Latest search');
+  expect(evidenceAtSearch(answer,profile.zone)).toBe('');
+  expect(evidenceAtSearch({issue:{state:'open',comments:0}},profile.zone)).toContain('Open · 0 comments');
+  expect(activity(answer,profile.zone)).toBe('');
+  const html=activity({...answer,choices:[{at,label:'Kept'}],events:[{at:at+1000,kind:'result',note:'<private>'}]},profile.zone);
+  expect(html).toMatch(/&lt;private&gt;.*Kept/);
+});
+
+it('reports a partial search and leaves Kept unavailable when daily review is off',()=>{
+  const html=countsTable({counts:[{source:'feed',requests:3,failed:1,found:5,filtered:1,seen:2,pending:0,qualified:2,added:2,aside:0,ids:[]}]});
+  expect(html).toContain('1 of 3 searches failed');
+  expect(html).toContain('2 seen before');
+  expect(html).toContain('2 added');
+  expect(html).toContain('—');
+});
 
 describe('growth setup',()=>{
   const form = (more:Partial<GrowthView>) => setupForm({...view,...more},[],'America/Los_Angeles');

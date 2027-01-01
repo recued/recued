@@ -1769,11 +1769,11 @@ const handleContractList = async (
  *  always-singleton channels/actors axes are dropped — they carry no "what does
  *  this pass permit" signal). No identity / projection hashes leak — a session
  *  grant is never returned as a bearer secret (D-177 N.3). */
-/** Names an action a pass lets through as the owner knows it ("Send mail"), or undefined. */
+/** Names an action a pass lets through as the owner knows it ("Send an email"), or undefined. */
 export type PassActionNamer = (id: string) => string | undefined;
 
-/** The namer the server lists passes with: an operation or ingredient by its manifest's name, as
- *  its approval names it (`heldActionName`). */
+/** The namer the server lists passes with: an operation or ingredient as its approval
+ *  names it (`heldActionName`). */
 export const passActionNamer = (getManifest: (slug: string) => IngredientManifest | null): PassActionNamer =>
   (id) => { try { return heldActionName(id, getManifest); } catch { return undefined; } };
 
@@ -1789,8 +1789,8 @@ const toSessionGrantView = (def: ContractDefinition, nowMs: number, nameAction?:
       ? { connection_names: def.scope.connection_names }
       : {}),
   };
-  // What it lets through, as the lists say it ("Send mail", not "send-email"): its operations, else
-  // its ingredients, each by its manifest's name; one no manifest names keeps its id.
+  // What it lets through, as the lists say it ("Send an email", not "send-email"): its operations, else
+  // its ingredients, each by its name; one without a name keeps its id.
   const actionIds = (permits.operation_ids?.length ?? 0) > 0 ? permits.operation_ids! : permits.ingredient_ids ?? [];
   const named = nameAction !== undefined ? actionIds.map((id) => nameAction(id) ?? id) : [];
   // Only when it names one: a list of ids echoed back says nothing the permits do not.

@@ -28,7 +28,9 @@ import {
   kernelOpRiskTier,
   kernelOpSpendsPerRun,
   recipeDeclaredOps,
+  recipeOpIds,
   recipeSpendsPerRun,
+  stepsOnlyRead,
 } from '../index.js';
 
 /** One installed pack declaring a single read op, so the Tier-P half of the
@@ -36,6 +38,7 @@ import {
 const roster = buildPackOperationIndex([{
   slug: 'demo',
   publisher: 'recued-core',
+  name: 'Demo',
   manifest: {
     contents: [{
       type: 'composition',
@@ -118,6 +121,19 @@ describe('isProvablyReadOnly — question 1: may I run it without being asked?',
     expect(isProvablyReadOnly(withSteps('core.mail.send'), roster)).toBe(false);
     expect(isProvablyReadOnly(withSteps('core.storage.shared.delete'), roster)).toBe(false);
     expect(isProvablyReadOnly(withSteps('core.crm.contact.update'), roster)).toBe(false);
+  });
+
+  /** D-437 — its steps only read, and running it begins an import: it reads a vendor's whole list and ends in a
+   *  question to the owner. As a view, a pack's page would do that whenever it is looked at. */
+  it('⛔ an import never is, though its steps are, and it counts what it saves with', () => {
+    const save = 'recued-core.demo.thing.batch';
+    const imports = { ...(withSteps('recued-core.demo.thing.search') as object), output: { import: { rows: '{{step.op0}}', next: null, save } } } as never;
+    expect(isProvablyReadOnly(imports, roster)).toBe(false);
+    expect(stepsOnlyRead(imports, roster)).toBe(true);
+    expect(recipeOpIds(imports)).toEqual(['recued-core.demo.thing.search', save]);
+    // One that saves nowhere is an import too.
+    expect(isProvablyReadOnly({ ...(withSteps() as object), output: { import: { rows: [], next: null } } } as never, roster)).toBe(false);
+    expect(stepsOnlyRead({ ...(withSteps('core.mail.send') as object), output: { import: { rows: [], next: null } } } as never, roster)).toBe(false);
   });
 
   it('an op it cannot classify disqualifies it, on every unknown shape', () => {

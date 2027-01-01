@@ -2,6 +2,7 @@ import { BROWSER_INTERACTION_TARGETS_CHARS, BRIDGE_INSPECT_CEILING_CHARS, isBrow
   type BrowserInteractionTarget, type BrowserInteractionTargets, type BrowserInteractionContext, type BrowserJsonRowGroup } from '@recued/contracts';
 import { capturedAriaLabel, capturedButtonCaption, capturedLinkUrl, capturedNativeLabel, parseInspectHtml, type OutlineElement, type OutlineNode } from './page-outline.js';
 import { browserControlScope } from './browser-control-scope.js';
+import { fieldColumns, isBrowserTable } from './browser-table-headers.js';
 import { browserRecordContexts } from './browser-record-context.js';
 import { declaredJsonRowArrays, isJsonTextArea, jsonRowColumns } from '../browser-json-rows.js';
 
@@ -176,7 +177,8 @@ export const browserInteractionTargets = (html: string, input: { whole: boolean;
     source_complete: !input.truncated && input.loading !== true, items_complete: true,
     captured_editable_fields: 0, captured_clickable_controls: 0, items: [] };
   if (html.length > BRIDGE_INSPECT_CEILING_CHARS) return { ...result, source_complete: false, items_complete: false };
-  const scope = browserControlScope(parseInspectHtml(html));
+  const root = parseInspectHtml(html);
+  const scope = browserControlScope(root);
   if (!scope.complete) return { ...result, source_complete: false, items_complete: false };
   if (scope.modal_open) result.scope = 'dialog';
   const records = browserRecordContexts(scope);
@@ -442,14 +444,40 @@ export const browserInteractionTargets = (html: string, input: { whole: boolean;
     item.controls_region = true;
     if (!fits(result)) delete item.controls_region;
   }
-  if (result.scope === 'page' && result.source_complete) for (const item of result.items) {
+  const tableFields: Array<{ node: OutlineElement; item: BrowserInteractionTarget }> = [];
+  // A region can recover fields beyond the page's target limit. Only a
+  // complete table at the region root has its own column coordinate system.
+  const regionRoots = result.scope === 'region' ? root.children.filter(child => child.kind === 'element' || child.text.trim()) : [];
+  const regionTable = regionRoots.length === 1 && regionRoots[0]?.kind === 'element' && regionRoots[0].tag === 'table'
+    ? regionRoots[0] : undefined;
+  if ((result.scope === 'page' || regionTable) && result.source_complete) for (const item of result.items) {
     const node = candidates.find(candidate => candidate.item.ref === item.ref)?.node;
-    if (!node || Object.hasOwn(node.attrs, 'data-recued-id-unaddressable')
-      || frames.some(frame => scope.inside(node, frame))) continue;
+    if (!node || frames.some(frame => scope.inside(node, frame))) continue;
+    if (item.actions.includes('type') && ['input', 'select', 'textarea'].includes(node.tag)) {
+      tableFields.push({ node, item });
+    }
+    if (regionTable || Object.hasOwn(node.attrs, 'data-recued-id-unaddressable')) continue;
     const id = simpleId(node);
     if (!id || scope.ids.get(id) !== node) continue;
     item.dom_id = id;
     if (!fits(result)) delete item.dom_id;
+  }
+  // Existing targets and IDs take priority over optional column context.
+  const columns = new Map<OutlineElement, ReturnType<typeof fieldColumns>>();
+  for (const { node, item } of tableFields) {
+    let cell: OutlineElement | undefined;
+    for (let at = scope.parents.get(node); at; at = scope.parents.get(at)) {
+      if (at.tag === 'td') cell = at;
+      if (at.tag !== 'table' && !isBrowserTable(at)) continue;
+      if (!cell || regionTable && at !== regionTable) break;
+      if (!columns.has(at)) columns.set(at, fieldColumns(at, scope.allowed));
+      const column = columns.get(at)?.get(cell);
+      if (column) {
+        item.table_column = column;
+        if (!fits(result)) delete item.table_column;
+      }
+      break;
+    }
   }
   return result;
 };

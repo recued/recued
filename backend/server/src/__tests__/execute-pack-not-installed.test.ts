@@ -121,4 +121,13 @@ describe('handleExecute — pack_not_installed', () => {
       expect((e as RpcError).code).not.toBe('pack_not_installed');
     }
   });
+
+  it('says what to do when the installed pack does not have the operation', async () => {
+    // A service withdrew it, and the pack followed. Another connection or a CRM pack could not help.
+    const recipe = { ...packRecipe('gone', ['recued-core.docling']), steps: [{ id: 'read', op: 'recued-core.docling.document.forget' }] };
+    const err = await runAndCatch(makeDeps(recipe as RecipeDefinition, ['docling']), 'gone');
+    expect(err.message).toBe("This recipe can't run: step 'read' uses 'document.forget' from the recued-core.docling pack, "
+      + 'and the installed version has no such operation. Update that pack, then try again. If it is up to date, '
+      + 'the service may have withdrawn this, or the name is wrong: change that step.');
+  });
 });

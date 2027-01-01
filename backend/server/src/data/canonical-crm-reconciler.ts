@@ -1,77 +1,44 @@
-/** D-190 (generic reconciler MS4) — the GENERIC CRM reconciler.
+/** D-190 / D-437 — the reader of every CRM that a pack brings (HubSpot and Salesforce have readers of their own). It fills the
+ *  same copy, `crm_record_mirror`, through the same harness, with no code per vendor: each list is the gated and audited
+ *  `<entity>.search`, projected as a recipe would see it (`runCanonicalWatchPoll`), and that record is what is kept.
  *
- *  A single `VendorReconciler` factory that mirrors ANY conformant CRM vendor —
- *  HubSpot/Salesforce have bespoke reconcilers (vendor-specific incremental
- *  filters + webhook acceleration), but Pipedrive / any pack-declared CRM
- *  (`crm_alias` entity + a declared `SearchStyle`) gets this one instead, with
- *  ZERO per-vendor code. It plugs into the SAME `buildVendorReconciliationTask`
- *  harness, so it writes the `crm_record_mirror` (MS2) exactly like hb/sf and
- *  joins the local-mirror `deal.search` union (MS3).
+ *  A list can hold more than one cycle has time for, and each request counts against the account's allowance. So:
  *
- *  The three vendor-specific methods the harness needs all reduce to the
- *  canonical machinery D-190 already built:
+ *    - The whole list is read in parts, each from where the last one stopped, over as many cycles as it takes. Then it
+ *      rests, the longer the more requests it took. A list of a single request is read whole in each cycle.
+ *    - In between, each cycle asks only for what changed since the last one. More than a few pages of that, and the whole
+ *      list is read again.
+ *    - A record that Recued had and the whole list no longer names is gone. That, and a change that leaves the record's
+ *      own date alone (a stage renamed), is seen only then.
  *
- *    - `listUpdatedSince` = ONE `runCanonicalWatchPoll` (the gated + audited
- *      canonical `<entity>.search`, full-walk projection) → yield each projected
- *      record as a SlimRecord. FULL WALK v1: the poll is match-all, so the
- *      cursor/limit are ignored and the harness hash-diff skips unchanged rows.
- *    - `toMeta` = the canonical projected record IS the meta (the poll ran the
- *      same projection a resolved recipe read would), stamped with the two
- *      reconciler fields. Vendor-NEUTRAL by construction — same `maps_to` keys
- *      the read side projects.
- *    - `hashOf` = generic FNV-1a over the canonical fields (deterministic,
- *      vendor-agnostic) so the harness short-circuits unchanged records.
- *
- *  `listDeletedSince` (S2) = a FULL-WALK DIFF computed inside `listUpdatedSince`
- *  (which already polls the set + reads the mirror's prior hashes): mirror rows for
- *  this connection absent from a poll the gateway PROVABLY walked to exhaustion
- *  (`outcome.complete` — pagination ran + not truncated; NOT merely `!truncated`,
- *  which a non-paginating first-page-only catalog also reports) are deleted.
- *  No 2nd poll, no new mirror method — reuses the poll + `getPriorHashes`.
- *
- *  v1 deferrals (flagged): no incremental cursor (full walk each cycle); no clamp on
- *  an over-large canonical field (the meta cap fails loud at the mirror upsert — the
- *  canonical CRM field set is bounded scalars, so this is a pack-config edge, not a
- *  routine path).
- *
- *  PER-CONNECTION SCOPING (D-128 follow-up, resolved) — the platform-reference
- *  scope stays per-VENDOR (`connection.api.<vendor>.<entity>`, shared across a
- *  vendor's connections), but the `target_id` is now connection-qualified via
- *  `composePlatformRecordTargetId` (`<vendor>_<entity>_<connection>_<native>`). Two
- *  connections of the SAME vendor draw native ids from disjoint portals/orgs that
- *  overlap heavily (HubSpot ids are portal-scoped sequential integers); the
- *  connection segment gives each its own id namespace, so the mirror + enrichment
- *  store (both keyed on `(scope, target_id)`) no longer collide AND this reconciler's
- *  per-scope self-filter can't ping-pong — connection A only ever looks up its own
- *  `<vendor>_<entity>_A_*` ids, never B's. The bespoke hb/sf reconcilers compose the
- *  SAME connection-qualified id (uniform). `deal.search` still unions per-vendor (v1);
- *  the rows are de-collided, so the union is correct. NOTE: the generic poll projects
- *  the RAW native id (`hs_object_id` / `Id` — the projection emits no prefix), so the
- *  `<vendor>_<entity>_` prefix is added HERE, which also makes generic records
- *  consistent with bespoke + dispatchable by the cross-vendor `data.crm.*` resolver.
- *
- *  Spec: internal design notes (MS4). */
+ *  Ids carry the connection (`<vendor>_<entity>_<connection>_<native>`): two accounts of one vendor use the same numbers. */
 
 import {
-  composePlatformRecordTargetId,
+  composeConnectionTargetIdPrefix,
   composeVendorEntityScope,
   type ConnectionRecord,
   type EnrichmentMeta,
   type EnrichmentScope,
+  type ListPart,
+  type ListReadThrough,
 } from '@recued/contracts';
 
-import type {
-  ReconciliationCadence,
-  SlimRecord,
-  VendorReconciler,
+import {
+  inFirstReading,
+  listPosition,
+  VENDOR_LAG_MS,
+  type ListFinding,
+  type ReconciliationCadence,
+  type SlimRecord,
+  type VendorReconciler,
 } from '../housekeeping/reconciliation/vendor-reconciler.js';
 import {
+  changedAt,
   runCanonicalWatchPoll,
   type CanonicalPollDeps,
   type CanonicalPollOutcome,
 } from '../watch/canonical-poll.js';
 import { canonicalFields, hashCanonical, stableStringify } from '../source-mirror/hash.js';
-import { computeCompleteWalkDeletes } from '../source-mirror/diff.js';
 
 // ────────────────────────────────────────────────────────────────
 // Types
@@ -89,7 +56,7 @@ export interface CanonicalCrmSlimRecord extends SlimRecord {
  *  reconciler is unit-testable without standing up the gateway/executor. */
 export type CanonicalPollRunner = (
   deps: CanonicalPollDeps,
-  input: { vendor: string; entity: string; connection_name: string },
+  input: { vendor: string; entity: string; connection_name: string; part: ListPart; changed_since?: number },
 ) => Promise<CanonicalPollOutcome>;
 
 export interface BuildCanonicalCrmReconcilerInput {
@@ -101,17 +68,10 @@ export interface BuildCanonicalCrmReconcilerInput {
    *  `contractScan` / the live vendor registry. Injected at construction (boot),
    *  where the watch-manager already assembles them. */
   pollDeps: CanonicalPollDeps;
-  /** Prior mirror snapshot hashes for a scope (`mirror.listSnapshotHashes`).
-   *  THE incremental seam: the canonical poll is match-all (full walk), so without
-   *  this the harness would re-emit a warehouse event (firing cascades + AI
-   *  producers + audit) for EVERY record EVERY cycle — un-enriched records have no
-   *  enrichment row, so the harness's enrichment hash-diff never short-circuits
-   *  them. Comparing each polled record's hash against its mirror row's stored hash
-   *  turns the full walk into an incremental sync: a cold mirror yields everything
-   *  once (backfill), then only new / changed records reach the harness. */
+  /** What the copy holds of a scope, all connections, each record with its hash (`mirror.listSnapshotHashes`). Read when a
+   *  whole reading begins: a record that is still as it was goes no further, and one the list does not name is gone. */
   getPriorHashes: (scope: EnrichmentScope) => Map<string, string>;
-  /** Wall-clock used for the per-cycle `modified_at` + `meta.snapshot_at`.
-   *  Defaults to `Date.now`; tests pin it. */
+  /** Defaults to `Date.now`; tests pin it. */
   now?: () => number;
   /** Default polling cadence. Defaults to `'6h'` (the conservative CRM cadence). */
   cadence?: ReconciliationCadence;
@@ -131,9 +91,15 @@ export { stableStringify };
 // Factory
 // ────────────────────────────────────────────────────────────────
 
-/** Build a generic `VendorReconciler` for `(vendor, entity)` backed by the
- *  canonical poll. Carries `hashOf` + `toMeta` (NOT `selfIngest`) so the harness
- *  drives the default mirror-writing path. */
+/** One part of a whole reading, and how many pages of changes one cycle looks at. */
+const PART_PAGES = 5;
+/** How long a whole reading rests for each request it took after the first, and at most. */
+const REST_PER_REQUEST_MS = 15 * 60_000;
+const LONGEST_REST_MS = 24 * 60 * 60_000;
+/** After so many records everything else the server does gets a turn. */
+const RECORDS_AT_A_TIME = 200;
+
+/** Build a generic `VendorReconciler` for `(vendor, entity)` backed by the canonical poll. */
 export const buildCanonicalCrmReconciler = (
   input: BuildCanonicalCrmReconcilerInput,
 ): VendorReconciler => {
@@ -143,96 +109,106 @@ export const buildCanonicalCrmReconciler = (
   const default_cadence: ReconciliationCadence = input.cadence ?? '6h';
   const scope: EnrichmentScope = composeVendorEntityScope(vendor, entity);
 
-  // S2 (delete detection) — per-connection delete list, computed during the full-walk
-  // `listUpdatedSince` (which already polls the COMPLETE set + reads the mirror's prior
-  // hashes) and drained by `listDeletedSince` in the SAME harness step (the harness
-  // calls update→delete sequentially per connection). Keyed by connection_name so
-  // concurrent steps for DIFFERENT connections never cross; cleared at the start of
-  // each `listUpdatedSince` so a budget-suspended generator leaves no stale list
-  // (fail-safe: a missing entry → zero deletes, never a false delete).
-  const pendingDeletes = new Map<string, string[]>();
+  /** Per connection, while its whole list is being read: what the copy held when that began and the list has not named yet.
+   *  In memory only: a reading that a restart cut in two finds nothing gone, and leaves that to the next one. */
+  const unnamed = new Map<string, Map<string, string>>();
 
   return {
     vendor,
     entity,
     default_cadence,
-    async *listUpdatedSince(
-      connection: ConnectionRecord,
-      _cursor: number,
-      _limit: number,
-    ): AsyncIterable<CanonicalCrmSlimRecord> {
-      // S2 — start a fresh delete computation for this connection. If the harness
-      // suspends this generator for budget BEFORE the diff below runs, the stash stays
-      // empty → `listDeletedSince` yields nothing (no false delete from a partial walk).
-      pendingDeletes.delete(connection.name);
-      // FULL walk v1 — the canonical poll is match-all (it ignores cursor/limit).
-      // Incremental seam: read the mirror's prior hashes up front + skip a record
-      // whose canonical hash already matches, so only new / changed records reach
-      // the harness (a cold mirror yields everything once, then converges).
-      const priorHashes = getPriorHashes(scope);
-      const outcome = await runPoll(pollDeps, {
-        vendor,
-        entity,
-        connection_name: connection.name,
-      });
-      if (!outcome.ok) {
-        // A failed poll (config / policy / error / unavailable) yields NOTHING
-        // this cycle: the poll's own `onGatewayAudit` records the failure and the
-        // harness completes with no work, retrying next idle window. (A throw
-        // would abort the whole housekeeping step; a fetch failure is a
-        // skip-this-cycle condition, not a step error.)
-        return;
+    async *readStep(connection, { cursor, completed_at, until }) {
+      const { name } = connection;
+      const began = now();
+      const prefix = composeConnectionTargetIdPrefix(vendor, entity, name);
+      const kept = cursor.kind === 'time' ? cursor : undefined;
+      let first = inFirstReading(cursor);
+      let whole: ListReadThrough = kept?.whole ?? { started_at: 0, requests: 0, from: '' };
+      // What changed is asked for, and an unknown record judged, from an hour before this moment (`VENDOR_LAG_MS`). Where
+      // the list was not read to its end, a record of that hour may as well be one it did not show, so the hour starts there.
+      // Such a list is an older version's, which ended at its 1,000th record.
+      let upTo = first || kept === undefined ? 0
+        : kept.whole === undefined ? Math.max(kept.last_seen_at, completed_at ?? 0) + VENDOR_LAG_MS : kept.last_seen_at;
+
+      let requests = 0;
+      let limited = false;
+      let wait_ms: number | undefined;
+      /** Whether there is no point in asking for anything else now: the vendor's limit is reached, or Recued may not ask. */
+      let barred = false;
+      const ask = async (what: { part: ListPart; changed_since?: number }): Promise<CanonicalPollOutcome> => {
+        const got = await runPoll(pollDeps, { vendor, entity, connection_name: name, ...what });
+        if (got.ok || got.kind === 'error') requests += (got.ok && got.pages) || 1;
+        if (!got.ok && got.recipe_code === 'API_RATE_LIMITED') { limited = true; wait_ms = got.wait_ms; }
+        barred ||= limited || (!got.ok && got.kind !== 'error');
+        return got;
+      };
+      const findings = async function* (records: ReadonlyMap<string, Record<string, unknown>>): AsyncGenerator<ListFinding> {
+        let n = 0;
+        for (const [nativeId, record] of records) {
+          if (++n % RECORDS_AT_A_TIME === 0) await new Promise((done) => { setImmediate(done); });
+          const id = `${prefix}${nativeId}`;
+          const before = unnamed.get(name)?.get(id);
+          unnamed.get(name)?.delete(id);
+          if (before === hashCanonical(record)) continue;
+          const at = changedAt(record);
+          yield {
+            record: { id, modified_at: at ?? now(), _record: record } as CanonicalCrmSlimRecord,
+            old: first || (at !== undefined && at < upTo - VENDOR_LAG_MS),
+          };
+        }
+      };
+
+      // ── The whole list, if it is due or under way ──
+      const rest = Math.min((whole.requests - 1) * REST_PER_REQUEST_MS, LONGEST_REST_MS);
+      if (whole.from === '' || (whole.from === undefined && began - whole.started_at >= rest)) {
+        whole = { started_at: began, requests: 0, from: '' };
+        unnamed.set(name, new Map([...getPriorHashes(scope)].filter(([id]) => id.startsWith(prefix))));
       }
-      // One timestamp for the whole cycle's records. For a full walk the cursor
-      // is cosmetic (the next cycle re-walks regardless); `modified_at` is NOT
-      // part of `hashOf`, so this never perturbs the skip-on-match.
-      const polledAt = now();
-      const polledIds = new Set<string>();
-      for (const [nativeId, record] of outcome.records) {
-        // Qualify the poll's RAW native id by connection so two connections of the
-        // same vendor get disjoint target_id namespaces — de-colliding the mirror /
-        // enrichment store AND making the per-scope self-filter connection-safe (the
-        // prior hashes for OTHER connections' ids can never match this one's). The
-        // `<vendor>_<entity>_` prefix is added here (the projection emits none),
-        // matching the bespoke hb/sf reconcilers.
-        const target_id = composePlatformRecordTargetId(vendor, entity, connection.name, nativeId);
-        polledIds.add(target_id); // the COMPLETE current set (incl. unchanged) for the delete diff
-        if (priorHashes.get(target_id) === hashCanonical(record)) continue; // unchanged — skip
-        yield { id: target_id, modified_at: polledAt, _record: record };
+      const reading = whole.from !== undefined;
+      let allNamed = false;
+      while (whole.from !== undefined) {
+        const got = await ask({ part: { from: whole.from, pages: PART_PAGES } });
+        if (got.ok) {
+          yield* findings(got.records);
+          whole = { ...whole, requests: whole.requests + (got.pages ?? 1), from: got.next ?? undefined };
+          allNamed = whole.from === undefined && got.complete;
+          if (now() >= until) break;
+        } else if (got.stuck && whole.from !== '') {
+          // The vendor does not go on from here. A place can be too old, so the list is asked for from its beginning again,
+          // once. Turned down once more, this is where it ends.
+          whole = { ...whole, requests: whole.requests + 1, from: whole.again ? undefined : '', again: true };
+        } else break;
       }
-      // S2 delete detection (full-walk diff) — `computeCompleteWalkDeletes`
-      // (the shared source-mirror correctness home, D-192 P1.5) gates on
-      // `outcome.complete`, NOT `!truncated` (a non-paginating catalog's
-      // first page reports `truncated:false` without proving completeness —
-      // fail-closed: not complete ⇒ zero deletes this cycle, catch up once
-      // pagination is configured / the walk finishes). `getPriorHashes`
-      // already gave us the mirror's target_ids for the scope (ALL
-      // connections); the prefix restricts the diff to THIS connection —
-      // `<vendor>_<entity>_<connection>_`, whose trailing `_` is an
-      // unambiguous boundary since connection names exclude `_` (so `acme_`
-      // can't false-match `acme-corp_`). The harness drops each yielded id's
-      // mirror row + emits its `deleted` event (→ cascade invalidation).
-      // Stash only on a complete walk — a missing entry means "no proof",
-      // never "no deletes".
-      if (outcome.complete) {
-        pendingDeletes.set(connection.name, computeCompleteWalkDeletes({
-          complete: outcome.complete,
-          priorKeys: priorHashes.keys(),
-          polledKeys: polledIds,
-          keyPrefix: `${vendor}_${entity}_${connection.name}_`,
-        }));
+      const ended = reading && whole.from === undefined;
+      if (ended) {
+        first = false;
+        upTo = Math.max(upTo, whole.started_at + (allNamed ? 0 : VENDOR_LAG_MS));
       }
-    },
-    async *listDeletedSince(
-      connection: ConnectionRecord,
-      _cursor: number,
-    ): AsyncIterable<string> {
-      // S2 — drain the delete list `listUpdatedSince` computed for THIS connection in
-      // the same step. Clear on read so a later cycle whose `listUpdatedSince` yields
-      // nothing (or is suspended) can never replay a stale list.
-      const deletes = pendingDeletes.get(connection.name) ?? [];
-      pendingDeletes.delete(connection.name);
-      for (const target_id of deletes) yield target_id;
+
+      // ── What changed since the last cycle, unless this one has just read the whole list ──
+      if (!first && !barred && !(ended && whole.started_at === began)) {
+        const asked = now();
+        const changed_since = upTo - VENDOR_LAG_MS;
+        let got = await ask({ part: { from: '', pages: 1 }, changed_since });
+        for (let page = 1; got.ok; page += 1) {
+          yield* findings(got.records);
+          if (typeof got.next !== 'string' || page === PART_PAGES) break;
+          got = await ask({ part: { from: got.next, pages: 1 }, changed_since });
+        }
+        if (got.ok && typeof got.next !== 'string') upTo = Math.max(upTo, asked);
+        else {
+          // Too much changed to ask for it so: the whole list says the rest.
+          if (got.ok && whole.from === undefined) whole = { ...whole, from: '' };
+          // A record that moved in the list while it was being read shows among the changes. Without them all, it could look
+          // removed. Where the CRM cannot say what changed, there is nothing better than the list.
+          if (got.ok || got.kind !== 'config') allNamed = false;
+        }
+      }
+
+      if (allNamed) for (const id of unnamed.get(name)?.keys() ?? []) yield { gone: id };
+      if (whole.from === undefined) unnamed.delete(name);
+      const more = limited ? 'vendor_budget_suspended' as const : whole.from !== undefined ? 'budget_exhausted' as const : undefined;
+      return { cursor: { ...listPosition(upTo, first), whole }, requests, ...(more === undefined ? {} : { more }), ...(wait_ms === undefined ? {} : { wait_ms }) };
     },
     hashOf(record: CanonicalCrmSlimRecord): string {
       return hashCanonical(record._record);

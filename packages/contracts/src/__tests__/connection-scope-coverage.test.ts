@@ -268,6 +268,27 @@ describe('unionRequiredScopesForConnection', () => {
 });
 
 describe('scopeCoverage', () => {
+  it('recognises only the Xero permissions that the broad grant actually includes', () => {
+    const reads = ['invoices', 'payments', 'banktransactions', 'manualjournals'].map(s => 'accounting.' + s + '.read');
+    const reports = ['aged', 'balancesheet', 'banksummary', 'budgetsummary', 'executivesummary',
+      'profitandloss', 'trialbalance', 'taxreports'].map(s => 'accounting.reports.' + s + '.read');
+    const old = ['accounting.transactions.read', 'accounting.reports.read'];
+    expect(scopeCoverage([...reads, ...reports], old, 'xero').covered).toBe(true);
+    const other = ['accounting.invoices', 'accounting.journals.read', 'accounting.reports.tenninetynine.read'];
+    expect(scopeCoverage([...reads, ...other], old, 'xero').missing).toEqual(other);
+    expect(scopeCoverage(reads, old, 'other').missing).toHaveLength(4);
+    expect(scopeCoverage(reads, old).missing).toHaveLength(4);
+    expect(scopeCoverage(reads, undefined, 'xero').known).toBe(false);
+  });
+
+  it('keeps actual read and write gaps when a Xero connection has mixed grants', () => {
+    const needed = ['accounting.invoices.read', 'accounting.payments', 'accounting.settings.read', 'extra.read'];
+    const mixed = ['accounting.invoices', 'accounting.transactions.read', 'accounting.settings', 'extra'];
+    expect(scopeCoverage(needed, mixed, 'xero').missing).toEqual(['accounting.payments', 'extra.read']);
+    expect(scopeCoverage(['accounting.transactions', 'accounting.payments.read'], ['accounting.invoices'], 'xero').covered).toBe(false);
+    expect(scopeCoverage(['accounting.manualjournals', 'accounting.payments.read'], ['accounting.transactions'], 'xero').covered).toBe(true);
+  });
+
   it('is unknown (soft) when the granted set is undefined', () => {
     expect(scopeCoverage(['a', 'b'], undefined)).toEqual({
       known: false,

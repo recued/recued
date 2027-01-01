@@ -83,9 +83,11 @@ export const normalizeEntityId = (value: string): string => {
   return /^[a-z]/.test(normalized) ? normalized : `entity_${normalized || 'unknown'}`;
 };
 
+/** The vendor of a connection, or of a pack without one. A connection's name is written with `-` (`zoho-crm`) and a
+ *  vendor's with `_` (`zoho_crm`): taken over as it was, it matched no connection, and nothing was read from Zoho. */
 const vendorId = (value: string): string => {
-  const normalized = value.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-  return /^[a-z]/.test(normalized) ? normalized : `vendor-${normalized || 'unknown'}`;
+  const normalized = value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return /^[a-z]/.test(normalized) ? normalized : `vendor_${normalized || 'unknown'}`;
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -540,15 +542,6 @@ const compiledRecipeId = (
 const isReceptionEntity = (entity: string): boolean =>
   normalizeEntityId(entity).startsWith('reception_');
 
-/** The strict platform-reference segment grammar (`composeVendorEntityScope`
- *  / the trigger-sugar `on:` form / `parseWatchDemandFromPattern` all share
- *  it). `vendorId` can mint hyphenated ids (a hyphenated connection name) —
- *  those are already non-reactive end-to-end (the registry lift and watch
- *  demand parse both reject hyphens), so the trigger lowering keeps the inert
- *  marker for them and raises a decompose warning instead of minting a
- *  subscription nothing will ever feed. */
-const STRICT_SEGMENT_RE = /^[a-z][a-z0-9_]*$/;
-
 /** Reactive lowering for one `recipe_templates` row (authoring-sugar
  *  compile-down): vendor-entity rows mint the canonical
  *  `on: <vendor>.<entity>.<verb>` subscriber form (created + changed), which
@@ -558,15 +551,12 @@ const STRICT_SEGMENT_RE = /^[a-z][a-z0-9_]*$/;
 const templateTriggers = (
   composition: CompositionIngredient,
   row: RecipeTemplateRow,
-): { triggers: RecipeEventTrigger[]; warnings: DecomposeWarning[] } => {
+): RecipeEventTrigger[] => {
   if (row.template === 'scheduled-operate') {
-    return {
-      triggers: [{
-        event: 'schedule.cron',
-        filter: { cron: row.trigger.cron ?? row.trigger.value ?? '*' },
-      }],
-      warnings: [],
-    };
+    return [{
+      event: 'schedule.cron',
+      filter: { cron: row.trigger.cron ?? row.trigger.value ?? '*' },
+    }];
   }
   const marker = (): RecipeEventTrigger => {
     const filter: Record<string, unknown> = {};
@@ -582,27 +572,11 @@ const templateTriggers = (
       ...(Object.keys(filter).length > 0 ? { filter } : {}),
     };
   };
-  if (isReceptionEntity(row.trigger.entity)) {
-    return { triggers: [marker()], warnings: [] };
-  }
+  if (isReceptionEntity(row.trigger.entity)) return [marker()];
   const ingredient = primaryIngredient(composition);
   const connection = ingredient !== undefined ? ingredientConnectionName(ingredient) : undefined;
   const vendor = vendorId(connection ?? composition.slug);
   const entityId = normalizeEntityId(row.trigger.entity);
-  if (!STRICT_SEGMENT_RE.test(vendor)) {
-    return {
-      triggers: [marker()],
-      warnings: [{
-        code: 'composition_workflow_trigger_not_reactive',
-        path: 'recipe_templates',
-        message:
-          `recipe_templates row on '${row.trigger.entity}' keeps the inert composition.* marker — vendor id `
-          + `'${vendor}' (from the ingredient connection) is outside the platform-reference grammar `
-          + `[a-z][a-z0-9_]*, so no reactive source (registry lift, watch demand) can ever feed it; `
-          + `rename the connection to a conforming id to make the compiled template fire on changes`,
-      }],
-    };
-  }
   const sugar: Omit<RecipeEventTrigger, 'on'> = {
     ...(connection !== undefined ? { connection } : {}),
     ...(row.trigger.field !== undefined ? { fields: [row.trigger.field] } : {}),
@@ -610,13 +584,10 @@ const templateTriggers = (
       ? { where: { [row.trigger.field]: row.trigger.value } }
       : {}),
   };
-  return {
-    triggers: [
-      { on: `${vendor}.${entityId}.created`, ...sugar },
-      { on: `${vendor}.${entityId}.changed`, ...sugar },
-    ],
-    warnings: [],
-  };
+  return [
+    { on: `${vendor}.${entityId}.created`, ...sugar },
+    { on: `${vendor}.${entityId}.changed`, ...sugar },
+  ];
 };
 
 /** Guard-condition ref for `conditional-operate`. A vendor row's field is a
@@ -789,33 +760,24 @@ export const receptionWorkflowBefore = (recipe: Recipe): Recipe | undefined => {
     : { ...recipe, metadata: { ...recipe.metadata, ...templateTexts(slug, template, operation) } };
 };
 
-const compiledTemplateRecipes = (
-  composition: CompositionIngredient,
-): { recipes: Recipe[]; warnings: DecomposeWarning[] } => {
-  const warnings: DecomposeWarning[] = [];
-  const recipes = (composition.recipe_templates ?? []).map((row, idx) => {
-    const lowering = templateTriggers(composition, row);
-    warnings.push(...lowering.warnings);
-    return {
-      recipe_id: compiledRecipeId(composition, row, idx),
-      version: 1,
-      ttl: 300,
-      metadata: {
-        ...(isReceptionEntity(row.trigger.entity) && RECEPTION_WORKFLOWS[row.operation]
-          || templateTexts(composition.slug, row.template, row.operation)),
-        author: DEFAULT_AUTHOR,
-        supported_platforms: ['server'],
-        tags: ['composition', 'workflow', row.template, composition.slug],
-      },
-      variables: {},
-      event_triggers: lowering.triggers,
-      prefetch_steps: [],
-      steps: templateSteps(composition, row),
-      output: { render: [] },
-    };
-  });
-  return { recipes, warnings };
-};
+const compiledTemplateRecipes = (composition: CompositionIngredient): Recipe[] =>
+  (composition.recipe_templates ?? []).map((row, idx) => ({
+    recipe_id: compiledRecipeId(composition, row, idx),
+    version: 1,
+    ttl: 300,
+    metadata: {
+      ...(isReceptionEntity(row.trigger.entity) && RECEPTION_WORKFLOWS[row.operation]
+        || templateTexts(composition.slug, row.template, row.operation)),
+      author: DEFAULT_AUTHOR,
+      supported_platforms: ['server'],
+      tags: ['composition', 'workflow', row.template, composition.slug],
+    },
+    variables: {},
+    event_triggers: templateTriggers(composition, row),
+    prefetch_steps: [],
+    steps: templateSteps(composition, row),
+    output: { render: [] },
+  }));
 
 /** A single-op, single-entity, non-templated `http`/`connection` composition
  *  compiles to a plain ingredient (the 1×1 path) rather than a catalog. Explicit
@@ -945,7 +907,7 @@ const decomposeCompositionV1 = (composition: CompositionIngredient): DecomposedA
   if (composition.operations.length === 0) {
     throw new Error('composition must declare at least one operation');
   }
-  const { recipes, warnings: templateWarnings } = compiledTemplateRecipes(composition);
+  const recipes = compiledTemplateRecipes(composition);
   const lowering = compositionLoweringDecision(composition);
   if (lowering.kind === 'records_catalog') {
     const catalog = catalogIngredient(composition);
@@ -965,7 +927,6 @@ const decomposeCompositionV1 = (composition: CompositionIngredient): DecomposedA
       ...droppedCrmAliasWarning(composition),
       ...droppedAcctAliasWarning(composition),
       ...droppedEngagementWarning(composition),
-      ...templateWarnings,
     ];
     return {
       ingredient: simpleApiIngredient(composition, composition.operations[0]),
@@ -980,7 +941,6 @@ const decomposeCompositionV1 = (composition: CompositionIngredient): DecomposedA
     operation_groups: Object.values(catalog.operation_groups ?? {}),
     default_grants: defaultGrants(composition),
     ...(recipes.length > 0 ? { recipes } : {}),
-    ...(templateWarnings.length > 0 ? { warnings: templateWarnings } : {}),
   };
 };
 

@@ -128,7 +128,7 @@ const choice = (over: Partial<TriggerPreapprovalChoice> = {}): TriggerPreapprova
   writes: [
     { op: POST, label: 'Post a note to the team', offerable: true },
     { op: SEND, label: 'Send an email', offerable: true },
-    { op: REMOVE, label: 'Delete one daily reading', offerable: false, reason: 'It deletes or can\'t be undone.' },
+    { op: REMOVE, label: 'Delete one daily reading', offerable: false, reason: 'It deletes or can\'t always be undone.' },
   ],
   preapprovals: [],
   ...over,
@@ -171,7 +171,7 @@ describe('D-341 slice B2b — what a trigger\'s page shows', () => {
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR).map((box) => box.getAttribute(TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR)))
       .toEqual([SEND]);
     expect(text(root)).toContain('Also let these happen without asking when this schedule runs it:');
-    expect(text(root)).toContain('Always asks: Delete one daily reading. It deletes or can\'t be undone.');
+    expect(text(root)).toContain('Always asks: Delete one daily reading. It deletes or can\'t always be undone.');
     // How many times a run is the one bound it asks for: it lasts until the owner ends it.
     expect(PER_RUN(root).value).toBe('1');
     expect(all(root, 'data-recued-trigger-preapproval-uses')).toHaveLength(0);
@@ -346,7 +346,7 @@ describe('D-402 ruling 5 — from a server that grants every write of the recipe
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_PER_RUN_ATTR)).toEqual([]);
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR).map((line) => [line.getAttribute(TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR), line.tagName]))
       .toEqual([[POST, 'P'], [SEND, 'P']]);
-    expect(text(root)).toContain('Always asks: Delete one daily reading. It deletes or can\'t be undone.');
+    expect(text(root)).toContain('Always asks: Delete one daily reading. It deletes or can\'t always be undone.');
     expect(text(root)).toContain('Every time it runs, until you turn it off. A change to the recipe asks you again.');
     // D-428 §5.3 — only a trigger that an email starts speaks of one.
     expect(text(root)).not.toContain('email starts it');

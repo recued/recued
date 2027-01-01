@@ -7,8 +7,8 @@
 
 import {
   AI_AUTOMATION_PLAYBOOK_WORDS, GOAL_QUESTION_MAX, GOAL_QUOTA_DEFAULT, GOAL_TURNS_A_DAY_MAX, GOAL_USE_KINDS, GOAL_USE_WORDS, GOAL_WHY_MAX, GOAL_WORDS_MAX,
-  goalAmountText, goalAutomationDraftOf, goalAutomationKey, goalModelStart, goalWorkStart, isPromptScheduleModel, parseGoalDraft, promptModelRecoveryLink,
-  type Conn, type Goal, type GoalAutomationChoice, type GoalAutomationDraft, type GoalChoices, type GoalIdea, type GoalConfigValue, type GoalNumber,
+  goalAmountText, goalAutomationDraftOf, goalAutomationKey, goalModelStart, goalUsesAll, goalUsesTogether, goalWorkStart, isPromptScheduleModel, parseGoalDraft, promptModelRecoveryLink,
+  type Conn, type Goal, type GoalAutomationChoice, type GoalAutomationDraft, type GoalChoices, type GoalIdea, type GoalConfigValue, type GoalMailChoices, type GoalMailKind, type GoalNumber,
   type GoalNumberOption, type GoalNumberSetting, type GoalPackChoice, type GoalQuota, type GoalUseKind, type GoalUses, type PromptScheduleModel, type ServerRpcRegistry,
 } from '@recued/contracts';
 import { escapeHtml as e } from '@recued/ui-shared';
@@ -16,6 +16,9 @@ import { escapeHtml as e } from '@recued/ui-shared';
 import { mountScheduleModelInfo, SCHEDULE_MODEL_CHOICES, SCHEDULE_MODEL_LABELS } from '../automation/prompt-schedule-models.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import {
+  goalMailCount, goalMailKindOf, goalMailNumberOf, goalMailPick, goalMailPicked, goalMailRepaints, renderGoalMailCount, renderGoalMailWakes, type GoalMailCount, type GoalMailPick,
+} from './goal-mail-form.js';
 
 export const GOAL_FORM_ATTR = 'data-goal-form';
 /** On each button of the form: what it does. */
@@ -25,11 +28,13 @@ const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 
 export interface GoalFormState {
   words: string;
-  by: 'recipe' | 'owner';
+  by: GoalNumber['kind'];
   /** The number chosen from the list ({@link numberKey}); empty until one is. */
   number: string;
   /** Its recipe's settings, as typed. */
   settings: Record<string, string | boolean>;
+  /** The emails its number counts. */
+  mail: GoalMailCount;
   question: string;
   answer: 'number' | 'yes_no';
   ask_on: number[];
@@ -41,6 +46,8 @@ export interface GoalFormState {
   works?: boolean;
   /** What that reads by itself, once the owner ticked anything. Before, what its number and its automations work with. */
   uses?: GoalUses;
+  /** The emails that wake it. */
+  wakes: GoalMailPick[];
   turns: string;
   past: GoalQuota['past'];
   model: PromptScheduleModel | '';
@@ -57,6 +64,7 @@ export const goalFormState = (goal: Goal | undefined): GoalFormState => {
     words: goal?.words ?? '', by: number?.kind ?? 'recipe',
     number: number?.kind === 'recipe' ? numberKey(number) : '',
     settings: number?.kind === 'recipe' ? Object.fromEntries(Object.entries(number.config).map(([key, value]) => [key, settingText(value)])) : {},
+    mail: goalMailCount(number?.kind === 'mail' ? number : undefined), wakes: (work?.wakes_on ?? []).map(goalMailPick),
     question: number?.kind === 'owner' ? number.question : '', answer: number?.kind === 'owner' ? number.answer : 'number',
     ask_on: number?.kind === 'owner' ? [...number.ask_on] : [1],
     way: goal?.target.way ?? 'up', target: goal === undefined ? '' : String(goal.target.value), target_on: goal?.target_on ?? '',
@@ -80,7 +88,19 @@ const typedSettings = (settings: GoalFormState['settings'], known: readonly Goal
   return out;
 };
 
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+/** The kinds of email there are to choose from: none where the server knows neither, and then what a goal has stays as it is. */
+const NO_KINDS: GoalMailChoices = { types: [], templates: [] };
+/** Its emails as they are chosen. What was not touched stays as it was, also once its kind is gone. */
+const mailNumberOf = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): ReturnType<typeof goalMailNumberOf> =>
+  (was?.number.kind === 'mail' && same(state.mail, goalMailCount(was.number)) ? { value: was.number } : goalMailNumberOf(choices.mail ?? NO_KINDS, state.mail));
+const wakesOf = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): ReturnType<typeof goalMailKindOf>[] => state.wakes.map((pick) => {
+  const kept = was?.work?.wakes_on?.find((kind) => same(pick, goalMailPick(kind)));
+  return kept !== undefined ? { value: kept } : goalMailKindOf(choices.mail ?? NO_KINDS, pick);
+});
+
 const numberOf = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): GoalNumber | undefined => {
+  if (state.by === 'mail') { const made = mailNumberOf(state, choices, was); return 'value' in made ? made.value : undefined; }
   if (state.by === 'owner') return { kind: 'owner', question: state.question, answer: state.answer, ask_on: [...state.ask_on].sort((a, b) => a - b) };
   const option = optionOf(state, choices);
   if (option !== undefined) return { kind: 'recipe', recipe_id: option.recipe_id, measure: option.measure, config: typedSettings(state.settings, option.settings) };
@@ -92,11 +112,27 @@ const nameOf = (key: string, choices: GoalChoices): GoalAutomationChoice | undef
 
 /** What it reads by itself, as the owner ticked it or as it starts. */
 const usesOf = (state: GoalFormState, choices: GoalChoices): GoalUses => state.uses ?? goalWorkStart(choices, [
-  state.by === 'recipe' ? optionOf(state, choices)?.uses : undefined, ...state.automations.map((one) => nameOf(goalAutomationKey(one.ref), choices)?.uses)]).uses;
-const workOf = (state: GoalFormState, choices: GoalChoices): unknown => ({
-  uses: usesOf(state, choices), quota: { turns: state.turns.trim() === '' ? undefined : Number(state.turns), past: state.past },
-  ...(state.model === '' ? {} : { model: state.model }),
-});
+  state.by === 'recipe' ? optionOf(state, choices)?.uses : state.by === 'mail' ? { kinds: ['mail'], packs: [] } : undefined, ...state.automations.map((one) => nameOf(goalAutomationKey(one.ref), choices)?.uses)]).uses;
+/** No email wakes a goal that may not read the owner's mail: which ones would is kept in the form, and not saved. */
+const mayWake = (state: GoalFormState, choices: GoalChoices): boolean => usesOf(state, choices).kinds.includes('mail');
+const workOf = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): unknown => {
+  const wakes = mayWake(state, choices) ? wakesOf(state, choices, was).flatMap((made): GoalMailKind[] => ('value' in made ? [made.value] : [])) : [];
+  return {
+    uses: usesOf(state, choices), quota: { turns: state.turns.trim() === '' ? undefined : Number(state.turns), past: state.past },
+    ...(state.model === '' ? {} : { model: state.model }), ...(wakes.length > 0 ? { wakes_on: wakes } : {}),
+  };
+};
+
+/** Those of its automations whose finds can start its work (§5.13): each that runs by itself and that Recued's AI does not work. A
+ *  server from before that knows none. */
+const canStart = (state: GoalFormState, choices: GoalChoices): readonly { readonly one: GoalAutomationDraft; readonly name: string }[] =>
+  (choices.finds !== true ? [] : state.automations.flatMap((one) => {
+    const choice = nameOf(goalAutomationKey(one.ref), choices); return choice === undefined || choice.cases !== undefined ? [] : [{ one, name: choice.name }];
+  }));
+const automationsOf = (state: GoalFormState, choices: GoalChoices): GoalAutomationDraft[] => {
+  const start = state.works === true ? canStart(state, choices).map(({ one }) => one) : [];
+  return state.automations.map((one) => { const { wakes: _wakes, ...rest } = one; return start.includes(one) ? one : rest; });
+};
 
 const asksYesNo = (state: GoalFormState): boolean => state.by === 'owner' && state.answer === 'yes_no';
 
@@ -104,15 +140,18 @@ const asksYesNo = (state: GoalFormState): boolean => state.by === 'owner' && sta
 export const goalDraftOf = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): unknown => ({
   words: state.words, number: numberOf(state, choices, was),
   target: asksYesNo(state) ? { value: 1, way: 'up' } : { value: state.target.trim() === '' ? undefined : Number(state.target), way: state.way },
-  target_on: state.target_on, automations: state.automations, ...(state.works === true ? { work: workOf(state, choices) } : {}),
+  target_on: state.target_on, automations: automationsOf(state, choices), ...(state.works === true ? { work: workOf(state, choices, was) } : {}),
 });
+/** What is wrong with the emails chosen, which the goal's own check cannot say: it sees what was made of them. */
+export const goalMailWrong = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): string | undefined =>
+  [...(state.by === 'mail' ? [mailNumberOf(state, choices, was)] : []), ...(state.works === true && mayWake(state, choices) ? wakesOf(state, choices, was) : [])]
+    .flatMap((made) => ('error' in made ? [made.error] : []))[0];
 
 /** Whether a running goal is about to be measured another way: its pace then starts again from today's number. */
 const measuresAnew = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): boolean => {
   if (was?.state !== 'running') return false;
   const now = parseGoalDraft(goalDraftOf(state, choices, was));
   if ('error' in now) return false;
-  const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
   return !same(was.number, now.value.number) || !same(was.target, now.value.target) || was.target_on !== now.value.target_on;
 };
 const needsValue = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined): boolean =>
@@ -137,19 +176,20 @@ const renderSetting = (one: GoalNumberSetting, value: string | boolean | undefin
   return `<label class="goal-field">${e(one.label)}<input ${type} name="${e(name)}" value="${e(typed)}"${required}>${hint(one.help)}</label>`;
 };
 
+const renderTry = (tried: string): string => `<div class="goal-try"><button type="button" class="automation-button" ${GOAL_FORM_ACTION_ATTR}="try">See what it is today</button>
+        <span role="status" data-goal-tried>${e(tried)}</span></div>`;
 const renderNumberChoice = (state: GoalFormState, choices: GoalChoices, was: Goal | undefined, tried: string): string => {
   const option = optionOf(state, choices);
   const gone = option === undefined && was?.number.kind === 'recipe' && numberKey(was.number) === state.number ? was.number : undefined;
   if (choices.numbers.length === 0 && gone === undefined) {
-    return '<p class="automation-section-hint">None of your recipes gives a number yet. Answer a question yourself, or install a recipe that gives one, such as Invoice Book.</p>';
+    return `<p class="automation-section-hint">None of your recipes gives a number yet. ${choices.mail === undefined ? 'Answer' : 'Count emails, answer'} a question yourself, or install a recipe that gives one, such as Invoice Book.</p>`;
   }
   return `<label class="goal-field">Which number<select name="number" required><option value="">Choose a number…</option>
       ${gone === undefined ? '' : `<option value="${e(state.number)}" selected>${e(gone.measure)} (not in your recipes now)</option>`}
       ${choices.numbers.map((one) => `<option value="${e(numberKey(one))}"${chosen(numberKey(one) === state.number)}>${e(one.measure)}, from ${e(one.name)}</option>`).join('')}
     </select></label>
     ${option === undefined ? '' : `${option.settings.map((one) => renderSetting(one, state.settings[one.key])).join('')}
-      <div class="goal-try"><button type="button" class="automation-button" ${GOAL_FORM_ACTION_ATTR}="try">See what it is today</button>
-        <span role="status">${e(tried)}</span></div>`}`;
+      ${renderTry(tried)}`}`;
 };
 
 const renderQuestion = (state: GoalFormState): string => `
@@ -180,8 +220,11 @@ const renderAutomations = (state: GoalFormState, choices: GoalChoices): string =
         <button type="button" class="automation-button" ${GOAL_FORM_ACTION_ATTR}="add">Add it</button></div>`}`;
 };
 
-/** The most packs listed before the rest are folded away. */
+/** The most packs listed before the rest are folded away, ticked or not: an open goal starts with every one of them ticked. */
 const PACKS_SHOWN = 6;
+/** ⛔ How many of those folded away are ticked is said where they are folded: nothing it reads is out of sight without a word. */
+const foldedText = (count: number, ticked: number): string =>
+  `Your other packs (${String(count)}${ticked === 0 ? '' : ticked === count ? ', all ticked' : `, ${String(ticked)} ticked`})`;
 const renderReads = (state: GoalFormState, choices: GoalChoices): string => {
   const uses = usesOf(state, choices); const used = new Set(uses.packs);
   /** `not`: why it cannot be ticked yet. `says`: what ticking it means, where its name alone does not say it. */
@@ -192,14 +235,30 @@ const renderReads = (state: GoalFormState, choices: GoalChoices): string => {
   const pack = (one: GoalPackChoice): string => tick(one.pack, one.name, used.has(one.pack), one.pick_account !== true ? undefined
     : `<a href="#packs/${e(encodeURIComponent(one.pack.slice(one.pack.indexOf('.') + 1)))}">Choose its default account first</a>`);
   const gone = uses.packs.filter((id) => !choices.packs.some((one) => one.pack === id));
-  // Those it uses come first, so none is folded away.
-  const packs = [...choices.packs.filter((one) => used.has(one.pack)), ...choices.packs.filter((one) => !used.has(one.pack))];
-  const shown = Math.max(PACKS_SHOWN, used.size); const rest = packs.slice(shown);
+  // Those it uses come first.
+  const packs = [...choices.packs.filter((one) => used.has(one.pack)), ...choices.packs.filter((one) => !used.has(one.pack))]; const rest = packs.slice(PACKS_SHOWN);
+  const finds = choices.finds === true && state.automations.some((one) => { const choice = nameOf(goalAutomationKey(one.ref), choices); return choice !== undefined && choice.cases === undefined; });
   return `<fieldset class="goal-choice"><legend>It reads these by itself</legend>
+    <div class="goal-actions"><button type="button" class="automation-button" ${GOAL_FORM_ACTION_ATTR}="uses-all">Tick all but the web</button>
+      <button type="button" class="automation-button" ${GOAL_FORM_ACTION_ATTR}="uses-none">Untick all</button></div>
     ${GOAL_USE_KINDS.map((kind) => (kind === 'web' ? '' : tick(kind, GOAL_USE_WORDS[kind], uses.kinds.includes(kind)))).join('')}
-    ${gone.map((id) => tick(id, 'A pack that is not here any more', true)).join('')}${packs.slice(0, shown).map(pack).join('')}
-    ${rest.length === 0 ? '' : `<details data-goal-packs><summary>Your other packs (${String(rest.length)})</summary><div class="goal-choice">${rest.map(pack).join('')}</div></details>`}${web}
-    <small>What you leave out, it does not read.</small></fieldset>`;
+    ${gone.map((id) => tick(id, 'A pack that is not here any more', true)).join('')}${packs.slice(0, PACKS_SHOWN).map(pack).join('')}
+    ${rest.length === 0 ? '' : `<details data-goal-packs><summary>${foldedText(rest.length, rest.filter((one) => used.has(one.pack)).length)}</summary><div class="goal-choice">${rest.map(pack).join('')}</div></details>`}${web}
+    <small>${finds ? 'What you leave out, it does not open. But it reads what the automations above find, wherever they find it.' : 'What you leave out, it does not read.'}</small></fieldset>`;
+};
+/** The automations whose finds start its work. */
+const renderFinds = (state: GoalFormState, choices: GoalChoices): string => {
+  const start = canStart(state, choices);
+  return start.length === 0 ? '' : `<fieldset class="goal-choice"><legend>Work on what these find</legend>
+    ${start.map(({ one, name }) => `<label class="goal-tick"><input type="checkbox" name="finds" value="${e(goalAutomationKey(one.ref))}"${checked(one.wakes === true)}> ${e(name)}</label>`).join('')}
+    <small>With a tick, Recued starts to work when that automation finds something new. Each start is one AI turn, and it starts once an hour at most. So tick one that runs about once a day.
+      Without a tick, Recued reads what it found the next time it works.</small></fieldset>`;
+};
+/** The emails that wake it, where it may read them. A server from before D-444 knows none. */
+const renderWakes = (state: GoalFormState, choices: GoalChoices): string => {
+  if (choices.mail === undefined && state.wakes.length === 0) return '';
+  if (mayWake(state, choices)) return renderGoalMailWakes(choices.mail ?? NO_KINDS, state.wakes, GOAL_FORM_ACTION_ATTR);
+  return `<p class="automation-section-hint">Let it read your mail, and an email can start its work too.${state.wakes.length === 0 ? '' : ' Until then, those you chose do not.'}</p>`;
 };
 const renderOwnWork = (state: GoalFormState, choices: GoalChoices): string => {
   const works = state.works === true;
@@ -212,7 +271,7 @@ const renderOwnWork = (state: GoalFormState, choices: GoalChoices): string => {
       <label class="goal-tick"><input type="radio" name="works" value="no"${checked(!works)}> It only watches</label></div>
     <p class="automation-section-hint">${works ? 'Between your automations it prepares what helps: a list, a draft, a task for you. It asks you before it sends or changes anything.'
       : 'It reads the number, follows your automations and tells you where it stands, without AI.'}</p>${none}
-    ${!works ? '' : `${renderReads(state, choices)}
+    ${!works ? '' : `${renderReads(state, choices)}${renderFinds(state, choices)}${renderWakes(state, choices)}
     <div class="goal-quota"><label class="goal-field">AI turns a day<input type="number" min="1" max="${String(GOAL_TURNS_A_DAY_MAX)}" step="1" inputmode="numeric" name="turns" value="${e(state.turns)}" required>
         <small>Each time it works on the goal is one turn.</small></label>
       <label class="goal-field">When they are used up<select name="past"><option value="ask"${chosen(state.past === 'ask')}>Ask me whether to go on</option>
@@ -247,8 +306,10 @@ export const renderGoalForm = (state: GoalFormState, { was, choices, unread, sug
     <label class="goal-field">What do you want to reach?<input type="text" name="words" maxlength="${String(GOAL_WORDS_MAX)}" value="${e(state.words)}" placeholder="Everything customers owe is paid" required></label>
     <fieldset><legend>The number that says how far it is</legend>
       <div class="goal-choice"><label class="goal-tick"><input type="radio" name="by" value="recipe"${checked(state.by === 'recipe')}> One of your recipes reads it</label>
+      ${choices.mail === undefined && state.by !== 'mail' ? '' : `<label class="goal-tick"><input type="radio" name="by" value="mail"${checked(state.by === 'mail')}> Recued counts emails</label>`}
       <label class="goal-tick"><input type="radio" name="by" value="owner"${checked(state.by === 'owner')}> You answer a question</label></div>
-      ${state.by === 'recipe' ? renderNumberChoice(state, choices, was, tried ?? '') : renderQuestion(state)}</fieldset>
+      ${state.by === 'recipe' ? renderNumberChoice(state, choices, was, tried ?? '') : state.by === 'owner' ? renderQuestion(state)
+        : `${renderGoalMailCount(choices.mail ?? NO_KINDS, state.mail)}${state.mail.type === '' ? '' : renderTry(tried ?? '')}`}</fieldset>
     <fieldset class="goal-target"><legend>Where it has to get to, and by when</legend>
       ${asksYesNo(state) ? '' : `<label class="goal-field">It has to go<select name="way"><option value="up"${chosen(state.way === 'up')}>up to</option><option value="down"${chosen(state.way === 'down')}>down to</option></select></label>
       <label class="goal-field">This number<input type="number" step="any" inputmode="decimal" name="target" value="${e(state.target)}" required></label>`}
@@ -343,6 +404,7 @@ export const mountGoalForm = (doc: Document, options: {
       }
       // With no recipe that gives a number, the question is the one way there is.
       if (was === undefined && choices.numbers.length === 0) state.by = 'owner';
+      if (state.mail.since === '') state.mail = { ...state.mail, since: localToday(options.now()) };
       if (was === undefined) {
         const start = goalModelStart(choices.models);
         state.works = options.idea === undefined && start !== undefined; state.model = start?.use ?? '';
@@ -353,14 +415,18 @@ export const mountGoalForm = (doc: Document, options: {
   };
 
   const tryNumber = async (): Promise<void> => {
-    const choices = view.choices; const option = choices === undefined ? undefined : optionOf(state, choices);
-    if (choices === undefined || option === undefined) return;
-    if (option.takes_date && state.target_on === '') { set({ tried: 'Choose the day first: this number counts up to it.' }, 'target_on'); return; }
+    const choices = view.choices;
+    if (choices === undefined) return;
+    const wrong = state.by === 'mail' ? goalMailWrong({ ...state, works: false }, choices, was) : undefined;
+    if (wrong !== undefined) { set({ tried: wrong }); return; }
+    const number = numberOf(state, choices, was); const option = state.by === 'recipe' ? optionOf(state, choices) : undefined;
+    if (number === undefined) return;
+    if (option?.takes_date === true && state.target_on === '') { set({ tried: 'Choose the day first: this number counts up to it.' }, 'target_on'); return; }
     const turn = ++trying;
     set({ tried: 'Reading it…' });
     let tried: string;
     try {
-      const { reading } = await call('goals.try_number', { number: numberOf(state, choices, was)!, target_on: state.target_on || localToday(options.now()) });
+      const { reading } = await call('goals.try_number', { number, target_on: state.target_on || localToday(options.now()) });
       tried = reading.state === 'read' ? `It is ${goalAmountText(reading.value, reading.unit)} today.${reading.not_counted === undefined ? '' : ` ${reading.not_counted}`}`
         : `It could not be read. ${reading.why}`;
     } catch (error) { tried = humanizeRpcError(error); }
@@ -371,8 +437,8 @@ export const mountGoalForm = (doc: Document, options: {
     const choices = view.choices;
     if (choices === undefined || view.saving === true) return;
     without('error');
-    const draft = parseGoalDraft(goalDraftOf(state, choices, was));
-    if ('error' in draft) { set({ error: draft.error }); return; }
+    const wrong = goalMailWrong(state, choices, was); const draft = parseGoalDraft(goalDraftOf(state, choices, was));
+    if (wrong !== undefined || 'error' in draft) { set({ error: wrong ?? ('error' in draft ? draft.error : '') }); return; }
     const value = needsValue(state, choices, was) && state.value.trim() !== '' ? Number(state.value) : undefined;
     set({ saving: true });
     const done = options.beginWork();
@@ -393,14 +459,25 @@ export const mountGoalForm = (doc: Document, options: {
     dirty = true; paint(`why:${key!}`);
   };
 
+  /** What it is today was said of another choice. */
+  const untried = (): void => {
+    without('tried'); trying += 1;
+    const said = host.querySelector('[data-goal-tried]'); if (said !== null) said.textContent = '';
+  };
   /** Keep what was typed or chosen. True when it changes which fields there are. */
   const take = (field: HTMLInputElement | HTMLSelectElement): boolean => {
     const { name, value } = field; const on = (field as HTMLInputElement).checked;
     const [kind, key] = [name.slice(0, name.indexOf(':') + 1), name.slice(name.indexOf(':') + 1)];
-    if (kind === 'set:') { state.settings = { ...state.settings, [key]: field.type === 'checkbox' ? on : value }; return false; }
+    if (kind === 'set:') { state.settings = { ...state.settings, [key]: field.type === 'checkbox' ? on : value }; untried(); return false; }
+    if (kind === 'mail:') { state.mail = goalMailPicked(state.mail, key, value); untried(); return goalMailRepaints(key); }
+    if (kind === 'wake:') {
+      const [index, part = ''] = key.split(':');
+      state.wakes = state.wakes.map((pick, at) => (at === Number(index) ? goalMailPicked(pick, part, value) : pick));
+      return goalMailRepaints(part);
+    }
     if (kind === 'why:' || kind === 'counts:') {
       state.automations = state.automations.map((one) => (goalAutomationKey(one.ref) !== key ? one
-        : kind === 'why:' ? { ref: one.ref, counts: one.counts, ...(value.trim() === '' ? {} : { why: value }) }
+        : kind === 'why:' ? { ref: one.ref, counts: one.counts, ...(value.trim() === '' ? {} : { why: value }), ...(one.wakes === true ? { wakes: true } : {}) }
           : { ...one, counts: value === '' ? { kind: 'all' } : { kind: 'cases', playbook: value as keyof typeof AI_AUTOMATION_PLAYBOOK_WORDS } }));
       return false;
     }
@@ -412,21 +489,25 @@ export const mountGoalForm = (doc: Document, options: {
       case 'past': state.past = value === 'keep_going' ? 'keep_going' : 'ask'; return false;
       case 'model': state.model = isPromptScheduleModel(value) ? value : ''; return false;
       case 'works': state.works = value === 'yes'; return true;
+      case 'finds':
+        state.automations = state.automations.map((one) => { const { wakes: _wakes, ...rest } = one; return goalAutomationKey(one.ref) !== value ? one : on ? { ...rest, wakes: true } : rest; });
+        return false;
       case 'uses': {
         if (view.choices === undefined) return false;
         const { kinds, packs } = usesOf(state, view.choices);
         const without_ = <T extends string>(list: readonly T[]): T[] => list.filter((one) => one !== value);
         state.uses = (GOAL_USE_KINDS as readonly string[]).includes(value) ? { kinds: [...without_(kinds), ...(on ? [value as GoalUseKind] : [])], packs }
           : { kinds, packs: [...without_(packs), ...(on ? [value] : [])] };
-        return false;
+        // Which emails wake it is only for one that may read them.
+        return value === 'mail';
       }
-      case 'by': state.by = value === 'owner' ? 'owner' : 'recipe'; return true;
+      case 'by': state.by = value === 'owner' || value === 'mail' ? value : 'recipe'; untried(); return true;
       case 'answer': state.answer = value === 'yes_no' ? 'yes_no' : 'number'; return true;
       case 'number': {
         state.number = value;
         const option = view.choices === undefined ? undefined : optionOf(state, view.choices);
         state.settings = Object.fromEntries((option?.settings ?? []).flatMap((one) => (one.default === undefined ? [] : [[one.key, settingText(one.default)]])));
-        without('tried'); trying += 1;
+        untried();
         return true;
       }
       default: return false;
@@ -439,6 +520,8 @@ export const mountGoalForm = (doc: Document, options: {
     if (!field.name || field.name === 'add') return;
     dirty = true;
     if (take(field)) { paint(); return; }
+    const folded = field.closest('[data-goal-packs]');
+    if (folded !== null) { const boxes = Array.from(folded.querySelectorAll('input')); folded.querySelector('summary')!.textContent = foldedText(boxes.length, boxes.filter((one) => one.checked).length); }
     const today = host.querySelector<HTMLElement>('[data-goal-value]');
     if (today !== null && view.choices !== undefined) today.hidden = !needsValue(state, view.choices, was);
   });
@@ -449,6 +532,17 @@ export const mountGoalForm = (doc: Document, options: {
       case 'try': void tryNumber(); break;
       case 'add': add(); break;
       case 'remove': state.automations = state.automations.filter((one) => goalAutomationKey(one.ref) !== button!.value); dirty = true; paint('add'); break;
+      case 'add-wake': state.wakes = [...state.wakes, goalMailPick()]; dirty = true; paint(`wake:${String(state.wakes.length - 1)}:type`); break;
+      case 'remove-wake': {
+        state.wakes = state.wakes.filter((_, at) => at !== Number(button!.value)); dirty = true; paint();
+        host.querySelector<HTMLElement>(`[${GOAL_FORM_ACTION_ATTR}="add-wake"]`)?.focus({ preventScroll: true });
+        break;
+      }
+      case 'uses-all': case 'uses-none': {
+        if (view.choices === undefined) break;
+        state.uses = button!.getAttribute(GOAL_FORM_ACTION_ATTR) === 'uses-none' ? { kinds: [], packs: [] } : goalUsesTogether([usesOf(state, view.choices), goalUsesAll(view.choices.packs)]);
+        dirty = true; paint(); break;
+      }
       case 'retry': void load(); break;
       case 'cancel': dirty = false; options.cancelled(); break;
       default: break;

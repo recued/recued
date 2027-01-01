@@ -1,6 +1,6 @@
 {
   "_extract": {
-    "note": "Complete reverse-audit extract for the LaunchDarkly six-pack suite. It admits all official method/path operations except two multipart CSV uploads that the current REST binding cannot represent safely.",
+    "note": "The six LaunchDarkly packs exclude CSV uploads, reads that return SDK keys and the Users and User settings operations removed in API version 20240415.",
     "generated_at": "2026-09-25",
     "source": {
       "kind": "openapi",
@@ -11,9 +11,9 @@
       "info_version": "2.0"
     },
     "official_operation_count": 404,
-    "admitted_operation_count": 399,
-    "excluded_operation_count": 5,
-    "unique_admitted_method_path_count": 399,
+    "admitted_operation_count": 391,
+    "excluded_operation_count": 13,
+    "unique_admitted_method_path_count": 391,
     "method_counts": {
       "GET": 195,
       "POST": 86,
@@ -24,9 +24,9 @@
     "pack_operation_counts": {
       "launchdarkly": 11,
       "launchdarkly-agent-control": 60,
-      "launchdarkly-flags-targeting": 62,
+      "launchdarkly-flags-targeting": 57,
       "launchdarkly-release-experiment": 93,
-      "launchdarkly-insights-usage": 83,
+      "launchdarkly-insights-usage": 80,
       "launchdarkly-platform-admin": 90
     },
     "beta_operation_count": 135,
@@ -34,10 +34,10 @@
       "offset": 45,
       "next_path": 1,
       "query_token": 4,
-      "query_token_link": 5,
-      "none": 344
+      "query_token_link": 3,
+      "none": 338
     },
-    "unpaged_collection_count": 52,
+    "unpaged_collection_count": 51,
     "unpaged_collections": [
       {
         "pack": "launchdarkly",
@@ -184,13 +184,6 @@
         "op": "get_expiring_user_targets_for_segment",
         "method": "GET",
         "path": "/api/v2/segments/{projectKey}/{segmentKey}/expiring-user-targets/{environmentKey}",
-        "result_path": "items"
-      },
-      {
-        "pack": "launchdarkly-flags-targeting",
-        "op": "get_expiring_flags_for_user",
-        "method": "GET",
-        "path": "/api/v2/users/{projectKey}/{userKey}/expiring-user-targets/{environmentKey}",
         "result_path": "items"
       },
       {
@@ -412,8 +405,8 @@
     "response_media": [
       "application/json"
     ],
-    "unsafe_integer_response_operation_count": 227,
-    "unsafe_integer_response_occurrence_count": 1057,
+    "unsafe_integer_response_operation_count": 225,
+    "unsafe_integer_response_occurrence_count": 1055,
     "unsafe_integer_request_operation_count": 18,
     "compatibility_operation_ids": [
       "project.search",
@@ -441,6 +434,7 @@
       "reason": "Preserves the documented semantic patch variant used by the bundled turnFlagOn and turnFlagOff workflows."
     },
     "transport_notes": {
+      "flag_approval": "patchFlagConfigApprovalRequest documents addReviewers and updateDescription in its text. It uses the patchApprovalRequest body because the flag route omits requestBody.",
       "context_search": "The two context-search POST routes select their documented query-parameter alternative. LaunchDarkly rejects calls that mix query and request-body modes; choosing query mode also retains includeTotalCount.",
       "multipart": "The two CSV-only multipart routes remain explicitly excluded until file_ref request-body support exists."
     },
@@ -474,6 +468,54 @@
         "path": "/api/v2/teams/{teamKey}/members",
         "code": "multipart_csv_request_unsupported",
         "reason": "The official operation requires a multipart/form-data CSV file. connection.api has no file_ref request-body binding, so admitting it would corrupt or misrepresent the upload."
+      },
+      {
+        "method": "GET",
+        "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}/flags",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "GET",
+        "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}/flags/{featureFlagKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "PUT",
+        "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}/flags/{featureFlagKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "GET",
+        "path": "/api/v2/users/{projectKey}/{userKey}/expiring-user-targets/{environmentKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "PATCH",
+        "path": "/api/v2/users/{projectKey}/{userKey}/expiring-user-targets/{environmentKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "GET",
+        "path": "/api/v2/user-search/{projectKey}/{environmentKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "GET",
+        "path": "/api/v2/users/{projectKey}/{environmentKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
+      },
+      {
+        "method": "GET",
+        "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}",
+        "code": "removed_in_20240415",
+        "reason": "LaunchDarkly removed Users and User settings in API version 20240415. The context operations have different inputs and cover only some of these requests."
       }
     ]
   },
@@ -3471,7 +3513,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -12770,7 +12812,7 @@
       "result_path": "items",
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -12973,7 +13015,7 @@
       "result_path": "items",
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -13577,7 +13619,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -17619,7 +17661,7 @@
       "result_path": "items",
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -17822,474 +17864,9 @@
       "result_path": "items",
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
-      "idempotency": "non_idempotent"
-    },
-    "launchdarkly-flags-targeting.get_user_flag_settings": {
-      "pack": "launchdarkly-flags-targeting",
-      "op": "get_user_flag_settings",
-      "operation_id": "getUserFlagSettings",
-      "method": "GET",
-      "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}/flags",
-      "tags": [
-        "User settings"
-      ],
-      "summary": "List flag settings for user",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "userKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [
-          "items",
-          "_links"
-        ],
-        "properties": {
-          "items": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 0,
-      "response_json": null,
-      "result_path": null,
-      "pagination": null,
-      "api_version": "20240415",
-      "content_type": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
-    },
-    "launchdarkly-flags-targeting.get_user_flag_setting": {
-      "pack": "launchdarkly-flags-targeting",
-      "op": "get_user_flag_setting",
-      "operation_id": "getUserFlagSetting",
-      "method": "GET",
-      "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}/flags/{featureFlagKey}",
-      "tags": [
-        "User settings"
-      ],
-      "summary": "Get flag setting for user",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "userKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "featureFlagKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [
-          "_links",
-          "_value",
-          "setting"
-        ],
-        "properties": {
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "_value": {
-            "type": null,
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "setting": {
-            "type": null,
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "reason": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 0,
-      "response_json": null,
-      "result_path": null,
-      "pagination": null,
-      "api_version": "20240415",
-      "content_type": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
-    },
-    "launchdarkly-flags-targeting.put_flag_setting": {
-      "pack": "launchdarkly-flags-targeting",
-      "op": "put_flag_setting",
-      "operation_id": "putFlagSetting",
-      "method": "PUT",
-      "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}/flags/{featureFlagKey}",
-      "tags": [
-        "User settings"
-      ],
-      "summary": "Update flag settings for user",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "userKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "featureFlagKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        }
-      ],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema": {
-          "type": "object",
-          "format": null,
-          "required": [],
-          "properties": {
-            "setting": {
-              "type": null,
-              "format": null,
-              "item_type": null,
-              "item_format": null
-            },
-            "comment": {
-              "type": "string",
-              "format": null,
-              "item_type": null,
-              "item_format": null
-            }
-          }
-        },
-        "raw_body": false,
-        "decimal_integer_fields": [],
-        "unsafe_integer_occurrences": 0
-      },
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": null,
-        "format": null,
-        "required": [],
-        "properties": {}
-      },
-      "unsafe_response_integer_occurrences": 0,
-      "response_json": null,
-      "result_path": null,
-      "pagination": null,
-      "api_version": "20240415",
-      "content_type": "application/json",
-      "risk": "write",
-      "approval": "ask",
-      "idempotency": "idempotent"
-    },
-    "launchdarkly-flags-targeting.get_expiring_flags_for_user": {
-      "pack": "launchdarkly-flags-targeting",
-      "op": "get_expiring_flags_for_user",
-      "operation_id": "getExpiringFlagsForUser",
-      "method": "GET",
-      "path": "/api/v2/users/{projectKey}/{userKey}/expiring-user-targets/{environmentKey}",
-      "tags": [
-        "User settings"
-      ],
-      "summary": "Get expiring dates on flags for user",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "userKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [
-          "items"
-        ],
-        "properties": {
-          "items": {
-            "type": "array",
-            "format": null,
-            "item_type": "object",
-            "item_format": null
-          },
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 1,
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "result_path": "items",
-      "pagination": null,
-      "api_version": "20240415",
-      "content_type": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
-    },
-    "launchdarkly-flags-targeting.patch_expiring_flags_for_user": {
-      "pack": "launchdarkly-flags-targeting",
-      "op": "patch_expiring_flags_for_user",
-      "operation_id": "patchExpiringFlagsForUser",
-      "method": "PATCH",
-      "path": "/api/v2/users/{projectKey}/{userKey}/expiring-user-targets/{environmentKey}",
-      "tags": [
-        "User settings"
-      ],
-      "summary": "Update expiring user target for flags",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "userKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        }
-      ],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema": {
-          "type": "object",
-          "format": null,
-          "required": [
-            "instructions"
-          ],
-          "properties": {
-            "comment": {
-              "type": "string",
-              "format": null,
-              "item_type": null,
-              "item_format": null
-            },
-            "instructions": {
-              "type": "array",
-              "format": null,
-              "item_type": "object",
-              "item_format": null
-            }
-          }
-        },
-        "raw_body": false,
-        "decimal_integer_fields": [],
-        "unsafe_integer_occurrences": 0
-      },
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [
-          "items"
-        ],
-        "properties": {
-          "items": {
-            "type": "array",
-            "format": null,
-            "item_type": "object",
-            "item_format": null
-          },
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "totalInstructions": {
-            "type": "integer",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "successfulInstructions": {
-            "type": "integer",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "failedInstructions": {
-            "type": "integer",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "errors": {
-            "type": "array",
-            "format": null,
-            "item_type": "object",
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 1,
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "result_path": "items",
-      "pagination": null,
-      "api_version": "20240415",
-      "content_type": "application/json",
-      "risk": "write",
-      "approval": "ask",
       "idempotency": "non_idempotent"
     },
     "launchdarkly-release-experiment.get_approval_requests": {
@@ -19096,7 +18673,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "beta",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -23182,7 +22759,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -24139,7 +23716,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -25769,7 +25346,34 @@
           "exposed": true
         }
       ],
-      "request": null,
+      "request": {
+        "documented_media": [],
+        "selected_media": "application/json",
+        "schema": {
+          "type": "object",
+          "format": null,
+          "required": [
+            "instructions"
+          ],
+          "properties": {
+            "comment": {
+              "type": "string",
+              "format": null,
+              "item_type": null,
+              "item_format": null
+            },
+            "instructions": {
+              "type": "array",
+              "format": null,
+              "item_type": "object",
+              "item_format": null
+            }
+          }
+        },
+        "raw_body": false,
+        "decimal_integer_fields": [],
+        "unsafe_integer_occurrences": 0
+      },
       "response_media": [
         "application/json"
       ],
@@ -25931,7 +25535,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "beta",
-      "content_type": null,
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -27011,7 +26615,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -28243,7 +27847,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "write",
       "approval": "ask",
       "idempotency": "non_idempotent"
@@ -37943,325 +37547,6 @@
       "approval": "never",
       "idempotency": "safe"
     },
-    "launchdarkly-insights-usage.get_search_users": {
-      "pack": "launchdarkly-insights-usage",
-      "op": "get_search_users",
-      "operation_id": "getSearchUsers",
-      "method": "GET",
-      "path": "/api/v2/user-search/{projectKey}/{environmentKey}",
-      "tags": [
-        "Users"
-      ],
-      "summary": "Find users",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "q",
-          "in": "query",
-          "type": "string",
-          "format": "string",
-          "required": false,
-          "exposed": true
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "type": "number",
-          "format": "int64",
-          "required": false,
-          "exposed": true
-        },
-        {
-          "name": "searchAfter",
-          "in": "query",
-          "type": "string",
-          "format": "string",
-          "required": false,
-          "exposed": true
-        },
-        {
-          "name": "filter",
-          "in": "query",
-          "type": "string",
-          "format": "string",
-          "required": false,
-          "exposed": true
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [
-          "totalCount",
-          "items"
-        ],
-        "properties": {
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "totalCount": {
-            "type": "integer",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "items": {
-            "type": "array",
-            "format": null,
-            "item_type": "object",
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 0,
-      "response_json": null,
-      "result_path": "items",
-      "pagination": {
-        "style": "query_token_link",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 20
-        },
-        "link_from": "_links.next.href",
-        "query_param": "searchAfter",
-        "token_to": {
-          "placement": "query",
-          "param": "searchAfter"
-        }
-      },
-      "api_version": "20240415",
-      "content_type": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
-    },
-    "launchdarkly-insights-usage.get_users": {
-      "pack": "launchdarkly-insights-usage",
-      "op": "get_users",
-      "operation_id": "getUsers",
-      "method": "GET",
-      "path": "/api/v2/users/{projectKey}/{environmentKey}",
-      "tags": [
-        "Users"
-      ],
-      "summary": "List users",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "limit",
-          "in": "query",
-          "type": "number",
-          "format": "int64",
-          "required": false,
-          "exposed": true
-        },
-        {
-          "name": "searchAfter",
-          "in": "query",
-          "type": "string",
-          "format": "string",
-          "required": false,
-          "exposed": true
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [
-          "totalCount",
-          "items"
-        ],
-        "properties": {
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "totalCount": {
-            "type": "integer",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "items": {
-            "type": "array",
-            "format": null,
-            "item_type": "object",
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 0,
-      "response_json": null,
-      "result_path": "items",
-      "pagination": {
-        "style": "query_token_link",
-        "page_size": {
-          "placement": "query",
-          "param": "limit",
-          "value": 20
-        },
-        "link_from": "_links.next.href",
-        "query_param": "searchAfter",
-        "token_to": {
-          "placement": "query",
-          "param": "searchAfter"
-        }
-      },
-      "api_version": "20240415",
-      "content_type": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
-    },
-    "launchdarkly-insights-usage.get_user": {
-      "pack": "launchdarkly-insights-usage",
-      "op": "get_user",
-      "operation_id": "getUser",
-      "method": "GET",
-      "path": "/api/v2/users/{projectKey}/{environmentKey}/{userKey}",
-      "tags": [
-        "Users"
-      ],
-      "summary": "Get user",
-      "deprecated": true,
-      "beta": false,
-      "parameters": [
-        {
-          "name": "projectKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "environmentKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        },
-        {
-          "name": "userKey",
-          "in": "path",
-          "type": "string",
-          "format": "string",
-          "required": true,
-          "exposed": true
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [],
-        "properties": {
-          "lastPing": {
-            "type": "string",
-            "format": "date-time",
-            "item_type": null,
-            "item_format": null
-          },
-          "environmentId": {
-            "type": "string",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "ownerId": {
-            "type": "string",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "user": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "sortValue": {
-            "type": null,
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "_links": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          },
-          "_access": {
-            "type": "object",
-            "format": null,
-            "item_type": null,
-            "item_format": null
-          }
-        }
-      },
-      "unsafe_response_integer_occurrences": 0,
-      "response_json": null,
-      "result_path": null,
-      "pagination": null,
-      "api_version": "20240415",
-      "content_type": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
-    },
     "launchdarkly-insights-usage.get_versions": {
       "pack": "launchdarkly-insights-usage",
       "op": "get_versions",
@@ -45681,7 +44966,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "admin",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -47735,7 +47020,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "beta",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "admin",
       "approval": "always",
       "idempotency": "non_idempotent"
@@ -48038,7 +47323,7 @@
       "result_path": null,
       "pagination": null,
       "api_version": "20240415",
-      "content_type": "application/json",
+      "content_type": "application/json; domain-model=launchdarkly.semanticpatch",
       "risk": "admin",
       "approval": "always",
       "idempotency": "non_idempotent"

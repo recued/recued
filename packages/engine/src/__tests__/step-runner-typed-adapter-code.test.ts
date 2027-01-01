@@ -213,6 +213,16 @@ describe('runStep — an adapter\'s typed code across the step seam', () => {
     expect(log.error!.code).toBe('MAIL_SEND_SELF_LOOP_TO');
     expect(JSON.stringify(log.error!.details)).not.toContain('@');
   });
+
+  it('of the DETAILS, how long the service asks to wait crosses, when it is a number of milliseconds (D-437 §4.7)', async () => {
+    const detailsOf = async (details: unknown) =>
+      (await runStep(ingredientStep, throwingCtx({ code: 'API_RATE_LIMITED', details }))).error!.details;
+    expect(await detailsOf({ status: 429, name: 'someone@example.com', retry_after_ms: 900_000 })).toEqual({ retry_after_ms: 900_000 });
+    for (const wrong of ['someone@example.com', -1, 0, 1.5, Number.NaN, null, { ms: 1 }]) {
+      expect(await detailsOf({ retry_after_ms: wrong })).toEqual({});
+    }
+    expect(await detailsOf(undefined)).toEqual({});
+  });
 });
 
 describe('runStep — a Records store refusal across the step seam', () => {

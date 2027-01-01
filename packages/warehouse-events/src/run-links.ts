@@ -11,6 +11,13 @@ export const caseLinkPattern = (dish: string, milestone: string): string =>
 export const runLinkPattern = (source: Node, outcome: FlowOutcome): string =>
   typeof outcome !== 'string' ? caseLinkPattern(source.dish_id, outcome.milestone) : eventPath('run', source.recipe_id, source.dish_id, outcome);
 
+export interface RuleStart { pattern: string; filter?: Record<string, unknown> | null; fields?: readonly string[] | null }
+/** D-444 — whether `rule` starts on every event `other` starts on. Two such rules of one automation start it twice for
+ *  one event: each rule starts its own run. */
+export const coversStart = (rule: RuleStart, other: RuleStart): boolean => matchesPattern(rule.pattern, other.pattern)
+  && Object.entries(rule.filter ?? {}).every(([path, value]) => other.filter?.[path] === value)
+  && (!rule.fields?.length || (!!other.fields?.length && other.fields.every(field => rule.fields!.includes(field))));
+
 /** Check the graph at preview time and again inside trigger creation. Existing rules can have wildcards.
  * Include paused links in the cycle check, as switching one back on must not close a loop. */
 export const runLinkIssue = (source: Node, target: Node, outcome: FlowOutcome, rules: readonly Listener[]): string | undefined => {

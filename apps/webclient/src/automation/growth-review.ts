@@ -5,6 +5,7 @@ import {
 import { e } from '@recued/ui-shared';
 import { daily, decisions, external, suggestion } from './growth-daily.js';
 import { recorded } from './growth-results.js';
+import { activity, countsTable, evidenceAtSearch, sourceSummary } from './growth-discovery.js';
 import { button, times, when } from './growth-setup.js';
 
 const sourceOf = (c: GrowthCase) => c.source === 'owner' ? 'Your link' :
@@ -47,7 +48,7 @@ export function review(v: GrowthView, p: GrowthProfile, now: number) {
       ${last.contribution&&v.daily?.work.some(w=>w.id===last.contribution)?button('work/'+last.contribution,'Review contribution'):''}
       ${last.planned && v.cases.some(c=>c.id===last.planned) ? button('article/'+last.planned,'Review article') : ''}</div>` : ''}
     ${v.notice ? `<div class="growth-row">${e(v.notice)} ${button('acknowledge','Clear notice')}</div>` : ''}
-  </section>`;
+  </section>`+sourceSummary(v,p.zone);
   if(v.daily && p.review) return top+daily(v,p,now,c=>caseButton(c,p.zone,now));
   return top+`<h3>Ready for review · ${ready.length}</h3>
   ${ready.length ? ready.sort((a,b)=>Number(!!b.updates.length)-Number(!!a.updates.length)||b.score-a.score)
@@ -129,6 +130,7 @@ export function history(v: GrowthView, p: GrowthProfile, now: number) {
       <strong>${e(run.checks.map(k=>growthChecks[k]).join(' · ') || 'Prepare a draft')}</strong>
       <p>${run.added} new · ${run.activity} discussion updates</p>
       ${[...run.issues,...run.notes].map(s=>'<p>'+e(s)+'</p>').join('')}
+      ${run.discovery?'<details><summary>Results by source</summary>'+countsTable(run.discovery)+'</details>':''}
       ${run.contribution&&v.daily?.work.some(w=>w.id===run.contribution)?button('work/'+run.contribution,'Review contribution'):''}
       ${run.planned && v.cases.some(c=>c.id===run.planned) ? button('article/'+run.planned,'Review article') : ''}
     </section>`).join('') || '<p>No checks yet.</p>'}`;
@@ -187,7 +189,8 @@ export function caseDetail(c: GrowthCase, p: GrowthProfile, selected: GrowthChan
     <h3>${external(c.url,c.title)}</h3>
     ${c.published ? '<small>'+e(when(c.published,p.zone))+'</small>' : ''}
     <p>${e(c.excerpt)}</p><p>${e(c.reasons.join(' · '))}</p>
-    ${c.issue?`<p>At discovery · ${c.issue.state==='open'?'Open':'Closed'}${c.issue.comments===undefined?'':' · '+c.issue.comments+' comments'}${c.issue.updated?' · Updated '+e(when(c.issue.updated,p.zone)):''}</p>`:''}
+    ${evidenceAtSearch(c,p.zone)}
+    ${c.checks?.length?`<details><summary>Rules at discovery</summary>${c.checks.map(check=>'<p>'+e(check)+'</p>').join('')}</details>`:''}
     ${c.issue?.discussion?.text?`<details><summary>Public comments at discovery${c.issue.discussion.partial?' · partial sample':''}</summary>
       <p class="growth-pre">${e(c.issue.discussion.text)}</p></details>`:''}
     ${p.sort && p.criteria?.instructions && !c.sorted && c.source!=='owner'?'<p>Ranked locally. AI has not checked your instructions.</p>':''}
@@ -215,7 +218,7 @@ export function caseDetail(c: GrowthCase, p: GrowthProfile, selected: GrowthChan
       <p>Case notes stay here. Record a post or response on the contribution to include it in History.</p>
       ${button('result','Save note')}`:`<label>What happened?<input name="result" maxlength="350" placeholder="A reply, referral, signup or other outcome"></label>
       ${button('result','Record outcome')}`}</section>`}
-  ${c.events.length ? `<section><h3>Case history</h3>${c.events.map(event=>`<p>${e(when(event.at,p.zone))} · ${e(event.channel ? growthChannels[event.channel]+' · ' : '')}${e(event.note)}</p>`).join('')}</section>` : ''}`;
+  ${activity(c,p.zone)}`;
 }
 
 export interface GrowthDestinations { mail: { slug:string; address:string }[]; wordpress:boolean }

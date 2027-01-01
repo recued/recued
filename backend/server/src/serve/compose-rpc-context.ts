@@ -1,6 +1,7 @@
 import { createAssetClassStore } from '../situations/asset-classes.js';
 import type { ContactMergeScanMode } from '@recued/contracts';
 import { createTrustStateStore, type TrustStateStore } from '@recued/approvals';
+import { describeCommitCall, describeCommitChange } from '@recued/gateway';
 import { createApprovalRecovery } from '../approval-recovery.js';
 
 import type {
@@ -497,6 +498,7 @@ export const composeRpcContext = (
         execute: options.execution.executeDeps,
       })
     : undefined;
+  const manifestOf = (slug: string) => options.execution.executeDeps.executorConfig.manifests.get(slug) ?? undefined;
   const observabilityBundle = composeObservabilityRpcDeps({
     recipeStore: storage.recipeStore,
     packOperations: serverPackOperations(options.execution.executeDeps),
@@ -509,6 +511,8 @@ export const composeRpcContext = (
     checkpointStore: storage.checkpointStore,
     commitStore: storage.commitStore,
     recordsUpdateOf: options.execution.executeDeps.localMutations?.recordsUpdateOf,
+    callOf: (commit) => describeCommitCall(commit, manifestOf),
+    changeOf: (commit) => describeCommitChange(commit, manifestOf),
     gatedActionStore: storage.gatedActionStore,
     ...(approvalRecovery ? { approvalRecovery } : {}),
     settledRunResults: storage.settledRunResults,

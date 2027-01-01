@@ -50,8 +50,8 @@
  *  half); the `contract.*` schema + write-validator live in
  *  `packages/contracts/src/contract-schema.ts`. */
 
-import { declaredConnectionSlots, OWNER_OPERATION_SCOPE } from '@recued/contracts';
-import type { BulkPackManifest, CatalogKind, ConnectionRequirement, IngredientManifest, PackContentRef, PackDependency, PackOperationRow, PackSignInNeeds } from '@recued/contracts';
+import { declaredConnectionSlots, INSTALL_ACCESS_TIERS, OWNER_OPERATION_SCOPE } from '@recued/contracts';
+import type { BulkPackManifest, CatalogKind, ConnectionRequirement, IngredientManifest, InstallAccessTier, PackContentRef, PackDependency, PackOperationRow, PackSignInNeeds } from '@recued/contracts';
 import { capturePackDependencies } from './pack-dependencies.js';
 import type { PackOpBinding, PackOpResolution } from '@recued/recipes';
 
@@ -653,6 +653,19 @@ export const getInstalledPack = (
   pack_slug: string,
 ): { pack_slug: string; version?: number; publisher?: string } | null =>
   installedPackFromRow(store.get(INSTALLED_PACK_SCOPE, [pack_slug]));
+
+/** D-247 D15.1 — the Access level the pack's last install picked, which an update nobody picks one for keeps. Undefined for a
+ *  pack from before 2027-01-01, until an install picks one. */
+export const pickedPackAccess = (store: ContractStore, pack_slug: string): InstallAccessTier | undefined => {
+  const value = store.get(INSTALLED_PACK_SCOPE, [pack_slug])?.value;
+  return INSTALL_ACCESS_TIERS.find((access) => isRecord(value) && value.picked_access === access);
+};
+
+/** ⛔ Each install writes the pack's row anew, so it keeps the level on it afterwards, picked or not. */
+export const keepPickedPackAccess = (store: ContractStore, pack_slug: string, picked_access: InstallAccessTier): void => {
+  const row = store.get(INSTALLED_PACK_SCOPE, [pack_slug]);
+  if (row !== null && isRecord(row.value)) store.put(INSTALLED_PACK_SCOPE, [pack_slug], { ...row.value, picked_access });
+};
 
 /** A pack's name and the service its connection requirement names, as the manifest that was installed has them. */
 export interface InstalledPackSignIn {

@@ -43,6 +43,7 @@ import {
 import { createChatOwnerCatalogGuard } from '../chat-tool-handlers.js';
 import { admitSourceCatalogEscalation } from '../escalation-admission.js';
 import { createOpAdmissionGate } from '../op-admission-gate.js';
+import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { grandfatherPrimitiveGrants, reconcileOwnerGrants } from '../owner-grant-reconcile.js';
 import {
   AUTHOR_DEFAULT_ONLY_RESOLVER,
@@ -652,6 +653,37 @@ describe('OWNER-default-only sensitive surfaces (D-187 slice 3b) — owner ON, e
     for (const op of operation_ids) grantEntryStore.set(def.contract_id, opGrantEntry(op), true, NOW);
     return def.contract_id;
   };
+
+  it('D-438 a wildcard MCP key needs each campaign switch and a granted decision still asks', () => {
+    const contract_id = mintWildcardDoor();
+    const review = 'core.work-entity.campaign.review';
+    const decide = 'core.work-entity.campaign.decide';
+    const admit = createSingleOperationAdmission({
+      source: door(contract_id), opAdmissionGate: gate, manifest: slug => KERNEL_MANIFESTS.find(m => m.slug === slug),
+      contract_snapshot: {
+        contract_id, contract_version: '1', allowed_tools: ['campaign-review', 'campaign-decide'],
+        approval_required: [], scope_restrictions: ['data.task.*'], resolved_at: NOW,
+      },
+      granted_recipe_steps: false, recipeCoversOp: () => false,
+    });
+    const read = () => admit('campaign-review', { campaign: 'list' });
+    const write = () => admit('campaign-decide', {
+      campaign: 'default', revision: 1, id: '81091f02-67a4-41dc-a04c-b3256915a201', decision: 'keep',
+    });
+    const denied = { verdict: 'deny', code: 'op_not_granted' };
+    grantEntryStore.set(contract_id, 'core.work-entity.read', true, NOW);
+    expect(read()).toMatchObject(denied);
+    expect(write()).toMatchObject(denied);
+    grantEntryStore.set(contract_id, review, true, NOW);
+    expect(read()).toMatchObject({ verdict: 'admit' });
+    expect(write()).toMatchObject(denied);
+    grantEntryStore.set(contract_id, decide, true, NOW);
+    expect(write()).toMatchObject({ verdict: 'ask' });
+    grantEntryStore.set(contract_id, decide, false, NOW);
+    expect(write()).toMatchObject(denied);
+    grantEntryStore.set(contract_id, review, false, NOW);
+    expect(read()).toMatchObject(denied);
+  });
 
   it('a LIVE WILDCARD door is DENIED an owner-only surface but ADMITTED a normal one', () => {
     const id = mintWildcardDoor();

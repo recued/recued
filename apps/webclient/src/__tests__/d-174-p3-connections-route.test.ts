@@ -2453,8 +2453,7 @@ describe('Connections route (R13–R16 restructure)', () => {
       bucket_started_at: rejection.bucket_started_at - 60_000,
       first_recorded_at: rejection.first_recorded_at - 60_000,
       last_recorded_at: rejection.last_recorded_at - 60_000,
-      reason_code: 'unsupported_media_type',
-      http_status: 415,
+      profile_id: 'paddle.notification.v1',
       recorded_attempt_count: 1,
     } satisfies WebhookRejectedDeliveryListResponse['rejections'][number];
     const rejectionCursor = {
@@ -2581,6 +2580,8 @@ describe('Connections route (R13–R16 restructure)', () => {
       cursor: rejectionCursor,
     });
     expect(collectByAttr(root, WEBHOOKS_PANEL_REJECTION_ATTR)).toHaveLength(2);
+    // A type that checks the time: a wrong server clock must not read as a wrong key.
+    expect(treeText(root)).toContain('Its signature did not match, or its time was too far from your server’s clock');
 
     findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'rejections')!.click();
     runRejectedDeliveryList.mockRejectedValueOnce(new Error('rejection read failed'));

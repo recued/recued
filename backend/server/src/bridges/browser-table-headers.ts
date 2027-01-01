@@ -50,6 +50,47 @@ const text = (node: OutlineElement): string => {
   return parts.join('').replace(/\s+/g, ' ').trim();
 };
 
+/** Only claim a column for a simple, rectangular native table. In particular,
+ * an omitted cell or a span in an earlier row can shift every later field.
+ * Keep headers separate from accessible labels and action selectors. */
+export const fieldColumns = (table: OutlineElement, allowed: ReadonlySet<OutlineElement>) => {
+  if (table.tag !== 'table' || !isBrowserTable(table) || table.attrs['data-recued-table-layout'] !== '1') return;
+  const elements = (node: OutlineElement) => node.children.filter((c): c is OutlineElement => c.kind === 'element');
+  const plain = (node: OutlineElement) => allowed.has(node)
+    && !['aria-owns', 'aria-colindex', 'aria-colindextext', 'data-recued-display-order', 'headers']
+      .some(key => Object.hasOwn(node.attrs, key))
+    && ['colspan', 'rowspan', 'aria-colspan', 'aria-rowspan'].every(key => (node.attrs[key] ?? '1') === '1');
+  if (!plain(table)) return;
+  const rows: OutlineElement[] = [];
+  for (const child of elements(table)) {
+    if (child.tag === 'tr') rows.push(child);
+    else if (['thead', 'tbody', 'tfoot'].includes(child.tag) && plain(child)) rows.push(...elements(child));
+    else if (!['caption', 'colgroup'].includes(child.tag)) return;
+  }
+  const first = rows[0];
+  if (!first || rows.length < 2) return;
+  const headers = elements(first);
+  if (!headers.length || headers.length > 32 || String(table.attrs['aria-colcount'] ?? headers.length) !== String(headers.length)
+    || headers.some(h => h.tag !== 'th' || !plain(h) || (role(h) ?? 'columnheader') !== 'columnheader'
+      || (h.attrs.scope ?? 'col') !== 'col')) return;
+  const names = headers.map(h => text(h) || declaredCellName(h));
+  const columns = new Map<OutlineElement, { index: number; header: string }>();
+  for (const row of rows) {
+    if (row.tag !== 'tr' || !plain(row)) return;
+    if (row === first) continue;
+    const cells = elements(row);
+    if (cells.length !== headers.length || cells.some(c => c.tag !== 'td' || !plain(c)
+      || !['cell', 'gridcell'].includes(role(c) ?? 'cell'))) return;
+    cells.forEach((cell, i) => {
+      const header = names[i]!;
+      if (header && header.length <= 80 && names.indexOf(header) === names.lastIndexOf(header)) {
+        columns.set(cell, { index: i + 1, header });
+      }
+    });
+  }
+  return columns;
+};
+
 /** Bind the native header IDs Bridge resolved to the visible cells of that table. */
 export const declaredTableCellHeaders = (
   allowed: ReadonlySet<OutlineElement>, parents: WeakMap<OutlineElement, OutlineElement>,

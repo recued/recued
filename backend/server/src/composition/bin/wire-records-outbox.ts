@@ -15,6 +15,7 @@ import {
   type RecordsSubscriberBinding,
 } from '../../records/index.js';
 import type { BackgroundServiceRegistry } from './wire-background-services.js';
+import { runWasStopped } from '../../automation-failure-reporter.js';
 import { isRunRefusedForNow } from '../../pause-approval.js';
 import { executeResponseAuditRunId } from '../../types.js';
 import { joinWorkflow } from '../../workflow-knots.js';
@@ -69,16 +70,16 @@ export const composeRecordsOutbox = (input: ComposeRecordsOutboxInput): void => 
   }
   // D-188 — the owner's pause holds the drain the same way: no pass starts while paused, and the
   // queued events wait for Resume (the emergency stop, 2026-11-08). Both flags are read live.
-  const serverStopping = input.isStopping ?? ((): boolean =>
-    input.executeDeps.isDraining?.() === true || input.executeDeps.isServerPaused?.() === true);
+  const serverStopping = (or_paused: boolean): boolean => input.isStopping?.()
+    ?? (input.executeDeps.isDraining?.() === true || (or_paused && input.executeDeps.isServerPaused?.() === true));
   let stopped = false;
   /** Stopped, or the server stopping. A throwing predicate reads as
    *  stopping: delivering on an unknown answer could spend retries on runs
    *  the server refuses. */
-  const stopping = (): boolean => {
+  const stopping = (or_paused = true): boolean => {
     if (stopped) return true;
     try {
-      return serverStopping();
+      return serverStopping(or_paused);
     } catch {
       return true;
     }
@@ -177,16 +178,17 @@ export const composeRecordsOutbox = (input: ComposeRecordsOutboxInput): void => 
         const auditLink = run_id === undefined ? {} : { run_id };
         if (result.success) return { attempt: { outcome: 'succeeded', ...auditLink } };
         const first = result.errors[0] as { code?: string; message?: string } | undefined;
-        // A restart can stop a run after its grace period. Leave its delivery pending.
-        if ((result.run_terminated === 'killed' || first?.code === 'run_killed') && stopping()) {
-          throw new RecordsOutboxStopping();
-        }
+        const run_stopped = runWasStopped(result);
+        // A restart can stop a run after its grace period. Leave its delivery pending. A pause stops none: that was the owner.
+        if (run_stopped && stopping(false)) throw new RecordsOutboxStopping();
         // ⛔ WAITING FOR AN ANSWER IS NOT FAILING. The run is kept and goes on when the answer comes, so the change is
         // handed over. Counted as a failure, it was started again every second, ten times over, each run with a question
         // of its own that replaced the one before (found 2026-12-22).
         if (result.awaiting_approval || result.awaiting_peer) {
           return { attempt: { outcome: result.awaiting_approval ? 'awaiting_approval' : 'awaiting_peer', ...auditLink } };
         }
+        // Nor is the owner's Stop: run again, it would have to be stopped ten times (D-268 amendment 5).
+        if (run_stopped) return { attempt: { outcome: 'failed', ...auditLink } };
         // Nor is finding nothing to do: the same change would find the same.
         const outcome = stoppedRunOutcome(first?.code);
         return outcome === 'skipped' ? { attempt: { outcome, ...auditLink } }

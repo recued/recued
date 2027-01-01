@@ -168,8 +168,8 @@ const lowerPackOpStep = (step: OpStep, packs: PackOpResolution): IngredientStep 
   if (!binding.operations.has(parsed.operation)) {
     throw new CanonicalOpResolutionError(
       `step '${step.id}' uses '${parsed.operation}' from the ${parsed.pack_ref} pack, and the ` +
-        `installed version has no such operation. Update that pack, then try again. (If it is ` +
-        `up to date, this recipe names an operation the pack does not have.)`,
+        `installed version has no such operation. Update that pack, then try again. If it is up ` +
+        `to date, the service may have withdrawn this, or the name is wrong: change that step.`,
     );
   }
   return {
@@ -366,7 +366,7 @@ const lowerSequentialStep = (step: RecipeStep, packs: PackOpResolution): RecipeS
  *  `packs` is anything that answers "can this `pack_ref` be bound", so a caller
  *  can add the packs an install is about to bring in. */
 export const unboundPackRefs = (
-  recipe: Pick<RecipeDefinition, 'steps' | 'trigger_steps' | 'prefetch_steps'>,
+  recipe: Pick<RecipeDefinition, 'steps' | 'trigger_steps' | 'prefetch_steps'> & { output?: Partial<RecipeDefinition['output']> },
   packs: { has(packRef: string): boolean },
 ): string[] => {
   const out: string[] = [];
@@ -382,5 +382,7 @@ export const unboundPackRefs = (
   for (const step of recipe.prefetch_steps ?? []) {
     if (isPrefetchOpStep(step)) consider(step.op);
   }
+  // D-437 — and the pack an import saves into.
+  if (typeof recipe.output?.import?.save === 'string') consider(recipe.output.import.save);
   return out;
 };

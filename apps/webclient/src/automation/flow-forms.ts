@@ -9,7 +9,8 @@ import { caseStarts } from './flow-case-options.js';
 import { aiAutomationModelChoices } from './ai-automation-line.js';
 import { branchChange, noticeChange, updatePrompt, writeAI, type FlowChange } from './flow-changes.js';
 import { aiForFlow, comparison, editableGrid, gridDiff, gridEdit, gridFields, option, tryFlow, type Walk } from './flow-preview.js';
-import type { Flow, FlowCall, FlowSource } from './flow-model.js';
+import { emailBranchChange, emailFields, emailKindNote, emailStart, emailValueField, emailWhenField, offersEmailStep } from './flow-email-step.js';
+import { readMailKinds, type Flow, type FlowCall, type FlowSource, type MailKinds } from './flow-model.js';
 
 export interface FormContext {
   source: FlowSource;
@@ -197,44 +198,74 @@ export const notesForm = async ({ source, form, call }: FormContext) => {
   };
 };
 
-export const addForm = ({ source, form, call }: FormContext) => {
+export const addForm = async ({ source, form, call }: FormContext) => {
   const next = source.dishes.filter(row => row.enabled && row.recipe_id !== source.recipeId && !row.ai_automation?.inbox);
   const events = caseStarts(source);
+  const byEmail = offersEmailStep(source);
+  const kinds = byEmail ? await readMailKinds(call).catch(() => undefined) : undefined;
   form.innerHTML = `<p>Choose what happens next. A case can stay open after the recipe finishes.</p>
-    ${select('When the recipe', 'outcome', option('completed', 'Succeeds') + option('failed', 'Fails or is refused'))}
+    ${select('When', 'outcome', option('completed', 'The recipe succeeds') + option('failed', 'The recipe fails or is refused')
+      + (kinds ? option('email', 'An email is read') : ''))}
+    ${byEmail && !kinds ? '<p>Your kinds of email could not be read, so a start by email is missing here. Close this window to try again.</p>' : ''}
+    ${kinds ? `<div data-email>${emailFields(kinds, source.dish?.dish_id)}</div>` : ''}
     ${select('Next step', 'type', (next.length ? option('link', 'Start another automation') : '')
       + option('notice', 'Notify me in Recued') + option('reminder', 'Remind me later'))}
     <div data-destination>
-    ${events.length ? select('Start from','event',option('result', 'The recipe result above') +
-      events.map(on => option(on, CASE_STEP_LABELS[on])).join('')) +
-      '<p>Case events wait for the actual event. Set reminder times in Edit case steps.</p>' : ''}
+    ${events.length ? `<div data-event>${select('Start from','event',option('result', 'The recipe result above') +
+      events.map(on => option(on, CASE_STEP_LABELS[on])).join(''))}
+      <p>Case events wait for the actual event. Set reminder times in Edit case steps.</p></div>` : ''}
     ${select('Automation', 'target', option('', 'Choose an automation') + next.map(item =>
       option(item.dish_id, `${item.name || item.recipe_id} · ${item.recipe_id} · ${item.dish_id.slice(-6)}`)).join(''))}
-    <p>The next automation receives the result and run ID or the event and case ID. It uses its own settings and permissions.</p></div>
+    <p data-receives></p></div>
     <div data-notice><label>Message<textarea name="text" rows="3" required maxlength="500"></textarea></label>
     <label>Delay in minutes<input name="minutes" type="number" min="1" max="43200" required value="30"></label></div>
     ${submit('Review new step')}`;
-  const update = () => {
+  const email = () => valueOf(form, 'outcome') === 'email' ? kinds : undefined;
+  /** The kind decides what can be compared, and the value how it is given. */
+  const chooseEmail = (field: string, chosen: MailKinds) => {
+    const put = (selector: string, html: string) => {
+      const node = form.querySelector<HTMLElement>(selector)!;
+      node.innerHTML = html;
+      node.hidden = !html;
+    };
+    const kind = valueOf(form, 'kind');
+    if (field === 'kind') {
+      put('[data-kind-note]', e(emailKindNote(chosen, kind)));
+      put('[data-kind-when]', emailWhenField(chosen, kind));
+    }
+    if (field === 'kind' || field === 'variable') put('[data-kind-value]', emailValueField(chosen, kind, valueOf(form, 'variable')));
+  };
+  const update = (event?: Event) => {
+    const chosen = email();
+    if (event && chosen) chooseEmail((event.target as HTMLInputElement).name, chosen);
     const type = valueOf(form, 'type');
     const show = (selector: string, active: boolean) => {
-      const node = form.querySelector<HTMLElement>(selector)!;
+      const node = form.querySelector<HTMLElement>(selector);
+      if (!node) return;
       node.hidden = !active;
       node.querySelectorAll<HTMLInputElement>('input, select, textarea').forEach(control => { control.disabled = !active; });
     };
+    show('[data-email]', !!chosen);
     show('[data-destination]', type === 'link');
+    show('[data-event]', type === 'link' && !chosen);
     show('[data-notice]', type !== 'link');
     show('[data-notice] label:last-child', type === 'reminder');
     show('label:has([name=outcome])', !isCaseMilestone(valueOf(form,'event')));
+    form.querySelector('[data-receives]')!.textContent = `The next automation receives ${chosen ? 'what was read from the email'
+      : events.length ? 'the result and run ID or the event and case ID' : 'the result and run ID'}. It uses its own settings and permissions.`;
   };
   form.onchange = update;
   update();
   return (): FlowChange => {
     const type = valueOf(form, 'type');
     const outcome = valueOf(form, 'outcome') === 'failed' ? 'failed' : 'completed';
-    if (type !== 'link') return noticeChange(call, source, outcome, valueOf(form, 'text').trim(),
+    const chosen = email();
+    const start = chosen && emailStart(chosen, valueOf(form, 'kind'), valueOf(form, 'variable'), valueOf(form, 'value'));
+    if (type !== 'link') return noticeChange(call, source, start ?? outcome, valueOf(form, 'text').trim(),
       type === 'reminder' ? Number(valueOf(form, 'minutes')) : 0);
     const selected = next.find(item => item.dish_id === valueOf(form, 'target'));
     if (!selected) throw new Error('Choose an automation to start.');
+    if (start) return emailBranchChange(call, source, selected, start);
     const on = valueOf(form,'event');
     return branchChange(call, source, selected, isCaseMilestone(on) && events.includes(on) ? { milestone:on } : outcome);
   };

@@ -43,7 +43,7 @@
  *  ⚠ A run with no such record keeps the notice. That covers a dispatch failure, a run in which an ingredient ran that
  *  is not a browser batch, a step error without `batch_progress`, and anything unreadable. Unknown is the default. */
 
-import { isOpTermRefusal, type ChatDispatchResult, type RecipeErrorCode } from '@recued/contracts';
+import { isOpTermRefusal, readBrowserFailure, type ChatDispatchResult, type RecipeErrorCode } from '@recued/contracts';
 import { appChangeNotice } from './app-change-error.js';
 
 /** What a failure says of itself when it says nothing. */
@@ -151,6 +151,8 @@ const typingRefusedForDialog = (error: Record<string, unknown>): boolean => {
  *  covered for was not made, or text was refused by an element that takes none or one behind an open dialog. */
 const notCarriedOut = (error: Record<string, unknown>): boolean => error.code === 'DOM_SELECTOR_NOT_FOUND'
   || record(record(error.details)?.click_obstruction)?.executed === false
+  || (record(error.details)?.target_mismatch !== undefined && record(error.source)?.ingredient_slug === 'dom-act'
+    && readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details.target_mismatch !== undefined)
   || typingRefusedByControl(error) || typingRefusedForDialog(error);
 
 /** D-410 slice 1c — a call refused because it contradicts the record it settles. The gate refused it before it

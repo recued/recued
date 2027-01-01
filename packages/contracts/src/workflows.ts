@@ -107,8 +107,9 @@ export const defaultWorkflowEntry = (
 
 /** D-410 ruling 23, step 23c — a workflow is always in one of four states (§20.2): a knot of it runs; one is held, for
  *  the owner or a colleague; it ended (its record reached a final state of its kind, or went, or the owner closed it; a
- *  workflow with no record, once its last knot ended with nothing after it); or it stalled: not ended, with nothing
- *  moving or waiting. Only a record's workflow stalls, as only a record outlives its knots. */
+ *  workflow with no record, or of an email whose kind has no states, once its last knot ended with nothing after it);
+ *  or it stalled: not ended, with nothing moving or waiting. Only a record's workflow stalls, as only a record outlives
+ *  its knots. */
 export const WORKFLOW_STATES = ['moving', 'waiting', 'stalled', 'ended'] as const;
 export type WorkflowState = typeof WORKFLOW_STATES[number];
 export const isWorkflowState = (value: unknown): value is WorkflowState =>
@@ -123,7 +124,7 @@ export const WORKFLOW_QUIET_DEFAULT_HOURS = 24;
 export interface WorkflowEnd {
   readonly at: number;
   /** `record`: its record reached a final state of its kind, or went; `owner`: the owner closed it; `knots`: a workflow
-   *  with no record, whose last knot ended with nothing after it. */
+   *  with no record, or of an email whose kind has no states, whose last knot ended with nothing after it. */
   readonly by: 'record' | 'owner' | 'knots';
   /** The record's state that ended it, in its kind's words (`done`, `paid`, `won`, `cancelled`, `deleted`). */
   readonly state?: string;

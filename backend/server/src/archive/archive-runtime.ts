@@ -225,6 +225,8 @@ export const RESTORE_GUARD_NON_USER_TABLES: ReadonlySet<string> = new Set<string
   // ⛔ THE FOURTH TIME, after `audit_usage`, `fts_content_format` and the D-261
   // four — found by the full suite, not by the change that seeded the table.
   'data_repairs',
+  // D-446 — which points a version had for its owner: the first start writes them, on an empty server too.
+  'after_update_points',
   // Transactional schema receipts contain no owner content.
   'database_schema_migrations',
   // Only the index format marker is seeded. Saved rows and their links still count.

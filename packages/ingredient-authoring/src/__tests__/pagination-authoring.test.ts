@@ -25,6 +25,22 @@ describe('shared pagination authoring metadata', () => {
     body.operations[0]!.pagination.increment = 'by_page_size';
     expect(validateComposition(body).issues.some(issue => issue.code === 'composition_operation_pagination_offset_page_size')).toBe(true);
   });
+  it('checks a list that goes on after the last ID', () => {
+    const issues = (pagination: Record<string, unknown>) => {
+      const body = composition(); (body.operations[0] as any).pagination = { style: 'last_id', ...pagination };
+      return validateComposition(body).issues.filter(({ code }) => code.startsWith('composition_operation_pagination')).map(({ code, path }) => [code.replace('composition_operation_pagination_', ''), path.replace('operations[0].pagination.', '')]);
+    };
+    const after = { placement: 'query', param: 'filter', value: 'id gt {id}' };
+    expect(issues({ id_from: 'id', after })).toEqual([]);
+    expect(issues({ id_from: 'legacy.id', after: { ...after, placement: 'variable' }, done_when: { path: 'more', equals: false } })).toEqual([]);
+    expect(issues({ after })).toEqual([['id_from', 'id_from']]);
+    expect(issues({ id_from: 'id' })).toEqual([['after_shape', 'after']]);
+    expect(issues({ id_from: 'id', after: { ...after, placement: 'header' } })).toEqual([['placement_unknown', 'after.placement']]);
+    expect(issues({ id_from: 'id', after: { placement: 'variable', value: '{id}' } })).toEqual([['param_required', 'after.param']]);
+    for (const value of [undefined, 'id gt 7', '{id} to {id}']) expect(issues({ id_from: 'id', after: { ...after, value } })).toEqual([['after_value', 'after.value']]);
+    expect(operationPaginationFields('last_id', ['after']).find(({ key }) => key === 'placement')!.values).toEqual(['query', 'body', 'variable']);
+    expect(operationPaginationFields('last_id', ['done_when']).map(({ key }) => key)).toEqual(['path', 'equals']);
+  });
   it('retains empty overrides through lowering and explains their inherited mapping without trimming paths', () => {
     const body = composition(); body.operations[0]!.result_path = '';
     const catalog = decomposeComposition[1](body).catalog!;

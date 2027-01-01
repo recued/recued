@@ -14,13 +14,15 @@ for (const width of [280, 1280]) {
     await page.getByText('Add permission example', { exact: true }).click(); await page.getByLabel('Example name', { exact: true }).fill('Tasks visible');
     await page.getByLabel('Credential', { exact: true }).selectOption({ label: 'Original assistant' });
     await page.getByLabel('Check', { exact: true }).selectOption('collection');
-    await page.getByLabel('Operation or read grant', { exact: true }).selectOption({ label: 'Task collection' });
+    await page.getByLabel('Operation or read grant', { exact: true }).selectOption({ label: 'Your tasks' });
     await page.getByLabel('Expected result', { exact: true }).selectOption('allow'); await page.getByRole('button', { name: 'Add example', exact: true }).click();
+    await expect(page.getByText('Tasks visible · Your tasks · Original assistant', { exact: true })).toBeVisible();
     await page.getByLabel('Permission to change').selectOption('data.task'); await page.getByLabel('Proposed value').selectOption('null');
     await page.getByRole('button', { name: 'Add grant change', exact: true }).click();
     await page.getByRole('button', { name: 'Save test version', exact: true }).click(); await expect(page.getByRole('status')).toContainText('Saved test version 1');
     expect((await fixture(page)).view.grants).toEqual([{ entry_key: 'data.task', granted: false }]);
     await runAndReview(page); expect((await fixture(page)).applied).toBe(0);
+    await expect(page.getByText('Your tasks: Revoked → Author default', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Activate reviewed grants', exact: true }).click(); await expect(page.getByRole('status')).toContainText('Activated permission revision 2');
     expect((await fixture(page)).applied).toBe(1); expect((await fixture(page)).calls.every((item: { method: string }) => item.method.startsWith('contract.regression.'))).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

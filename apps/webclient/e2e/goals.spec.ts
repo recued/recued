@@ -5,7 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { untilRead } from './helpers/second-click.js';
 import { BRIEF, goalDay, heldReminder, OWED_GOAL, REMIND, setupGoals, SIGNED_GOAL } from './helpers/goals-fixture.js';
-import { GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_RECORD_TOOL, GOAL_TASK_TOOL } from '@recued/contracts';
+import { HIDDEN_SECRET_VALUE, GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_RECORD_TOOL, GOAL_TASK_TOOL } from '@recued/contracts';
 
 installFullAppHooks();
 
@@ -197,10 +197,73 @@ test('a goal is set by hand, looked over with the steps that ask, and started', 
   expect(await fits(page)).toBe(true);
 });
 
+test('a goal counts emails of one kind and starts work when one comes: chosen on its form, shown on its page', async ({ page }) => {
+  const fx = await setupGoals(page, NOW);
+  fx.email('one', { answer: 'yes', client: 'Anna', total: { amount: '250', currency: 'EUR' } });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, '#automation/goals/new');
+  await page.getByLabel('What do you want to reach?').fill('Ten clients say yes');
+  await page.getByRole('radio', { name: 'Recued counts emails' }).check();
+  const kind = page.getByRole('combobox', { name: 'Kind of email' }); const when = page.getByRole('combobox', { name: 'Only when' }); const must = page.getByRole('combobox', { name: 'Must be' });
+  await expect(when).toHaveCount(0);
+  await kind.focus(); await kind.selectOption({ label: 'Quote answers' }); await expect(kind).toBeFocused();
+  await expect(page.getByText('What clients say of our quotes.')).toBeVisible();
+  // What the owner types stays under their cursor.
+  await when.focus(); await when.selectOption({ label: 'Client' }); await expect(when).toBeFocused();
+  await page.getByRole('textbox', { name: 'Must be' }).pressSequentially('Anna'); await expect(page.getByRole('textbox', { name: 'Must be' })).toHaveValue('Anna');
+  await when.selectOption({ label: 'Answer' }); await expect(must).toHaveValue('');
+  await page.getByRole('button', { name: 'See what it is today', exact: true }).click();
+  await expect(page.getByText('Choose yes or no.')).toHaveCount(0); await expect(page.locator('[data-goal-tried]')).not.toBeEmpty();
+  await must.selectOption({ label: 'Yes' }); await expect(page.locator('[data-goal-tried]')).toBeEmpty();
+  await page.getByRole('combobox', { name: 'What it counts' }).selectOption({ label: 'Total, added up' });
+  await page.getByLabel('Currency').fill('eur');
+  await page.getByRole('button', { name: 'See what it is today', exact: true }).click();
+  await expect(page.locator('[data-goal-tried]')).toHaveText('It is 250 EUR today.');
+  await page.getByRole('combobox', { name: 'What it counts' }).selectOption({ label: 'How many there are' });
+  await expect(page.getByLabel('Currency')).toHaveCount(0); await expect(page.locator('[data-goal-tried]')).toBeEmpty();
+  await expect(page.getByLabel('From which day')).toHaveValue('2027-01-05');
+  await page.getByLabel('This number').fill('10'); await page.getByLabel('By the end of').fill('2027-01-31');
+
+  // Which emails start its work: one that is taken out again, and one that stays.
+  const wakes = page.getByRole('group', { name: 'An email can start its work' });
+  await wakes.getByRole('button', { name: 'Choose a kind of email' }).click();
+  await expect(wakes.getByRole('combobox', { name: 'Kind of email' })).toBeFocused();
+  await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
+  // The browser says what is missing, and nothing is saved.
+  expect(fx.calls.some((call) => call.method === 'goals.save')).toBe(false);
+  await wakes.getByRole('button', { name: 'Take out this kind of email' }).click();
+  await expect(wakes.getByRole('button', { name: 'Choose a kind of email' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await wakes.getByRole('combobox', { name: 'Kind of email' }).selectOption({ label: 'Quote answers' });
+  await wakes.getByRole('combobox', { name: 'Only when' }).selectOption({ label: 'Always: any such email' });
+  expect(await fits(page)).toBe(true);
+  // It reads their mail, or no email starts it.
+  await page.getByRole('checkbox', { name: 'Your mail' }).uncheck(); await expect(wakes).toHaveCount(0);
+  await page.getByRole('checkbox', { name: 'Your mail' }).check(); await expect(wakes.getByRole('combobox', { name: 'Kind of email' })).toHaveValue('custom_quotes');
+  await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
+  await expect(page).toHaveURL(/#automation\/goals\/[0-9a-f-]{36}$/u);
+  expect(fx.calls.find((call) => call.method === 'goals.save')!.args.draft).toEqual({
+    words: 'Ten clients say yes', number: { kind: 'mail', type: 'custom_quotes', where: { answer: 'yes' }, measure: 'Quote answers (answer: yes)', since: '2027-01-05' }, target: { value: 10, way: 'up' }, target_on: '2027-01-31', automations: [],
+    work: { uses: { kinds: ['mail'], packs: [] }, quota: { turns: 10, past: 'ask' }, wakes_on: [{ type: 'custom_quotes' }] },
+  });
+
+  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  await expect(goalPage(page)).toContainText('It is at 1, and it is too soon to tell.');
+  await expect(goalPage(page)).toContainText('An email can start its work: Quote answers.');
+  await goalPage(page).getByText('What it counts (1)').click();
+  await expect(goalPage(page).getByRole('link', { name: 'See what was read, 5 January, 10:00' })).toHaveAttribute('href', '#data/mail_fact/thing/mthg_one');
+  // One more comes in: it counts, it starts the work, and what the owner has open stays open.
+  await fx.at(NOW + 120_000); fx.email('two', { answer: 'yes', client: 'Ben' });
+  await expect(goalPage(page).getByText('What it counts (2)')).toBeVisible();
+  await expect(goalPage(page).locator('.goal-number').getByRole('link', { name: 'See what was read, 5 January, 10:02' })).toBeVisible();
+  await expect(goalPage(page)).toContainText('An email came in: “Quote answers”.');
+  expect(await fits(page)).toBe(true);
+});
+
 test('a goal that is behind says what waits for a yes, each is answered there, and each approval says the goal', async ({ page }) => {
   const fx = await setupGoals(page, NOW);
   const goal = await fx.start(OWED_GOAL, goalDay('2027-01-01'));
-  await fx.raise([heldReminder('ask-acme', 'Acme', goalDay('2027-01-03'), goal), heldReminder('ask-berg', 'Berg', goalDay('2027-01-04'), goal)]);
+  await fx.raise([{ ...heldReminder('ask-acme', 'Acme', goalDay('2027-01-03'), goal), details: [{ label: 'Portal password', value: HIDDEN_SECRET_VALUE }] }, heldReminder('ask-berg', 'Berg', goalDay('2027-01-04'), goal)]);
   fx.service.runEnded('dish:dsh_remind_clients', false, goalDay('2027-01-04', '09:00'));
   for (const day of ['02', '03', '04', '05']) await fx.look(goalDay(`2027-01-${day}`, '08:00'), 2_950);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -220,6 +283,11 @@ test('a goal that is behind says what waits for a yes, each is answered there, a
   await expect(waits.first()).toContainText('Send Acme a reminder?');
   // It is this goal's page: the approval does not say so again.
   await expect(waits.first()).not.toContainText('For your goal');
+  // What it hides is shown here too, once asked for, and hidden again.
+  await waits.first().getByRole('button', { name: 'Show hidden values', exact: true }).click();
+  await expect(waits.first()).toContainText('sesame-ask-acme');
+  await waits.first().getByRole('button', { name: 'Hide them again', exact: true }).click();
+  await expect(waits.first()).not.toContainText('sesame-');
   await waits.first().getByRole('button', { name: 'Approve: Send Acme a reminder?', exact: true }).click();
   await expect(waits).toHaveCount(1);
   await expect(waits.first()).toContainText('Send Berg a reminder?');
@@ -320,28 +388,62 @@ test('a goal is changed under its form without losing what is typed, leaving ask
   await expect(page.getByRole('region', { name: 'Goals', exact: true })).toContainText('Say what you want to reach');
 });
 
+test('a goal of last year is started again only once its owner says from when it counts', async ({ page }) => {
+  const recipe_id = 'quotes-won-in-period', measure = 'Quotes won';
+  const fx = await setupGoals(page, NOW, { opportunities: { ideas: [], actions: [] },
+    numbers: [{ recipe_id, name: 'Quotes won in a period', measure, takes_date: true, settings: [{ key: 'from_day', label: 'Count wins from', type: 'date', required: true }] }] });
+  fx.state.read = { state: 'read', value: 0, by: 'recipe' };
+  const goal = await fx.start({ words: 'Win 12 quotes this year', number: { kind: 'recipe', recipe_id, measure, config: { from_day: '2026-01-01' } },
+    target: { value: 12, way: 'up' }, target_on: '2026-12-31', automations: [] }, goalDay('2026-01-01'));
+  fx.state.read = { state: 'read', value: 9, by: 'recipe' };
+  await fx.look(goalDay('2027-01-01'));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page, `#automation/goals/${goal.goal_id}`);
+  await page.getByRole('button', { name: 'Set a later day', exact: true }).click();
+  await page.getByLabel('By the end of').fill('2027-12-31');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  const when = page.getByRole('group', { name: 'You can start it again. From when should it count?' });
+  await expect(when.getByRole('radio')).toHaveCount(2);
+  await expect(when.getByRole('radio', { checked: true })).toHaveCount(0);
+  expect(await fits(page)).toBe(true);
+  // The browser itself asks for one of the two first.
+  const starts = () => fx.calls.filter((call) => call.method === 'goals.start');
+  await page.getByRole('button', { name: 'Start it again', exact: true }).click();
+  await expect(when.getByRole('radio', { name: /^Go on from 1 January 2026/u })).toBeFocused();
+  expect(starts()).toEqual([]);
+  await when.getByRole('radio', { name: /^Count anew from 1 January 2027/u }).check();
+  await page.getByRole('button', { name: 'Start it again', exact: true }).click();
+  await expect(goalPage(page)).toContainText('You started it, counting anew from 1 January.');
+  expect(starts().map((call) => call.args)).toEqual([{ goal_id: goal.goal_id, revision: 4, count_from: '2027-01-01' }]);
+});
+
 test('Recued works on a goal too: what it reads and how much, what it prepared, and the owner pausing it and letting it go on', async ({ page, context }) => {
   const fx = await setupGoals(page, NOW);
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.setViewportSize({ width: 390, height: 844 });
   await open(page, '#automation/goals/new');
+  // Nothing says yet where to look: everything but the web is ticked.
+  const mail = page.getByRole('checkbox', { name: 'Your mail' }); const calendar = page.getByRole('checkbox', { name: 'Your calendar' });
+  await expect(mail).toBeChecked(); await expect(calendar).toBeChecked();
   await page.getByLabel('What do you want to reach?').fill(OWED_GOAL.words);
   await page.getByLabel('Which number').selectOption({ label: 'Still owed, from What clients owe by a day' });
   await page.getByLabel('It has to go').selectOption('down');
   await page.getByLabel('This number').fill('0');
   await page.getByLabel('By the end of').fill('2027-01-31');
 
-  // What it reads starts from what the number and the automations work with, until the owner ticks.
-  const mail = page.getByRole('checkbox', { name: 'Your mail' }); const calendar = page.getByRole('checkbox', { name: 'Your calendar' });
-  await expect(page.getByRole('checkbox', { name: 'Invoice Book' })).toBeChecked(); await expect(mail).not.toBeChecked();
+  // Once the number does, it is what the number and the automations work with and the mail, until the owner ticks.
+  await expect(page.getByRole('checkbox', { name: 'Invoice Book' })).toBeChecked(); await expect(mail).toBeChecked(); await expect(calendar).not.toBeChecked();
   await expect(page.getByRole('checkbox', { name: /^HubSpot/u })).toBeDisabled();
   await expect(page.getByRole('checkbox', { name: /^The web/u })).toBeDisabled();
   await expect(page.getByRole('link', { name: 'Add a web search pack first' })).toHaveAttribute('href', '#packs');
   await page.getByLabel('Add an automation').selectOption({ label: 'Remind clients' });
   await page.getByRole('button', { name: 'Add it', exact: true }).click();
-  await expect(mail).toBeChecked();
   await calendar.focus(); await page.keyboard.press('Space');
   await expect(calendar).toBeChecked(); await expect(calendar).toBeFocused();
+  // What that automation finds starts its work only once the owner ticks it, and saying how it helps leaves the tick.
+  const starts = page.getByRole('group', { name: 'Work on what these find' }).getByRole('checkbox', { name: 'Remind clients' });
+  await expect(starts).not.toBeChecked(); await starts.focus(); await page.keyboard.press('Space'); await expect(starts).toBeChecked();
+  await page.getByLabel('How it helps (optional)').fill('It asks for what is late.'); await expect(starts).toBeChecked();
   await expect(page.getByLabel('Its AI')).toHaveValue('');
   await expect(page.locator('[data-goal-model-info]')).toContainText('model-1');
   await page.getByLabel('AI turns a day').fill('1');
@@ -349,8 +451,9 @@ test('Recued works on a goal too: what it reads and how much, what it prepared, 
   await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
   const work = page.locator('.goal-work');
   await expect(work).toContainText('Once you start it, Recued works on it too: up to 1 AI turn a day, then it asks you whether to go on.');
-  await expect(work).toContainText('It reads by itself: Your mail, Your calendar, Invoice Book.');
+  await expect(work).toContainText('It reads by itself: Your mail, Your calendar, Invoice Book, What its automations find. What “Remind clients” finds starts its work.');
   expect(fx.calls.find((call) => call.method === 'goals.save')!.args.draft).toMatchObject({
+    automations: [{ counts: { kind: 'all' }, why: 'It asks for what is late.', wakes: true }],
     work: { uses: { kinds: ['mail', 'calendar'], packs: ['recued-core.invoice-book'] }, quota: { turns: 1, past: 'ask' } } });
 
   // Its first turn: a result, a task, and more to do. Its turns for the day are used up then.
@@ -433,6 +536,7 @@ test('what only the owner knows: typed while the page is painted again, told onc
 
 test('what a goal asks the web: ticked apart, each question on its page, and each answer with the pages it is from', async ({ page }) => {
   const fx = await setupGoals(page, NOW); fx.state.web = true;
+  fx.state.packs = [...fx.state.packs, ...Array.from({ length: 8 }, (_, index) => ({ pack: `recued-core.app-${String(index)}`, name: `App ${String(index)}`, kind: 'app' as const }))];
   await page.setViewportSize({ width: 390, height: 844 });
   await open(page, '#automation/goals/new');
   await page.getByLabel('What do you want to reach?').fill(OWED_GOAL.words);
@@ -443,7 +547,15 @@ test('what a goal asks the web: ticked apart, each question on its page, and eac
   // It may be ticked now, and nothing ticks it but the owner.
   const web = page.getByRole('checkbox', { name: /^The web/u });
   await expect(web).toBeEnabled(); await expect(web).not.toBeChecked(); await expect(page.getByRole('link', { name: 'Add a web search pack first' })).toHaveCount(0);
-  await web.check(); await expect(web).toBeChecked();
+  // The rest is ticked at once, or unticked with the web. What is folded away says how many of it are ticked.
+  const reads = page.getByRole('group', { name: 'It reads these by itself' }); const ticked = reads.locator('input:checked'); const folded = reads.locator('[data-goal-packs]');
+  await expect(folded.locator('summary')).toHaveText('Your other packs (4)');
+  await reads.getByRole('button', { name: 'Tick all but the web', exact: true }).click();
+  await expect(ticked).toHaveCount(13); await expect(web).not.toBeChecked(); await expect(folded.locator('summary')).toHaveText('Your other packs (4, 3 ticked)');
+  await folded.locator('summary').click(); await folded.getByRole('checkbox', { name: 'App 7' }).uncheck();
+  await expect(folded.locator('summary')).toHaveText('Your other packs (4, 2 ticked)');
+  await web.check(); await reads.getByRole('button', { name: 'Untick all', exact: true }).click(); await expect(ticked).toHaveCount(0);
+  await web.check(); await expect(web).toBeChecked(); await page.getByRole('checkbox', { name: 'Invoice Book' }).check();
   await page.getByRole('button', { name: 'Save and look it over', exact: true }).click();
   const work = page.locator('.goal-work'); await expect(work).toContainText('It reads by itself: The web, Invoice Book.');
 

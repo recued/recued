@@ -589,6 +589,56 @@ describe('resolveConnectionAgnosticRecipe', () => {
     });
   });
 
+  describe('a search that reads one part of its list (D-437)', () => {
+    const FROM = '{{context.import.position}}';
+
+    it('gives the records and the place its list goes on from, under its own id', () => {
+      const { recipe } = resolveConnectionAgnosticRecipe(
+        testRecipe([opStep({
+          from: FROM, pages: 5, skip_when: '{{config.enabled}} equal false', fail_on: '{{step.deals}} is_null',
+          stop_when: '{{step.deals.result}} is_empty', cache: 'any',
+        })]),
+        hubspotCtx(),
+      );
+      const [raw, rows, part] = recipe.steps as Array<Record<string, unknown>>;
+      expect(recipe.steps.map(({ id }) => id)).toEqual(['deals__raw', 'deals__rows', 'deals']);
+      expect(raw).toMatchObject({ ingredient: 'hubspot-full', from: FROM, pages: 5, skip_when: '{{config.enabled}} equal false' });
+      // Nothing kept from an earlier part may stand in for this one.
+      expect(rows).toMatchObject({ transform: 'map', array: '{{step.deals__raw.result.results}}', cache: 'fresh' });
+      expect(part).toEqual({
+        id: 'deals', transform: 'set', source: { next_position: '{{step.deals__raw.next_position}}' },
+        field: 'result', value: '{{step.deals__rows}}', cache: 'fresh',
+        skip_when: '{{config.enabled}} equal false', fail_on: '{{step.deals}} is_null', stop_when: '{{step.deals.result}} is_empty',
+      });
+      for (const step of [raw!, rows!]) {
+        expect(step).not.toHaveProperty('fail_on');
+        expect(step).not.toHaveProperty('stop_when');
+      }
+    });
+
+    it('refuses one record, which is no list', () => {
+      expectResolutionError(
+        opStep({ op: 'deal.read', args: { id: '7' }, from: FROM }),
+        hubspotCtx({ operation_families: [operationRow('deal.read', 'get')] }),
+        "canonical op 'deal.read' (step 'deals') cannot be read in parts: only a search is a list",
+      );
+    });
+
+    it('refuses to write over a step the recipe has', () => {
+      expect(() => resolveConnectionAgnosticRecipe(
+        testRecipe([opStep({ from: FROM }), { id: 'deals__rows', transform: 'count', input: [] } as unknown as RecipeStep]), hubspotCtx(),
+      )).toThrow("generated step id 'deals__rows'");
+    });
+
+    it("hands it on to a pack's own list", () => {
+      const { recipe } = resolveConnectionAgnosticRecipe(
+        testRecipe([opStep({ id: 'news', op: 'web.search', args: {}, from: FROM, pages: 3 })]),
+        hubspotCtx({ catalog_slug: 'exa-catalog', operation_families: [operationRow('web.search', 'post')] }),
+      );
+      expect(recipe.steps).toMatchObject([{ id: 'news', ingredient: 'exa-catalog', from: FROM, pages: 3 }]);
+    });
+  });
+
   it('returns a recipe with no op-steps structurally unchanged and no bindings', () => {
     const passthrough = testRecipe([
       { id: 'normalize', transform: 'coalesce', values: ['{{config.value}}'] } as RecipeStep,

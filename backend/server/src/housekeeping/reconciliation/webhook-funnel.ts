@@ -32,9 +32,12 @@ import type { WarehouseEventBus } from '@recued/warehouse-events';
 
 import type { EnrichmentStore } from '../../storage/enrichment-store.js';
 import type { CrmRecordMirrorStore } from '../../storage/crm-record-mirror-store.js';
+import type { HousekeepingStateStore } from '../state-store.js';
 import type { ReconcilerRegistry } from './reconciler-registry.js';
 import type { VendorReconciler, WebhookSlimEvent } from './vendor-reconciler.js';
-import { buildFatEventFields, metaToEventRecord, pickSnapshotMeta } from './vendor-reconciler.js';
+import {
+  buildFatEventFields, heldCrmRecord, inFirstReading, keepCrmRecord, metaToEventRecord, reconciliationTaskId,
+} from './vendor-reconciler.js';
 
 // ────────────────────────────────────────────────────────────────
 // Types
@@ -74,6 +77,11 @@ export interface WebhookFunnelDeps {
    *  by an idle window. Optional — absent ⇒ the funnel skips the mirror write
    *  (the catch-up cycle still mirrors on its next pass). */
   crmRecordMirror?: CrmRecordMirrorStore;
+  /** D-437 — the positions of the connections' own readings. While a list is being read for the first time, a record
+   *  Recued does not have need not be new, so the vendor's word decides: created or updated. It is news either way and
+   *  starts recipes, as mail that arrives during a mailbox's first reading does (D-413 ruling 5). Absent ⇒ a record it
+   *  does not have is a new one. */
+  readingState?: Pick<HousekeepingStateStore, 'get'>;
   /** Warehouse event bus — synthetic events flow through the same
    *  channel as the reconciliation cycle's emits, so the cascade
    *  engine bridge picks them up without any new wiring. */
@@ -436,6 +444,8 @@ export const createWebhookFunnel = (deps: WebhookFunnelDeps): {
 
     let processed = 0;
     let failed = 0;
+    const firstReading = ({ vendor, entity }: VendorReconciler): boolean => deps.readingState !== undefined
+      && inFirstReading(deps.readingState.get(reconciliationTaskId(vendor, entity, connection_name))?.cursor);
 
     for (const reconciler of reconcilers) {
       const proc = reconciler.webhookProcessor;
@@ -471,9 +481,7 @@ export const createWebhookFunnel = (deps: WebhookFunnelDeps): {
       for (const event of events) {
         try {
           if (event.kind === 'deleted') {
-            const deletedMeta = pickSnapshotMeta(
-              deps.enrichmentStore.listByTarget(scope, event.target_id, { limit: 1 }),
-            );
+            const { meta: deletedMeta } = heldCrmRecord(deps, scope, event.target_id);
             // D-190 — drop the mirror row on delete (delete-cascade), matching
             // the reconciliation cycle so deal.search stops surfacing it.
             deps.crmRecordMirror?.deleteForSource(scope, event.target_id);
@@ -498,25 +506,15 @@ export const createWebhookFunnel = (deps: WebhookFunnelDeps): {
             continue;
           }
 
-          const existing = deps.enrichmentStore.listByTarget(scope, event.record.id, { limit: 1 });
-          const prevMeta = pickSnapshotMeta(existing);
+          const held = heldCrmRecord(deps, scope, event.record.id);
           // D-338 §10 — what the stream cannot carry, kept from the last snapshot before
           // anything is hashed (a Salesforce contact's `Birthdate`, which no PushTopic has).
-          const slim = reconciler.fillStreamGaps?.(event.record, prevMeta) ?? event.record;
+          const slim = reconciler.fillStreamGaps?.(event.record, held.meta) ?? event.record;
           // D-184 — `hashOf`/`toMeta` are present here: the loop-top guard
           // skipped any `selfIngest` reconciler (which lacks both), so only
           // default-write RECORD reconcilers reach this write path.
-          const newHash = reconciler.hashOf!(slim);
           const newMeta = reconciler.toMeta!(slim);
-          // D-190 — mirror EVERY record UNCONDITIONALLY: independent of the
-          // hash-diff skip below AND of any AI producer, mirroring the
-          // reconciliation cycle so webhook-accelerated changes keep
-          // deal.search's mirror fresh (Salesforce CometD is the live driver).
-          // Idempotent — preserves created_at. Skips when no mirror is wired.
-          deps.crmRecordMirror?.upsert({ scope, target_id: slim.id, meta: newMeta, now: tNow });
-          const oldHash = prevMeta?.snapshot_hash ?? null;
-
-          if (oldHash === newHash) {
+          if (!keepCrmRecord(deps, scope, slim.id, held, newMeta, reconciler.hashOf!(slim), tNow)) {
             // Steady state — the record's snapshot is already current.
             // Webhook arriving on a no-op change (e.g. property the
             // vendor's webhook subscribes to but our hash doesn't track)
@@ -525,18 +523,14 @@ export const createWebhookFunnel = (deps: WebhookFunnelDeps): {
             continue;
           }
 
-          if (existing.length > 0) {
-            deps.enrichmentStore.refreshMetaForTarget(scope, slim.id, newMeta);
-          }
-
           deps.bus.emit({
             platform: scope,
             slug: connection_name,
             entity_type: reconciler.entity,
-            event_kind: existing.length > 0 ? 'updated' : 'created',
+            event_kind: held.known ? 'updated' : firstReading(reconciler) ? event.kind : 'created',
             record_id: slim.id,
             at: tNow,
-            ...buildFatEventFields(newMeta, existing.length > 0 ? prevMeta : null),
+            ...buildFatEventFields(newMeta, held.meta),
           });
           deps.onEmit?.({
             vendor: reconciler.vendor,

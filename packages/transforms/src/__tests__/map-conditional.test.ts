@@ -155,6 +155,17 @@ describe('map expression $concat (name derivation)', () => {
     expect(result.map((r) => r.local)).toEqual(['a.b+tag', 'noat', 'spaced', null]);
   });
 
+  it('| close_state makes a deal\'s status, or the name of its stage, one of three words', () => {
+    const outcomes = (said: unknown[]) => mapTransform()({ array: said.map((s) => ({ s })), expression: '{{item.s | close_state}}' }, c);
+    // Zoho CRM's own stages, spelled as its API answers them.
+    expect(outcomes(['Qualification', 'Negotiation/Review', 'Closed Won', 'Closed Lost', 'Closed-Lost to Competition', 'Closed Lost to Competition']))
+      .toEqual(['open', 'open', 'won', 'lost', 'lost', 'lost']);
+    // Pipedrive's own statuses.
+    expect(outcomes(['open', 'won', 'lost', 'deleted'])).toEqual(['open', 'won', 'lost', null]);
+    // A word inside another is not it, and nothing said is no outcome.
+    expect(outcomes(['Wonderful idea', 'Lostock pitch', '', null, undefined])).toEqual(['open', 'open', null, null, null]);
+  });
+
   it('trims whitespace parts; a fallback-less all-empty row is null (not "")', () => {
     const result = mapTransform()(
       {

@@ -2969,14 +2969,13 @@ describe('recipe-editor step inspector route', () => {
     expect(findByAttr(root, RECIPE_EDITOR_FORM_RESPONSE_READER_ACTION_ATTR)).toBeUndefined();
   });
 
-  it('rebinds a fixed reader only through the explicit bind action', () => {
+  it.each([
+    ['as written', (args: Record<string, unknown>) => ({ id: 'response', op: 'core.data.form-response.get', args })],
+    ['as a pack installs it', (input: Record<string, unknown>) => ({ id: 'response', ingredient: 'form-response-get', input })],
+  ])('rebinds a fixed reader only through the explicit bind action, %s', (_kept, reader) => {
     const recipe = opRecipe({ id: 'after', transform: 'default', value: 'ok' });
     recipe.event_triggers = [{ on: FORM_RESPONSE_ON_SHORTHAND }];
-    recipe.prefetch_steps = [{
-      id: 'response',
-      op: 'core.data.form-response.get',
-      args: { submission_id: 'fixed-submission', keep: 'value' },
-    }];
+    recipe.prefetch_steps = [reader({ submission_id: 'fixed-submission', keep: 'value' })];
     const { doc, root, route } = mount({ initialRecipe: recipe });
 
     const bind = findByAttrValue(
@@ -2987,14 +2986,9 @@ describe('recipe-editor step inspector route', () => {
     bind.focus();
     bind.click();
 
-    expect(route.getRecipe().prefetch_steps).toEqual([{
-      id: 'response',
-      op: 'core.data.form-response.get',
-      args: {
-        submission_id: '{{context.event.payload.record_id}}',
-        keep: 'value',
-      },
-    }]);
+    expect(route.getRecipe().prefetch_steps).toEqual([
+      reader({ submission_id: '{{context.event.payload.record_id}}', keep: 'value' }),
+    ]);
     expect(findByAttr(root, RECIPE_EDITOR_FORM_RESPONSE_READER_ACTION_ATTR)).toBeUndefined();
     expect(doc.activeElement).toBe(
       findByAttrValue(root, RECIPE_EDITOR_FIELD_ATTR, 'step_id'),

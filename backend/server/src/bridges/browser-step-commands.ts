@@ -16,7 +16,7 @@
  *  through the real adapter against a Bridge that answers everything, and fails when the adapter sends a
  *  command a Bridge with only what this lists could not run. A new `send` in the batch loop must be added
  *  here, or that test goes red. */
-import { browserCollectNeedsStructure, isHorizontalScrollDirection, type BridgeAction, type BrowserCollectSpec } from '@recued/contracts';
+import { browserCollectNeedsStructure, browserSavedFormNeedsStructure, isHorizontalScrollDirection, type BridgeAction, type BrowserCollectSpec } from '@recued/contracts';
 
 /** A command a step may send, with the arguments that decide whether a Bridge runs it. */
 export interface BrowserCommand {
@@ -57,7 +57,9 @@ const READS_AFTER = new Set(['type', 'click', 'press', 'seek', 'submit', 'hover'
 const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserCommand[] | undefined => {
   const commands: BrowserCommand[] = [];
   // A tab named by its address is found among the open tabs, or opened.
-  if (step.url !== undefined) commands.push(command('list_tabs'), command('open_tab'));
+  if (step.url !== undefined || step.do === 'read' && (step.urls !== undefined || step.urls_from !== undefined)) {
+    commands.push(command('list_tabs'), command('open_tab'));
+  }
   // An element named by its text is found in a read of the page first.
   const byText = step.text !== undefined;
   const within = step.within !== undefined ? { within: ['row'] } : {};
@@ -75,6 +77,7 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
     case 'click':
       if (byText || step.value_from !== undefined) commands.push(onPage('inspect'));
       commands.push(onPage('click', { ...within,
+        ...(step.require_target !== undefined ? { require_target: step.require_target } : {}),
         ...(step.count === 2 || step.count === 3 ? { click_count: step.count } : {}),
         ...(step.button !== undefined ? { click_button: step.button } : {}),
         ...(step.point !== undefined ? { click_point: step.point } : {}),
@@ -117,6 +120,9 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
       break;
     case 'read': case 'ask':
       commands.push(onPage('inspect'));
+      if (step.track_details !== undefined || step.check_record || step.capture_before || step.draft_source || step.verify_saved !== undefined) {
+        commands.push(onPage('reread', browserSavedFormNeedsStructure(step.verify_saved) ? { preserve_structure: true, structure_scoped: true } : {}));
+      }
       break;
     case 'collect': {
       const positional = (() => {

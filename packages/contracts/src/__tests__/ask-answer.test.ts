@@ -11,6 +11,7 @@ import {
 
 const LASTS = 'This allows more than this one time. Confirm only if you mean it.';
 const UNDONE = 'This cannot be undone. Confirm only if you mean it.';
+const NOT_ALWAYS = 'This can’t always be undone. Confirm only if you mean it.';
 const ACCESS = 'This changes account settings or access. Confirm only if you mean it.';
 const YES: AskAnswer = { id: 'approve', label: 'Approve' };
 const NO: AskAnswer = { id: 'deny', label: 'Deny' };
@@ -68,11 +69,13 @@ describe('an answer that allows more than this one time', () => {
 describe('a yes to what cannot be undone, or changes account settings or access', () => {
   it.each([
     ['its title\'s end', 'Approve: Remove an event — cannot be undone', body(WRITE), UNDONE],
+    ['its title\'s end', 'Approve: Pause a campaign — can’t always be undone', body(WRITE), NOT_ALWAYS],
     ['its title\'s end', 'Approve: Add a member — changes account settings or access', body(WRITE), ACCESS],
     ['an older server\'s title', 'Approve event-delete (destructive)', 'Approve?', UNDONE],
     ['an older server\'s title', 'Approve member-add (admin)', 'Approve?', ACCESS],
     ['its second line, where the title names nothing', 'Approve an action',
       body('Destructive actions permanently remove data and cannot be undone'), UNDONE],
+    ['its second line, where the title names nothing', 'Approve an action', body('Destructive actions can’t always be undone'), NOT_ALWAYS],
     ['its second line, where the title names nothing', undefined, body('Admin actions change account settings or access'), ACCESS],
   ])('read from %s, asks once more; the no does not', (_where, title, text, words) => {
     expect(second([YES, NO], { ...(title === undefined ? {} : { title }), text })).toEqual([['approve', words]]);
@@ -105,7 +108,7 @@ describe('a yes to what cannot be undone, or changes account settings or access'
   });
 
   it('a run\'s own approval carries its kind', () => {
-    expect(['read', 'write', 'admin', 'destructive'].map(riskConfirmWords)).toEqual([undefined, undefined, ACCESS, UNDONE]);
+    expect(['read', 'write', 'admin', 'destructive'].map(riskConfirmWords)).toEqual([undefined, undefined, ACCESS, NOT_ALWAYS]);
   });
 });
 

@@ -19,9 +19,13 @@ export const ownedAutomations = (file: () => Database.Database, now: () => numbe
     steps: {} as Record<string, GoalAutomationStep[]>, allowed: {} as Record<string, string[]>, ai: new Set<string>(),
     /** What the page of one that Recued's AI runs says of it, by the dish. */
     pages: {} as Record<string, GoalAutomationPage>,
-    mailboxes: [{ value: 'work', label: 'me@studio.example' }], installed: [] as { readonly slug: string; readonly name: string }[], offers: [] as InstallOffer[] | undefined,
+    mailboxes: [{ value: 'work', label: 'me@studio.example' }], installed: [] as { readonly slug: string; readonly name: string }[], offers: [] as InstallOffer[] | undefined, lines: {} as Readonly<Record<string, string>>,
+    /** The packs they have; what the list of what each pack does names for a search, and what it was read for (§5.14). */
+    here: new Set<string>(), listed: undefined as Awaited<ReturnType<GoalAutomationsDeps['packs']['listed']>>, wished: [] as Parameters<GoalAutomationsDeps['packs']['listed']>[1][],
     /** Why the server would not let one run, by the recipe; and what goes wrong as a yes is carried out. */
     problems: {} as Record<string, { readonly text: string; readonly opens?: string }>, breaks: undefined as { readonly at: 'make' | 'change' | 'times' | 'update' | 'control'; readonly error: Error } | undefined,
+    /** Where a suggestion would get in the way of another, and what was compared. */
+    ways: [] as string[] | Error, compared: [] as Parameters<GoalSuggestHost['inTheWay']>[0][],
     /** What its owner does while a yes is being carried out. */
     meanwhile: undefined as (() => void) | undefined, made: 0,
   };
@@ -52,7 +56,7 @@ export const ownedAutomations = (file: () => Database.Database, now: () => numbe
     recipeOf: (id) => state.recipes[id] ?? null, recipes: () => Object.keys(state.recipes).map((recipe_id) => ({ recipe_id, ...(state.packOf[recipe_id] !== undefined ? { pack: state.packOf[recipe_id]! } : {}) })),
     defaultsFor: () => ({}), schedules: () => state.schedules, startsNow: () => startsOf, prompts: () => ({ list: async () => state.prompts }),
     pageOf: async (dish_id) => state.pages[dish_id] ?? {}, stepsOf: (one) => state.steps[one.recipe_id] ?? [], asksAi: (one) => state.ai.has(one.recipe_id), choicesOf: ({ collection }) => (collection === 'mail' ? state.mailboxes : []),
-    packs: { toAdd: async () => state.offers, named: async (name) => state.installed.find((one) => one.name.toLowerCase() === name.trim().toLowerCase() || one.slug === name) },
+    packs: { toAdd: async () => state.offers, listed: async (_turn, wish) => { state.wished.push(wish); return state.listed; }, does: (slug) => state.lines[slug], here: (slug) => state.here.has(slug), named: async (name) => state.installed.find((one) => one.name.toLowerCase() === name.trim().toLowerCase() || one.slug === name) },
   };
   const prompt = (schedule_id: string, expected?: number): PromptSchedule => {
     const one = state.prompts.find((prompt_) => prompt_.schedule_id === schedule_id);
@@ -68,6 +72,7 @@ export const ownedAutomations = (file: () => Database.Database, now: () => numbe
   const host: GoalSuggestHost = {
     recipeHash: (id) => (state.recipes[id] === undefined ? null : JSON.stringify(state.recipes[id])),
     problem: ({ recipe_id }) => state.problems[recipe_id],
+    inTheWay: async (one) => { state.compared.push(one); if (state.ways instanceof Error) throw state.ways; return state.ways; },
     badTimes: (cron) => (/^\*(?:\/[1-4])? /u.test(cron) ? 'A schedule runs every five minutes at most.' : undefined),
     together: (work) => {
       const { dishes, schedules, made } = state; state.meanwhile?.();

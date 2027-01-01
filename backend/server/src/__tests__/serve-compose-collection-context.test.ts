@@ -263,6 +263,7 @@ describe('composeCollectionContext', () => {
     vaultStateBus: ReturnType<typeof createVaultStateBus>;
     db: Awaited<ReturnType<typeof composeStorageContext>>['db'];
     keys: NonNullable<ReturnType<typeof composeAppContext>['keys']>;
+    accountStore: NonNullable<Awaited<ReturnType<typeof composeStorageContext>>['accountStore']>;
     close: () => void;
   }> => {
     const dir = makeTmp();
@@ -318,7 +319,7 @@ describe('composeCollectionContext', () => {
       workEntityStore: storageContext.workEntityStoreRef,
       enrichmentCascade: app.enrichmentCascadeRef,
     });
-    return { context, vaultStateBus, db: storageContext.db, keys: app.keys!, close: () => storageContext.db.close() };
+    return { context, vaultStateBus, db: storageContext.db, keys: app.keys!, accountStore: storageContext.accountStore!, close: () => storageContext.db.close() };
   };
 
   it('keeps a fresh warehouse eligible for restore and starts streams on first enrollment', async () => {
@@ -332,6 +333,28 @@ describe('composeCollectionContext', () => {
       expect(scheduled.streamSettings('daily').due_today).toBe(true);
       scheduled.setStream('daily', { time: '06:45' });
       expect(restoreGuardUserDataTables(db)).toContain('proactive_settings');
+    } finally {
+      close();
+    }
+  });
+
+  it('the start forgets the calendar sign-ins that no account uses, and nothing else', async () => {
+    const { context, accountStore, close } = await composeWithVaultBus();
+    try {
+      // Until 2027-01-01 removing a Google or Microsoft calendar left these behind.
+      const unused = ['access_token', 'refresh_token', 'expires_at', 'granted_scopes', 'grant_generation'].flatMap((key) => [`gcal.gone.${key}`, `graph.gone.${key}`]);
+      const others = ['gcal.work.refresh_token', 'gcal.work.access_token', 'graph.team.refresh_token', 'graph.own.refresh_token', 'gcal.gone.sync_token.primary',
+        'gcal.refresh_token', 'gmail.gone.refresh_token', 'caldav.gone.password', 'imap.gone.password', 'oauth_app.graph.client_secret'];
+      for (const key of [...unused, ...others]) await accountStore.set(key, 'x');
+      const account = (platform: 'mail' | 'calendar', slug: string, adapter_type: string, config = {}) => context.calendarStack!.instances.upsert({
+        platform, slug, adapter_type, config, caps: {} as never, auth_state: 'unauthorized', last_synced_at: null });
+      account('calendar', 'work', 'gcal'); account('mail', 'team', 'graph'); account('mail', 'renamed', 'graph', { account_slug: 'own' });
+      // A file account of the same name signs in with something else.
+      account('file' as 'mail', 'gone', 'fs');
+
+      await context.startCollectionAdapters();
+
+      expect(Object.keys(await accountStore.getAll()).sort()).toEqual([...others].sort());
     } finally {
       close();
     }

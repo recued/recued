@@ -4,12 +4,21 @@ import { createAuthenticationIncidentStore } from '../authentication-incident-st
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createConnectionApiHandler } from '@recued/ingredients';
 import type { ManagedOAuthAuth, ManagedOAuthRequest, ManagedOAuthResponse } from '@recued/contracts';
-import { createManagedOAuthService, type ManagedOAuthServiceDeps } from '../managed-oauth-service.js';
+import { createManagedOAuthService, oauthScopesCover, type ManagedOAuthServiceDeps } from '../managed-oauth-service.js';
 import { createManagedOAuthProfileStore } from '../managed-oauth-profile-store.js';
 import { createConnectionStore } from '../storage/connection-store.js';
 import { decodeAuthFromStorage, encodeAuthForStorage, makeConnectionHandlers } from '../connection-handler.js';
 
 const dbs: Database.Database[] = [];
+it('accepts mixed Xero grants only on the Xero API, including the older accounting base', () => {
+  const granted = ['accounting.transactions.read', 'accounting.payments'];
+  const required = ['accounting.banktransactions.read', 'accounting.payments.read'];
+  expect(oauthScopesCover('https://api.xero.com/api.xro/2.0', granted, required)).toBe(true);
+  expect(oauthScopesCover('https://api.xero.com', granted, ['accounting.invoices'])).toBe(false);
+  expect(oauthScopesCover('https://api.xero.com', ['accounting.invoices'], ['accounting.payments.read'])).toBe(false);
+  expect(oauthScopesCover('https://api.xero.com.example.org', granted, required)).toBe(false);
+});
+
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
 const setup = (knownScopes = true, requiredScopes = () => ['https://www.googleapis.com/auth/spreadsheets'],
   requiredScopeSources?: ManagedOAuthServiceDeps['requiredScopeSources']) => {
@@ -56,6 +65,63 @@ const setup = (knownScopes = true, requiredScopes = () => ['https://www.googleap
     failConsent: () => { consent = true; error = true; completedTags = sessions.at(-1)!.tags as Record<string, string>; },
     tick: () => { clock += 11 * 60_000; } };
 };
+
+describe('Xero consent on a saved connection', () => {
+  const base = 'https://api.xero.com';
+  const current = ['accounting.banktransactions', 'accounting.invoices', 'accounting.manualjournals', 'accounting.payments'];
+  const row = { kind: 'api' as const, name: 'books', display_name: 'Books', enrolled_at: 1, updated_at: 2,
+    config_json: JSON.stringify({ base_url: base, vendor: 'xero' }) };
+  const key = () => new Uint8Array(32).fill(9);
+
+  it('accepts a replacement app with all four current permissions but refuses an incomplete replacement', async () => {
+    const f = setup(true, () => ['accounting.invoices.read']);
+    const auth = { type: 'oauth2_refresh' as const, token_endpoint: 'https://identity.xero.com/connect/token',
+      client_id: 'original-app', refresh_token: 'fixture', required_scopes: ['accounting.transactions'] };
+    f.connections.upsert({ ...row, auth_ciphertext: await encodeAuthForStorage(auth, row, key) });
+    const signIn = ['email', 'offline_access', 'openid', 'profile'];
+    let grants = [...signIn, ...current.slice(0, 3)];
+    f.fetch.mockImplementation(async url => {
+      if (String(url) !== auth.token_endpoint) throw new Error('Unexpected fixture URL');
+      return Response.json({ access_token: 'fixture-access', expires_in: 3600, scope: grants.join(' ') });
+    });
+    const review = () => f.rpc({ action: 'review_direct_authentication', selections: [{ name: row.name, expected_updated_at: 2 }],
+      auth: { ...auth, required_scopes: undefined, client_id: 'replacement' }, scopes: [...current, ...signIn] });
+    await expect(review()).rejects.toThrow('did not grant');
+    grants = [...current, ...signIn];
+    expect(await review()).toMatchObject({ required_scopes: [...grants, 'accounting.invoices.read'].sort() });
+    expect(await f.decode(f.connections.get('api', row.name)!)).toMatchObject({ required_scopes: ['accounting.transactions'] });
+  });
+
+  it('expands broker defaults and account history before consent, preserving an explicitly added old permission', async () => {
+    const f = setup(true, () => ['accounting.payments']);
+    const saved = await f.rpc({ action: 'save_profile', label: 'Books', broker: 'nango', base_url: 'https://api.nango.dev', api_key: 'fixture' });
+    if (saved.action !== 'save_profile') throw new Error('Missing broker fixture');
+    const original = f.fetch.getMockImplementation()!;
+    f.fetch.mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/integrations/books') return Response.json({ data: { unique_key: 'books', provider: 'xero',
+        credentials: { type: 'OAUTH2', scopes: 'offline_access,accounting.transactions.read' } } });
+      if (path === '/connections') return Response.json({ connections: [{ connection_id: 'ledger', provider_config_key: 'books',
+        id: 9, created: '2026-10-01T00:00:00.000Z', errors: [] }] });
+      return original(url, init);
+    });
+    const auth: ManagedOAuthAuth = { type: 'managed_oauth', broker_profile_id: saved.profile.id, integration_id: 'books',
+      connection_id: 'ledger', target_origin: base, requested_scopes: ['accounting.transactions'] };
+    f.connections.upsert({ ...row, auth_ciphertext: await encodeAuthForStorage(auth, row, key),
+      granted_scopes_json: '["accounting.transactions"]' });
+    const request = { profile_id: saved.profile.id, integration_id: 'books', connection_id: 'ledger', base_url: base, vendor: 'xero',
+      name: row.name, expected_updated_at: 2, switch_authentication: true as const, reauthorize_current: true as const, force_reauthorization: true };
+    const expected = [...current, ...current.map(name => name + '.read'), 'email', 'offline_access', 'openid', 'profile'].sort();
+    expect(await f.rpc({ action: 'preview', ...request, scopes: ['accounting.transactions'] })).toMatchObject({
+      preview: { requested_scopes: [...expected, 'accounting.transactions'].sort() } });
+    const result = await f.rpc({ action: 'preview', ...request, scopes: [] });
+    if (result.action !== 'preview') throw new Error('Missing Xero preview');
+    expect(result.preview).toMatchObject({ previous_scopes: ['accounting.transactions'], requested_scopes: expected });
+    await f.rpc({ action: 'start', ...request, scopes: [], preview_fingerprint: result.preview.fingerprint });
+    expect(f.sessions[0]).toMatchObject({ integrations_config_defaults: { books: { connection_config: {
+      oauth_scopes_override: expected.join(',') } } } });
+  });
+});
 
 const savedAccount = async (f: ReturnType<typeof setup>) => {
   const { saved, start } = await f.authorize(); f.consent();

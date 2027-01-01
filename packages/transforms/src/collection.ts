@@ -311,6 +311,16 @@ function resolveExpression(expr: unknown, item: unknown, ctx: Pick<TransformCont
       return at === -1 ? trimmed : trimmed.slice(0, at);
     }
 
+    // Case 1.8: a deal's outcome — `{{item.path | close_state}}`, one of the three words the canonical `close_state` has.
+    // A CRM that keeps the outcome on the deal passes through (Pipedrive's `status`; its deleted deals have none). One that
+    // does not is read by the NAME of its stage: Zoho's are "Closed Won", "Closed Lost" and "Closed-Lost to Competition",
+    // and which stage is which is only in its pipeline settings. ⚠ So a won stage the owner calls "Signed" reads as open.
+    if (text.makes === 'close_state') {
+      const said = String(itemField(item, text.path) ?? '').trim().toLowerCase();
+      if (said === '' || said === 'deleted') return null;
+      return /\bwon\b/.test(said) ? 'won' : /\blost\b/.test(said) ? 'lost' : 'open';
+    }
+
     // Case 2: a sum, each name in it the number it holds. What counts as one, and what only looks like it (a slash in a
     // path, brackets around a label), is `readElementText`'s to say.
     if (text.makes === 'a sum') {

@@ -2,6 +2,7 @@
  * lineage. Only a refresh derived from the current credential preserves that
  * lineage. Re-enrollment, replacement and deletion cannot inherit it. */
 import { randomUUID } from 'node:crypto';
+import { savedConnectionConfig } from '../connection-service-address.js';
 import type Database from 'better-sqlite3';
 import { connectionRowKey, type ConnectionKind, type ConnectionRow } from '@recued/contracts';
 import { preapprovalHash } from '../preapproval-invocations.js';
@@ -28,7 +29,7 @@ const mcpDefinitionMaterial = (row: ConnectionRow): unknown => {
 };
 export const connectionPreapprovalMaterial = (row: ConnectionRow | null): unknown | null => row ? {
   kind: row.kind, name: row.name, subtype: row.subtype ?? null,
-  publisher_id: row.publisher_id ?? null, config: jsonMaterial(row.config_json),
+  publisher_id: row.publisher_id ?? null, config: jsonMaterial(savedConnectionConfig(row)),
   subresource_path: row.subresource_path ?? null,
   granted_scopes: row.granted_scopes_json ? jsonMaterial(row.granted_scopes_json) : null,
   ...(row.kind === 'mcp' ? { tool_definitions: mcpDefinitionMaterial(row) } : {}),

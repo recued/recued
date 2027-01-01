@@ -11,6 +11,7 @@ import { operateCsvTable, type CsvJoinRename, type CsvTable, type CsvTableOperat
 import { canonicalJSONStringifyStrict } from '@recued/crypto/canonical-json';
 import { createTransformContext } from '@recued/engine';
 import { bindBrowserBatchData, browserBatchDataRef, type BrowserBatchDataBindings } from './browser-data-batch.js';
+import { browserDateRangeSchema, selectBrowserDates } from './browser-data-dates.js';
 import { browserDataHint } from './browser-data-hints.js';
 import { browserCurrencyNote, browserCurrencyOutput, browserCurrencySchema, convertBrowserCurrency, observedBrowserRateBasis, selectBrowserRows, validateBrowserCurrency } from './browser-data-currency.js';
 import { browserDataFailureError, browserGroupComparisonIssues, browserGroupedMapRepair, browserMissingMapInput, browserProjectionInput, browserQueryIssues,
@@ -67,6 +68,7 @@ const browserTableInput = (kind: CsvTransformInput['operation'], options: Record
   return { ...spec, suffixes: [suffixes[0], suffixes[1]] as readonly [string, string] };
 };
 const operationSchema = (name: string): TransformSchema | undefined => {
+  if (name === 'date_range') return browserDateRangeSchema;
   if (name === 'currency_convert') return browserCurrencySchema;
   if (name === 'table.rows') return { array: { type: 'array', required: true }, columns: { type: 'array', required: true } };
   if (name === 'array.concat') return { array: { type: 'array', required: true }, other: { type: 'array', required: true }, dedupe_by: { type: 'array' } };
@@ -510,7 +512,7 @@ const positionalTableRows = (params: Record<string, unknown>, positions: Browser
 };
 
 // These operations select or reorder whole rows, preserving their layout.
-const preservesRowLayout = new Set(['filter', 'sort', 'slice', 'unique']);
+const preservesRowLayout = new Set(['filter', 'date_range', 'sort', 'slice', 'unique']);
 
 /** A map emits one value per input row. Selection and ordering operations
  * must return the actual rows passed into the transform. */
@@ -562,6 +564,7 @@ export const describeBrowserData = (names: readonly string[]): Record<string, un
           : name === 'json_stringify' ? { note: 'Omit input to serialize the preceding operation’s output. In input, $id selects an earlier value and $input selects the starting dataset. '
             + 'Use {{lookup($rows,0)}} for a row at a zero-based index or {{lookup($rows,"Key","observed value").Field}} for a field on an exact unique match.' }
           : name === 'table.rows' ? { note: 'Project named objects or retained cell arrays with positional_columns into the requested column order. Original scalar values are preserved.' }
+          : name === 'date_range' ? { note: 'Use first, on an original complete table or collection. Omit array. Choose the exact date field and format, YYYY-MM-DD from and to days, and both include_from and include_to. For YY supply century such as 2000. ISO_UTC uses the UTC day of a timestamp ending in Z. MMM uses English month abbreviations. Every row must parse. Set require_all:true to reject any date outside the interval. Otherwise keep only matching rows in order.' }
           : name === 'filter' ? { note: 'Use exact column names on named or positional rows. value compares against a literal and other_field compares columns on the same row. Use value_from:{source:{data_ref},where:[{field,operator:"equal",value}],field} to compare against one unique row in another complete capture. Ordered comparisons accept 24-hour times (H:MM or HH:MM, seconds optional). For formatted numeric text set format:{style,decimal?,group?,unit?} on the ordered condition and use a numeric threshold. An empty decimal means whole numbers. Use mode:"all" for both bounds of an interval and mode:"any" when either comparison is sufficient. Rows stay in input order.' }
           : name === 'group_by' ? { note: 'Use exact column names on named rows or ordered rows with positional_columns. group_as renames the grouping column. '
             + 'aggregate maps output names to {operator:' + GROUP_BY_AGGREGATE_OPERATORS.join('/') + ',field?}. '
@@ -592,6 +595,7 @@ interface BrowserDataComputation extends BrowserDataValue {
   numeric_operations?: BrowserNumericReport[];
   ranking?: BrowserDataRanking;
   equality_selection?: BrowserEqualityPredicate;
+  date_range?: ReturnType<typeof selectBrowserDates>['receipt'];
   currency_output?: { field: string; currency: string; minor_digits: number; value_type: 'integer_minor_units' };
   join_coverage?: Array<BrowserJoinCoverage & { operation: number }>;
   query_diagnostics?: { issues: BrowserQueryIssue[]; truncated: boolean; note: string };
@@ -876,6 +880,7 @@ export const runBrowserDataPipeline = (options: BrowserDataPipelineOptions): Bro
   }
   let nestedBytes = 0;
   const numericOperations: BrowserNumericReport[] = [];
+  let dateRange: BrowserDataComputation['date_range'];
   let currencyOutput: BrowserDataComputation['currency_output'];
   let ranking: BrowserDataRanking | undefined;
   const joinCoverage: NonNullable<BrowserDataComputation['join_coverage']> = [];
@@ -1028,7 +1033,12 @@ export const runBrowserDataPipeline = (options: BrowserDataPipelineOptions): Bro
           numericOperations.push(numeric.report);
           if (index + 1 === step.pipeline?.length) ranking = numeric.ranking;
         }
-        else if (transform === 'currency_convert') {
+        else if (transform === 'date_range') {
+          if (index !== 0) throw browserDataError('date_range must be first');
+          const checked = selectBrowserDates(op, params.array, original?.descriptor, assertActive);
+          current = checked.selected;
+          dateRange = checked.receipt;
+        } else if (transform === 'currency_convert') {
           const rates = params.rates as unknown[];
           const inputs = rateTables
             ? (rates as unknown[][]).map((rows, position) => ({ rows, columns: positionalSchema(rateTables[position]) }))
@@ -1124,7 +1134,7 @@ export const runBrowserDataPipeline = (options: BrowserDataPipelineOptions): Bro
           outputPositions = positionalSchema(inputValue);
           outputColumns = tableSchema(inputValue);
         }
-        if (transform === 'filter' && !outputColumns && Array.isArray(current) && current.length === 0 && Array.isArray(inputValue)) {
+        if ((transform === 'filter' || transform === 'date_range') && !outputColumns && Array.isArray(current) && current.length === 0 && Array.isArray(inputValue)) {
           // Empty tables keep their text columns for later projections.
           if (inputValue.length && inputValue.every((row): row is Record<string, unknown> =>
             record(row) && Object.values(row).every(value => typeof value === 'string'))) outputColumns = tableColumns(inputValue);
@@ -1518,6 +1528,7 @@ export const runBrowserDataPipeline = (options: BrowserDataPipelineOptions): Bro
     ...(equality_selection ? { equality_selection } : {}),
     ...(capture_find ? { capture_find } : {}),
     ...(capture_next ? { capture_next } : {}),
+    ...(dateRange ? { date_range: dateRange } : {}),
     ...(currencyOutput && !step.return && (!step.select || step.select.includes(currencyOutput.field)) ? { currency_output: currencyOutput } : {}),
     ...(enrichmentInput === undefined ? {} : { enrichment_input: enrichmentInput }),
     ...(queryIssues.length || queryIssuesTruncated ? { query_diagnostics: { issues: queryIssues, truncated: queryIssuesTruncated,
@@ -2428,7 +2439,7 @@ const resultSourceDocument = ({ value, descriptor }: BrowserDataValue) => {
   };
 };
 
-export const browserDataResult = (result: BrowserDataValue & Partial<Pick<BrowserDataComputation, 'input_source' | 'join_coverage' | 'numeric_operations' | 'ranking' | 'currency_output' | 'query_diagnostics' | 'filter_branch' | 'capture_find' | 'capture_next' | 'group_members' | 'filtered_enrichment' | 'rate_selection' | 'retained_data' | 'branch_values' | 'bound_as'>>,
+export const browserDataResult = (result: BrowserDataValue & Partial<Pick<BrowserDataComputation, 'input_source' | 'join_coverage' | 'numeric_operations' | 'ranking' | 'currency_output' | 'date_range' | 'query_diagnostics' | 'filter_branch' | 'capture_find' | 'capture_next' | 'group_members' | 'filtered_enrichment' | 'rate_selection' | 'retained_data' | 'branch_values' | 'bound_as'>>,
   maxChars = Infinity): Record<string, unknown> => {
   const source = resultSourceDocument(result), linked = browserLinkedRead(result);
   const withSource = (answer: Record<string, unknown>) => {
@@ -2458,6 +2469,7 @@ export const browserDataResult = (result: BrowserDataValue & Partial<Pick<Browse
     ...(result.rate_selection ? { rate_selection: result.rate_selection } : {}),
     ...(result.numeric_operations ? { numeric_operations: result.numeric_operations.slice(0, 20) } : {}),
     ...(result.ranking ? { ranking: result.ranking } : {}),
+    ...(result.date_range ? { date_range: result.date_range } : {}),
     ...(result.currency_output ? { currency_output: result.currency_output } : {}) };
   if (json.length <= BROWSER_DATA_LIMITS.result_chars) {
     const whole = { ...descriptor, value: result.value };

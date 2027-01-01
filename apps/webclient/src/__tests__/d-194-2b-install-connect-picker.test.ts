@@ -148,7 +148,7 @@ interface RenderOverrides {
   chosen?: string | undefined;
   expanded?: boolean;
   disabled?: boolean;
-  current?: string;
+  current?: string | readonly string[];
   requirement?: ConnectionRequirement;
   setUpByInstall?: ConnectionSetUpByInstall;
 }
@@ -223,8 +223,15 @@ describe('D-294 — an update starts at the connection the pack uses now', () =>
     expect(resolveChosenConnection({ touched: false, pick: undefined }, cs, 'work-od')).toBe('work-od');
   });
 
-  it('a connection that is no longer a candidate is never bound — the default again', () => {
-    expect(resolveChosenConnection({ touched: false, pick: undefined }, cs, 'gone-od')).toBe('home-od');
+  it('a vanished default does not silently select another account', () => {
+    expect(resolveChosenConnection({ touched: false, pick: undefined }, cs, 'gone-od')).toBeUndefined();
+  });
+
+  it('keeps the list while candidates load and if a new pick vanishes', () => {
+    const current = ['Archive', 'Third'];
+    const { el } = render({ candidates: [], current });
+    expect(collectText(findByAttr(el, INSTALL_CONNECT_SUMMARY_ATTR)!)).toBe('Keep its connections (Archive, Third)');
+    expect(resolveChosenConnection({ touched: true, pick: 'gone-od' }, cs, current)).toBeUndefined();
   });
 
   it('the owner\'s own pick still wins', () => {
@@ -476,7 +483,8 @@ describe('which connection a pack needs, and which of the owner\'s fit', () => {
       name, kind: 'api', display_name: name, base_url: REQUIREMENT.api_base, auth_type: 'oauth2_refresh', ...over,
     });
     const connections = [
-      view('a-broker', { auth_type: 'managed_oauth' }), view('b-own'), view('a-own'), view('elsewhere', { base_url: 'https://api.acme.com' }),
+      view('admin', { vendor: 'another_service' }), view('a-broker', { auth_type: 'managed_oauth' }),
+      view('b-own', { vendor: 'microsoft' }), view('a-own'), view('elsewhere', { base_url: 'https://api.acme.com' }),
     ];
     expect(connectCandidates(REQUIREMENT, connections).map(({ name }) => name)).toEqual(['a-own', 'b-own', 'a-broker']);
     expect(connectCandidates(undefined, connections)).toEqual([]);

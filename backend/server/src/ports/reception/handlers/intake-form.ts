@@ -45,6 +45,7 @@ import { extractReceptionBearer as extractBearer, readLiveReceptionEndpoint } fr
 import { verifyReceptionSameOrigin } from './same-origin.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createBoundedNonceStore } from '../../../bounded-nonce-store.js';
+import { ROOM_FOR_MANY, type VisitorOf } from '../../../network/visitor.js';
 import type { ReceptionSaleRefusal } from '../../../reception-recipe-runner.js';
 import {
   validateIntakeFormSubmission,
@@ -786,6 +787,8 @@ export interface IntakeFormSubmitHandlerDeps {
   readonly issueIntakeDetails?: (submissionId: string) => string | null;
   readonly getStore: () => PublicEndpointRegistryStore;
   readonly getPepper: () => Buffer;
+  /** Whether an address stands for many visitors, who then share a form's limit for one. */
+  readonly visitorOf?: VisitorOf;
   /** Trust the forwarded public scheme only behind the configured proxy. */
   readonly trustForwardedProto?: boolean;
   readonly getSubmissionStore: () => FormSubmissionStore;
@@ -1241,7 +1244,8 @@ export const createIntakeFormSubmitHandler = (
       window_start_at: windowStartAt,
       now,
     });
-    if (sourceWindowUsage.count >= config.anti_spam.rate_limit_per_ip) {
+    const perVisitor = config.anti_spam.rate_limit_per_ip * (deps.visitorOf?.(req).many ? ROOM_FOR_MANY : 1);
+    if (sourceWindowUsage.count >= perVisitor) {
       writeSourceRateLimitPage(
         res,
         display_name,
@@ -1469,7 +1473,7 @@ export const createIntakeFormSubmitHandler = (
       if (saved) return { replay: saved };
       return submissionStore.insertIfSourceAvailable({
         ...submissionInput,
-        max_submissions_per_window: config.anti_spam.rate_limit_per_ip,
+        max_submissions_per_window: perVisitor,
         window_start_at: windowStartAt,
         now,
       }, () => {

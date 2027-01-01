@@ -127,6 +127,50 @@ describe('D-419 — the look at its automations', () => {
 
 // Live, 2026-12-23 to 26: ten turns of thirty started for nothing but a plain yes or no, and eight of those only wrote it on the
 // goal's page.
+describe('D-419 §5.13 — what one of them found, where its owner lets that start the goal\'s work', () => {
+  const finds = (...found: string[]) => ({ automations: [mail({ found })] });
+  const START = { kind: 'automation', automation: 'dish:mail', would_start: 'found' };
+
+  it('starts a turn for what is new, and says it once, also when the server starts again in between', () => {
+    const { look } = looks(finds('a')); expect(look(at('2027-01-02'), finds('a'))).toMatchObject({ lines: [], turn: [] });
+    const first = look(at('2027-01-03'), finds('b', 'a')); expect(first).toMatchObject({ lines: [{ ...START, text: '“Remind clients” found something.' }], turn: ['found'] }); expect(first).not.toHaveProperty('found_waits');
+    // A turn has read them by now, or none could: no more news either way, not even when they are there again.
+    for (const found of [finds('b', 'a'), finds(), finds('b', 'a')]) expect(look(at('2027-01-04'), found)).toMatchObject({ lines: [], turn: [] });
+    expect(look(at('2027-01-05'), finds('d', 'c', 'b'))).toMatchObject({ lines: [{ ...START, text: '“Remind clients” found something in 2 runs.' }], turn: ['found'] });
+  });
+
+  it('⛔ nothing that was there before its owner set it, and nothing at all once they took it back', () => {
+    const { look, watch } = looks(); expect(watch().automations['dish:mail']).not.toHaveProperty('found');
+    expect(look(at('2027-01-02'), finds('b', 'a'))).toMatchObject({ lines: [], turn: [] }); expect(look(at('2027-01-03'), finds('c', 'b', 'a')).turn).toEqual(['found']);
+    expect(look(at('2027-01-04'))).toMatchObject({ lines: [], turn: [] }); expect(watch().automations['dish:mail']).not.toHaveProperty('found');
+    expect(look(at('2027-01-05'), finds('e', 'd', 'c'))).toMatchObject({ lines: [], turn: [] });
+    // One added since is taken as it is, like the rest of it.
+    expect(look(at('2027-01-06'), { automations: [mail({ found: ['e'] }), mail({ key: 'prompt:new', name: 'Search', found: ['x'] })] }).turn).toEqual([]);
+  });
+
+  it('⛔ starts one turn an hour at most: what came sooner is said together, once it may start one', () => {
+    const { look } = looks(finds()); const found: string[] = []; const turns: [string, string[]][] = [];
+    for (let minute = 0; minute <= 125; minute += 5) {
+      if (minute % 10 === 0) found.unshift(`run ${String(minute)}`);
+      const time = `${String(9 + Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`; const result = look(at('2027-01-02', time), finds(...found));
+      if (result.turn.length > 0) turns.push([time, texts(result)]); else expect([time, result.found_waits]).toEqual([time, minute % 60 < 10 ? undefined : true]);
+    }
+    expect(turns).toEqual([['09:00', ['“Remind clients” found something.']], ['10:00', ['“Remind clients” found something in 6 runs.']], ['11:00', ['“Remind clients” found something in 6 runs.']]]);
+  });
+
+  it('⛔ a turn that starts for something else has all of it in its record, so none of it starts another; the hour is not its', () => {
+    const { look } = looks(finds()); expect(look(at('2027-01-02'), finds('a')).turn).toEqual(['found']);
+    const turn = look(at('2027-01-02', '09:10'), { ...finds('b', 'a'), for_turn: true }); expect(turn).toMatchObject({ turn: ['found'], lines: [START] });
+    expect(look(at('2027-01-02', '10:00'), finds('b', 'a'))).toMatchObject({ lines: [], turn: [] }); expect(look(at('2027-01-02', '10:01'), finds('c', 'b', 'a')).turn).toEqual(['found']);
+  });
+
+  it('keeps no more of what was said than one can have unread, and a little', () => {
+    const { look, watch } = looks(finds()); const many = Array.from({ length: 20 }, (_, index) => `old ${String(index)}`);
+    for (let day = 2; day < 8; day += 1) look(at(`2027-01-0${String(day)}`), finds(...many.map((id) => `${id} ${String(day)}`)));
+    const said = watch().automations['dish:mail']!.found!; expect(said).toHaveLength(50); expect(said.slice(0, 20)).toEqual(many.map((id) => `${id} 7`));
+  });
+});
+
 describe('D-419 §5.5 — an answer with nothing in it to decide', () => {
   const WORKS: Pick<Goal, 'work'> = { work: { uses: { kinds: ['mail'], packs: [] }, quota: { turns: 10, past: 'ask' } } };
   const YES: Partial<GoalLookInput> = { outcomes: { r1: { outcome: 'yes' } } };

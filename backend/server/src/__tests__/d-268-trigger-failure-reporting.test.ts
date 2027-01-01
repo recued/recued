@@ -56,7 +56,7 @@ const mk = (
       await flush();
     }
   };
-  return { store, notices, fire };
+  return { store, notices, fire, dispatcher };
 };
 
 /** An error the way the composition root now raises one — carrying its code. */
@@ -133,6 +133,22 @@ describe('D-268 trigger failure reporting', () => {
     const { store, notices, fire } = mk(runRecipe, 3);
     await fire(4);
     expect(store.get('t-1')!.enabled).toBe(true);
+    expect(notices.map((n) => n.title)).toEqual(['r-1 failed']);
+  });
+
+  it('⛔ tells how the next run went that the owner approved in advance, though Recued had turned the start off before', async () => {
+    const { notices, fire, dispatcher } = mk(vi.fn().mockRejectedValue(coded('OAUTH_REVOKED')));
+    await fire(1);
+    await dispatcher.settleFire('t-1', EVENT as never, () => Promise.reject(coded('OAUTH_EXPIRED')));
+    expect(notices.map((n) => n.title)).toEqual(['r-1 has stopped', 'r-1 has stopped']);
+  });
+
+  it('⛔ a run that only waits for the owner is no success: the error stands, and so does the count', async () => {
+    const ends = [coded('NETWORK_ERROR'), { held: true, run_id: 'run-1' }, coded('NETWORK_ERROR')];
+    const { store, notices, fire } = mk(vi.fn(async () => { const end = ends.shift(); if (end instanceof Error) throw end; return end; }));
+    await fire(2);
+    expect(store.get('t-1')).toMatchObject({ last_error: 'Provider said no.', enabled: true });
+    await fire(1);
     expect(notices.map((n) => n.title)).toEqual(['r-1 failed']);
   });
 

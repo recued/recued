@@ -87,7 +87,7 @@ const GOOGLE_API_VERSION = 'v1beta';
 export const defaultTranscriptionModel = (provider: AdapterKey): string | null => {
   switch (provider) {
     case 'openai':
-      return 'whisper-1';
+      return 'gpt-transcribe'; // `whisper-1` until 2026-12-30: OpenAI shuts it down on 2027-02-26
     case 'openai-compatible':
       return 'whisper-large-v3'; // Groq's whisper
     case 'google':
@@ -179,8 +179,10 @@ export const createOpenAITranscriptionAdapter = (
     // D-262 § B6 — omitted entirely when the owner has not set one, which is
     // how the endpoint is asked to auto-detect. Sending an empty string here
     // is NOT the same thing: it is a value, and the API reads it as one.
+    // OpenAI's `gpt-transcribe` takes a list under another name, and refuses
+    // the old one beside it; every other model here takes `language`.
     if (request.language !== undefined && request.language.length > 0) {
-      form.append('language', request.language);
+      form.append(options.model.startsWith('gpt-transcribe') ? 'languages[]' : 'language', request.language);
     }
     form.append(
       'file',
@@ -192,13 +194,17 @@ export const createOpenAITranscriptionAdapter = (
       url,
       { method: 'POST', headers: { authorization: `Bearer ${slot.api_key}` }, body: form },
       options.timeout_ms,
-    )) as { text?: unknown; language?: unknown; duration?: unknown };
+    )) as { text?: unknown; language?: unknown; languages?: unknown; duration?: unknown };
     if (typeof json.text !== 'string') {
       throw new LLMError('AI_RESPONSE_PARSE_FAILED', 'OpenAI transcription response missing text');
     }
+    // `gpt-transcribe` answers with the languages it heard; one names the recording's, several don't.
+    const heard = Array.isArray(json.languages) && json.languages.length === 1
+      ? (json.languages[0] as { code?: unknown } | null)?.code
+      : json.language;
     return {
       text: json.text,
-      ...(typeof json.language === 'string' ? { language: json.language } : {}),
+      ...(typeof heard === 'string' ? { language: heard } : {}),
       // Present in the verbose response format, and on some compatible servers
       // by default. Read when offered, never demanded.
       ...(typeof json.duration === 'number' && json.duration > 0

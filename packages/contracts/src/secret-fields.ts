@@ -4,13 +4,16 @@
  *  Until 2026-12-26 the rows had it and the lists did not, so a yes to two calls showed the password that a yes to one hid,
  *  in Telegram, Slack and email too.
  *
- *  Since then also where the field's own name is an ordinary one: the name BESIDE it is a secret's (`key: STRIPE_SECRET_KEY`,
+ *  Since 2026-12-31 also what Recued keeps of a call and its ANSWER (`callWithoutSecrets`, `answerWithoutSecrets`): 217 actions
+ *  give back a password or a key, and it stayed in the run log as long as the run did.
+ *
+ *  Since 2026-12-26 also where the field's own name is an ordinary one: the name BESIDE it is a secret's (`key: STRIPE_SECRET_KEY`,
  *  `value: …`), or the action itself makes a secret, and what goes into it is one. Both need the whole call
  *  (`withoutSecretsOf`).
  *
  *  ⛔ A HIDDEN VALUE KEEPS ITS NAME, so whoever says yes knows that it is there. The match is by name: it keeps a secret off
  *  a screen and out of a message, and is no boundary. */
-import { withoutPasswords, type Opens } from './address-passwords.js';
+import { COVERED, withoutPasswords, type Opens } from './address-passwords.js';
 
 export const HIDDEN_SECRET_VALUE = 'Hidden: this looks like a secret';
 
@@ -415,7 +418,8 @@ const DEEPER_THAN_READ = 200;
  *  `standsIn`: the lists and groups it stands in. One that holds itself is cut there, and so is one deeper than anybody reads. */
 const withoutSecretsInside = (value: unknown, around: Inside, standsIn: ReadonlySet<unknown> = new Set()): unknown => {
   if (typeof value === 'string') return withoutSecretsInText(value, around);
-  if (value === null || typeof value !== 'object') return value;
+  // Bytes have no names in them, and reading 3 MB of them one by one took two seconds.
+  if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return value;
   if (standsIn.has(value) || standsIn.size > DEEPER_THAN_READ) return '…';
   const within = new Set(standsIn).add(value);
   let changed = false;
@@ -456,6 +460,22 @@ const isCalledInTheAddress = (fields: Fields): boolean => {
     || (!address.some(([name]) => NAMES_THE_VALUE.test(name)) && address.some(([, value]) => typeof value === 'string' && VARIABLE.test(value) && isSecretsName(value)));
 };
 
+/** Whether words of an approval cover something: a whole value, a part of one, or what goes into a web page's password field. */
+export const hidesAValue = (said: string): boolean =>
+  said.includes(HIDDEN_SECRET_VALUE) || said.includes(COVERED) || /not shown(?:: the field| here, because the field)/iu.test(said);
+/** … in its text or its rows. ⛔ Without rows there is no more to show: the question about a sign-in code covers it in its text alone. */
+export const approvalHides = ({ text, details = [] }: { readonly text: string; readonly details?: ReadonlyArray<{ readonly value: string }> }): boolean =>
+  details.length > 0 && (hidesAValue(text) || details.some(({ value }) => hidesAValue(value)));
+
+let covers = true;
+export const valuesAreCovered = (): boolean => covers;
+/** "Show hidden values", pressed by the owner in Recued: what `read` builds is without covers. ⛔ Only until it returns: whatever it
+ *  leaves for later is covered again. */
+export const withHiddenValuesShown = <T>(read: () => T): T => {
+  covers = false;
+  try { return read(); } finally { covers = true; }
+};
+
 /** What an approval shows of the values of one call: its own words for a secret, else the value without the secrets inside it.
  *  One that is blank stays so: "empty" gives nothing away, and a hidden nothing would say that something is there.
  *  `args`: all that the call sends, for the names that stand beside a value. `action`: its id, for what it makes. */
@@ -483,6 +503,7 @@ export const withoutSecretsOf = (args: Readonly<Record<string, unknown>>, action
     return said !== SECRET && first && SENT_THERE.test(name) ? { ...said, called: isCalledInTheAddress([...group.fields]), atTop: true } : said;
   };
   return (path, value) => {
+    if (!covers) return value;
     const groupsOf = path.split('.'), own = groupsOf.pop() ?? path;
     if (isBlank(value) || typeof value === 'boolean') return value;
     if (isSecret(own, value) && none?.(own, value) !== true) return HIDDEN_SECRET_VALUE;
@@ -494,3 +515,32 @@ export const withoutSecretsOf = (args: Readonly<Record<string, unknown>>, action
 
 /** The same of a value alone, where nothing is known of its call. */
 export const withoutSecrets = (path: string, value: unknown): unknown => withoutSecretsOf({})(path, value);
+
+/** The same of what an action answered, for what Recued keeps of it (2026-12-31): the key of a new account, a webhook's secret.
+ *  `action`: its id, for what it makes. ⛔ Only once nobody works with the answer any more: the steps after it, a run that
+ *  waits and an app that asks for it need the value itself. ⛔ And by a name that says nothing: called "answer", all that came back
+ *  from an action that makes a secret was one, its id too. */
+export const answerWithoutSecrets = (answer: unknown, action?: string): unknown =>
+  withoutSecretsOf({ result: answer }, action)('result', answer);
+/** …and of all that a call sent. The same fields when none holds one. */
+export const callWithoutSecrets = (args: Readonly<Record<string, unknown>>, action?: string): Record<string, unknown> => {
+  const hide = withoutSecretsOf(args, action), kept = Object.fromEntries(Object.entries(args).map(([key, value]) => [key, hide(key, value)]));
+  return Object.keys(args).some((key) => kept[key] !== args[key]) ? kept : args;
+};
+
+/** How long an AI and the owner can still read a password or a key that an action gave back: a day to copy it, and to use it in the
+ *  next steps. */
+export const NEW_SECRET_SHOWN_MS = 24 * 60 * 60 * 1_000;
+
+/** A value that is Recued's own note for a hidden one. ⛔ Refuse a call with it before anybody is asked: an AI that reads an old
+ *  answer copies what stands there, and an approval shows the same note for a real password, so nobody would see the difference.
+ *  A longer text may speak of the note. */
+export const holdsHiddenNote = (value: unknown, seen: WeakSet<object> = new WeakSet()): boolean => {
+  if (typeof value === 'string') return value.length <= 200 && value.includes(HIDDEN_SECRET_VALUE);
+  if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || seen.has(value)) return false;
+  seen.add(value);
+  return Object.values(value).some((inner) => holdsHiddenNote(inner, seen));
+};
+/** ⚠ Model-facing too. */
+export const HIDDEN_NOTE_REFUSAL = `"${HIDDEN_SECRET_VALUE}" is only Recued's note where a password or key is hidden, so nothing was `
+  + 'done. The real value has to come from the owner, or be made anew in the service it belongs to.';

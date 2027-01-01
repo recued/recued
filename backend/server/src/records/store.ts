@@ -39,6 +39,7 @@ import {
   RECORDS_IMPORT_PREVIEW_LIMIT,
   RECORDS_IMPORT_SAMPLE_LIMIT,
   RecordsContractError,
+  RpcError,
   isRecordsExecutionBinding,
   isRecordsRowIncarnation,
   type RecordsErrorCode,
@@ -203,6 +204,12 @@ const SUPPRESSED_CAUSES = new Set<RecordsMutationCause>([
   'owner_duplicate_merge',
   'owner_retainer_close',
 ]);
+/** Causes that are history and nothing more (D-437 ruling 3: an import starts no recipe). The event is written as already
+ *  delivered, so a record's history has it, and no watcher, no waiting count and no notice per record does. */
+const HISTORY_ONLY_CAUSES = new Set<RecordsMutationCause>(['import']);
+/** Whether a change waits in the outbox for its watchers, and so counts against its limit. */
+const waitsForWatchers = (cause: RecordsMutationCause): boolean =>
+  !SUPPRESSED_CAUSES.has(cause) && !HISTORY_ONLY_CAUSES.has(cause);
 const INT64_MIN = -(2n ** 63n);
 const INT64_MAX = 2n ** 63n - 1n;
 const encoder = new TextEncoder();
@@ -372,6 +379,16 @@ interface ProjectTimeLedgerEntry {
   billable: 0 | 1;
 }
 
+/** D-437 §4.4 — one record of an import beside the pack's own. */
+export type RecordsImportComparison =
+  | { state: 'new'; op: { entity: string; action: 'create'; args: Record<string, unknown> } }
+  | { state: 'same' }
+  /** `seen` changes with every change of the pack's record, and when it is deleted and made again. */
+  | { state: 'changed'; seen: string; changes: Array<{ field: string; from: unknown; to: unknown }>;
+      op: { entity: string; action: 'update'; args: Record<string, unknown> } }
+  /** The pack cannot take it as it is. */
+  | { state: 'refused'; reason: string };
+
 export interface RecordsStore {
   /** Companion state for the owner-only retainer service and the billing guards. */
   retainerLedger: RetainerLedger;
@@ -391,6 +408,11 @@ export interface RecordsStore {
     { record: RecordsFriendlyRecord; incarnation: string } | null;
   installNamespace(input: RecordsInstallInput): RecordsNamespaceSummary;
   execute(call: RecordsExecutionCall): unknown;
+  /** D-437 §4.4 — what saving these records through this batch operation would do, each held against the pack's own by the
+   *  fields it carries. Nothing is written. */
+  compareImport(binding: RecordsExecutionBinding, records: readonly { entity: string; id: string; values: Record<string, unknown> }[]): RecordsImportComparison[];
+  /** D-437 §4.5 — an import has saved the last of its records: open pages read once. */
+  announceImported(owner: RecordsPackRef, entity: string): void;
   getNamespace(owner: RecordsPackRef): RecordsNamespaceSummary | null;
   /** `getNamespace(owner)?.state` alone: reads only the lifecycle columns and
    * decodes no schema, for a caller that checks ready and version per request. */
@@ -709,8 +731,8 @@ export interface CreateRecordsStoreOptions {
    *
    *  ⚠ CALLED WHERE THE WATCHER OUTBOX IS, so it inherits that suppression list:
    *  `migration`, `retention`, `uninstall_purge` and `owner_bulk_delete` emit
-   *  nothing. Import undo publishes its refresh notifications after its receipt commits,
-   *  without a watcher event. The suppression list stops the operations re-triggering RECIPES,
+   *  nothing. A file import tells one change for the whole file, with an empty `id` (D-437). Import undo publishes its
+   *  refresh notifications after its receipt commits, without a watcher event. The suppression list stops the operations re-triggering RECIPES,
    *  which is a different question from whether a SCREEN should redraw — an owner
    *  bulk delete is a case a refresh would want. Splitting the two policies is a
    *  change to the write path, not to this option.
@@ -2340,6 +2362,12 @@ export const createRecordsStore = (
     try { afterLocalCommit(db, () => options.onChange?.(event)); }
     catch { /* a screen-refresh sink never breaks a committed write */ }
   };
+  /** Tell open pages that records changed: once an approved change has gone through, or as soon as this one commits. */
+  const announceChange = (notice: RecordsChangeNotice): void => {
+    if (options.onChange === undefined || mutationReview?.preview) return;
+    if (mutationReview) mutationReview.notices.push(notice);
+    else publishChangeNotice(notice);
+  };
 
   let outboxRootStatement: Database.Statement | undefined;
   let outboxFanoutStatement: Database.Statement | undefined;
@@ -2362,13 +2390,16 @@ export const createRecordsStore = (
       fail('records_invalid', 'record watcher causal depth is invalid/exhausted');
     }
     const eventId = randomUUID();
-    const rootEventId = execution.root_event_id ?? eventId;
-    if (execution.root_event_id !== undefined
+    // What starts nothing is the end of its chain: it takes none of the chain's fan-out budget.
+    const historyOnly = HISTORY_ONLY_CAUSES.has(cause);
+    const chainRoot = historyOnly ? undefined : execution.root_event_id;
+    const rootEventId = chainRoot ?? eventId;
+    if (chainRoot !== undefined
       && !(outboxRootStatement ??= db.prepare(`SELECT 1 FROM ${OUTBOX_TABLE} WHERE event_id=? OR root_event_id=? LIMIT 1`))
         .get(rootEventId, rootEventId)) {
       fail('records_invalid', 'record watcher root event is forged or expired');
     }
-    if (execution.root_event_id !== undefined) {
+    if (chainRoot !== undefined) {
       const fanout = (outboxFanoutStatement ??= db.prepare(`SELECT count(*) AS n FROM ${OUTBOX_TABLE} WHERE root_event_id=?`))
         .get(rootEventId) as { n: number };
       if (fanout.n >= RECORDS_MAX_CAUSAL_FANOUT) {
@@ -2378,29 +2409,27 @@ export const createRecordsStore = (
     (outboxInsertStatement ??= db.prepare(`INSERT INTO ${OUTBOX_TABLE}
       (event_id,publisher,pack_slug,kind,pk,event_type,event_revision,record_incarnation,changed_fields_json,
        activation_generation,subscriber_digest,cause,root_event_id,causal_depth,watcher_digest,
-       status,retry_count,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending',0,?)`))
+       status,retry_count,created_at,delivered_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`))
       .run(
         eventId, ns.publisher, ns.pack_slug, kind, id, type, revision, resource_incarnation,
         JSON.stringify([...changedFields].sort()), ns.activation_generation,
-        ns.subscriber_digest, cause, rootEventId, depth, execution.watcher_digest ?? null, stamp,
+        ns.subscriber_digest, cause, rootEventId, depth, execution.watcher_digest ?? null,
+        historyOnly ? 'delivered' : 'pending', stamp, historyOnly ? stamp : null,
       );
-    if (options.onChange !== undefined && !mutationReview?.preview) {
-      const notice: RecordsChangeNotice = {
-        owner: { publisher: ns.publisher, pack_slug: ns.pack_slug },
-        entity: kind,
-        id,
-        // ⛔ THE POINTER'S VOCABULARY IS `record.created`, NOT `created`. Comparing
-        // against the bare words matches nothing, so every event would have read as
-        // an `update` — a silent, uniformly-wrong mapping that no test of the write
-        // path would notice, because the write still happens.
-        op: type === 'record.created'
-          ? 'insert'
-          : type === 'record.deleted' ? 'delete' : 'update',
-      };
-      if (mutationReview) mutationReview.notices.push(notice);
-      else publishChangeNotice(notice);
-    }
+    if (historyOnly) return eventId;
+    announceChange({
+      owner: { publisher: ns.publisher, pack_slug: ns.pack_slug },
+      entity: kind,
+      id,
+      // ⛔ THE POINTER'S VOCABULARY IS `record.created`, NOT `created`. Comparing
+      // against the bare words matches nothing, so every event would have read as
+      // an `update` — a silent, uniformly-wrong mapping that no test of the write
+      // path would notice, because the write still happens.
+      op: type === 'record.created'
+        ? 'insert'
+        : type === 'record.deleted' ? 'delete' : 'update',
+    });
     const pointer: RecordsEventPointer = {
       event_id: eventId,
       type,
@@ -2623,7 +2652,7 @@ export const createRecordsStore = (
     if (mutationReview?.rebase && entityNaturalKey === undefined && call.args.id === undefined) call.args.id = id;
     const payload = logicalPayloadBytes(id, normalized.physical);
     const cause = call.cause ?? 'recipe';
-    const emits = !SUPPRESSED_CAUSES.has(cause);
+    const emits = waitsForWatchers(cause);
     const tx = db.transaction(() => {
       const currentNs = namespaceRow(call.binding.owner)!;
       requireState(call.binding, true);
@@ -2656,8 +2685,8 @@ export const createRecordsStore = (
       insertRow(call.binding.owner, call.binding.entity, id, call.binding.pack_version, call.principal, normalized.physical, payload, stamp);
       replaceReverseRefs(call.binding.owner, call.binding.entity, id, normalized.physical);
       const row = rowStmt(call.binding.owner, call.binding.entity, id)!;
-      const event = enqueue(currentNs, row, 0, 'record.created', [...normalized.present], cause, call, stamp);
-      updateAccounting(call.binding.owner, 1, payload, event ? 1 : 0, stamp);
+      enqueue(currentNs, row, 0, 'record.created', [...normalized.present], cause, call, stamp);
+      updateAccounting(call.binding.owner, 1, payload, emits ? 1 : 0, stamp);
       return { row, replayed: false };
     })();
     return { record: projectRow(tx.row, schema), replayed: tx.replayed };
@@ -2755,7 +2784,7 @@ export const createRecordsStore = (
       assertUniqueInvoiceHours(call.binding.owner, call.binding.entity, schema, id, next, cause, preimage);
       const payload = logicalPayloadBytes(id, next);
       const delta = payload - safeNumber(current.payload_bytes, 'payload_bytes');
-      const emits = !SUPPRESSED_CAUSES.has(cause);
+      const emits = waitsForWatchers(cause);
       reserveMutation(currentNs, 0, delta, emits);
       validateReferences(call.binding.owner, call.binding.entity, id, next);
       const stamp = now();
@@ -2771,7 +2800,7 @@ export const createRecordsStore = (
       if (result.changes !== 1) fail('records_conflict', 'concurrent Records update lost CAS');
       replaceReverseRefs(call.binding.owner, call.binding.entity, id, next);
       const event = enqueue(currentNs, current, revision + 1, 'record.updated', changed, cause, call, stamp);
-      updateAccounting(call.binding.owner, 0, delta, event ? 1 : 0, stamp);
+      updateAccounting(call.binding.owner, 0, delta, emits ? 1 : 0, stamp);
       mutationReview?.onUpdate?.({
         owner: call.binding.owner, entity: call.binding.entity, id,
         incarnation: current.resource_incarnation, changed_fields: [...changed].sort(),
@@ -2835,7 +2864,7 @@ export const createRecordsStore = (
       if (blockers.length > 0) {
         fail('records_relationship_restrict', 'record has inbound references', { blockers: blockers.slice(0, 20) });
       }
-      const emits = !SUPPRESSED_CAUSES.has(cause);
+      const emits = waitsForWatchers(cause);
       reserveMutation(currentNs, -1, -safeNumber(current.payload_bytes, 'payload_bytes'), emits);
       const stamp = now();
       const deleted = (deleteRowStatement ??= db.prepare(`DELETE FROM ${ROW_TABLE}
@@ -2845,8 +2874,8 @@ export const createRecordsStore = (
       if (cause !== 'owner_trash') related.forget({ owner: call.binding.owner, entity: call.binding.entity,
         id, expected_incarnation: current.resource_incarnation });
       options.runLedger?.forgetRecord(call.binding.owner, call.binding.entity, id);
-      const event = enqueue(currentNs, current, revision + 1, 'record.deleted', [], cause, call, stamp);
-      updateAccounting(call.binding.owner, -1, -safeNumber(current.payload_bytes, 'payload_bytes'), event ? 1 : 0, stamp);
+      enqueue(currentNs, current, revision + 1, 'record.deleted', [], cause, call, stamp);
+      updateAccounting(call.binding.owner, -1, -safeNumber(current.payload_bytes, 'payload_bytes'), emits ? 1 : 0, stamp);
       return { deleted: true as const, id, revision: revision + 1 };
     })();
   };
@@ -3762,12 +3791,15 @@ export const createRecordsStore = (
    *  as `core.storage.data-file-read` already is; what crosses is TEXT. The
    *  11.9 MB was never the file (48 KB for the 1000-row sample) — it was 1000
    *  rows carried through a dozen `map` steps.
+   *
+   *  D-437 — the one action that answers with a promise: everybody else gets a turn after every 100 lines. What they
+   *  change meanwhile meets each line as it would have before or after the import.
    */
-  const importCsv = (
+  const importCsv = async (
     call: RecordsExecutionCall,
     namespace: NamespaceRow,
     schema: RecordsSchemaSnapshot,
-  ): RecordsImportResult => {
+  ): Promise<RecordsImportResult> => {
     const startedAt = now();
     /** ⚠ STRICT `=== true`. A truthy check would make `dry_run: 'false'` — the
      *  string a form or a `{{config.*}}` ref hands over — silently mean "do not
@@ -3906,22 +3938,22 @@ export const createRecordsStore = (
     const updateBinding = {
       ...call.binding, action: 'update' as RecordsExecutionBinding['action'],
     };
-    const captureUndo = !dryRun && !mutationReview?.preview && call.principal === 'user_self'
+    const journal = !dryRun && !mutationReview?.preview && call.principal === 'user_self'
       ? importUndo?.begin({ binding: call.binding, activation_generation: namespace.activation_generation }, call.import_run_id, startedAt)
       : undefined;
-    const capturedFields = captureUndo ? entityFor(schema, call.binding.entity).fields.filter(field => fileFields.has(field.key)) : [];
+    const capturedFields = journal ? entityFor(schema, call.binding.entity).fields.filter(field => fileFields.has(field.key)) : [];
     const noteUndo = (id: string, prior?: RowShape): void => {
-      if (!captureUndo) return;
+      if (!journal) return;
       const after = rowStmt(call.binding.owner, call.binding.entity, id)!;
       const physical = prior ? physicalFromRow(prior) : null;
       const before = physical ? Object.fromEntries(capturedFields.map(field =>
         [field.key, wireValue(field, physical[field.slot as RecordsSlot])])) : null;
-      captureUndo(id, before, prior ? undoStamp(prior) : null, undoStamp(after));
+      journal.note(id, before, prior ? undoStamp(prior) : null, undoStamp(after));
     };
     const writeRow = (row: { id?: string; values: Readonly<Record<string, unknown>> }): RowOutcome => {
       try {
         const result = execute({
-          ...call, binding: writeBinding,
+          ...call, cause: 'import', binding: writeBinding,
           // ⛔ The id is OMITTED on a natural-key entity, not computed and discarded: the
           // store's own derivation is then the single source of identity, shared with
           // every manual `create` on the same entity.
@@ -3950,10 +3982,10 @@ export const createRecordsStore = (
           { id?: unknown; revision?: unknown; version?: unknown } | undefined;
         const id = typeof detail?.id === 'string' ? detail.id : row.id;
         if (id === undefined) throw error;
-        const prior = captureUndo ? rowStmt(call.binding.owner, call.binding.entity, id) : undefined;
+        const prior = journal ? rowStmt(call.binding.owner, call.binding.entity, id) : undefined;
         try {
           execute({
-            ...call, binding: updateBinding,
+            ...call, cause: 'import', binding: updateBinding,
             args: {
               id,
               // ⛔⛔ ONLY THE FIELDS THE FILE CARRIES — `defaults` are deliberately
@@ -3990,7 +4022,7 @@ export const createRecordsStore = (
     };
     // The usual slice holds the journal and the writes together. Its
     // row-by-row fallback needs the same boundary for each successful row.
-    const replayRow = captureUndo ? db.transaction(writeRow) : writeRow;
+    const replayRow = journal ? db.transaction(writeRow) : writeRow;
 
     /** A refusal that is a fact about the NAMESPACE rather than about one row.
      *  Retrying the remaining rows can only reproduce it, and 195,000 identical
@@ -4009,7 +4041,10 @@ export const createRecordsStore = (
     let updated = 0;
     let skipped = 0;
     let failed = 0;
-    let halted: string | undefined;
+    // D-427 §3.5 — a file with none of the columns the spec names is another file: D-292 lands what it can, and each of its
+    // rows would land empty.
+    let halted: string | undefined = rows.length > 0 && spec.columns.every((entry) => !hasColumn(entry.column))
+      ? 'The file has none of the columns these settings name, so none of its lines were imported.' : undefined;
     const failures: RecordsImportFailure[] = [];
     /** D-292 — each of the first rows' OWN outcome in a dry run, noted where
      *  the outcome is decided, so the preview reports what the rehearsal did to
@@ -4035,10 +4070,13 @@ export const createRecordsStore = (
       }
       notePreview(index, 'failed', code, reason);
       if (HALTING.has(code)) halted = `${code}: ${reason}`;
+      // From here on no line could keep for Undo what it replaces.
+      else if (error instanceof RpcError && error.code === 'server_locked') {
+        halted = 'Recued was locked before the whole file was in. Unlock it, then import the file again.';
+      }
     };
 
-    const writeAllRows = (): void => {
-    for (let start = 0; start < plan.rows.length && halted === undefined; start += RECORDS_MAX_BATCH_OPS) {
+    const writeSlice = (start: number): void => {
       const slice = plan.rows.slice(start, start + RECORDS_MAX_BATCH_OPS);
       try {
         // Fast path: one transaction per slice. Bounds the write lock and the
@@ -4077,7 +4115,6 @@ export const createRecordsStore = (
           }
         }
       }
-    }
     };
 
     /** ⛔⛔ A DRY RUN GOES THROUGH THE REAL WRITE PATH AND IS THEN ROLLED BACK.
@@ -4092,19 +4129,44 @@ export const createRecordsStore = (
      *  The sentinel is a Symbol so no caller error can be mistaken for it.
      *
      *  ⚠ The counters are ordinary JS and do NOT roll back with the rows, which
-     *  is the whole point: the database forgets, the report does not. */
-    if (dryRun) {
+     *  is the whole point: the database forgets, the report does not. So are the
+     *  rows and bytes that the lines before took of the pack's room. */
+    const taken = { rows: 0, bytes: 0 };
+    const rehearse = (write: () => void): void => {
       const rollback = Symbol('records-import-dry-run');
       try {
         db.transaction(() => {
-          writeAllRows();
+          const before = requireValue(namespaceRow(call.binding.owner), 'records_not_found', 'Records namespace was not found');
+          updateAccounting(call.binding.owner, taken.rows, taken.bytes, 0, startedAt);
+          write();
+          const after = namespaceRow(call.binding.owner)!;
+          taken.rows = after.row_count - before.row_count;
+          taken.bytes = after.payload_bytes - before.payload_bytes;
           throw rollback;
         })();
       } catch (error) {
         if (error !== rollback) throw error;
       }
-    } else {
-      writeAllRows();
+    };
+    /** A check takes back what it wrote after every 100 lines too, unless a line can turn on one before it: the same natural
+     *  key, a reference to its own kind, the owner's limit for all packs. Then the whole file is checked in one go. */
+    const inOneGo = dryRun && (naturalKey !== undefined
+      || entityFor(schema, call.binding.entity).fields.some((field) => field.kind === 'ref' && (field.references ?? call.binding.entity) === call.binding.entity)
+      || globalLimit('row_limit') !== RECORDS_QUOTA_NO_LIMIT || globalLimit('byte_limit') !== RECORDS_QUOTA_NO_LIMIT);
+    const step = inOneGo ? plan.rows.length : RECORDS_MAX_BATCH_OPS;
+    try {
+      for (let from = 0; from < plan.rows.length && halted === undefined; from += step) {
+        if (call.signal?.aborted) { halted = 'The run was stopped.'; break; }
+        const write = (): void => {
+          for (let start = from; start < Math.min(from + step, plan.rows.length) && halted === undefined; start += RECORDS_MAX_BATCH_OPS) writeSlice(start);
+        };
+        if (dryRun) rehearse(write); else write();
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+      }
+    } finally { journal?.end(); }
+    // One notice for the whole file: a page draws its pack again, whichever record it names.
+    if (!dryRun && written + updated > 0) {
+      announceChange({ owner: call.binding.owner, entity: call.binding.entity, id: '', op: written > 0 ? 'insert' : 'update' });
     }
 
     /** D-292 — the first rows as the rehearsal handled them. FILE-MAPPED fields
@@ -6865,6 +6927,36 @@ export const createRecordsStore = (
       return row?.review_artifact_digest ?? null;
     },
     execute,
+    compareImport(binding, records) {
+      const { namespace, schema } = requireState(binding);
+      return records.map(({ entity, id: given, values }): RecordsImportComparison => {
+        try {
+          // Where the pack says what makes a record the same one, its ID comes from that, as for one typed by hand.
+          const key = declaredNaturalKey(namespace, entity);
+          const id = key === undefined ? assertId(given) : naturalId({ ...binding, entity, natural_key: key }, schema, values);
+          const row = rowStmt(binding.owner, entity, id);
+          const { physical, present } = normalizeValues(schema, entity, values, row ? 'partial' : 'full');
+          if (!row) return { state: 'new', op: { entity, action: 'create', args: { ...(key === undefined ? { id } : {}), values } } };
+          const before = physicalFromRow(row), set: Record<string, unknown> = {};
+          const changes: Array<{ field: string; from: unknown; to: unknown }> = [];
+          for (const field of entityFor(schema, entity).fields) {
+            const slot = field.slot as RecordsSlot;
+            if (!present.has(field.key) || Object.is(before[slot], physical[slot])) continue;
+            if (field.required && physical[slot] === null) fail('records_invalid', `required field '${field.key}' is missing/null`);
+            setPath(set, field.key, recordsPathValue(values, field.key).value);
+            changes.push({ field: field.key, from: wireValue(field, before[slot]), to: wireValue(field, physical[slot]) });
+          }
+          if (changes.length === 0) return { state: 'same' };
+          const revision = safeNumber(row.revision, 'revision');
+          return { state: 'changed', seen: `${row.resource_incarnation}:${revision}`, changes, op: { entity, action: 'update',
+            args: { id, expected_version: binding.pack_version, expected_revision: revision, set } } };
+        } catch (error) {
+          if (!(error instanceof RecordsContractError) || error.code !== 'records_invalid') throw error;
+          return { state: 'refused', reason: error.message };
+        }
+      });
+    },
+    announceImported: (owner, entity) => { announceChange({ owner, entity, id: '', op: 'insert' }); },
     reviewMutation,
     rebaseMutation(binding, args, prior) {
       return db.transaction(() => {

@@ -372,7 +372,8 @@ export const createHousekeepingScheduler = (
     const takeTokens = (): TokenUsageReport | undefined => meter?.take(id);
 
     try {
-      const result = await task.step(opts.ctx, cursor, budget_ms, signal);
+      const completed_at = persisted?.last_status === 'complete' ? persisted.last_run_at : undefined;
+      const result = await task.step(opts.ctx, cursor, budget_ms, signal, completed_at);
       const finish = opts.ctx.now();
       const duration_ms = finish - start;
       const status = result.status;

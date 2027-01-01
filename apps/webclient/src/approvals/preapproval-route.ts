@@ -8,12 +8,15 @@ import { localUpdateUndoControl, hasLocalUpdateUndoWork } from './local-update-u
 import { localChangesHref } from './local-change-sets-route.js';
 import { createApprovalReviewLayout } from './review-layout.js';
 import { MAIL_SEND_WORDS, reviewActions, reviewSelection, savedSelection } from './preapproval-members.js';
-import { ACTION_STATE_WORDS, DECISION_WORDS, RUN_STATE_WORDS, RUN_WHEN_WORDS, runReasonWords, runStateWords } from './run-words.js';
+import { ACTION_STATE_WORDS, automationLeftOff, DECISION_WORDS, RUN_STATE_WORDS, RUN_WHEN_WORDS, runReasonWords, runStateWords } from './run-words.js';
 import { RUN_REVIEW_STYLES } from './preapproval-styles.js';
+import { followRun } from './run-follow.js';
 import { hasLocalUpdateResources, type LocalChangeSetPrepare } from '@recued/contracts';
 import { FORM_RENDERER_STYLES, MAIL_COMPOSE_STYLES, stampZone } from '@recued/ui-shared';
 import { mountMailCompose, type MailComposeDeps, type MailComposeMount } from '../mail/mail-compose-host.js';
 import { RUN_REVIEW_LABEL, RUN_REVIEW_LINK_ATTR, runReviewHref } from '../logs/run-review.js';
+import type { WebclientReconnectSubscriber } from '../realtime/connection-status.js';
+import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { mountReviewedRuns, preapprovalHref, rememberReviewedRun, reviewedRunsBackLink } from './reviewed-runs.js';
 
 export { preapprovalHref } from './reviewed-runs.js';
@@ -69,6 +72,8 @@ export const bootstrapPreapprovalRoute = (opts: {
   serverTimeZone?: () => string | undefined;
   openReceivedReply?(ref: ReminderMailReference): void;
   mailCompose?: MailComposeDeps;
+  subscribe?: BroadcastSubscriber['on'];
+  reconnect?: WebclientReconnectSubscriber;
 }) => {
   const doc = opts.document ?? document; const now = opts.now ?? Date.now;
   const { proposalId } = opts;
@@ -87,6 +92,8 @@ export const bootstrapPreapprovalRoute = (opts: {
   let selection = new Set<string>();
   let pendingDecision: { request: PreapprovalDecisionRequest; expiresAt: number } | null = null;
   let needsStatus = false;
+  /** What `error` says is that the last reading failed. */
+  let unread = false;
   let selectionNotice = '';
   let localRefresh = false;
   let pendingRevoke: { grant_id: string; expected_revision: number; request_id: string } | null = null;
@@ -109,7 +116,6 @@ export const bootstrapPreapprovalRoute = (opts: {
   };
   let renderedExpiry: ReturnType<typeof expiry> = null;
   let undoSendDeadline: number | null = null;
-  let pollingUndoSend = false;
   const acceptInspection = (next: PreapprovalInspection): void => {
     inspection = next;
     rememberReviewedRun(historyOwner, doc.defaultView, next);
@@ -329,10 +335,11 @@ export const bootstrapPreapprovalRoute = (opts: {
         if (waiting) queued.undo.unshift(state); else layout.summary.append(state);
         // What became of a scheduled email whose change was refused is told below.
         if (inspection.status_reason && !stopped && !undoSend && !(replacement && refused)) {
-          const reason = runReasonWords(inspection.status_reason, review !== null
-            && preapprovalRunComesAnyway(review.activation.kind) && inspection.decision?.decision !== 'approve');
+          const reason = runReasonWords({ ...inspection, status_reason: inspection.status_reason }, review?.activation.kind);
           layout.summary.append(node('p', reason.text), ...(reason.code === undefined ? [] : [folded('reason', reason.code)]));
         }
+        const leftOff = review && automationLeftOff(inspection, review.activation);
+        if (leftOff) layout.summary.append(node('p', leftOff.text), link('Open the automation', leftOff.href));
         if (inspection.decision) {
           const { decision, decided_at } = inspection.decision;
           layout.summary.append(node('p', `${DECISION_WORDS[decision]} · ${date(decided_at)}`));
@@ -674,21 +681,8 @@ export const bootstrapPreapprovalRoute = (opts: {
     const { challenge: _challenge, challenge_expires_at: _expires, ...material } = value;
     return JSON.stringify(material);
   };
-  const load = async (): Promise<void> => {
-    const current = ++generation;
-    let state = await opts.call('preapproval.get', { proposal_id: proposalId });
-    if (disposed || current !== generation) return;
-    let material: ReviewMaterial | null = state.reviewed ?? null;
-    if (state.status === 'awaiting_owner') {
-      try { material = await opts.call('preapproval.review', { proposal_id: proposalId }); }
-      catch (cause) {
-        if (!state.scheduled_mail_replacement || !reviewChanged(cause)) throw cause;
-        if (disposed || current !== generation) return;
-        state = await opts.call('preapproval.get', { proposal_id: proposalId });
-        material = state.reviewed ?? null;
-      }
-    }
-    if (disposed || current !== generation) return;
+  /** The page shows this from here on. */
+  const accept = (state: PreapprovalInspection, material: ReviewMaterial | null): void => {
     const sameContext = reviewContext(review) === reviewContext(material);
     acceptInspection(state); review = material;
     if (!sameContext) {
@@ -702,6 +696,25 @@ export const bootstrapPreapprovalRoute = (opts: {
     }
     acknowledged = '';
     needsStatus = false;
+    if (unread) { unread = false; error = ''; }
+  };
+  const load = async (): Promise<void> => {
+    const current = ++generation;
+    unread = true;
+    let state = await opts.call('preapproval.get', { proposal_id: proposalId });
+    if (disposed || current !== generation) return;
+    let material: ReviewMaterial | null = state.reviewed ?? null;
+    if (state.status === 'awaiting_owner') {
+      try { material = await opts.call('preapproval.review', { proposal_id: proposalId }); }
+      catch (cause) {
+        if (!state.scheduled_mail_replacement || !reviewChanged(cause)) throw cause;
+        if (disposed || current !== generation) return;
+        state = await opts.call('preapproval.get', { proposal_id: proposalId });
+        material = state.reviewed ?? null;
+      }
+    }
+    if (disposed || current !== generation) return;
+    accept(state, material);
   };
   const refresh = async (fromDecision = false): Promise<void> => {
     if (disposed || busy) return;
@@ -733,7 +746,7 @@ export const bootstrapPreapprovalRoute = (opts: {
     if (disposed || busy || acknowledged) return;
     const focusKey = (doc.activeElement as HTMLElement | null)?.dataset.reviewFocus;
     const requested = kind === 'selection' ? selection : null;
-    busy = true; writing = true; error = ''; selectionNotice = ''; render();
+    busy = true; writing = true; error = ''; unread = false; selectionNotice = ''; render();
     if (pendingVerification === null) {
       progress.focus({ preventScroll: true });
       if (kind) progress.scrollIntoView({ block: 'nearest' });
@@ -767,31 +780,32 @@ export const bootstrapPreapprovalRoute = (opts: {
     }
     if (!disposed && navigate) navigate();
   };
+  const follow = followRun({ proposalId, read: () => opts.call('preapproval.get', { proposal_id: proposalId }),
+    settled: () => busy ? undefined : generation, current: () => inspection,
+    show: next => {
+      // Still the owner's to decide: what they have ticked stays, and a yes to anything older is refused.
+      if (next.status === 'awaiting_owner') { if (!inspection) void refresh(); return; }
+      accept(next, next.reviewed ?? null);
+      render();
+    },
+    ...(opts.subscribe ? { subscribe: opts.subscribe } : {}), ...(opts.reconnect ? { reconnect: opts.reconnect } : {}) });
   loaded = refresh();
   const timer = setInterval(() => {
     if (!busy && expiry() !== renderedExpiry) render();
-    const proposalId = opts.proposalId;
-    if (!proposalId || review?.activation.kind !== 'mail_undo_send') return;
     const countdown = host.querySelector('[data-mail-undo-countdown]');
     if (countdown) countdown.textContent = undoSendStatus();
-    if (busy || pollingUndoSend || (inspection?.execution_status !== 'running'
-      && (undoSendDeadline === null || now() < undoSendDeadline))) return;
-    pollingUndoSend = true;
-    const current = generation;
-    void opts.call('preapproval.get', { proposal_id: proposalId }).then(next => {
-      if (disposed || busy || current !== generation || next.updated_at === inspection?.updated_at
-        && next.execution_status === inspection.execution_status) return;
-      acceptInspection(next);
-      review = next.reviewed ?? null;
-      render();
-    }, () => {}).finally(() => { pollingUndoSend = false; });
+    // An email with "Undo Send" goes out within seconds, and a server of before 2027-01-01 does not say so.
+    void follow.tick(review?.activation.kind === 'mail_undo_send' && (inspection?.execution_status === 'running'
+      || undoSendDeadline !== null && now() >= undoSendDeadline));
   }, 1_000);
   return { refresh: () => { loaded = refresh(); return loaded; }, whenLoaded: () => loaded,
+    /** A message about this run was opened while its page is the one that is shown. */
+    openedAgain: () => { void refresh(true); },
     hasInFlightWork: () => writing || hasUndoWork() || composer?.hasInFlightWork() === true,
     inFlightWorkPrompt: () => hasUndoWork() ? 'An undo action is still in progress. Leave this page anyway?'
       : writing ? 'Your review request is still in progress. Leave this page anyway?' : null,
     hasUnsavedChanges: () => composer?.hasUnsavedChanges() === true || changedSelection() || continuationTime !== continuationBaseline,
     unsavedChangesPrompt: () => composer?.state().dialog ? 'Discard your unsaved email changes?' : 'Discard the changes to this run review?',
-    dispose() { disposed = true; generation++; clearInterval(timer); undoControls.clear(); composer?.destroy(); host.remove(); },
+    dispose() { disposed = true; generation++; clearInterval(timer); follow.stop(); undoControls.clear(); composer?.destroy(); host.remove(); },
   };
 };

@@ -3714,6 +3714,7 @@ interface PageRead {
   entries?: BrowserEntrySnapshot;
   control_evidence?: BrowserControlEvidence;
   identity?: string;
+  settled?: boolean;
   url: string;
   title: string;
   truncated: boolean;
@@ -3783,7 +3784,7 @@ export interface PageReadStore {
   /** Outline a read of `page` and keep it; a read of the whole page replaces the last one, a read
    *  of one part adds its lines. `start` is the kept line this read's first line became: 1 for a
    *  whole page. */
-  outline(page: string, read: { url: string; title: string; html: string; truncated: boolean; whole: boolean; loading?: boolean; control_evidence?: BrowserControlEvidence }): PageOutline & { start: number };
+  outline(page: string, read: { url: string; title: string; html: string; truncated: boolean; whole: boolean; loading?: boolean; settled?: boolean; control_evidence?: BrowserControlEvidence }): PageOutline & { start: number };
   /** Slice Q — a new read of the whole page set beside the kept one. The same lines keep the kept
    *  read, its numbers and blocks, and only renew its time; others replace it, and `previous` holds
    *  the lines it had, for a part to go on after the line read last. */
@@ -3803,6 +3804,8 @@ export interface PageReadStore {
   /** Comparison only: a loading snapshot must not directly authorize an action. */
   pendingControls(page: string): { controls: OutlineControl[]; whole: boolean; truncated: boolean; url: string } | undefined;
   readIdentity(page: string): string | undefined;
+  /** Complete underlying capture, independent of the clipped outline shown to Chat. */
+  settledIdentity(page: string): string | undefined;
   /** Slice Z — the control a ref names in the kept read of `page`, even after an action on the page:
    *  a ref names one element for as long as its page lasts. */
   controlOf(page: string, ref: string): OutlineControl | undefined;
@@ -4218,12 +4221,12 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
   };
   const identityOf = (read: { url: string; html: string; truncated: boolean }) =>
     createHash('sha256').update(JSON.stringify([read.url, read.truncated, read.html])).digest('hex');
-  const keepWhole = (page: string, read: { url: string; title: string; html: string; truncated: boolean; loading?: boolean; control_evidence?: BrowserControlEvidence }, outline: PageOutline, next: number, firstBlock: number) => {
+  const keepWhole = (page: string, read: { url: string; title: string; html: string; truncated: boolean; loading?: boolean; settled?: boolean; control_evidence?: BrowserControlEvidence }, outline: PageOutline, next: number, firstBlock: number) => {
     reads.delete(page);
     reads.set(page, { identity: identityOf(read), url: read.url, title: read.title, truncated: read.truncated, lines: outline.lines, shown: outline.shown,
       blocks: outline.blocks, hasMain: outline.hasMain, next, firstBlock, readAt: now(), acted: false, used: now(), whole: true,
       controls: outline.controls, headings: outline.headings, control_evidence: read.control_evidence, entries: outline.entries,
-      reportedLoading: read.loading });
+      reportedLoading: read.loading, settled: read.settled });
     sweep();
   };
   return {
@@ -4284,6 +4287,7 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
         && kept.lines.every((line, i) => key(line.text) === key(outline.lines[i]!.text));
       if (kept !== undefined && sameLines((text) => text)) {
         kept.identity = identityOf(read);
+        kept.settled = undefined;
         kept.controls = outline.controls;
         // Heading ids and semantic entry boundaries can change without changing visible text.
         kept.headings = outline.headings;
@@ -4324,6 +4328,12 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
         : { controls: read.controls, whole: read.whole, truncated: read.truncated, url: read.url };
     },
     readIdentity(page) { const read = reads.get(page); return read?.whole && !read.acted ? read.identity : undefined; },
+    settledIdentity(page) {
+      const read = touch(page);
+      if (!read?.whole || !read.identity || !read.url || !read.settled || read.acted
+        || read.truncated || read.loading || read.reportedLoading !== false) return;
+      return createHash('sha256').update(JSON.stringify([read.identity, read.title])).digest('hex');
+    },
     controlOf(page, ref) {
       return reads.get(page)?.controls.find((control) => control.ref === ref);
     },

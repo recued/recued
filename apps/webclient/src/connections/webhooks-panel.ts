@@ -512,6 +512,15 @@ export const blockerLabel: Record<WebhookIngressReadinessBlocker, string> = {
   retired: 'This webhook is closed for good',
 };
 
+/** Why a message was turned away. Where its time is checked too, a wrong server
+ *  clock refuses every message with the code of a wrong key, so this says both. */
+const refusalReason = (
+  rejection: Pick<WebhookRejectedDeliveryListResponse['rejections'][number], 'reason_code' | 'profile_id'>,
+): string => rejection.reason_code === 'authentication_failed'
+  && descriptorFor(rejection.profile_id)?.mechanism_kind === 'timestamped_hmac'
+  ? 'Its signature did not match, or its time was too far from your server’s clock'
+  : rejection.reason_code;
+
 /** D-201 Slice 10G — the names a vendor did not keep, from a refusal's
  *  details: short printable names only, so nothing else reaches the page. */
 const skippedEventNames = (error: unknown): string[] => {
@@ -2584,7 +2593,7 @@ export const mountWebhooksPanel = (
       const rejectionNode = doc.createElement('article');
       rejectionNode.setAttribute(WEBHOOKS_PANEL_REJECTION_ATTR, rejection.rejection_id);
       const metadata = doc.createElement('dl');
-      appendRow(metadata, 'Reason', rejection.reason_code);
+      appendRow(metadata, 'Reason', refusalReason(rejection));
       appendRow(metadata, 'HTTP status', String(rejection.http_status));
       appendRow(
         metadata,

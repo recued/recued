@@ -424,6 +424,10 @@ const STORED_FILE_PARSE_SLUGS: ReadonlySet<string> = new Set([
 ]);
 
 const NO_GOVERNED_COLLECTION_SLUGS: ReadonlySet<string> = new Set([
+  // D-438. The private campaign review has its own per-contract sharing rules
+  // alongside the two operation grants. There is no data.campaign collection.
+  'campaign-review',
+  'campaign-decide',
   // Kitchen drafts are review drafts, not warehouse collection records, and each
   // op reaches only the caller's own drafts. The operation grant is sufficient;
   // there is no data.kitchen grant. ⛔ All four, not only import: list/get/update

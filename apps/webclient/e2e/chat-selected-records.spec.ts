@@ -6,6 +6,7 @@ import { openChatHistory } from './helpers/chat-history.js';
 import { readRecordChatMessage, selectedRecordsOf } from '../src/chat/record-context.js';
 import { serializeSourceRecordAddress } from '../src/shell/route.js';
 import { noteProcedureHref } from '../src/data/note-procedure-route.js';
+import { openMessageBox } from './helpers/message-box.js';
 
 installFullAppHooks();
 test.use({ viewport: { width: 390, height: 900 } });
@@ -33,7 +34,7 @@ const choose = async (page: Page, title: string, n: number, kind = 'all') => {
   await picker(page).getByRole('button', { name: 'Select link to ' + title, exact: true }).click(); await expect(use(page, n)).toBeEnabled();
 };
 const addNote = async (page: Page) => {
-  await page.getByRole('button', { name: 'Add records', exact: true }).click(); await choose(page, 'Context note', 1, 'note'); await use(page, 1).click(); await expect(picker(page)).toHaveCount(0); await expect(chips(page)).toContainText('Context note');
+  await openMessageBox(page); await page.getByRole('button', { name: 'Add records', exact: true }).click(); await choose(page, 'Context note', 1, 'note'); await use(page, 1).click(); await expect(picker(page)).toHaveCount(0); await expect(chips(page)).toContainText('Context note');
 };
 const switchTo = async (page: Page, id: string) => {
   await openChatHistory(page); await page.locator(`[data-recued-chat-route-session-row="${id}"]`).click(); await expect(page).toHaveURL(new RegExp('#chat/session/' + id + '$')); await expect(input(page)).toBeVisible();
@@ -125,7 +126,7 @@ test('approves a note for Chat and sends overdue procedures to review', async ({
     await page.evaluate(() => { location.hash = '#today'; });
     await expect(page.locator('[data-today-group="overdue"]').getByRole('link', { name: title })).toHaveAttribute('href', noteProcedureHref(id));
     await page.evaluate(() => { location.hash = '#chat/session/a'; });
-    await page.getByRole('button', { name: 'Add records', exact: true }).click();
+    await openMessageBox(page); await page.getByRole('button', { name: 'Add records', exact: true }).click();
     await picker(page).getByRole('combobox', { name: 'Record type', exact: true }).selectOption('procedure');
     await picker(page).getByRole('link', { name: /Replacement procedure.*Review procedure/ }).click();
     await expect(review.getByRole('heading', { name: 'Review due' })).toBeVisible();
@@ -879,4 +880,18 @@ test('Chat about this still carries the exact email into Chat on an older server
     expect(parsed.question).toBe('What should I know about this email?');
     expect(selectedRecordsOf(parsed.context).map((row) => row.reference.target.hash)).toEqual([serializeSourceRecordAddress(f.source('mail'))]);
   } finally { f.dispose(); }
+});
+
+test.describe('on a touch screen', () => {
+  test.use({ isMobile: true, hasTouch: true });
+  // Its keyboard goes with the message, so nothing has the focus while the records are checked.
+  test('a message refused for one of its records opens the box at that record', async ({ page }) => {
+    const f = await boot(page);
+    try {
+      await addNote(page); await input(page).fill('What does it say?');
+      f.fail('work_entity.get', 'context-note'); await send(page).tap();
+      await expect(recheck(page, 'Context note')).toBeFocused();
+      await expect(input(page)).toHaveValue('What does it say?'); await expect(send(page)).toBeInViewport(); expect(f.sends).toEqual([]);
+    } finally { f.dispose(); }
+  });
 });

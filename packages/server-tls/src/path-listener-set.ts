@@ -58,7 +58,7 @@ import {
   type PathRouterLegacyAlias,
   type PathRouterListener,
 } from './path-router.js';
-import { createProgramHandover, type NamedPrograms } from './program-handover.js';
+import { createProgramHandover, type NamedPrograms, type ProgramVisitor } from './program-handover.js';
 import { withStaffPrograms, type StaffPrograms } from './staff-program.js';
 import type { ReceptionPrograms } from './reception-program.js';
 import { createTwoWayServer } from './two-way-server.js';
@@ -287,6 +287,8 @@ export interface PathListenerSetOptions {
   named_programs?: NamedPrograms;
   /** D-426 — shares Reception's public switch. A path never opens a port. */
   reception_programs?: ReceptionPrograms;
+  /** Who visits either kind, when a proxy in front of Recued says so. */
+  program_visitor?: ProgramVisitor;
   staff_programs?: StaffPrograms;
   /** Port for the LAN listener. Defaults to standard port 80. Pass 0
    *  in tests so the OS picks a free port. */
@@ -440,6 +442,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
     hostname_binding_lookup,
     named_programs,
     reception_programs,
+    program_visitor,
     staff_programs,
     lan_port = DEFAULT_LAN_PORT,
     lan_bind_address = DEFAULT_LAN_BIND_ADDRESS,
@@ -582,6 +585,7 @@ export const createPathListenerSet = (options: PathListenerSetOptions): PathList
           isPaused: () => reception_programs.isPaused(),
           isPublic: () => resolution.reception.public,
         } } : {}),
+        ...(program_visitor ? { visitorOf: program_visitor } : {}),
         isOwnPort: (port) => [...active.values()].some((entry) => entry.port === port),
         ...(log ? { log } : {}),
       })

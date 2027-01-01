@@ -1,6 +1,6 @@
 import type { RunAuditSummary, RunFeedRow, RunGatewayCallTraceEntry } from '@recued/contracts';
 import { expect, it } from 'vitest';
-import { compareGatewayOperations, compareRunWork, isEarlierSuccessfulRun, matchesComparisonBaseline } from '../run-comparison.js';
+import { compareGatewayOperations, compareRunWork, gatewayCallId, isEarlierSuccessfulRun, matchesComparisonBaseline } from '../run-comparison.js';
 
 const call = (commit_id: string, tool: string, changes: Partial<RunGatewayCallTraceEntry> = {}): RunGatewayCallTraceEntry => ({
   commit_id, tool, ingredient: 'inventory', kind: 'action', verdict: 'succeeded', decision: 'allowed', dispatched_at: 10, ...changes,
@@ -48,6 +48,33 @@ it('compares repeated operation outcomes while ignoring dispatch order and per-r
       later: [{ decision: 'allowed', verdict: 'succeeded', count: 1 }, { decision: 'blocked', verdict: 'failed', count: 1 }] },
   ]);
   expect(compareGatewayOperations(earlier, earlier.map((entry, index) => ({ ...entry, commit_id: `c${index}` })).reverse())).toEqual([]);
+});
+
+it('counts each action of an app by itself where all its calls say which one it was, and names it', () => {
+  const books = (operation: string, does: string): Partial<RunGatewayCallTraceEntry> => ({ ingredient: 'books', operation, does });
+  const made = call('a1', 'books', books('invoice.create', 'Create invoice · Books'));
+  const voided = call('b1', 'books', books('invoice.void', 'Void invoice · Books'));
+  const row = { tool: 'books', ingredient: 'books', kind: 'action' };
+  const once = [{ decision: 'allowed', verdict: 'succeeded', count: 1 }];
+  expect(compareGatewayOperations([made], [voided])).toEqual([
+    { ...row, operation: 'invoice.create', does: 'Create invoice · Books', earlier: once, later: [] },
+    { ...row, operation: 'invoice.void', does: 'Void invoice · Books', earlier: [], later: once },
+  ]);
+  // An older run does not say it. Its calls and the newer ones are one row, so the same action is no difference.
+  const older = call('c1', 'books', { ingredient: 'books' });
+  expect(compareGatewayOperations([older], [made])).toEqual([]);
+  expect(compareGatewayOperations([older], [made, voided])).toEqual([{ ...row, earlier: once, later: [{ ...once[0], count: 2 }] }]);
+  expect(compareGatewayOperations([made, voided], [older])).toEqual([{ ...row, earlier: [{ ...once[0], count: 2 }], later: once }]);
+  // What does one thing only has its name in both.
+  const mail = (id: string) => call(id, 'mail-send', { ingredient: 'mail-send', does: 'Send mail' });
+  expect(compareGatewayOperations([mail('d1')], [mail('d2'), mail('d3')])).toEqual([
+    { tool: 'mail-send', ingredient: 'mail-send', kind: 'action', does: 'Send mail', earlier: once, later: [{ ...once[0], count: 2 }] }]);
+});
+
+it('gives a call its technical name', () => {
+  expect(gatewayCallId({ ingredient: 'books', tool: 'books', operation: 'invoice.void' })).toBe('books / invoice.void');
+  expect(gatewayCallId({ ingredient: 'mail', tool: 'send' })).toBe('mail / send');
+  expect(gatewayCallId({ ingredient: 'mail-send', tool: 'mail-send' })).toBe('mail-send');
 });
 
 it('accepts a settled successful run from the same recipe and rejects stale or ineligible evidence', () => {

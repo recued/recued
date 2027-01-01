@@ -226,7 +226,7 @@ import {
 import { createHousekeepingStateStore, type HousekeepingStateStore } from '../../housekeeping/state-store.js';
 import { reconciliationTaskId } from '../../housekeeping/reconciliation/vendor-reconciler.js';
 import { buildCanonicalPollDeps } from '../../watch/canonical-poll-deps.js';
-import { runCanonicalWatchPoll } from '../../watch/canonical-poll.js';
+import { catalogListing, runCanonicalWatchPoll } from '../../watch/canonical-poll.js';
 import { deriveChannelSessionId, piiEgress } from '@recued/gateway';
 import type { AuditLogStore, Collection } from '@recued/storage';
 import type { AnnotationRpcDeps } from '../../annotation-handler.js';
@@ -319,6 +319,8 @@ import { chatMessageCheck } from '../../chat-message-gaps.js';
 import type { ExecuteHandlerDeps } from '../../execute-handler.js';
 import type { SharedStore } from '../../storage/shared-store.js';
 import { handleExecute } from '../../execute-handler.js';
+import { beginImport } from '../../imports/run-door.js';
+import { cardIsOpen } from '../../chat-card.js';
 import { createHeldChatWrites, createHoldTier1Write, createRunApprovedTier1Write, settleChatRun } from '../../chat-held-writes.js';
 import { createClaimLinker } from '../../claim-link.js';
 import { createWaitingSaveMarker } from '../../waiting-save-marks.js';
@@ -1012,7 +1014,7 @@ export const composeChatOrchestrator = (
     getExecuteRecipe: () => {
       const executeDeps = getExecuteDeps();
       return executeDeps
-        ? (req, internal) => handleExecute(executeDeps, req, internal)
+        ? async (req, internal) => await beginImport(executeDeps, req, internal) ?? handleExecute(executeDeps, req, internal)
         : undefined;
     },
     // D-193 amendment — `recipe.schedule`: the same handler the Run dialog uses,
@@ -1040,6 +1042,8 @@ export const composeChatOrchestrator = (
     // composes before the executor exists. A SECOND instance here would mean
     // the chat door could not see the runs the other doors registered.
     getInFlightRegistry: () => getExecuteDeps()?.inFlightRegistry,
+    // D-437 — and an import the owner's chat, or an app, began.
+    getImports: () => getExecuteDeps()?.imports,
     // D-320 §3.5 — per catalog listing, the slots each recipe offers a choice of
     // connection for (the recipe tools' `connections` argument). Late-bound like
     // its neighbours; with no stores yet, no recipe offers one.
@@ -1148,15 +1152,15 @@ export const composeChatOrchestrator = (
       return outcome.ok && outcome.complete ? outcome.records : null;
     },
     // D-192 CRM escalation parity — the S3 admission seam's catalog binding:
-    // the connection's operation profile names the bound catalog, the executor
-    // config resolves its installed manifest (the SAME resolution
+    // the connection's operation profile names its catalogs, the executor config
+    // resolves the installed manifest of the one that lists `entity` (the SAME resolution
     // `runCanonicalWatchPoll` performs; unresolvable here fails the poll's own
     // config guards identically).
-    getCrmEscalationBinding: (connection_name) => {
+    getCrmEscalationBinding: (connection_name, entity) => {
       const executeDeps = getExecuteDeps();
-      if (!executeDeps) return null;
-      const profile = executeDeps.connectionOperationProfiles?.get(connection_name);
-      const catalogSlug = profile?.catalog_slug;
+      const profile = executeDeps?.connectionOperationProfiles?.get(connection_name);
+      if (!executeDeps || !profile) return null;
+      const catalogSlug = catalogListing(profile, entity, executeDeps.executorConfig.manifests);
       if (catalogSlug === undefined || catalogSlug.length === 0) return null;
       const manifest = executeDeps.executorConfig.manifests.get(catalogSlug) ?? null;
       return manifest === null ? null : { catalogSlug, manifest };
@@ -1279,6 +1283,8 @@ export const composeChatOrchestrator = (
     const gate = getExecuteDeps()?.opAdmissionGate;
     if (gate === undefined || !gate.isOwnerGoverned(source)) return [];
     const reachable = chatToolRegistryInputs.tier2GrantFilter(source);
+    // An automation of theirs runs by itself whether or not their Chat may call it, so the search says which it is.
+    const runsByItself = deps.getGoals?.()?.facts.runsByItself();
     const recipes = buildTier2Catalog(
       chatToolRegistryInputs.tier2Source.listRecipes(),
       chatToolRegistryInputs.manifestLookup,
@@ -1288,8 +1294,11 @@ export const composeChatOrchestrator = (
     )
       .filter((entry) => !reachable(entry.name))
       // D-339 slice 12a — a Body's numbers' recipe is turned on by the switch on every Body page.
-      .map((entry) => ({ entry, tab: 'Recipes' as const,
-        ...(entry.name === BODY_NUMBERS_TOOL ? { turn_on_under: BODY_NUMBERS_TURN_ON_UNDER } : {}) }));
+      .map((entry) => {
+        const automation = runsByItself?.(entry.name.slice(entry.name.indexOf('/') + 1));
+        return { entry, tab: 'Recipes' as const, ...(automation !== undefined ? { automation } : {}),
+          ...(entry.name === BODY_NUMBERS_TOOL ? { turn_on_under: BODY_NUMBERS_TURN_ON_UNDER } : {}) };
+      });
     const actions = (chatToolRegistryInputs.rawOpTurnedOffSource(source) as ReadonlyArray<ToolEntry>)
       .map((entry) => ({ entry, tab: 'Ops' as const }));
     return [...recipes, ...actions];
@@ -2434,6 +2443,8 @@ export const composeChatOrchestrator = (
     // D-329 — a Tier-1 write is held as a write raw op is: its checkpoint, the receipt, and
     // the ask every approval channel shows, under the run id its proposal was stored with.
     holdTier1Write: createHoldTier1Write(getExecuteDeps),
+    // D-433 — all that a reply changes is one approval. `RECUED_CHAT_ONE_CARD=0` asks change by change, as before.
+    changesOnOneCard: process.env.RECUED_CHAT_ONE_CARD !== '0',
     // D-343 — a work row's qualified id when it is Recued's own, so its change says it stays here.
     localWorkId: (kind, id) => {
       const store = getWorkEntityCrudDeps?.()?.store;
@@ -2588,9 +2599,12 @@ export const composeChatOrchestrator = (
     ...(deps.publicBaseUrl !== undefined ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.mailboxTakesDrafts !== undefined ? { mailboxTakesDrafts: deps.mailboxTakesDrafts } : {}),
   });
+  // D-433 — one question, asked by the turn that would tell of a line and by the list that shows the turn.
+  const cardHasOpenLine = (session_id: string, card: string): Promise<boolean> =>
+    cardIsOpen(planApprovalStoreShared, getExecuteDeps()?.gatedActionStore, session_id, card);
   // D-188 — no chat turn starts while the owner's pause holds (a lockdown); it waits for Resume.
   const orchestrator = withQueuedChatTurns(executionOrchestrator, { db, store: chatStore, getKey: chatKeyProvider, broadcast, messengerBridge, readChatProcedure,
-    modelCallWatch,
+    modelCallWatch, cardIsOpen: cardHasOpenLine,
     ...(deps.isServerPaused !== undefined ? { isPaused: deps.isServerPaused } : {}) });
   // D-338 — after the bridge, which owns the bindings a notice is matched against.
   const chatNotices = createChatNotices({
@@ -3351,6 +3365,7 @@ export const composeChatOrchestrator = (
           return model === undefined ? undefined : aiAutomationModelPref(model);
         },
         turns: heldResultTurnStore,
+        cardIsOpen: cardHasOpenLine,
         // D-337 §7.9 — a continuation the server stopped in after it began acting is not run again:
         // a messenger or email chat is told what became of each call, once.
         note: (note) => heldRunReply({

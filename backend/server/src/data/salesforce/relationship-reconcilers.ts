@@ -30,7 +30,6 @@
  *  Spec: D-139 § A.2.1, § A.4. */
 
 import {
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_TASK_RELATION_FIELDS,
   SALESFORCE_EVENT_RELATION_FIELDS,
@@ -95,10 +94,8 @@ export class SalesforceTaskRelationReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<RelationSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildTaskRelationSoql(cursor, pageLimit);
+    const soql = buildTaskRelationSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -195,7 +192,6 @@ export class SalesforceTaskRelationReconciler {
 
 export const buildTaskRelationSoql = (
   cursor: number,
-  limit: number,
 ): string => {
   const fields = SALESFORCE_TASK_RELATION_FIELDS.join(', ');
   const baseClauses = [`SELECT ${fields}`, `FROM TaskRelation`];
@@ -203,7 +199,6 @@ export const buildTaskRelationSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 
@@ -225,10 +220,8 @@ export class SalesforceEventRelationReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<RelationSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildEventRelationSoql(cursor, pageLimit);
+    const soql = buildEventRelationSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -321,7 +314,6 @@ export class SalesforceEventRelationReconciler {
 
 export const buildEventRelationSoql = (
   cursor: number,
-  limit: number,
 ): string => {
   const fields = SALESFORCE_EVENT_RELATION_FIELDS.join(', ');
   const baseClauses = [`SELECT ${fields}`, `FROM EventRelation`];
@@ -329,7 +321,6 @@ export const buildEventRelationSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 
@@ -351,10 +342,8 @@ export class SalesforceEmailMessageRelationReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<RelationSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildEmailMessageRelationSoql(cursor, pageLimit);
+    const soql = buildEmailMessageRelationSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -430,7 +419,6 @@ export class SalesforceEmailMessageRelationReconciler {
 
 export const buildEmailMessageRelationSoql = (
   cursor: number,
-  limit: number,
 ): string => {
   const fields = SALESFORCE_EMAIL_MESSAGE_RELATION_FIELDS.join(', ');
   const baseClauses = [`SELECT ${fields}`, `FROM EmailMessageRelation`];
@@ -438,7 +426,6 @@ export const buildEmailMessageRelationSoql = (
     baseClauses.push(`WHERE SystemModstamp >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY SystemModstamp ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

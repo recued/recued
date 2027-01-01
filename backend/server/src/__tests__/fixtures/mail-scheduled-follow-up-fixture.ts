@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { IngredientError } from '@recued/ingredients';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createAuditLogStore, createCheckpointStore, createCommitStore, type AuditEntry } from '@recued/storage';
@@ -72,12 +73,13 @@ export const createMailScheduledFollowUpFixture = async (options: { tasks?: bool
     approvalResumeAuthority: createApprovalResumeAuthorityResolver({ manifests, clientTokens: clients, contractOverlay: overlay, opAdmissionGate: gate, now }) };
   const registry = createCollectionRegistry(), blobs = createBlobStore(join(dir, 'blobs'), { getEncryptionKey: () => new Uint8Array(32).fill(9) });
   const deliveries: Array<{ message: OutgoingMessage; result: MailSendResult }> = [];
-  const behavior = { uncertain: false, fail: false };
+  const behavior = { uncertain: false, fail: false, refuse: false };
   const provider: MailProvider = { kind: 'imap', slug: 'work', sendCapable: true, mutationCapable: false, accountEmail: 'owner@example.test',
     async connect() {}, async initialScan() {}, async startSync() { return async () => {}; }, async close() {},
     health: () => ({ last_successful_sync_at: now(), error_count_24h: 0, pending_queue_size: 0 }),
     async send(message) {
       if (behavior.fail) throw new Error('Provider unavailable before confirmation');
+      if (behavior.refuse) throw new IngredientError('MAIL_SEND_NETWORK_FAILED', '550 5.1.1 <alex@example.test>: no such user', { slug: 'work', not_sent: true });
       const n = deliveries.length + 1, result: MailSendResult = { source_id: 'scheduled-provider-' + n, message_id: `<scheduled-${n}@example.test>`, sent_at: now(), _id: null, _collection: 'data.mail' };
       deliveries.push({ message: structuredClone(message), result });
       if (behavior.uncertain) throw new Error('Provider acknowledgement lost'); return result;
@@ -133,7 +135,7 @@ export const createMailScheduledFollowUpFixture = async (options: { tasks?: bool
       hot_fields: { ...f.seed.hot_fields, subject: message.subject, to: message.to, cc: message.cc ?? [], thread_id: threadId, rfc_message_id: result.message_id } };
     f.tables.get('work')!.upsert(row); return row;
   };
-  return { ...f, requestMail: f.request, taskFixture, execution, storage, composed, clients, token, client, origin, handlers, deliveries, behavior, sendStore, prepare, decide, request, syncSent, attempts,
+  return { ...f, requestMail: f.request, taskFixture, execution, storage, composed, notifications, clients, token, client, origin, handlers, deliveries, behavior, sendStore, prepare, decide, request, syncSent, attempts,
     beforeIntent: (hook: () => Promise<void>) => { beforeIntent = hook; },
     beforeProvider: (hook: () => void) => { beforeProvider = hook; },
     send: () => send, restartSend: () => { send = makeSend(); execution.mailFollowUpSend = send; }, tick: () => composed.driver.tickSchedules(now()),

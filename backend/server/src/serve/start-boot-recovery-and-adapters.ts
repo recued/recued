@@ -70,6 +70,8 @@ export interface StartBootRecoveryAndAdaptersOptions {
    *  composition root. On a boot with no notifier it records nothing and waits
    *  for one that has. */
   readonly autoRunSwitchOnNotice?: () => Promise<AutoRunSwitchOnNoticeResult>;
+  /** D-446 — tells the owner once what an update asks of them (`after-update/`), pre-bound by the composition root. */
+  readonly afterUpdate?: () => Promise<number>;
   /** D-319 — the one-shot repair giving each recipe's auto-run timer back to
    *  the dish it ran as, pre-bound by the composition root. Runs before the
    *  notice, which names what it switched on, and long before the scheduler
@@ -409,6 +411,16 @@ export const startBootRecoveryAndAdapters = async (
           '[auto-run] switch-on notice failed, retrying next boot: '
             + (error instanceof Error ? error.message : String(error)),
         );
+      }
+    }
+
+    // D-446 — what this version asks of the owner, after the repairs above: one of them may have settled it.
+    if (options.afterUpdate) {
+      try {
+        const told = await options.afterUpdate();
+        if (told > 0) warn(`[after-update] ${told} thing(s) for the owner to look at, listed in Settings → Updates`);
+      } catch (error) {
+        warn('[after-update] not told, retrying next boot: ' + (error instanceof Error ? error.message : String(error)));
       }
     }
 

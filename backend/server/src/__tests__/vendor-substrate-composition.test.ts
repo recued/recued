@@ -938,6 +938,7 @@ describe('composeVendorSubstrate vendor boot deps passing', () => {
       engagementStore: engagementStore(),
       enrichmentStore: enrichmentStore(),
       upstreamMergeRegistry: new Map(),
+      readingState: { get: () => null },
     });
 
     await compose(deps);
@@ -950,6 +951,7 @@ describe('composeVendorSubstrate vendor boot deps passing', () => {
         'engagementStore',
         'enrichmentStore',
         'lookupConnection',
+        'readingState',
         'refreshAuth',
         'upstreamMergeRegistry',
         'warehouseBus',
@@ -958,6 +960,7 @@ describe('composeVendorSubstrate vendor boot deps passing', () => {
       expect(bootDeps.crmRecordMirror).toBe(deps.crmRecordMirror);
       expect(bootDeps.engagementStore).toBe(deps.engagementStore);
       expect(bootDeps.enrichmentStore).toBe(deps.enrichmentStore);
+      expect(bootDeps.readingState).toBe(deps.readingState);
       expect(bootDeps.upstreamMergeRegistry).toBe(deps.upstreamMergeRegistry);
       expect(bootDeps.warehouseBus).toBe(deps.warehouseBus);
       expect(bootDeps.lookupConnection).toEqual(expect.any(Function));

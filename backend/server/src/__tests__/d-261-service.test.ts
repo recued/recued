@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -10,9 +10,10 @@ import { createServer, type Server } from 'node:http';
 import { createInternalToolRegistry } from '@recued/middleware/internal-tool-registry/index.js';
 import { createAuditLogStore, createCheckpointStore, createCommitStore, type AuditEntry } from '@recued/storage';
 import type { Checkpoint, Commit } from '@recued/contracts';
+import * as addresses from '@recued/contracts';
 import { OWNER_TOOL_PATH_SCOPE, RpcError, isMcpInboundTokenToolAuthorized, opGrantEntry, preapprovalChildPath, type MailDraft } from '@recued/contracts';
 import { parseMailDraftCreate, type StepMeta } from '@recued/contracts';
-import type { IngredientManifest, PreparePreapproval, PreapprovalDecisionRequest, PreapprovalInspection, PreapprovalResult, PreapprovalReview, RecipeDefinition } from '@recued/contracts';
+import type { IngredientManifest, IngredientStep, PreparePreapproval, PreapprovalDecisionRequest, PreapprovalInspection, PreapprovalResult, PreapprovalReview, RecipeDefinition } from '@recued/contracts';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
 import { createDishStore } from '../dish-store.js';
@@ -48,18 +49,19 @@ import { createInMemoryConnectionOperationProfileStore } from '../connection-ope
 import type { PreapprovalOrigin } from '../preapproval-model.js';
 import { composePreapproval } from '../composition/bin/wire-preapproval.js';
 import { createAskStore, createNotificationBlock, createNotificationSettingsStore, createUiChannel,
-  type NotificationSettings, type PendingAsk } from '@recued/notification';
+  type NotificationMessage, type NotificationSettings, type PendingAsk } from '@recued/notification';
 import { startServer } from '../server.js';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createWsConnect } from '../mcp-ws-connector.js';
 import { createStdioSpawn } from '../mcp-stdio-spawner.js';
-import type { StdioClientHandle } from '@recued/ingredients';
+import { IngredientError, type StdioClientHandle } from '@recued/ingredients';
 import { createCliReachabilityResolver, createCliReachabilityStore } from '../storage/cli-reachability-store.js';
 import { createCliInvocationExecutor } from '../cli-invocation-executor.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { createMcpHttpDispatch } from '../mcp-server.js';
 import { createChatInboundTokenStore, ensureChatInboundTokenSchema } from '../storage/chat-inbound-token-store.js';
 import { fixtureRecipe } from './d-261-fixtures.js';
+import { executeResponseAuditRunId, stampExecuteResponseAuditRun, type ExecuteResponse } from '../types.js';
 import { createBlobStore } from '../storage/blob-store.js';
 import { createCollectionRegistry } from '../collections/registry.js';
 import { createInstanceStore } from '../collections/instance-store.js';
@@ -130,7 +132,7 @@ const mcpCatalog: IngredientManifest = { ...catalog, slug: 'review-mcp', name: '
     executes: { 'item.write': { kind: 'mcp', tool: 'item.create' } } } } };
 const fixture = async (approval: 'ask' | 'never' = 'ask', holdFirst = false, productionComposition = false, withMail = false,
   withMcp: boolean | 'websocket' | 'stdio' = false, withCli: boolean | 'by_name' = false, withAi = false) => {
-  const provider = { dropResponse: false, rejectJson: false,
+  const provider = { dropResponse: false, rejectJson: false, /** It answers this call, and each after it, with a no. */ refuseFrom: Infinity,
     watch: { qualifies: false, count: 0, beforeRespond: undefined as (() => Promise<void>) | undefined } };
   const received: Array<{ url: string; method: string; body: unknown }> = [];
   const aiReceived: Record<string, unknown>[] = [];
@@ -196,6 +198,9 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     }
     received.push({ url: request.url!, method: request.method!, body });
     if (provider.dropResponse) { response.destroy(); return; }
+    if (received.length >= provider.refuseFrom) {
+      response.writeHead(422, { 'content-type': 'application/json' }); response.end('{"error":"The invoice is closed."}'); return;
+    }
     response.writeHead(200, { 'content-type': 'application/json' }); response.end('{"ok":true}');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); servers.push(server);
@@ -210,7 +215,8 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
   const baseUrl = `http://127.0.0.1:${address.port}/v1`;
   const clock = { now: Date.now() }; const now = () => clock.now;
   const db = new Database(':memory:'); databases.push(db);
-  const storage = createPreapprovalStorage(db, createSqliteGatedActionChangeClock(db), () => new Uint8Array(32).fill(5), { now });
+  const pages: { changed?: (proposalId: string) => void } = {};
+  const storage = createPreapprovalStorage(db, createSqliteGatedActionChangeClock(db), () => new Uint8Array(32).fill(5), { now, onChanged: id => pages.changed?.(id) });
   const recipes = createRecipeStore('/no-community', db);
   const sources = { db, recipes, schedules: createScheduleStore(db), autoRun: createAutoRunSettingsStore(db),
     triggers: createEventTriggersStore(db), dishes: createDishStore(db), groups: createDishGroupStore(db) };
@@ -338,11 +344,12 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     const fileCollection = createInboundFileCollection({ db, blobs, bus, slug: 'received',
       gate: createStorageGate({ quota: 20_000_000, reservePct: 10, surface: 'collection:file:received' }) });
     registry.register(fileCollection);
-    const sent: OutgoingMessage[] = []; const behavior = { uncertain: false };
+    const sent: OutgoingMessage[] = []; const behavior = { uncertain: false, refuse: false };
     const provider: MailProvider = { kind: 'imap', slug: 'work', sendCapable: true, mutationCapable: false,
       accountEmail: 'owner@example.test', async connect() {}, async initialScan() {}, async startSync() { return async () => {}; },
       async close() {}, health: () => ({ last_successful_sync_at: 0, error_count_24h: 0, pending_queue_size: 0 }),
       async send(message) { sent.push(structuredClone(message)); if (behavior.uncertain) throw new Error('SMTP acknowledgement lost');
+        if (behavior.refuse) throw new IngredientError('MAIL_SEND_RECIPIENT_INVALID', `550 5.1.1 <${String(message.to)}>: no such user`, { slug: 'work', not_sent: true });
         return { source_id: 'sent-1', message_id: '<sent-1@example.test>', sent_at: now() }; } };
     const collection = createMailCollection({ db, blobs, bus, slug: 'work', provider,
       gate: createStorageGate({ quota: 20_000_000, reservePct: 10, surface: 'collection:mail:work' }),
@@ -393,7 +400,7 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
     return { proposal_id, expected_revision: review.revision, review_digest: review.review_digest,
       challenge: review.challenge, decision: 'approve', request_id: randomUUID() };
   };
-  return { db, storage, service, request, origin, responder, decision, sources, connections, bindings, runtime, execution, clock, received, provider,
+  return { db, storage, pages, service, request, origin, responder, decision, sources, connections, bindings, runtime, execution, clock, received, provider,
     processFiles, cliReach, llm, llmQuota, aiReceived, uploads, profiles, profileStore,
     get mcpReceived() { return processFiles && withMcp === 'stdio' && existsSync(processFiles.mcp_log)
       ? readFileSync(processFiles.mcp_log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) as typeof mcpReceived : mcpReceived; },
@@ -402,6 +409,38 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
 };
 
 describe('D-261 production preparation and owner-decision service', () => {
+  it('keeps a frozen v1 request from following a saved account to RunPod’s new host', async ({ onTestFinished }) => {
+    const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}));
+    onTestFinished(() => { send.mockRestore(); });
+    const f = await fixture();
+    const previous = 'https://rest.runpod.io';
+    const api = catalog.surfaces!.api!;
+    f.execution.executorConfig.manifests.register({ ...catalog, surfaces: { api: { ...api, default_base_url: previous,
+      executes: { 'item.write': { kind: 'rest', method: 'POST', path_template: '/v1/items/{{id}}' } } } } });
+    const approve = async () => {
+      const pending = await f.service.prepare(f.request(), f.origin);
+      await f.storage.repository.decide(await f.decision(pending.proposal_id), f.responder);
+      return pending.proposal_id;
+    };
+    const run = async (id: string) => {
+      f.clock.now += 60_000;
+      await createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now }).tick();
+      return f.storage.repository.inspect(id);
+    };
+    // The previous reader used the saved address verbatim. Only the reader
+    // changes between the owner's yes and the timer, never the row or the pack.
+    f.connections.upsert({ ...f.connections.get('api', 'crm')!, config_json: JSON.stringify({ base_url: previous }) });
+    const oldReader = vi.spyOn(addresses, 'currentConnectionAddress').mockImplementation((_kind, value) => value);
+    const approved = await approve().finally(() => oldReader.mockRestore());
+    expect((await f.storage.repository.inspect(approved)).execution_status).toBe('active');
+    expect(JSON.parse(f.connections.get('api', 'crm')!.config_json).base_url).toBe('https://api.runpod.io');
+    expect(await run(approved)).toMatchObject({ execution_status: 'invalidated', status_reason: 'preapproval_stale' });
+    expect(send).not.toHaveBeenCalled();
+    // Same operation and account, this time reviewed at the current address.
+    expect((await run(await approve())).execution_status).toBe('succeeded');
+    expect(send.mock.calls.map(([url]) => String(url))).toEqual(['https://api.runpod.io/v1/items/a', 'https://api.runpod.io/v1/items/b']);
+  });
+
   // D-408 slice 7c — the owner's "Save" on Telegram goes through the kernel draft door as a run from that chat.
   it('D-408 slice 7c — a Telegram run from the owner saves the owner\'s draft, once per key; the mailbox says why it cannot', async () => {
     const f = await fixture('ask', false, true, true);
@@ -993,10 +1032,18 @@ describe('D-261 production preparation and owner-decision service', () => {
   });
 
   it.each(['fire', 'two_dispatchers', 'old_queued_event', 'restart_queue', 'destroy_before_claim', 'revoke_before_claim',
-    'expired_before_claim', 'changed_filter', 'held', 'guard_skips', 'dynamic_event', 'dynamic_event_hold', 'oversized_event',
-    'restart_refused'] as const)(
+    'expired_before_claim', 'changed_filter', 'held', 'held_in_a_called_recipe', 'guard_skips', 'dynamic_event', 'dynamic_event_hold',
+    'oversized_event', 'restart_refused'] as const)(
     'binds the first post-acceptance warehouse event through the actual trigger composer: %s', async scenario => {
-      const f = await fixture('ask', scenario === 'held' || scenario === 'dynamic_event_hold', true);
+      const f = await fixture('ask', scenario.startsWith('held') || scenario === 'dynamic_event_hold', true);
+      if (scenario === 'held_in_a_called_recipe') {
+        const root = f.sources.recipes.get(fixtureRecipe.recipe_id)!;
+        f.sources.recipes.save({ ...root, recipe_id: 'reviewed-child', steps: root.steps.slice(0, 1) }, 'core', 'inline');
+        f.execution.executorConfig.manifests.register({ ...mcpCatalog, slug: 'local-review', surfaces: { api: { ...mcpCatalog.surfaces!.api!,
+          executes: { 'item.write': { kind: 'mcp', tool: 'core/reviewed-child' } } } } });
+        f.sources.recipes.save({ ...root, steps: [{ id: 'calls', ingredient: 'local-review', input: { operation: 'item.write', args: {} } },
+          root.steps[1]!] }, 'core', 'inline');
+      }
       if (scenario === 'guard_skips') {
         const original = f.execution.executorConfig.manifests.get(catalog.slug)!;
         f.execution.executorConfig.manifests.register({ ...original, operations: { ...original.operations,
@@ -1036,7 +1083,7 @@ describe('D-261 production preparation and owner-decision service', () => {
         const request = f.request(); request.activation = { kind: 'next_trigger', trigger_id: triggerId, expected_revision: 1 };
         const { proposal_id } = await ownerRpc<{ proposal_id: string }>(socket, 'preapproval.prepare', request);
         const review = await ownerRpc<PreapprovalReview>(socket, 'preapproval.review', { proposal_id });
-        expect(review.coverage, JSON.stringify(review.uncovered)).toBe(scenario === 'held' || scenario.startsWith('dynamic_event') ? 'partial' : 'complete');
+        expect(review.coverage, JSON.stringify(review.uncovered)).toBe(scenario.startsWith('held') || scenario.startsWith('dynamic_event') ? 'partial' : 'complete');
         const event: WarehouseEvent = { platform: 'test', slug: 'live', entity_type: 'item', event_kind: 'updated',
           record_id: 'source-1', at: f.clock.now, record: { stage: 'ready', id: 'unreviewed-target', body: 'Unreviewed event content' },
           prev: { stage: 'draft' }, changed_fields: ['stage'] };
@@ -1112,14 +1159,17 @@ describe('D-261 production preparation and owner-decision service', () => {
             .get(review.future_execution_ref)).toEqual({ n: 1 });
           return;
         }
-        if (scenario === 'held' || scenario === 'dynamic_event_hold') {
+        if (scenario.startsWith('held') || scenario === 'dynamic_event_hold') {
           expect((await f.storage.repository.inspect(proposal_id)).execution_status).toBe('held');
           expect(f.received).toHaveLength(0);
           const checkpoint = (f.db.prepare('SELECT data FROM checkpoints').all() as Array<{ data: string }>)
-            .map(row => JSON.parse(row.data) as Checkpoint)[0]!;
+            .map(row => JSON.parse(row.data) as Checkpoint).find(row => f.storage.repository.canPublishCheckpoint(row.checkpoint_id))!;
           const resumer = createPreflightResumer({ getExecuteDeps: () => f.execution,
             auditLog: f.execution.auditLog!, gatedActionStore: f.execution.gatedActionStore });
-          await resumer.resumeRun(checkpoint, { recipe_id: fixtureRecipe.recipe_id, gated_step_id: checkpoint.gated_step_id! });
+          const ended = vi.spyOn(f.execution.waitedRunEnded!, 'trigger');
+          await resumer.resumeRun(checkpoint, { recipe_id: checkpoint.recipe_id!, gated_step_id: checkpoint.gated_step_id! });
+          // D-268 amendment 4 — it goes on in the owner's name, and what started it hears how it ended all the same: the run, not one it called.
+          expect(ended.mock.calls.map(([id, { success }]) => [id, success])).toEqual([[triggerId, true]]);
           await f.composed!.outbox.drain();
         }
         const state = await f.storage.repository.inspect(proposal_id);
@@ -1127,7 +1177,7 @@ describe('D-261 production preparation and owner-decision service', () => {
           expect(state).toMatchObject({ execution_status: 'invalidated', status_reason: 'preapproval_limit_exceeded' });
           expect(f.storage.triggerIngress.get(review.future_execution_ref)).toBeUndefined();
         }
-        const success = ['fire', 'two_dispatchers', 'old_queued_event', 'restart_queue', 'held', 'dynamic_event', 'dynamic_event_hold'].includes(scenario);
+        const success = ['fire', 'two_dispatchers', 'old_queued_event', 'restart_queue', 'held', 'held_in_a_called_recipe', 'dynamic_event', 'dynamic_event_hold'].includes(scenario);
         expect(f.received.map(call => call.url), JSON.stringify(state)).toEqual(success
           ? [scenario.startsWith('dynamic_event') ? '/v1/items/unreviewed-target' : '/v1/items/a', '/v1/items/b'] : []);
         if (success) {
@@ -1145,7 +1195,7 @@ describe('D-261 production preparation and owner-decision service', () => {
           // books like a queued one: its `trigger_fired` names the run.
           const firedEntries = (await f.execution.auditLog!.listActivities()).filter(entry => entry.action === 'trigger_fired');
           expect(firedEntries).toMatchObject([{ target: `${triggerId}|source-1`,
-            detail: scenario === 'held' || scenario === 'dynamic_event_hold' ? 'held' : 'completed', run_id: expect.any(String) }]);
+            detail: scenario.startsWith('held') || scenario === 'dynamic_event_hold' ? 'held' : 'completed', run_id: expect.any(String) }]);
           const before = f.received.length;
           bus.emit(stored.event); await Promise.all(dispatchers.map(item => item.dispatcher.drained()));
           await f.execution.preapprovalDriver!.tickTriggers(); expect(f.received).toHaveLength(before);
@@ -1276,8 +1326,11 @@ describe('D-261 production preparation and owner-decision service', () => {
             .rejects.toMatchObject({ code: 'preapproval_cancelled' });
           expect(f.provider.watch.count).toBe(0);
         } else {
+          const ended = vi.fn();
+          f.execution.waitedRunEnded = { auto_run: ended };
           await resumer.resumeRun(cp!, { recipe_id: recipe.recipe_id, gated_step_id: cp!.gated_step_id! });
           await resumer.resumeRun(cp!, { recipe_id: recipe.recipe_id, gated_step_id: cp!.gated_step_id! });
+          expect(ended.mock.calls.map(([id, { success }]) => [id, success])).toEqual([['dsh_auto', true]]);
         }
       }
       const status = await f.storage.repository.inspect(proposal_id);
@@ -1374,7 +1427,7 @@ describe('D-261 production preparation and owner-decision service', () => {
       }
     });
 
-  it.each(['binary', 'multipart', 'contract_binary', 'contract_denied', 'contract_last_use', 'changed_binding', 'changed_connection', 'account_at_egress', 'missing_bytes', 'read_always', 'uncertain'] as const)(
+  it.each(['binary', 'multipart', 'tus', 'changed_tus', 'contract_binary', 'contract_denied', 'contract_last_use', 'changed_binding', 'changed_connection', 'account_at_egress', 'missing_bytes', 'read_always', 'uncertain'] as const)(
     'one owner review covers the actual catalog HTTP upload and its immutable file read: %s', async scenario => {
       const f = await fixture('ask', false, true, true); const mail = f.mail!;
       const bytes = Buffer.from('Reviewed upload bytes.');
@@ -1386,13 +1439,14 @@ describe('D-261 production preparation and owner-decision service', () => {
       surfaces: { api: { ...original.surfaces!.api!, executes: { ...original.surfaces!.api!.executes,
         'file.upload': { kind: 'rest', method: 'POST', path_template: '/upload',
           upload: scenario === 'multipart' ? { kind: 'multipart', arg: 'upload_ref', field: 'attachment', max_bytes: 1000 }
+            : scenario.endsWith('tus') ? { kind: 'binary', arg: 'upload_ref', max_bytes: 1000, tus: { metadata: { organizationId: 'organization' } } }
             : { kind: 'binary', arg: 'upload_ref', max_bytes: 1000 } },
       } } } };
       manifests.register(upload); wireCatalogOperationProfiles({ ...f.profiles, profileStore: f.profileStore });
       createContractStore(f.db).put('owner_operation', ['data-file-read', 'data-file-read'], { approval: 'ask', op_hash: 'read-ask' });
       const stored = f.sources.recipes.get(fixtureRecipe.recipe_id)!;
       f.sources.recipes.save({ ...stored, steps: [{ id: 'upload', ingredient: catalog.slug, connection: '{{config.crm_connection}}',
-        input: { operation: 'file.upload', args: { upload_ref: file.record_id, ...(scenario === 'multipart' ? { 'body.caption': 'Reviewed caption' } : {}) } } }, stored.steps[0]!] }, 'core', 'inline');
+        input: { operation: 'file.upload', args: { upload_ref: file.record_id, ...(scenario === 'multipart' ? { 'body.caption': 'Reviewed caption' } : {}), ...(scenario.endsWith('tus') ? { organization: 'org-1' } : {}) } } }, stored.steps[0]!] }, 'core', 'inline');
       const request = f.request();
       let contractId: string | null = null;
       if (scenario.startsWith('contract_')) {
@@ -1424,6 +1478,7 @@ describe('D-261 production preparation and owner-decision service', () => {
         expect(review.coverage, JSON.stringify(review.uncovered)).toBe('complete');
         expect(review.members.map(member => member.family)).toEqual(['http', 'kernel', 'http']);
         expect(review.members[0]!.required_child_ids).toEqual([review.members[1]!.member_id]);
+        if (scenario === 'tus') expect(review.members[0]!.arguments).toEqual({ upload_ref: file.record_id, organization: 'org-1' });
         expect(mail.getBytes).not.toHaveBeenCalled(); expect(f.uploads).toHaveLength(0);
         await ownerRpc(socket, 'preapproval.decide', { proposal_id, expected_revision: review.revision,
           review_digest: review.review_digest, challenge: review.challenge, decision: 'approve', request_id: randomUUID() });
@@ -1431,6 +1486,9 @@ describe('D-261 production preparation and owner-decision service', () => {
         if (scenario === 'changed_binding') manifests.register({ ...upload,
           surfaces: { api: { ...upload.surfaces!.api!, executes: { ...upload.surfaces!.api!.executes,
             'file.upload': { kind: 'rest', method: 'POST', path_template: '/different', upload: { kind: 'binary', arg: 'upload_ref', max_bytes: 1000 } } } } } });
+        if (scenario === 'changed_tus') manifests.register({ ...upload,
+          surfaces: { api: { ...upload.surfaces!.api!, executes: { ...upload.surfaces!.api!.executes,
+            'file.upload': { kind: 'rest', method: 'POST', path_template: '/upload', upload: { kind: 'binary', arg: 'upload_ref', max_bytes: 1000, tus: { metadata: { owner: 'organization' } } } } } } } });
         if (scenario === 'changed_connection') f.connections.upsert({ ...f.connections.get('api', 'crm')!, auth_ciphertext: 'replacement-account' });
         if (scenario === 'read_always') createContractStore(f.db).put('owner_operation', ['data-file-read', 'data-file-read'], { approval: 'always', op_hash: 'read-always' });
         if (scenario === 'contract_denied') f.grants.set(contractId!, opGrantEntry('core.storage.data-file-read'), false, f.clock.now);
@@ -1444,9 +1502,9 @@ describe('D-261 production preparation and owner-decision service', () => {
         const scheduler = createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now });
         await scheduler.tick(); await scheduler.tick();
         const status = await f.storage.repository.inspect(proposal_id);
-        const success = ['binary', 'multipart', 'contract_binary', 'contract_last_use'].includes(scenario);
+        const success = ['binary', 'multipart', 'tus', 'contract_binary', 'contract_last_use'].includes(scenario);
         expect(f.uploads, JSON.stringify({ state: status.execution_status, members: status.members })).toHaveLength(success || scenario === 'uncertain' ? 1 : 0);
-        if (success && scenario !== 'multipart') { expect(f.uploads[0]!.bytes).toEqual(bytes); expect(f.uploads[0]!.content_type).toBe('text/plain'); }
+        if (success && scenario !== 'multipart') { expect(f.uploads[0]!.bytes).toEqual(bytes); expect(f.uploads[0]!.content_type).toBe(scenario === 'tus' ? 'application/offset+octet-stream' : 'text/plain'); }
         if (scenario === 'multipart') {
           expect(f.uploads[0]!.content_type).toMatch(/^multipart\/form-data; boundary=/);
           const body = f.uploads[0]!.bytes.toString();
@@ -2609,5 +2667,579 @@ describe('D-261 production preparation and owner-decision service', () => {
     await expect(f.service.prepare(f.request(), f.origin)).rejects.toMatchObject({ code: 'preapproval_unresolved' });
     expect(f.db.prepare('SELECT * FROM preapproval_proposals').all()).toHaveLength(0);
     expect(f.received).toHaveLength(0);
+  });
+});
+
+/** The owner, offered a message for a run they had approved in advance and that failed without a word, 2026-12-31: *"yes fix both"*. */
+describe('what the owner hears of a run they approved in advance', () => {
+  type F = Awaited<ReturnType<typeof fixture>>;
+  const HOUR = 3_600_000, schedule_id = 'friday-invoices';
+  const listen = (f: F) => { const notify = vi.spyOn(f.block, 'notify'); return () => notify.mock.calls.map(([message]) => message); };
+  const tick = (f: F) => createScheduler({ store: f.sources.schedules, executeDeps: f.execution, now: () => f.clock.now }).tick();
+  const approve = async (f: F, request = f.request()) => {
+    const pending = await f.service.prepare(request, f.origin);
+    await f.storage.repository.decide(await f.decision(pending.proposal_id), f.responder);
+    return pending;
+  };
+  /** A schedule that starts on the hour. Its next run is always more than the 30 s away which the question is open for. */
+  const scheduled = async (holdFirst = false, more: object = {}, withMail = false) => {
+    const f = await fixture('ask', holdFirst, true, withMail);
+    if (HOUR - (f.clock.now % HOUR) < 60_000) f.clock.now += 60_000;
+    const dueAt = Math.floor(f.clock.now / HOUR) * HOUR + HOUR;
+    f.sources.schedules.set({ schedule_id, recipe_id: fixtureRecipe.recipe_id, publisher_id: 'core', cron_expression: '0 * * * *', time_zone: 'UTC',
+      enabled: true, created_at: dueAt - 2 * HOUR, last_run_at: dueAt - HOUR, next_run_at: dueAt, last_status: 'success', last_error: null, ...more });
+    const ask = (at = dueAt): PreparePreapproval => ({ ...f.request(), dispatch_deadline: at + 900_000,
+      activation: { kind: 'next_schedule', schedule_id, expected_revision: 1 } });
+    return { f, dueAt, ask, heard: listen(f), row: () => f.sources.schedules.get(schedule_id)! };
+  };
+  const page = ({ proposal_id }: { proposal_id: string }) => `#approvals/preapproval/${proposal_id}`;
+  /** The same data with a server that has just started: nothing of the other's memory is left. */
+  const restarted = async (f: F) => {
+    const now = () => f.clock.now, storage = createPreapprovalStorage(f.db, createSqliteGatedActionChangeClock(f.db), () => new Uint8Array(32).fill(5), { now });
+    const notifications = createNotificationBlock({ askStore: createAskStore(createSQLiteCollection<PendingAsk>(f.db, 'pending_asks')),
+      settingsStore: createNotificationSettingsStore(createSQLiteCollection<NotificationSettings>(f.db, 'notification_settings')),
+      channels: [createUiChannel({ busSink: () => {} })], now });
+    vi.spyOn(notifications, 'notify').mockImplementation(message => f.block.notify(message));
+    composePreapproval({ ownerId: 'realm', storage, sources: f.sources, circuits: createCircuitBreakerStore(f.db), execution: f.execution, profiles: f.profiles,
+      clientTokens: f.clients, definitions: f.definitions, inboundTokens: f.inbound, notifications, reviewLink: id => id, serverTimeZone: () => 'UTC', now });
+    await storage.recover();
+  };
+  const changeRecipe = (f: F) => f.sources.recipes.save({ ...f.sources.recipes.get(fixtureRecipe.recipe_id)!, ttl: 5 }, 'core', 'inline');
+  /** Their yes to what a run asks of them on its way. */
+  const sayYes = async (f: F) => {
+    const [checkpoint] = (f.db.prepare('SELECT data FROM checkpoints').all() as Array<{ data: string }>).map(({ data }) => JSON.parse(data) as Checkpoint);
+    await createPreflightResumer({ getExecuteDeps: () => f.execution, auditLog: f.execution.auditLog!, gatedActionStore: f.execution.gatedActionStore })
+      .resumeRun(checkpoint!, { recipe_id: fixtureRecipe.recipe_id, gated_step_id: 'a' });
+  };
+
+  // 2027-01-01, the owner: *"yes fix"*. Until then an open page said "Approved, not run yet" until they pressed "Refresh".
+  it.each([['it worked', 'succeeded'], ['an action was refused', 'partial'], ['nobody can tell', 'in_doubt'], ['it asks them on its way', 'held'],
+    ['they said yes on its way', 'succeeded'], ['they said no', 'cancelled'], ['they took it back', 'cancelled'], ['its time ran out', 'expired'],
+  ] as const)('says each change of it, and saves nothing more that its page shows without saying so: %s', async (what, ends) => {
+    const asks = what === 'it asks them on its way' || what === 'they said yes on its way', { f, dueAt, ask } = await scheduled(asks);
+    const { repository } = f.storage, said = new Set<string>(), states = new Set<string>();
+    const saved = () => [...['executions', 'proposals', 'decisions', 'grants', 'members'].map(table => f.db.prepare(`SELECT * FROM preapproval_${table}`).all()),
+      f.db.prepare("SELECT event_id FROM preapproval_outbox WHERE kind='execution_left_off'").all()];
+    let shown: unknown;
+    // The earliest that a page can read it: as soon as the change is saved.
+    f.pages.changed = id => { said.add(id); queueMicrotask(() => { const now = saved(); shown = now; states.add((now[0]![0] as { state: string }).state); }); };
+    const run = await f.service.prepare(ask(), f.origin);
+    await repository.decide({ ...await f.decision(run.proposal_id), ...(what === 'they said no' ? { decision: 'deny' as const } : {}) }, f.responder);
+    if (what === 'they took it back') {
+      const { grant } = await repository.inspect(run.proposal_id);
+      await repository.revoke({ grant_id: grant!.grant_id, expected_revision: grant!.revision, request_id: randomUUID() }, f.responder);
+    }
+    if (what === 'an action was refused') f.provider.refuseFrom = 2;
+    if (what === 'nobody can tell') f.provider.dropResponse = true;
+    f.clock.now = dueAt + (what === 'its time ran out' ? 900_001 : 0);
+    await tick(f);
+    if (what === 'they said yes on its way') await sayYes(f);
+    await tick(f);
+    const page = await repository.inspect(run.proposal_id);
+    expect(page).toMatchObject({ execution_status: ends, ...(what === 'nobody can tell' ? { automation_left_off: true } : {}) });
+    expect([...said]).toEqual([run.proposal_id]);
+    expect(shown).toEqual(saved());
+    expect(states.has('running')).toBe(page.begun === true);
+  });
+
+  it('saves the run all the same when nobody can be told that it changed', async () => {
+    const { f, dueAt, ask, row } = await scheduled(); let told = 0;
+    f.pages.changed = () => { told += 1; throw new Error('closed'); };
+    const run = await approve(f, ask());
+    f.clock.now = dueAt; await tick(f);
+    expect(told).toBeGreaterThan(3);
+    expect(await f.storage.repository.inspect(run.proposal_id)).toMatchObject({ execution_status: 'succeeded' });
+    expect([f.received.length, row().last_status]).toEqual([2, 'success']);
+  });
+
+  it('tells them each time one fails, with the reason, and the schedule says it too', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled();
+    f.provider.refuseFrom = 1;
+    const first = await approve(f, ask());
+    f.clock.now = dueAt; await tick(f); await tick(f);
+    expect(f.received).toHaveLength(1);
+    expect(heard()).toEqual([{ title: 'Reviewed mail failed', link_url: page(first),
+      text: expect.stringMatching(/^You approved this run in advance\. .*The invoice is closed\./u) }]);
+    expect(row()).toMatchObject({ enabled: true, last_status: 'error', last_run_at: dueAt, last_error: expect.stringContaining('The invoice is closed.') });
+    // The next one took a yes of its own.
+    f.clock.now += 60_000;
+    const second = await approve(f, ask(dueAt + HOUR));
+    f.clock.now = dueAt + HOUR; await tick(f);
+    expect(heard().map(message => message.link_url)).toEqual([page(first), page(second)]);
+  });
+
+  it('says so when a part of it was done', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.provider.refuseFrom = 2;
+    f.clock.now += 60_000; await tick(f);
+    expect(f.received).toHaveLength(2);
+    expect(heard()).toEqual([{ title: 'Reviewed mail was only partly done', text: expect.stringContaining('The invoice is closed.'), link_url: page(run) }]);
+  });
+
+  it.each([['its time ran out', 'Its time ran out before it was done.'],
+    ['its recipe changed', 'Something it depends on changed after it was shown, so it was stopped there.'],
+  ] as const)('says what stopped one on its way, and not that they took it back: %s', async (what, why) => {
+    const { f, dueAt, ask, heard, row } = await scheduled(), run = await approve(f, ask()), push = f.received.push.bind(f.received);
+    f.received.push = (...calls) => {
+      if (f.received.length === 0 && what === 'its time ran out') { f.clock.now = dueAt + 900_001; f.storage.repository.expire(); }
+      if (f.received.length === 0 && what === 'its recipe changed') changeRecipe(f);
+      return push(...calls);
+    };
+    f.clock.now = dueAt; await tick(f); await tick(f);
+    expect(f.received).toHaveLength(1);
+    expect(heard()).toEqual([{ title: 'Reviewed mail was only partly done', text: `You approved this run in advance. ${why}`, link_url: page(run) }]);
+    expect(row()).toMatchObject({ enabled: true, last_status: 'error', last_error: why });
+  });
+
+  it('says nothing of one that worked, which also ends a row of failures', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(false, { last_status: 'error', last_error: 'timed out', consecutive_failures: 2 });
+    await approve(f, ask());
+    f.clock.now = dueAt; await tick(f);
+    expect(f.received).toHaveLength(2);
+    expect(heard()).toEqual([]);
+    expect(row()).toMatchObject({ enabled: true, last_status: 'success', last_error: null, consecutive_failures: 0 });
+  });
+
+  it('says why in the row of a run planned for one time, too', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f); await approve(f);
+    f.provider.refuseFrom = 1; f.clock.now += 60_000; await tick(f);
+    expect(heard()).toHaveLength(1);
+    expect(f.sources.schedules.list()).toMatchObject([{ mode: 'one_shot', last_status: 'error', last_error: expect.stringContaining('The invoice is closed.') }]);
+  });
+
+  it('⛔ names neither whom an email was for nor what the mail server said of it', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(false, {}, true), root = f.sources.recipes.get(fixtureRecipe.recipe_id)!;
+    const send = { id: 'send', ingredient: 'mail-send', input: { sender_mail_instance: 'work', to: ['client@example.test'], subject: 'March invoice', body: 'Here it is.', body_format: 'text' } };
+    f.sources.recipes.save({ ...root, steps: [root.steps[0]!, send] }, 'core', 'inline');
+    f.mail!.behavior.refuse = true;
+    const run = await approve(f, ask()), why = 'An email could not be sent. The run says which and why.';
+    f.clock.now = dueAt; await tick(f);
+    expect(f.mail!.sent).toHaveLength(1);
+    expect(heard()).toEqual([{ title: 'Reviewed mail was only partly done', text: `You approved this run in advance. ${why}`, link_url: page(run) }]);
+    expect(row()).toMatchObject({ last_status: 'error', last_error: why });
+  });
+
+  it('gives the reason of the first action that failed, not of the ones it kept from starting', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(), root = f.sources.recipes.get(fixtureRecipe.recipe_id)!, [step] = root.steps as IngredientStep[];
+    f.sources.recipes.save({ ...root, variables: { ...root.variables, orders: null } as never,
+      steps: [{ ...step!, foreach: '{{config.orders}}', input: { ...step!.input, args: { id: '{{item}}' } } }] }, 'core', 'inline');
+    const request = ask(); request.subject = { ...request.subject, config: { orders: ['1', '2', '3'] } } as never;
+    await approve(f, request);
+    f.provider.refuseFrom = 2;
+    f.clock.now = dueAt; await tick(f);
+    expect(f.received).toHaveLength(2);
+    expect(heard().map(({ title, text }) => [title, text])).toEqual([['Reviewed mail was only partly done', expect.stringContaining('The invoice is closed.')]]);
+    expect(row()).toMatchObject({ last_status: 'error', last_error: expect.stringContaining('The invoice is closed.') });
+  });
+
+  // What only the run's own answer says of its end is kept with it: until 2027-01-01 a restart at the wrong moment lost it.
+  it.each<[string, object | Error, unknown[][], object]>([
+    // Its two other actions were done.
+    ['every item was refused', { steps: [{ id: 'a', foreach: { items: 2, failed: 2 } }] },
+      [['Reviewed mail was only partly done', 'You approved this run in advance. This run attempted items and every one was refused.']], { last_status: 'success', consecutive_failures: 4 }],
+    ['a file was not saved', { steps: [{ id: 'a', foreach: { items: 3, failed: 1, files_unsaved: 1 } }] },
+      [['Reviewed mail did not save every file', 'One file could not be saved. The run says which and why.']], { last_status: 'success', consecutive_failures: 0 }],
+    ['it broke off', new Error('The history could not be written.'),
+      [['Reviewed mail was only partly done', 'You approved this run in advance. The history could not be written.']], { last_status: 'error', consecutive_failures: 4 }],
+    ['they had stopped it', { success: false, run_terminated: 'killed', errors: [{ code: 'run_killed', message: 'The run was stopped.' }] }, [], { last_status: 'error' }],
+  ])('tells them after a restart what its run said of its end: %s', async (_what, answer, told, books) => {
+    const { f, dueAt, ask, heard, row } = await scheduled(false, { last_status: 'error', consecutive_failures: 4 }), { repository } = f.storage;
+    await approve(f, ask());
+    let stopping = false; f.execution.isDraining = () => stopping;
+    answering(f, () => { if (answer instanceof Error) throw answer; return answer; });
+    const finish = repository.finishRun.bind(repository);
+    vi.spyOn(repository, 'finishRun').mockImplementationOnce(async (...args) => { const ended = await finish(...args); stopping = true; return ended; });
+    f.clock.now = dueAt; await tick(f);
+    expect(heard(), 'a message sent now could be lost').toEqual([]);
+    stopping = false; await restarted(f);
+    for (let n = 0; n < 2; n += 1) { f.clock.now += 61_000; await tick(f); }
+    expect(heard().map(({ title, text }) => [title, text])).toEqual(told);
+    expect(row()).toMatchObject({ enabled: true, ...books });
+  });
+
+  it('takes their Stop for theirs, though the server begins to stop just after it', async () => {
+    const { f, dueAt, ask, heard } = await scheduled(), { repository } = f.storage;
+    await approve(f, ask());
+    let stopping = false, stopped = false; f.execution.isDraining = () => stopping;
+    answering(f, () => { stopped = true; return { success: false, run_terminated: 'killed', errors: [{ code: 'run_killed', message: 'The run was stopped.' }] }; });
+    const inspect = repository.inspectExecution.bind(repository);
+    vi.spyOn(repository, 'inspectExecution').mockImplementation((...args) => { stopping ||= stopped; return inspect(...args); });
+    f.clock.now = dueAt; await tick(f);
+    expect(stopping).toBe(true);
+    stopping = stopped = false; await restarted(f);
+    for (let n = 0; n < 2; n += 1) { f.clock.now += 61_000; await tick(f); }
+    expect(heard()).toEqual([]);
+  });
+
+  it('tells them when its time passed while the computer slept', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(), run = await approve(f, ask());
+    f.clock.now = dueAt + 2.5 * HOUR; await tick(f); await tick(f);
+    expect(f.received).toEqual([]);
+    const why = 'Recued could not start it in time, for example because the computer was asleep.';
+    expect(heard()).toEqual([{ title: 'Reviewed mail did not run', text: `You approved this run in advance. ${why}`, link_url: page(run) }]);
+    expect(row()).toMatchObject({ enabled: true, last_status: 'skipped', last_error: why, last_run_at: dueAt - HOUR });
+  });
+
+  it('tells them what kept one from starting at all', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(), run = await approve(f, ask()), why = 'It needs a program that is not installed.';
+    vi.spyOn(f.runtime, 'resolveOrigin').mockImplementationOnce(() => { throw new RpcError('program_not_installed', why, 400); });
+    f.clock.now = dueAt; await tick(f); await tick(f);
+    expect(f.received).toEqual([]);
+    expect(heard()).toEqual([{ title: 'Reviewed mail failed', text: `You approved this run in advance. ${why}`, link_url: page(run) }]);
+    expect(row()).toMatchObject({ last_status: 'error', last_error: why });
+  });
+
+  it('tells the first thing that went wrong, not what came of it', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.clock.now += 60_000;
+    const { target } = await f.storage.repository.loadExecution(run.future_execution_ref);
+    const { handle } = await f.runtime.claim({ future_execution_ref: run.future_execution_ref, occurrence_key: `due:${target.due_at}`,
+      occurrence_sequence: target.qualifying_sequence + 1 });
+    await f.runtime.execute(handle, async () => ({ ...stoppedRun, run_terminated: undefined, errors: [{ code: 'X', message: 'The invoice is closed.' }] }) as never,
+      async () => { throw new Error('no parent'); });
+    await f.runtime.finish(handle, 'failed', new Error('The history could not be written.'));
+    await tick(f);
+    expect(heard().map(({ text }) => text)).toEqual(['You approved this run in advance. The invoice is closed.']);
+  });
+
+  // Owner, 2027-01-01: whether a message goes out is then for the recipe alone to decide. It can send one before that step.
+  it('⛔ leaves it to the recipe to tell that its own check stopped it', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.clock.now += 60_000;
+    const { target } = await f.storage.repository.loadExecution(run.future_execution_ref);
+    const { handle } = await f.runtime.claim({ future_execution_ref: run.future_execution_ref, occurrence_key: `due:${target.due_at}`,
+      occurrence_sequence: target.qualifying_sequence + 1 });
+    await f.runtime.execute(handle, async () => ({ ...stoppedRun, run_terminated: undefined, errors: [{ code: 'RECIPE_GUARD_TRIGGERED', message: 'No invoice is open.' }] }) as never,
+      async () => { throw new Error('no parent'); });
+    await tick(f);
+    expect(heard()).toEqual([]);
+    expect((await f.storage.repository.inspect(run.proposal_id)).execution_status).toBe('failed');
+  });
+
+  it('tells them of one whose recipe was gone when it began', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(), run = await approve(f, ask()), claim = f.runtime.claim.bind(f.runtime);
+    vi.spyOn(f.runtime, 'claim').mockImplementationOnce(async (...args) => {
+      const claimed = await claim(...args);
+      f.sources.recipes.delete(fixtureRecipe.recipe_id);
+      return claimed;
+    });
+    f.clock.now = dueAt; await tick(f); await tick(f);
+    expect(f.received).toEqual([]);
+    expect(heard()).toEqual([{ title: 'Reviewed mail failed', link_url: page(run),
+      text: 'You approved this run in advance. Something it depends on changed after it was shown, so it was stopped there.' }]);
+    expect(row()).toMatchObject({ last_status: 'error', last_error: 'Something it depends on changed after it was shown, so it was stopped there.' });
+  });
+
+  it('tells them when something it depends on changed after their yes', async () => {
+    const { f, dueAt, ask, heard } = await scheduled(), run = await approve(f, ask());
+    f.sources.recipes.save({ ...f.sources.recipes.get(fixtureRecipe.recipe_id)!, steps: [] }, 'core', 'inline');
+    f.clock.now = dueAt; await tick(f); await tick(f);
+    expect(f.received).toEqual([]);
+    expect(heard()).toEqual([{ title: 'Reviewed mail did not run', link_url: page(run),
+      text: 'You approved this run in advance. Something it depends on changed after it was shown, so it did not run.' }]);
+    expect(await f.storage.repository.inspect(run.proposal_id)).not.toHaveProperty('begun');
+  });
+
+  it.each(['not answered', 'declined', 'taken back', 'schedule paused', 'from a backup', 'stopped', 'stopped before it could answer'] as const)('says nothing when it was their own doing: %s', async what => {
+    const { f, dueAt, ask, heard } = await scheduled();
+    const pending = await f.service.prepare(ask(), f.origin);
+    if (what !== 'not answered') {
+      await f.storage.repository.decide({ ...await f.decision(pending.proposal_id), ...(what === 'declined' ? { decision: 'deny' as const } : {}) }, f.responder);
+    }
+    if (what === 'taken back') {
+      const { grant } = await f.storage.repository.inspect(pending.proposal_id);
+      await f.storage.repository.revoke({ grant_id: grant!.grant_id, expected_revision: grant!.revision, request_id: randomUUID() }, f.responder);
+    }
+    if (what === 'schedule paused') f.sources.schedules.set({ ...f.sources.schedules.get(schedule_id)!, enabled: false });
+    if (what === 'from a backup') f.storage.repository.invalidateRestoredLineage();
+    if (what.startsWith('stopped')) {
+      f.clock.now = dueAt;
+      const { target } = await f.storage.repository.loadExecution(pending.future_execution_ref);
+      const claimed = await f.runtime.claim({ future_execution_ref: pending.future_execution_ref, occurrence_key: `due:${dueAt}`,
+        occurrence_sequence: target.qualifying_sequence + 1 });
+      await f.runtime.execute(claimed.handle, async () => {
+        if (what !== 'stopped') throw new RpcError('run_killed', 'The run was stopped.', 409);
+        return stoppedRun;
+      }, async () => { throw new Error('no parent'); }).catch(() => undefined);
+    }
+    f.clock.now = what === 'not answered' ? dueAt + 2 * HOUR : dueAt + 900_001; await tick(f); await f.composed!.outbox.drain();
+    expect((await f.storage.repository.inspect(pending.proposal_id)).execution_status).not.toBe('active');
+    expect(heard()).toEqual([]);
+  });
+  /** The engine's answer for a run that was killed, by the owner or by the restart. */
+  const stoppedRun = { recipe_id: fixtureRecipe.recipe_id, recipe_hash: 'killed', success: false, output: { render: [], sidebar: [] }, steps: [],
+    duration_ms: 1, validation_issues: [], errors: [{ code: 'run_killed', message: 'The run was stopped.' }], run_terminated: 'killed' as const };
+
+  it('tells them, once Recued is back, of one that the restart cut off after it had done something', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.clock.now += 60_000;
+    const { target } = await f.storage.repository.loadExecution(run.future_execution_ref);
+    const claimed = await f.runtime.claim({ future_execution_ref: run.future_execution_ref, occurrence_key: `due:${target.due_at}`,
+      occurrence_sequence: target.qualifying_sequence + 1 });
+    let stopping = true; f.execution.isDraining = () => stopping;
+    await f.runtime.execute(claimed.handle, async () => {
+      f.db.prepare("UPDATE preapproval_members SET state='succeeded' WHERE rowid=(SELECT min(rowid) FROM preapproval_members)").run();
+      return stoppedRun;
+    }, async () => { throw new Error('no parent'); });
+    await f.composed!.outbox.drain();
+    expect(heard(), 'a message sent now could be lost').toEqual([]);
+    stopping = false; f.clock.now += 60_001; await tick(f);
+    expect(heard()).toEqual([{ title: 'Reviewed mail was only partly done', link_url: page(run),
+      text: 'You approved this run in advance. The run was stopped before it finished.' }]);
+  });
+
+  it.each(['its answer was lost', 'they stopped it with an action on its way'] as const)('asks them to check one that Recued cannot tell the end of: %s', async what => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.clock.now += 60_000;
+    if (what === 'its answer was lost') f.provider.dropResponse = true;
+    else {
+      const { target } = await f.storage.repository.loadExecution(run.future_execution_ref);
+      const claimed = await f.runtime.claim({ future_execution_ref: run.future_execution_ref, occurrence_key: `due:${target.due_at}`,
+        occurrence_sequence: target.qualifying_sequence + 1 });
+      await f.runtime.execute(claimed.handle, async () => ({ ...stoppedRun, errors: [{ code: 'ACTION_DELIVERY_UNCERTAIN', message: 'It may have gone out.' }] }),
+        async () => { throw new Error('no parent'); });
+    }
+    await tick(f); await tick(f);
+    expect(heard()).toEqual([{ title: 'Reviewed mail needs checking', link_url: page(run),
+      text: 'You approved this run in advance. Recued cannot tell whether one of its actions went through, so it was stopped there.' }]);
+  });
+
+  it('asks them to check after they put a backup in place that was made with an action on its way', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.clock.now += 60_000;
+    const { repository, workers } = f.storage, { target, members } = await repository.loadExecution(run.future_execution_ref);
+    await repository.claimMember(await repository.claimRun({ future_execution_ref: run.future_execution_ref, run_id: 'before-the-backup',
+      worker_id: workers.worker_id, occurrence_key: `due:${target.due_at}`, occurrence_sequence: target.qualifying_sequence + 1 }), members[0]!);
+    repository.invalidateRestoredLineage();
+    await tick(f); await tick(f);
+    expect(heard()).toEqual([{ title: 'Reviewed mail needs checking', link_url: page(run),
+      text: 'You approved this run in advance. Recued cannot tell whether one of its actions went through, so it was stopped there.' }]);
+  });
+
+  it.each(['refused', 'not answered in time', 'refused after what they said yes to had gone out', 'nobody can tell'] as const)('tells them of one that had to ask again on its way: %s', async what => {
+    const { f, dueAt, ask, heard, row } = await scheduled(true), run = await approve(f, ask());
+    f.execution.preflightNotifier = f.block;
+    f.clock.now = dueAt; await tick(f);
+    expect(heard()).toEqual([]);
+    const late = what === 'not answered in time';
+    if (late) f.clock.now = dueAt + 900_001;
+    else { if (what === 'nobody can tell') f.provider.dropResponse = true; else f.provider.refuseFrom = what === 'refused' ? 1 : 2; await sayYes(f); }
+    await tick(f); await tick(f);
+    const why = late ? 'Its time ran out before it was done.' : what !== 'nobody can tell' ? expect.stringContaining('The invoice is closed.') : unclear;
+    expect(heard()).toEqual([{ link_url: page(run), text: what === 'nobody can tell' ? `You approved this run in advance. ${turnedOff}` : typeof why === 'string' ? `You approved this run in advance. ${why}` : why,
+      title: `Reviewed mail ${late ? 'did not finish' : what === 'refused' ? 'failed' : what === 'nobody can tell' ? 'needs checking' : 'was only partly done'}` }]);
+    expect(row()).toMatchObject({ enabled: what !== 'nobody can tell', last_status: 'error', last_error: why });
+    // Its page does not say that it did not run.
+    expect((await f.storage.repository.inspect(run.proposal_id)).begun).toBe(true);
+  });
+
+  const unclear = 'Recued cannot tell whether one of its actions went through, so it was stopped there.';
+  const turnedOff = `${unclear} Recued turned this automation off: turn it on again when you have checked.`;
+
+  // 2027-01-01, the owner: *"fix it"*. Until then the schedule stayed tied to that run for good: they could neither turn it on again nor
+  // approve another run.
+  it('turns a schedule off when nobody can tell how its run ended, says so, and leaves the rest to them', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(false, { consecutive_failures: 1 }), run = await approve(f, ask());
+    f.provider.dropResponse = true;
+    f.clock.now = dueAt; await tick(f); await tick(f);
+    const message = { title: 'Reviewed mail needs checking', link_url: page(run), text: `You approved this run in advance. ${turnedOff}` };
+    expect(heard()).toEqual([message]);
+    expect(row()).toMatchObject({ enabled: false, last_run_at: dueAt, last_status: 'error', last_error: unclear, consecutive_failures: 2 });
+    f.provider.dropResponse = false; f.clock.now += 60_000;
+    const next = ask(dueAt + HOUR), done = f.received.length;
+    await approve(f, { ...next, activation: { ...next.activation, expected_revision: f.composed!.scheduleStatus(schedule_id)!.lifecycle_revision! } } as PreparePreapproval);
+    f.clock.now = dueAt + HOUR; await tick(f);
+    expect(f.received).toHaveLength(done + 2);
+    expect(row()).toMatchObject({ enabled: false, last_status: 'success', last_error: null, consecutive_failures: 0 });
+    f.sources.schedules.updateRun(schedule_id, { enabled: true });
+    expect(f.composed!.scheduleStatus(schedule_id)).toEqual({ enabled: true, lifecycle_revision: expect.any(Number) });
+    expect(await f.storage.repository.inspect(run.proposal_id))
+      .toMatchObject({ execution_status: 'in_doubt', status_reason: 'preapproval_in_doubt', automation_left_off: true });
+    expect(heard()).toEqual([message]);
+  });
+
+  it('tells them, once, of one that ended so before it told anyone, and frees its schedule', async () => {
+    const { f, dueAt, ask, heard, row } = await scheduled(), run = await approve(f, ask());
+    f.clock.now = dueAt;
+    const { target } = await f.storage.repository.loadExecution(run.future_execution_ref);
+    const { handle } = await f.runtime.claim({ future_execution_ref: run.future_execution_ref, occurrence_key: `due:${dueAt}`, occurrence_sequence: target.qualifying_sequence + 1 });
+    await f.runtime.execute(handle, async () => ({ ...stoppedRun, errors: [{ code: 'ACTION_DELIVERY_UNCERTAIN', message: 'It may have gone out.' }] }), async () => { throw new Error('no parent'); });
+    f.db.exec("DELETE FROM preapproval_outbox WHERE kind='end_said'; UPDATE preapproval_outbox SET state='done'");
+    f.clock.now += 90 * 24 * HOUR; await restarted(f);
+    for (let n = 0; n < 2; n += 1) { f.clock.now += 61_000; await tick(f); }
+    expect(heard()).toEqual([{ title: 'Reviewed mail needs checking', link_url: page(run), text: `You approved this run in advance. ${turnedOff}` }]);
+    expect(row()).toMatchObject({ enabled: false, last_error: unclear, next_run_at: expect.any(Number) });
+    expect(row().next_run_at).toBeGreaterThan(f.clock.now);
+  });
+
+  it('tells them when it was skipped over an old copy of its mailbox', async () => {
+    const { f, dueAt, ask, heard } = await scheduled(false, { mailbox_sync: { slug: 'support', incarnation: 'support-v1', max_age_minutes: 30 } });
+    f.execution.scheduleMailboxSync = () => ({ incarnation: 'support-v1', healthy: true, initial_sync_complete: true, last_synced_at: dueAt - HOUR });
+    const run = await approve(f, ask());
+    f.clock.now = dueAt; await tick(f);
+    expect(f.received).toEqual([]);
+    expect(heard()).toEqual([{ title: 'Reviewed mail did not run', link_url: page(run),
+      text: 'You approved this run in advance. Skipped: the mailbox was not up to date when it was due.' }]);
+  });
+
+  // Until an event comes, nothing is lost: the next starts a run as usual.
+  it.each([['no event came', []], ['they paused it', []],
+    ['the event came and its time passed', ['Recued could not start it in time, for example because the computer was asleep.']],
+    ['the event was too large', ['It came to more than the yes covered, so it was stopped.']],
+  ] as const)('tells them of an event that started no run, once: %s', async (what, why) => {
+    const f = await fixture('ask', false, true), heard = listen(f), driver = f.execution.preapprovalDriver!, trigger_id = 'order-changed';
+    f.sources.triggers.create({ trigger_id, recipe_id: fixtureRecipe.recipe_id, publisher_id: 'core', pattern: 'data.test.live.item.updated',
+      enabled: true, created_at: f.clock.now });
+    const run = await approve(f, { ...f.request(), activation: { kind: 'next_trigger', trigger_id, expected_revision: 1 } });
+    const event = { platform: 'test', slug: 'live', entity_type: 'item', event_kind: 'updated', record_id: 'order-1', at: f.clock.now,
+      record: { id: 'order-1', body: what === 'the event was too large' ? 'x'.repeat(f.service.capabilities().limits.plan_bytes + 1) : '' } } as WarehouseEvent;
+    if (what !== 'no event came') driver.captureTrigger(f.sources.triggers.get(trigger_id)!, event);
+    if (what === 'they paused it') f.sources.triggers.update(trigger_id, { enabled: false });
+    f.clock.now += 120_001; await driver.tickTriggers();
+    for (let n = 0; n < 2; n += 1) { f.clock.now += 61_000; await tick(f); }
+    expect((await f.storage.repository.inspect(run.proposal_id)).execution_status).not.toBe('active');
+    expect(heard()).toEqual(why.map(text => ({ title: 'Reviewed mail did not run', text: `You approved this run in advance. ${text}`, link_url: page(run) })));
+  });
+
+  /** The run's own answer, changed before anyone reads it. */
+  const answering = ({ runtime }: F, change: () => object) => {
+    const changed = (dispatch: () => Promise<ExecuteResponse>) => async () => {
+      const result = await dispatch();
+      return stampExecuteResponseAuditRun({ ...result, ...change() }, executeResponseAuditRunId(result));
+    };
+    const execute = runtime.execute.bind(runtime), candidate = runtime.executeCandidate.bind(runtime);
+    vi.spyOn(runtime, 'execute').mockImplementationOnce((handle, dispatch, parent) => execute(handle, changed(dispatch), parent));
+    vi.spyOn(runtime, 'executeCandidate').mockImplementationOnce((handle, dispatch) => candidate(handle, changed(dispatch)));
+  };
+  /** A recipe that starts on an event or by a timer, and what its automation tells the owner (D-268): `byItself`. */
+  const automation = async (starts: 'on an event' | 'by a timer', holdFirst = false, timerOn = false) => {
+    const f = await fixture('ask', holdFirst, true), heard = listen(f), byItself: NotificationMessage[] = [];
+    const recipe_id = fixtureRecipe.recipe_id, publisher_id = 'core', trigger_id = 'order-changed', dish_id = 'dsh_auto', driver = f.execution.preapprovalDriver!;
+    const onAutomationFailure = (notice: NotificationMessage) => { byItself.push(notice); };
+    const onEvent = () => {
+      f.sources.triggers.create({ trigger_id, recipe_id, publisher_id, pattern: 'data.test.live.item.updated', enabled: true, created_at: f.clock.now });
+      const bus = createWarehouseEventBus(), { dispatcher } = composeEventTriggers({ db: f.db, warehouseBus: bus, executeDeps: f.execution,
+        auditLog: f.execution.auditLog, eventBus: undefined, localManifestStore: undefined, onAutomationFailure })!;
+      onTestFinished(async () => { dispatcher.dispose(); await dispatcher.drained(); bus.dispose(); });
+      const event = () => ({ platform: 'test', slug: 'live', entity_type: 'item', event_kind: 'updated', record_id: 'order-1', at: f.clock.now,
+        record: { id: 'order-1' } }) as WarehouseEvent;
+      return { activation: { kind: 'next_trigger' as const, trigger_id }, status: () => f.composed!.triggerStatus(trigger_id)!,
+        why: () => f.sources.triggers.get(trigger_id)!.last_error, turnOn: () => { f.sources.triggers.update(trigger_id, { enabled: true }); },
+        start: async () => { bus.emit(event()); await dispatcher.drained(); },
+        unheard: () => driver.executeTrigger({ recipe_id }, driver.captureTrigger(f.sources.triggers.get(trigger_id)!, event())!) };
+    };
+    const byTimer = async () => {
+      f.sources.recipes.save({ ...f.sources.recipes.get(recipe_id)!, auto_run: { interval_ms: 60_000, default_enabled: false } }, publisher_id, 'inline');
+      f.sources.dishes.set({ dish_id, recipe_id, publisher_id, name: '', is_default: true, config_overlay: {}, enabled: true, created_at: 1 });
+      f.sources.autoRun.setEnabled(dish_id, recipe_id, timerOn);
+      const circuitStore = createCircuitBreakerStore(f.db);
+      const timer = createServerAutoRunScheduler({ recipeStore: f.sources.recipes, executeDeps: f.execution, settingsStore: f.sources.autoRun,
+        circuitStore, now: () => f.clock.now, onAutomationFailure });
+      f.execution.waitedRunEnded = { auto_run: timer.waitedRunEnded! };
+      return { activation: { kind: 'next_auto_run' as const, recipe_id, publisher_id, dish_id }, status: () => f.composed!.autoRunStatus(dish_id)!,
+        why: () => circuitStore.get(dish_id)?.last_failure_reason, turnOn: () => { f.sources.autoRun.setEnabled(dish_id, recipe_id, true); },
+        start: async () => { await timer.refreshRoster(); timer.roster.get(dish_id)!.next_run_at = f.clock.now; await timer.tick(); },
+        unheard: () => driver.executeAutoRun({ recipe_id, dish_id, trigger_source: 'auto_run' }, false) };
+    };
+    const { activation, status, ...rest } = starts === 'on an event' ? onEvent() : await byTimer();
+    return { f, heard, byItself, status, ...rest,
+      next: () => approve(f, { ...f.request(), activation: { ...activation, expected_revision: status().lifecycle_revision! } }),
+      /** The approvals wait until the automation has had its say. */
+      later: async () => { for (let n = 0; n < 3; n += 1) { f.clock.now += 61_000; await tick(f); } } };
+  };
+  const refusal = ['Reviewed mail failed', expect.stringContaining('The invoice is closed.')], partly = 'Reviewed mail was only partly done';
+  const check = { success: false, errors: [{ code: 'RECIPE_GUARD_TRIGGERED', message: 'No invoice is open.' }] };
+  const held = { success: false, errors: [{ code: 'MAIL_AUTOMATION_PAUSED', message: 'Email skipped. Automated email is paused.' }] };
+  const killed = { success: false, run_terminated: 'killed', errors: [{ code: 'run_killed', message: 'The run was stopped.' }] };
+  const noItem = { steps: [{ id: 'a', foreach: { items: 2, failed: 2 } }] }, noFile = { steps: [{ id: 'a', foreach: { items: 3, failed: 1, files_unsaved: 1 } }] };
+  // D-268 keeps some ends to itself: a further failure in a row, a stop by the restart. And it knows of none that it never got the answer
+  // of. Here each took a yes of its own, so the approvals tell those. What D-268 told is not said twice.
+  describe.each(['on an event', 'by a timer'] as const)('of one that starts %s', starts => {
+    it.each<[string, string[], unknown[][]]>([
+      ['it worked', [], []], ['they stopped it', [], []],
+      ['it failed', ['Reviewed mail failed'], []], ['another one failed after it', ['Reviewed mail failed'], [refusal]],
+      ['every item was refused', ['Reviewed mail failed'], []], ['a file was not saved', ['Reviewed mail did not save every file'], []],
+      ['its own check stopped it', [], []],
+      ['its email was held back', [], [[partly, expect.stringContaining('Automated email is paused.')]]],
+      ['a restart cut it off', [], [[partly, expect.stringContaining('The run was stopped before it finished.')]]],
+      ['its time ran out as it began', [], [['Reviewed mail failed', expect.stringContaining('Its time ran out before it was done.')]]],
+      ['something changed as it began', [], [['Reviewed mail failed', expect.stringContaining('Something it depends on changed after it was shown')]]],
+      ['Recued broke off before its automation had heard', [], [refusal]],
+      ['it failed after it had waited', ['Reviewed mail failed'], []],
+      ['a file was not saved after it had waited', ['Reviewed mail did not save every file'], []],
+      ['it broke off after it had waited', [], [[partly, expect.stringContaining('The history could not be written.')]]],
+      // The one exception: what it threw names no run. One says that the automation is off now, the other that this run failed.
+      ['it broke off', ['Reviewed mail has stopped'], [[partly, expect.stringContaining('The history could not be written.')]]],
+    ])('once: %s', async (what, its, approvals) => {
+      const waits = what.endsWith('had waited'), begins = what.endsWith('as it began'), a = await automation(starts, waits), { f } = a;
+      let stopping = false; f.execution.isDraining = () => stopping;
+      await a.next();
+      if (/ failed$| failed after it$|had heard$/u.test(what)) f.provider.refuseFrom = 1;
+      const breaksOff = () => { throw new Error('The history could not be written.'); };
+      const answer = what === 'its own check stopped it' ? check : what === 'its email was held back' ? held : what === 'every item was refused' ? noItem
+        : what === 'a file was not saved' ? noFile : what === 'they stopped it' || what === 'a restart cut it off' ? killed : undefined;
+      if (answer) answering(f, () => { stopping = what === 'a restart cut it off'; return answer; });
+      if (what === 'it broke off') answering(f, breaksOff);
+      if (begins) {
+        const meanwhile = <T>(claimed: T): T => {
+          if (what.startsWith('its time')) { f.clock.now += 120_001; f.storage.repository.expire(); } else changeRecipe(f);
+          return claimed;
+        };
+        const claim = f.runtime.claim.bind(f.runtime), qualify = f.runtime.qualifyAutoRun.bind(f.runtime);
+        vi.spyOn(f.runtime, 'claim').mockImplementationOnce(async (...args) => meanwhile(await claim(...args)));
+        vi.spyOn(f.runtime, 'qualifyAutoRun').mockImplementationOnce(async (...args) => meanwhile(await qualify(...args)));
+      }
+      if (what.endsWith('had heard')) await a.unheard().catch(() => undefined); else await a.start();
+      if (waits) {
+        if (what.startsWith('it failed')) f.provider.refuseFrom = 1; else answering(f, what.startsWith('a file') ? () => noFile : breaksOff);
+        await sayYes(f).catch(() => undefined);
+      }
+      expect(a.heard(), 'its automation speaks first').toEqual([]);
+      stopping = false; await a.later();
+      if (what.startsWith('another')) { await a.next(); await a.start(); await a.later(); }
+      // A timer gets the answer of one that was stopped as it began, an event's start does not.
+      const answered = begins && starts === 'by a timer';
+      expect(a.byItself.map(({ title }) => title)).toEqual(answered ? ['Reviewed mail has stopped'] : its);
+      expect(a.heard().map(({ title, text }) => [title, text])).toEqual(answered ? [] : approvals);
+    });
+  });
+
+  // D-268 would count it as any failure: "will stop this automation if it fails 4 more times", of one that is off. And of a run that went
+  // well after all it says nothing.
+  it.each((['on an event', 'by a timer'] as const).flatMap(starts => ([
+    ['as it ended', undefined], ['as it ended, whatever it says went wrong', { success: false, errors: [{ code: 'X', message: 'It took too long.' }] }],
+    ['as it ended, though its recipe went on', { success: true, errors: [], steps: noFile.steps }], ['after it had waited for them', undefined],
+  ] as const).map(([when, answer]) => [starts, when, answer] as const)))(
+    'turns off what starts %s when nobody can tell how its run ended, and says so itself: %s', async (starts, when, answer) => {
+      const waits = when.startsWith('after'), a = await automation(starts, waits, true), { f } = a, run = await a.next();
+      if (answer) answering(f, () => answer);
+      f.provider.dropResponse = !waits; await a.start();
+      if (waits) { f.provider.dropResponse = true; await sayYes(f).catch(() => undefined); }
+      await a.later();
+      const message = { title: 'Reviewed mail needs checking', link_url: page(run), text: `You approved this run in advance. ${turnedOff}` };
+      expect(a.byItself).toEqual([]);
+      expect(a.heard()).toEqual([message]);
+      expect([a.status(), a.why()]).toEqual([{ enabled: false, lifecycle_revision: expect.any(Number) }, unclear]);
+      if (waits) return;
+      f.provider.dropResponse = false; const done = f.received.length;
+      await a.next(); await a.start(); await a.later();
+      expect(f.received).toHaveLength(done + 2);
+      expect(a.status()).toMatchObject({ enabled: false });
+      a.turnOn();
+      expect(a.status()).toEqual({ enabled: true, lifecycle_revision: expect.any(Number) });
+      expect([a.byItself, a.heard()]).toEqual([[], [message]]);
+    });
+
+  it('tells them once after a crash, in its own words', async () => {
+    const f = await fixture('ask', false, true), heard = listen(f), run = await approve(f);
+    f.clock.now += 60_000;
+    const { target } = await f.storage.repository.loadExecution(run.future_execution_ref);
+    await f.runtime.claim({ future_execution_ref: run.future_execution_ref, occurrence_key: `due:${target.due_at}`, occurrence_sequence: target.qualifying_sequence + 1 });
+    f.db.prepare("UPDATE preapproval_members SET state='succeeded' WHERE rowid=(SELECT min(rowid) FROM preapproval_members)").run();
+    vi.spyOn(f.storage.workers, 'status').mockReturnValue('gone');
+    await f.storage.repository.recoverInterruptedRuns(f.storage.workers.worker_id);
+    await tick(f); await tick(f);
+    expect(heard()).toEqual([{ title: 'Reviewed mail was only partly done', link_url: page(run),
+      text: 'You approved this run in advance. Recued could not find where it had stopped, so it does not go on.' }]);
   });
 });

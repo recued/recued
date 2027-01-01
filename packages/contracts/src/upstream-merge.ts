@@ -403,10 +403,8 @@ export interface UpstreamMergeDescribeResponse {
    *  documented merge rules will keep (HubSpot has these documented;
    *  Salesforce best-effort with `winner: 'unknown'`). */
   field_outcomes: UpstreamMergeFieldOutcome[];
-  /** Vendor's documented merge semantics in plain text — e.g. *"HubSpot
-   *  will absorb contact A into contact B. All deals, engagements, notes,
-   *  custom properties from A move to B. A is deleted in HubSpot. This
-   *  cannot be undone."* Surfaced verbatim in the modal. */
+  /** Vendor's documented merge semantics in plain text. Surfaced
+   *  verbatim in the modal. */
   vendor_semantics_summary: string;
   /** True when the object type has an upstream-merge API; false for
    *  the Salesforce contact degraded path. The modal renders a "merge
@@ -428,8 +426,7 @@ export interface UpstreamMergeFieldOutcome {
   survivor_value: unknown;
   loser_value: unknown;
   winner: 'survivor' | 'loser' | 'unknown';
-  /** Optional human-readable rationale — populated for HubSpot per the
-   *  documented "most-recent value wins" rule. */
+  /** Optional human-readable rationale. */
   reason?: string;
 }
 

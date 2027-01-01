@@ -37,7 +37,7 @@ import {
 
 import type { MailCollection } from '../collections/mail/mail-collection.js';
 import { mergeStandardsFacts } from './fact-writer.js';
-import { conditionsMayHold, runRulesPass, type MailFactSourceEmail } from './rules-pass.js';
+import { conditionsMayHold, runRulesPass, type MailFactSourceEmail, type SignatureSeen } from './rules-pass.js';
 import { looksLikeSecurityNotice } from './security-notice.js';
 import { readAsSent } from './owner-request.js';
 import { runStandardsPass, type MailFactEnvelope } from './standards-pass.js';
@@ -62,6 +62,8 @@ export interface TemplatePreviewDeps extends StoredEmailDeps {
   readonly mailboxes: () => readonly MailCollection[];
   /** The standards types the owner switched off (ruling 10). */
   readonly standardsOff: () => ReadonlySet<string>;
+  /** D-444 §10.3 — the lines the owner has seen an address sign with. */
+  readonly signatureSeen?: SignatureSeen;
 }
 
 export type PreviewSource =
@@ -126,7 +128,7 @@ const sampleEnvelope = (): MailFactEnvelope => ({
 
 /** The template's reading of one email, merged with the standards pass. */
 export const previewOne = (
-  deps: Pick<TemplatePreviewDeps, 'standardsOff'>,
+  deps: Pick<TemplatePreviewDeps, 'standardsOff' | 'signatureSeen'>,
   definition: MailTemplateDefinition,
   spec: MailFactTypeSpec,
   email: MailFactSourceEmail,
@@ -145,7 +147,7 @@ export const previewOne = (
       facts: [],
     };
   }
-  const outcome = runRulesPass(definition, spec, email);
+  const outcome = runRulesPass(definition, spec, email, deps.signatureSeen);
   const base = {
     ...(summary !== undefined ? { email: summary } : {}),
     read,

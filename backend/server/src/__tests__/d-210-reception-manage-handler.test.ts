@@ -338,6 +338,18 @@ describe('D-210 Appendix B — /reception/manage dispatch', () => {
     expect(JSON.stringify(env.accessLogs)).not.toContain(secret);
   });
 
+  it('shows the times again when the page had been open for too long, and the link still works', async () => {
+    env = buildEnv();
+    const secret = issue(), slot = (await getManageForm(env, secret)).body.match(SLOT_RE)![1]!;
+    const late = await postManageForm(env, secret, 'a-nonce-that-has-run-out', slot);
+    expect(late.statusCode).toBe(403);
+    expect(late.body).toContain('This page was out of date. Please choose your new time again.');
+    expect(env.runCalls).toHaveLength(0);
+    expect(env.accessLogs.at(-1)).toMatchObject({ action_taken: 'reject', outcome: 'rejected' });
+    expect((await postManageForm(env, secret, late.body.match(NONCE_RE)![1]!, slot)).body).toContain('sent for approval');
+    expect(env.runCalls).toHaveLength(1);
+  });
+
   it('refreshes a reschedule form after its chosen date is closed', async () => {
     env = buildEnv();
     const secret = issue(), initial = await getManageForm(env, secret);

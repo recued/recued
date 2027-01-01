@@ -57,6 +57,34 @@ describe('a suggestion, before its owner answers', () => {
     expect([w.owned.state.dishes.length, w.owned.state.schedules.length, links(w)]).toEqual([1, 1, [['dsh_remind', undefined, undefined]]]);
   });
 
+  it('says where it can get in the way of another automation, as the app does before a change made there', async () => {
+    const w = stocked(); const TWICE = '“Remind late payers” also sets the status of the same invoice. The last one to run decides.';
+    w.owned.state.ways = [TWICE, '“Thank clients who paid” answers new emails too. Whoever wrote can get two answers.'];
+    const { asked } = await says(w, { do: 'add', automation: 'Chase again', settings: { days: 14 }, when: '0 9 * * 1-5', why: WHY });
+    const read = Object.entries(w.state.shown[0]!);
+    expect(read.slice(-2)).toEqual([['Can get in the way', w.owned.state.ways.join('\n')], ['Why', WHY]]);
+    // As a yes would leave it: on, with all its settings and its first times.
+    expect(w.owned.state.compared).toEqual([{ recipe_id: 'chase-again', settings: { days: 14, mailbox: 'work' }, on: true, times: { on: true } }]);
+    // ⛔ They saw to the other one before they answered: their yes still does what they read.
+    w.owned.state.ways = [];
+    await answered(w, { asked: asked! });
+    expect(dish(w, 'dsh_made1')).toMatchObject({ enabled: true, config_overlay: { days: 14 } });
+  });
+
+  it('⛔ a comparison that fails holds up nothing, and a goal\'s log says so', async () => {
+    const w = stocked(); w.owned.state.ways = new Error('no recipe');
+    const { asked } = await says(w, { do: 'change', automation: 'Remind late payers', settings: { days_overdue: 14 }, when: '0 8 * * 1', why: WHY });
+    expect(asked).toBeDefined(); expect(w.state.shown[0]).not.toHaveProperty('Can get in the way');
+    expect(w.state.log).toContain('a suggestion could not be compared with the other automations');
+    expect(w.owned.state.compared).toEqual([{ recipe_id: 'remind-late', dish_id: 'dsh_remind', settings: { days_overdue: 14 }, times: { schedule_id: 'sch_dsh_remind', on: true } }]);
+  });
+
+  it('compares nothing for one that is switched off, or a prompt they scheduled', async () => {
+    const w = stocked(); w.owned.state.ways = ['Never read.'];
+    await says(w, { do: 'switch_off', automation: 'Remind late payers', why: WHY });
+    expect(w.state.shown[0]).toMatchObject({ Why: WHY }); expect(w.owned.state.compared).toEqual([]);
+  });
+
   it('a change is shown beside what it was; one the owner switched off is said to stay off', async () => {
     const w = stocked(); w.owned.state.allowed['remind-late'] = ['mark the invoice as reminded'];
     expect(await says(w, { do: 'change', automation: 'Remind late payers', settings: { days_overdue: 14, Tone: 'firm' }, when: '0 9 * * 1', why: WHY })).toHaveProperty('asked');

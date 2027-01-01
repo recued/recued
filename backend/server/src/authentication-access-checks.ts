@@ -11,6 +11,7 @@ import { connectionAccessAuthority } from './connection-access-evidence.js';
 import { decodeAuthFromStorage, encodeAuthForStorage } from './connection-auth-storage.js';
 import { createFileSourceConnectionResolver } from './file-source-connection-resolver.js';
 import { assertPersistedOAuthAccess } from './native-oauth-renewal.js';
+import { refusesSignIn } from './sign-in-refusal.js';
 import { sourceIdConnectionName } from './work-entity-source-boot.js';
 import { collectionOAuthSourceName } from './collection-oauth-sources.js';
 import type { CollectionInstanceStore } from './collections/instance-store.js';
@@ -99,13 +100,15 @@ export const createAuthenticationAccessChecks = (deps: {
           injectConnectionApiAuth(cred.auth, headers, destination, { method: 'GET', nowMs: now() });
           response = await fetchImpl(destination, { ...request, headers });
         }
+        const denied = await refusesSignIn(response, now());
         await response.body?.cancel().catch(() => {}); if (signal?.aborted) throw new Error('Access check cancelled'); await assertCurrent();
-        if (!response.ok || response.redirected) return [{ kind: 'api_read', status: [401, 403].includes(response.status) ? 'failed' : 'unconfirmed',
-          reason: [401, 403].includes(response.status) ? 'access_rejected' : 'inconclusive' }, unknownWrites];
+        if (!response.ok || response.redirected) return [{ kind: 'api_read', status: denied ? 'failed' : 'unconfirmed',
+          reason: denied ? 'access_rejected' : 'inconclusive' }, unknownWrites];
         // A public endpoint cannot prove that these credentials work.
         const control = await fetchImpl(url, { ...request, signal: boundedSignal() });
+        const protectedRead = await refusesSignIn(control, now());
         await control.body?.cancel().catch(() => {}); await assertCurrent();
-        return [{ kind: 'api_read', ...([401, 403].includes(control.status) && !control.redirected
+        return [{ kind: 'api_read', ...(protectedRead && !control.redirected
           ? { status: 'passed' as const } : { status: 'unconfirmed' as const, reason: 'inconclusive' as const }) }, unknownWrites];
       } };
   };

@@ -190,11 +190,13 @@ export const describeMailFactTrigger = (
     : `${withIndefiniteArticle((spec?.name ?? humanizeFactName(type.replace(/^custom_/, ''))).toLowerCase())} read from mail`];
   const watched = (trigger.fields ?? []).filter((field) => field !== MAIL_FACT_LAST_EMAIL_AT);
   const everyEmail = (trigger.fields ?? []).includes(MAIL_FACT_LAST_EMAIL_AT);
-  parts.push(watched.length > 0
+  const tests = Object.entries(trigger.filter ?? {}).map(([key, value]) => [key.replace(/^record\./, ''), value] as const);
+  // The one value it watches is the one it compares: it starts when that value becomes what it must be.
+  const becomes = watched.length === 1 && !everyEmail ? tests.find(([field]) => field === watched[0]) : undefined;
+  if (becomes === undefined) parts.push(watched.length > 0
     ? `when ${watched.map((field) => humanizeFactName(field).toLowerCase()).join(' or ')} changes${everyEmail ? ' or a new email arrives' : ''}`
     : everyEmail ? 'on every new email about it' : 'on every change');
-  for (const [key, value] of Object.entries(trigger.filter ?? {})) {
-    const field = key.replace(/^record\./, '');
+  for (const [field, value] of becomes === undefined ? tests : [becomes, ...tests.filter((test) => test !== becomes)]) {
     if (field === 'template') {
       // A narrowing to a template that is off, or gone, can wait forever: say so.
       const template = templates?.find((candidate) => candidate.template_id === value);
@@ -211,7 +213,8 @@ export const describeMailFactTrigger = (
         ? (value ? 'yes' : 'no')
         : kinds.get(field) === 'enum' ? humanizeFactName(String(value)).toLowerCase()
           : typeof value === 'string' ? `“${value}”` : String(value);
-      parts.push(`only when ${humanizeFactName(field).toLowerCase()} is ${said}`);
+      const name = humanizeFactName(field).toLowerCase();
+      parts.push(field === becomes?.[0] ? `when ${name} becomes ${said}` : `only when ${name} is ${said}`);
     }
   }
   return parts.join(', ');

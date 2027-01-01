@@ -69,7 +69,7 @@ export interface DropUploadHandlerDeps {
   readonly now: () => number;
   readonly getDropLinkNonceStore?: () => DropLinkNonceStore;
   /** Trust `X-Forwarded-Proto` for the same-origin scheme check — true only
-   *  behind a trusted proxy (the dispatcher's `trustForwardedFor` toggle). */
+   *  behind a trusted proxy (the dispatcher's own `trustForwardedProto`). */
   readonly trustForwardedProto?: boolean;
 }
 

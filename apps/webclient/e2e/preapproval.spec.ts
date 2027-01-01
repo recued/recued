@@ -347,3 +347,40 @@ test('a lost decision response can be reconciled without another approval', asyn
   await expect(review).toContainText('Approved, not run yet');
   expect(await page.evaluate(() => window.__app.rpcCallCount('preapproval.decide'))).toBe(1);
 });
+
+// 2027-01-01, the owner: *"yes fix"*. Until then the page said "Approved, not run yet" until "Refresh" was pressed, and "Open" in a message
+// about its run did nothing there. When it reads, and when a message closes: `run-follow.test.ts` and `notify-toasts.test.ts`.
+test('the open page follows its run, and "Open" in a message about it leads to how it stands', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 640 });
+  await page.goto(`${BASE}#approvals/preapproval/pap_browser`);
+  const review = page.locator('[data-recued-preapproval-route]'), status = review.locator('[data-review-status]');
+  const reads = () => page.evaluate(() => window.__app.rpcCallCount('preapproval.get'));
+  const goesOn = (execution_status: string) => page.evaluate(value => {
+    const key = 'recued-test-preapproval', state = JSON.parse(sessionStorage.getItem(key)!);
+    state.decision.execution_status = value; sessionStorage.setItem(key, JSON.stringify(state));
+  }, execution_status);
+  const say = (event: object) => page.evaluate(value => window.__app.fireMessage({ type: 'server_event', event: { ...value, cursor: Date.now() } } as never), event);
+  const changed = { kind: 'reviewed_run_changed', proposal_id: 'pap_browser' };
+  // While it waits for their answer, what they have ticked stays as it is.
+  const box = review.getByRole('checkbox', { name: 'Record delivery' });
+  await box.uncheck();
+  const before = await reads(); await say(changed);
+  await expect.poll(reads).toBeGreaterThan(before);
+  await expect(box).not.toBeChecked(); await expect(box).toBeFocused();
+  await box.check(); await review.getByRole('button', { name: 'Say yes and schedule it' }).click();
+  await expect(status).toHaveText('Approved, not run yet');
+  await goesOn('running'); await say(changed);
+  await expect(status).toHaveText('Running now');
+  await goesOn('held');
+  await review.locator('article').last().scrollIntoViewIfNeeded(); await expect(status).not.toBeInViewport();
+  await say({ kind: 'notification.notify', title: 'It asks again', text: 'One more action needs your answer.', link_url: '#approvals/preapproval/pap_browser' });
+  const message = page.locator('[data-recued-notify-toast]');
+  await message.getByRole('link', { name: 'Open', exact: true }).click();
+  await expect(message).toHaveCount(0);
+  await expect(status).toHaveText('Waits for another answer');
+  await expect(status).toBeFocused(); await expect(status).toBeInViewport();
+  // What is said while the connection is lost never comes.
+  await goesOn('partial');
+  await page.evaluate(() => { window.__app.fireState('reconnecting'); window.__app.fireState('connected'); });
+  await expect(status).toHaveText('Partly done');
+});

@@ -202,8 +202,14 @@ export const SELLER_ORDER_PHASE_TRANSITIONS: Readonly<
    *  approve and nothing to deliver — issuing IS completing. Routing it through
    *  `approved`/`delivering` would be two transitions asserting review and
    *  delivery legs that do not exist. Document fulfilments keep their honest
-   *  three-step path; nothing forces them through this edge. */
-  fulfilling: ['approved', 'delivering', 'complete', 'needs_owner', 'cancelled', 'ambiguous', 'failed'],
+   *  three-step path; nothing forces them through this edge.
+   *
+   *  `fulfilling → refunded` is money that went back while the order was being
+   *  fulfilled: an issue that waits for the owner's yes waits here, and a pass must
+   *  not be given for a payment that is gone. Evidence-backed, as every way in. */
+  fulfilling: [
+    'approved', 'delivering', 'complete', 'needs_owner', 'cancelled', 'refunded', 'ambiguous', 'failed',
+  ],
   approved: ['delivering', 'needs_owner', 'failed'],
   delivering: ['complete', 'ambiguous', 'needs_owner', 'failed'],
   complete: ['refunded'],
@@ -486,6 +492,20 @@ export interface SellerOrder {
   /** When the pinned checkout expires. Pre-payment only — see the graph note. */
   readonly expires_at: number | null;
 }
+
+/** ── The event of a payment (D-196 §4.7) ─────────────────────────────────────
+ *
+ *  `data.paid_order.<provider>.<what it sells>.created`: an order was confirmed paid. Its `record_id` is the order's
+ *  handle, Recued's own, so a recipe it starts reads the order by it. Sent once per order, never for a renewal. */
+export const PAID_ORDER_EVENT_PLATFORM = 'paid_order' as const;
+
+/** What a paid order sells, as its event names it: access for a while (a one-time pass), access for as long as a
+ *  subscription runs (a plan), or anything else (a document, a quote). */
+export type PaidOrderSells = 'pass' | 'plan' | 'other';
+export const paidOrderSells = (order: Pick<SellerOrder, 'pricing_kind' | 'entitlement_key'>): PaidOrderSells => {
+  if (order.entitlement_key === null) return 'other';
+  return order.pricing_kind === 'fixed' ? 'pass' : order.pricing_kind === 'recurring' ? 'plan' : 'other';
+};
 
 /** ── Owner list surface (D-207 order-is-the-lifecycle) ───────────────────────
  *

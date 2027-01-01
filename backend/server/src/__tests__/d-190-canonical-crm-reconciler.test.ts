@@ -1,8 +1,9 @@
 /** D-190 (generic reconciler MS4) — buildCanonicalCrmReconciler tests.
  *
- *  The generic CRM reconciler: listUpdatedSince = one canonical poll → SlimRecord
- *  per projected record; toMeta = the canonical record IS the meta; hashOf =
- *  generic FNV-1a. Verified directly AND end-to-end through the REAL
+ *  The generic CRM reconciler: readStep = canonical polls → SlimRecord per
+ *  projected record; toMeta = the canonical record IS the meta; hashOf = generic
+ *  FNV-1a. A list longer than one poll: `d-437-crm-first-reading.test.ts`.
+ *  Verified directly AND end-to-end through the REAL
  *  `buildVendorReconciliationTask` harness + a REAL `CrmRecordMirrorStore` — so a
  *  pack CRM (Pipedrive here) mirrors EXACTLY like the bespoke hb/sf reconcilers. */
 
@@ -23,7 +24,7 @@ import {
   type CanonicalPollRunner,
 } from '../data/canonical-crm-reconciler.js';
 import type { CanonicalPollDeps, CanonicalPollOutcome } from '../watch/canonical-poll.js';
-import { buildVendorReconciliationTask } from '../housekeeping/reconciliation/vendor-reconciler.js';
+import { buildVendorReconciliationTask, type VendorReconciler } from '../housekeeping/reconciliation/vendor-reconciler.js';
 import {
   createEnrichmentStore,
   type EnrichmentStore,
@@ -73,9 +74,12 @@ const pipedriveConn = (name = 'acme-pipedrive'): ConnectionRecord => ({
   updated_at: 1,
 });
 
-const collect = async <T>(it: AsyncIterable<T>): Promise<T[]> => {
-  const out: T[] = [];
-  for await (const x of it) out.push(x);
+/** The records one step of a first reading brings. */
+const read = async (reader: VendorReconciler): Promise<CanonicalCrmSlimRecord[]> => {
+  const out: CanonicalCrmSlimRecord[] = [];
+  for await (const found of reader.readStep!(pipedriveConn(), { cursor: { kind: 'time', last_seen_at: 0 }, until: Infinity })) {
+    if ('record' in found) out.push(found.record as CanonicalCrmSlimRecord);
+  }
   return out;
 };
 
@@ -92,23 +96,12 @@ describe('D-190 MS4 — buildCanonicalCrmReconciler (direct)', () => {
       now: () => 9_000,
       runPoll: stubRunner(okPoll([canonicalDeal('1'), canonicalDeal('2')])),
     });
-    const slims = (await collect(recon.listUpdatedSince!(pipedriveConn(), 0, 200))) as CanonicalCrmSlimRecord[];
-    // listUpdatedSince composes the per-connection target_id <vendor>_<entity>_<connection>_<native>
+    const slims = await read(recon);
+    // readStep composes the per-connection target_id <vendor>_<entity>_<connection>_<native>
     // from the poll's RAW native id ('1'/'2') + the connection name ('acme-pipedrive').
     expect(slims.map((s) => s.id)).toEqual(['pipedrive_deal_acme-pipedrive_1', 'pipedrive_deal_acme-pipedrive_2']);
     expect(slims.every((s) => s.modified_at === 9_000)).toBe(true);
     expect(slims[0]!._record.name).toBe('Deal 1');
-  });
-
-  it('FULL walk — ignores the cursor (re-yields every record regardless)', async () => {
-    const recon = buildCanonicalCrmReconciler({
-      vendor: 'pipedrive', entity: 'deal', pollDeps: FAKE_POLL_DEPS, getPriorHashes: noPriorHashes,
-      runPoll: stubRunner(okPoll([canonicalDeal('d1'), canonicalDeal('d2')])),
-    });
-    // A high cursor would suppress everything in an incremental reconciler; the
-    // canonical poll is match-all, so all records still come back.
-    const slims = await collect(recon.listUpdatedSince!(pipedriveConn(), 9_999_999_999_999, 200));
-    expect(slims).toHaveLength(2);
   });
 
   it('self-filters against prior hashes — an unchanged record is skipped, a new one yields', async () => {
@@ -129,7 +122,7 @@ describe('D-190 MS4 — buildCanonicalCrmReconciler (direct)', () => {
       getPriorHashes: () => new Map([['pipedrive_deal_acme-pipedrive_d_same', priorHash]]),
       runPoll: stubRunner(okPoll([unchanged, fresh])),
     });
-    const slims = await collect(recon.listUpdatedSince!(pipedriveConn(), 0, 200));
+    const slims = await read(recon);
     expect(slims.map((s) => s.id)).toEqual(['pipedrive_deal_acme-pipedrive_d_new']); // d_same skipped (hash match)
   });
 
@@ -190,7 +183,7 @@ describe('D-190 MS4 — buildCanonicalCrmReconciler (direct)', () => {
       vendor: 'pipedrive', entity: 'deal', pollDeps: FAKE_POLL_DEPS, getPriorHashes: noPriorHashes,
       runPoll: stubRunner({ ok: false, kind: 'config', reason: 'no profile' }),
     });
-    expect(await collect(recon.listUpdatedSince!(pipedriveConn(), 0, 200))).toEqual([]);
+    expect(await read(recon)).toEqual([]);
   });
 
   it('stableStringify sorts keys recursively (the hash determinism primitive)', () => {
@@ -292,7 +285,7 @@ describe('D-190 MS4 — generic reconciler mirrors via the real harness (like hb
     expect(wonRows.map((r) => r.target_id)).toEqual(['pipedrive_deal_acme-pipedrive_pd_won']);
   });
 
-  it('a failed poll mirrors nothing + the harness still completes', async () => {
+  it('a failed poll mirrors nothing, and the list has not been read yet', async () => {
     const reconciler = buildCanonicalCrmReconciler({
       vendor: 'pipedrive', entity: 'deal', pollDeps: FAKE_POLL_DEPS, getPriorHashes: noPriorHashes,
       runPoll: stubRunner({ ok: false, kind: 'policy', reason: 'ask' }),
@@ -300,7 +293,7 @@ describe('D-190 MS4 — generic reconciler mirrors via the real harness (like hb
     const result = await buildVendorReconciliationTask({
       reconciler, connection_name: 'acme-pipedrive', lookupConnection: () => pipedriveConn('acme-pipedrive'),
     }).step(makeCtx(), { kind: 'time', last_seen_at: 0 }, 60_000);
-    expect(result.status).toBe('complete');
+    expect(result).toMatchObject({ status: 'yield', cursor: { last_seen_at: 0 } });
     expect(mirror.list(PIPEDRIVE_DEAL_SCOPE)).toEqual([]);
   });
 
@@ -465,13 +458,5 @@ describe('D-190 MS4 — generic reconciler mirrors via the real harness (like hb
     expect(mirror.list(PIPEDRIVE_DEAL_SCOPE).map((r) => r.target_id)).toEqual([
       'pipedrive_deal_personal-pipedrive_1',
     ]);
-  });
-
-  it('S2 — listDeletedSince with no preceding poll yields nothing (fail-safe)', async () => {
-    const recon = buildCanonicalCrmReconciler({
-      vendor: 'pipedrive', entity: 'deal', pollDeps: FAKE_POLL_DEPS,
-      getPriorHashes: priorFromMirror, runPoll: stubRunner(okPoll([])),
-    });
-    expect(await collect(recon.listDeletedSince!(pipedriveConn(), 0))).toEqual([]);
   });
 });

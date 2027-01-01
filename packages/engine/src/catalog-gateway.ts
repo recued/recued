@@ -43,13 +43,16 @@
  */
 
 import {
+  fixedQuery,
   heldArgsPreview,
+  listedArgumentNames,
   cliToolPolicyOfRuntime,
   CHUNKED_UPLOAD_WIRE_PREFIX,
   CHUNKED_UPLOAD_WIRE_WALK_KEY,
   HTTP_UPLOAD_WIRE_FIELD_KEY,
   HTTP_AUTH_BODY_FIELDS_WIRE_KEY,
   HTTP_UPLOAD_WIRE_KIND_KEY,
+  HTTP_UPLOAD_WIRE_TUS_KEY,
   HTTP_UPLOAD_WIRE_MAX_BYTES_KEY,
   D165_CONTRACT_SCHEMA,
   PAGINATION_MAX_PAGES,
@@ -210,6 +213,7 @@ import {
 import { stoppedReading } from './list-coverage.js';
 import { throwIfRunKilled } from './lane.js';
 import type {
+  OperationSpec,
   ApiExecutionBinding,
   ApiExecutionBindingKind,
   ArgHashes,
@@ -222,6 +226,7 @@ import type {
   GraphQLExecutionBinding,
   McpExecutionBinding,
   IngredientManifest,
+  ListPart,
   OpenProjectionComputation,
   OperationPaginationSpec,
   OperationRiskTier,
@@ -242,6 +247,7 @@ import type {
 } from '@recued/contracts';
 import type {
   ExecutionContext,
+  ListPositionOf,
   PreparedOperationBoundWebhookDispatch,
 } from './types.js';
 
@@ -521,7 +527,7 @@ const REFUSAL_SENTENCES: Record<
     return `${op} runs a program on your server, which only your own runs, automations you switched on `
       + 'and contracts you allow can do, so it did not run.';
   },
-  operation_not_declared: (op) => `Its pack has no action named ${op}, so nothing ran.`,
+  operation_not_declared: (op) => `Its pack has no action named ${op}, so nothing ran. The service may have withdrawn it.`,
   no_connection_profile: (op, connection) =>
     connection !== undefined
       ? `There is no connection ${connection} set up for ${op}, so it did not run.`
@@ -662,30 +668,16 @@ const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
  *  fold to `query.<k>` / `header.<k>` and are authoritative (they win over a
  *  same-named caller key) — EXCEPT a `merge_query` key, whose static list is
  *  UNIONED with the caller's `query.<k>` (D-182 CRM Tier-P, so a vendor-raw read
- *  can request extra fields). caller `args` (already in connection-api wire-key
+ *  can request extra fields), and a value the operation lists as an argument
+ *  (`fixedQuery`, D-443). caller `args` (already in connection-api wire-key
  *  form: `body.properties`, the `{{deal_id}}` path-param value, …) carry the
  *  per-call payload. `connection` is omitted when unresolved so the adapter's
  *  own NOT_BOUND path surfaces the missing-connection error. */
-/** Union two comma-separated lists — `base` (static defaults) first, then each
- *  `extra` entry not already present (case-sensitive, vendor field names are
- *  exact). Blank entries are dropped; the result has no duplicates and no empty
- *  segments. */
-const unionCsv = (base: string, extra: string): string => {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of `${base},${extra}`.split(',')) {
-    const t = part.trim();
-    if (t.length === 0 || seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-  }
-  return out.join(',');
-};
-
 const buildApiDispatchInput = (
   binding: RestExecutionBinding,
   args: Record<string, unknown>,
   connectionName: string,
+  operation: OperationSpec | undefined,
 ): Record<string, unknown> => {
   // Null-proto base so a `__proto__` arg key (below) lands as an own property,
   // never the prototype, even before the executor's own filter runs.
@@ -718,19 +710,10 @@ const buildApiDispatchInput = (
     if (k.trim().toLowerCase().startsWith(CHUNKED_UPLOAD_WIRE_PREFIX)) continue;
     input[k] = v;
   }
-  // D-182 (CRM Tier-P, decision-b) — a `merge_query` key UNIONS the binding's
-  // static list with a caller-supplied `query.<k>` (deduped, static defaults
-  // first, caller extras appended) so a vendor-raw read can request extra/custom
-  // fields on top of the default property set; every other static_query key stays
-  // authoritative (clobber), preserving the locked call target.
-  const mergeKeys = new Set(binding.merge_query ?? []);
-  for (const [k, v] of Object.entries(binding.static_query ?? {})) {
-    const caller = input[`query.${k}`];
-    input[`query.${k}`] =
-      mergeKeys.has(k) && typeof caller === 'string' && caller.trim().length > 0
-        ? unionCsv(v, caller)
-        : v;
-  }
+  // What the binding fixes in the query, against what the caller gave (D-182's `merge_query`, D-443's listed
+  // arguments): `fixedQuery` has the rule.
+  const listed = listedArgumentNames(operation?.request_schema ?? binding.request_schema);
+  for (const [k, v] of Object.entries(fixedQuery(binding, listed, input))) input[`query.${k}`] = v;
   // static_headers are publish-validated (the validator rejects locked header
   // names), but re-check at runtime so a stale / hand-built binding can never
   // smuggle an Authorization / Cookie / Host header past the lock.
@@ -788,6 +771,10 @@ const buildApiDispatchInput = (
     }
     if (upload.max_bytes !== undefined) {
       input[HTTP_UPLOAD_WIRE_MAX_BYTES_KEY] = upload.max_bytes;
+    }
+    if (upload.kind === 'binary' && upload.tus !== undefined) {
+      input[HTTP_UPLOAD_WIRE_TUS_KEY] = JSON.stringify(Object.fromEntries(Object.entries(upload.tus.metadata ?? {})
+        .flatMap(([name, arg]) => (args[arg] == null || args[arg] === '' ? [] : [[name, String(args[arg])]]))));
     }
   }
   // Body-field auth opt-in. The binding — never a recipe arg — names which of
@@ -1553,7 +1540,19 @@ const safeSameOriginPathFromLink = (
 interface PaginationWalkState {
   pagesFetched: number;
   recordsPath: readonly string[];
+  /** The page or offset value of the first of those pages; the list's own first one when left out. */
+  start?: number;
 }
+
+/** D-437 §4.7 — a list in the order of its IDs goes on after the last one it gave, and ends with a page that has none. */
+const afterLastRecord = (records: unknown, idFrom: string): PaginationCursorStep => {
+  const last = asArrayValue(records).at(-1);
+  if (last === undefined) return { kind: 'done' };
+  const id = getByPath(last, pathSegments(idFrom));
+  // ⛔ It is put into the vendor's own query language: nothing but an ID may pass.
+  return /^[\w-]+$/.test(String(id)) && (typeof id === 'string' || Number.isFinite(id))
+    ? { kind: 'next', cursor: String(id) } : { kind: 'blocked' };
+};
 
 const readOperationPaginationCursor = (
   pagination: OperationPaginationSpec,
@@ -1642,7 +1641,7 @@ const readOperationPaginationCursor = (
       pagination.increment === 'by_page_size' ? pagination.page_size?.value ?? 1 : 1;
     // After `pagesFetched` pages starting at `start`, the next window is
     // `start + pagesFetched * inc` (page-based inc = 1; offset-based inc = page size).
-    return { kind: 'next', cursor: String(pagination.start + walk.pagesFetched * inc) };
+    return { kind: 'next', cursor: String((walk.start ?? pagination.start) + walk.pagesFetched * inc) };
   }
 
   if (pagination.style === 'graphql_relay') {
@@ -1662,6 +1661,11 @@ const readOperationPaginationCursor = (
     // absence-based delete diff and false-tombstone every record past this page.
     // `blocked` stops the walk AND flags `truncated` (honest incompleteness).
     return { kind: 'blocked' };
+  }
+
+  if (pagination.style === 'last_id') {
+    if (pagination.done_when !== undefined && paginationConditionMatches(pagination.done_when, pageValue)) return { kind: 'done' };
+    return afterLastRecord(getByPath(pageValue, walk.recordsPath), pagination.id_from);
   }
 
   if (pagination.style === 'next_path') {
@@ -1757,6 +1761,16 @@ const buildOperationNextPageInput = (
     next['body.variables'] = vars;
     return next;
   }
+  if (pagination.style === 'last_id') {
+    for (const [k, v] of Object.entries(firstExecInput)) next[k] = v;
+    applyOperationPaginationPageSize(pagination, next);
+    const { placement, param, value } = pagination.after;
+    const condition = value.replace('{id}', () => cursor);
+    if (placement === 'variable') next['body.variables'] = { ...asRecord(firstExecInput['body.variables']), [param]: condition };
+    else next[pageParamKey(placement, param)] = condition;
+    preferStructuredBodyOverEmptyRaw(next);
+    return next;
+  }
   // next_path / link_header — GET the vendor-returned continuation PATH (a
   // path-swap; single_page never reaches here — its read returns `done`).
   next.method = 'GET';
@@ -1766,6 +1780,27 @@ const buildOperationNextPageInput = (
   preserveAdapterResponseModes(firstExecInput, next);
   return next;
 };
+
+/** D-437 §4.7 — HubSpot ends a search at 10,000 results, and counts through it. Read in parts it is asked instead, in the
+ *  order of the IDs, for those after the last one: that has no end, and nothing moves when a record changes meanwhile. */
+const hubspotSearchAfter = (firstExecInput: Record<string, unknown>, id: string | undefined, pageSize: number): Record<string, unknown> => {
+  const next: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(firstExecInput)) if (k !== 'body.after') next[k] = v;
+  next['body.limit'] = pageSize;
+  next['body.sorts'] = [{ propertyName: 'hs_object_id', direction: 'ASCENDING' }];
+  if (id !== undefined) {
+    const groups = asArrayValue(next['body.filterGroups']).map(asRecord);
+    // Groups are alternatives, so each of them takes the condition.
+    next['body.filterGroups'] = (groups.length === 0 ? [{}] : groups).map((group) => ({
+      ...group, filters: [...asArrayValue(group.filters), { propertyName: 'hs_object_id', operator: 'GT', value: id }],
+    }));
+  }
+  return next;
+};
+/** https://developers.hubspot.com/docs/api-reference/legacy/crm/search-the-crm (read 2026-12-29). */
+const HUBSPOT_SEARCH_LARGEST_PAGE = 200;
+const isHubspotSearch = (style: PaginationStyle | undefined, input: Record<string, unknown>): boolean =>
+  style === 'hubspot_after' && String(input.method).toUpperCase() === 'POST';
 
 interface FollowPaginationArgs {
   ctx: ExecutionContext;
@@ -1790,7 +1825,177 @@ interface FollowPaginationArgs {
    *  (they read `result.paging.next.after` / `nextRecordsUrl` / a GET path swap),
    *  so a graphql op only ever walks its own op-local `graphql_relay` contract. */
   allowLegacyDialect?: boolean;
+  /** Read this part of the list and no further, instead of following its pages to the ceilings. */
+  part?: OpenListPart | undefined;
 }
+
+/** How the pages of a list follow each other. */
+interface ListPages {
+  readonly declared: OperationPaginationSpec | undefined;
+  readonly legacyStyle: PaginationStyle | undefined;
+  /** A legacy list may set its own size in partFrom, outside the pack's page_size. */
+  readonly largerLegacyPage?: boolean;
+  readonly recordsPath: readonly string[];
+  readonly hasContent: (page: unknown) => boolean;
+  /** What comes after `page`, the last of `pagesFetched` that began at `from` (`undefined`: the list's beginning). */
+  readonly stepAfter: (page: unknown, pagesFetched: number, from?: string) => PaginationCursorStep;
+  readonly inputAt: (cursor: string) => Record<string, unknown>;
+  /** The request a part begins with: at its place, or at the list's beginning. */
+  readonly partFrom: (at: string | undefined) => Record<string, unknown>;
+}
+
+/** Pagination applies to READ-tier ops with an operation-local contract or a legacy surface dialect: undefined for
+ *  anything else, a write above all, which is never sent again for the sake of its answer's next page. Invoked from BOTH
+ *  the rest and graphql protocol executors (rest for the wire-param styles + legacy dialects; graphql for
+ *  `graphql_relay`, whose cursor rides a body variable) — the STYLE, not the binding kind, selects the branch, so no
+ *  transport switch lives here (§0.5). */
+const listPagesOf = (
+  a: Pick<FollowPaginationArgs, 'manifest' | 'operationKey' | 'riskTier' | 'firstExecInput' | 'connectionName' | 'connectionBaseUrl' | 'allowLegacyDialect' | 'part'>,
+): ListPages | undefined => {
+  const api = a.manifest.surfaces?.api;
+  const declared = a.manifest.operations?.[a.operationKey]?.pagination;
+  const legacyStyle =
+    a.allowLegacyDialect !== false
+    && declared === undefined
+    && isPaginationStyle(api?.pagination_style)
+      ? api.pagination_style
+      : undefined;
+  if (a.riskTier !== 'read' || (declared === undefined && legacyStyle === undefined)) return undefined;
+  const recordsPath = resolveCatalogRecordsPath(a.manifest, a.operationKey);
+  // ⛔ An answer without content (a 204, whose value is '') has no records and no next page. Zoho CRM answers so for a kind
+  // it holds no record of; read as a page whose cursor is missing, it said there were records left out.
+  const hasContent = (page: unknown): boolean => getByPath(page, ['result']) !== '';
+  if (a.part !== undefined && isHubspotSearch(legacyStyle, a.firstExecInput)) {
+    const pageSize = a.part.usual_pages ? HUBSPOT_SEARCH_LARGEST_PAGE / 2 : HUBSPOT_SEARCH_LARGEST_PAGE;
+    const partFrom = (at: string | undefined) => hubspotSearchAfter(a.firstExecInput, at, pageSize);
+    return {
+      declared, legacyStyle, recordsPath, hasContent, partFrom, inputAt: partFrom, largerLegacyPage: !a.part.usual_pages,
+      stepAfter: (page) => {
+        const step = readLegacyPaginationCursor('hubspot_after', page);
+        return step.kind === 'next' ? afterLastRecord(getByPath(page, recordsPath), 'id') : step;
+      },
+    };
+  }
+  const inputAt = (cursor: string): Record<string, unknown> =>
+    declared !== undefined
+      ? buildOperationNextPageInput(declared, a.firstExecInput, cursor, a.connectionName)
+      : buildLegacyNextPageInput(legacyStyle!, a.firstExecInput, cursor, a.connectionName);
+  return {
+    declared, legacyStyle, recordsPath, hasContent, inputAt,
+    partFrom: (at) => (at === undefined ? a.firstExecInput : inputAt(at)),
+    stepAfter: (page, pagesFetched, from) =>
+      !hasContent(page) ? { kind: 'done' }
+        : declared !== undefined
+          ? readOperationPaginationCursor(declared, page, api, a.connectionBaseUrl,
+            { pagesFetched, recordsPath, ...(from === undefined ? {} : { start: Number(from) }) })
+          : readLegacyPaginationCursor(legacyStyle!, page),
+  };
+};
+
+/** A part of a list whose place the host has opened. */
+interface OpenListPart {
+  /** Where it starts, as the vendor's request says it. Undefined: at the beginning. */
+  readonly at: string | undefined;
+  readonly pages: number;
+  readonly usual_pages?: true;
+  readonly of: ListPositionOf;
+}
+
+/** D-437 §4.1 — the catalog as a part of a list uses it: with the largest page the vendor gives, as most count requests. */
+const withLargestPages = (manifest: IngredientManifest, operationKey: string): IngredientManifest => {
+  const operation = manifest.operations?.[operationKey];
+  const pagination = operation?.pagination;
+  // A GraphQL list's size is one of its variables, and has no `max` to go by.
+  if (operation === undefined || pagination === undefined || pagination.style === 'graphql_relay') return manifest;
+  const size = pagination.page_size;
+  if (size?.max === undefined) return manifest;
+  const largest: OperationPaginationSpec = { ...pagination, page_size: { ...size, value: size.max } };
+  return { ...manifest, operations: { ...manifest.operations, [operationKey]: { ...operation, pagination: largest } } };
+};
+
+/** ⛔ Where a vendor counts pages, a place is kept as the number of records before it. Kept as a page's number, it would mean
+ *  another record as soon as the size of a page changes, and those in between would be left out without a word. */
+const countedPlace = (pagination: OperationPaginationSpec | undefined): { keep(at: string): string; open(place: string): string } => {
+  if (pagination?.style !== 'offset') return { keep: (at) => at, open: (place) => place };
+  const size = pagination.increment === 'by_page_size' ? 1 : pagination.page_size?.value ?? 1;
+  return {
+    keep: (at) => String((Number(at) - pagination.start) * size),
+    open: (place) => String(pagination.start + Math.floor(Number(place) / size)),
+  };
+};
+
+/** Settle a step's part of a list before anyone is asked for an approval and before anything is sent. */
+const openListPart = (
+  ctx: ExecutionContext, manifest: IngredientManifest, slug: string, operationKey: string, riskTier: OperationRiskTier,
+  connectionName: string, part: ListPart, args_hash: string | undefined,
+): OpenListPart => {
+  const named = manifest.operations?.[operationKey]?.operation_id ?? operationKey;
+  const refuse = (why: string): Error => codedError(`'${named}' can't be read in parts: ${why}. Nothing ran.`, 'BAD_INPUT');
+  if (riskTier !== 'read') throw refuse('it does more than read here');
+  if (listPagesOf({
+    manifest, operationKey, riskTier, firstExecInput: {}, connectionName,
+    allowLegacyDialect: manifest.surfaces?.api?.executes?.[operationKey]?.kind === 'rest',
+  }) === undefined) {
+    throw refuse('its pack does not say how its list goes on');
+  }
+  const positions = ctx.listPositions;
+  if (positions === undefined) throw refuse('this host keeps no places in a list');
+  const of: ListPositionOf = {
+    slug, operation: operationKey, connection_name: connectionName, ...(args_hash === undefined ? {} : { args_hash }),
+  };
+  return {
+    at: part.from === '' ? undefined
+      : countedPlace(manifest.operations?.[operationKey]?.pagination).open(positions.open(part.from, of)),
+    pages: Math.min(Math.max(Math.trunc(part.pages) || 1, 1), PAGINATION_MAX_PAGES),
+    ...(part.usual_pages ? { usual_pages: true } : {}),
+    of,
+  };
+};
+
+/** Whether a list can be read in parts: its pack says how its pages follow each other. */
+export const readsInParts = (manifest: IngredientManifest, operationKey: string): boolean => listPagesOf({
+  manifest, operationKey, riskTier: manifest.operations?.[operationKey]?.risk_tier ?? 'admin', firstExecInput: {},
+  connectionName: '', allowLegacyDialect: manifest.surfaces?.api?.executes?.[operationKey]?.kind === 'rest',
+}) !== undefined;
+
+/** The pages of one part, whole, after its first was fetched, and where the list goes on (`null`: it has ended). */
+const readListPart = async (
+  a: FollowPaginationArgs, list: ListPages, part: OpenListPart,
+): Promise<{ result: unknown; pages_fetched: number; truncated?: boolean; next: string | null }> => {
+  let rows = asArrayValue(getByPath(a.firstResult, list.recordsPath));
+  const records = [...rows];
+  let page = a.firstResult;
+  let withContent = a.firstResult;
+  let at = part.at;
+  let same = false;
+  for (let pages = 1; ; pages += 1) {
+    const step = list.stepAfter(page, pages, part.at);
+    if (step.kind === 'blocked' || (step.kind === 'next' && (step.cursor === at || same))) {
+      const named = a.manifest.operations?.[a.operationKey]?.operation_id ?? a.operationKey;
+      throw codedError(`'${named}' says that its list goes on, but not where.`, 'API_SERVER_ERROR');
+    }
+    if (step.kind === 'done' || pages >= part.pages) {
+      const next = step.kind === 'done' ? null : step.cursor;
+      return {
+        result: pages === 1 ? a.firstResult : setByPath(withContent, list.recordsPath, records),
+        pages_fetched: pages, next, ...(next === null ? {} : { truncated: true }),
+      };
+    }
+    at = step.cursor;
+    throwIfRunKilled(a.ctx);
+    // Sequential by construction — each page's place comes from the page before.
+    // eslint-disable-next-line no-await-in-loop
+    page = await a.ctx.ingredientExecutor(a.slug, list.inputAt(at), a.output, a.stepOptions, a.surfaceMeta);
+    throwIfRunKilled(a.ctx);
+    if (list.hasContent(page)) withContent = page;
+    const before = rows;
+    rows = asArrayValue(getByPath(page, list.recordsPath));
+    // Pages that are counted have no place of their own. A vendor that pays no heed to the count gives the same page each
+    // time, and never an end.
+    same = list.declared?.style === 'offset' && rows.length > 0 && JSON.stringify(rows) === JSON.stringify(before);
+    records.push(...rows);
+  }
+};
 
 /** Walk the vendor cursor across pages (after the gated FIRST dispatch) and merge the
  *  records under `result_path`. Returns the (possibly merged) result + the page count
@@ -1815,48 +2020,26 @@ interface FollowPaginationArgs {
  *  default. */
 const followPagination = async (
   a: FollowPaginationArgs,
-): Promise<{ result: unknown; pages_fetched?: number; truncated?: boolean }> => {
-  const api = a.manifest.surfaces?.api;
-  const operationPagination = a.manifest.operations?.[a.operationKey]?.pagination;
-  const legacyStyle =
-    a.allowLegacyDialect !== false
-    && operationPagination === undefined
-    && isPaginationStyle(api?.pagination_style)
-      ? api.pagination_style
-      : undefined;
+): Promise<{ result: unknown; pages_fetched?: number; truncated?: boolean; next?: string | null }> => {
   // Effective records-envelope path: a NON-EMPTY per-op `result_path` override wins
   // over the surface default — the SAME precedence the install resolver bakes into the
   // read-projection ref (`effectiveResultPath`), so the follower merges pages at
   // exactly the envelope the projection reads (a 3rd-party pack may use a per-op
   // envelope; first-party CRM catalogs declare none → the surface default).
 
-  // Pagination applies to READ-tier ops with an operation-local contract or a
-  // legacy surface dialect. Non-read op / no dialect → no follow (the gated first
-  // result is returned as-is). `result_path` may be empty: that is the catalog
-  // convention for a bare array at `result`. Invoked from BOTH the rest and graphql
-  // protocol executors (rest for the wire-param styles + legacy dialects; graphql
-  // for `graphql_relay`, whose cursor rides a body variable) — the STYLE, not the
-  // binding kind, selects the follower branch, so no transport switch lives here
-  // (§0.5). `single_page` passes this gate too and short-circuits to `pages_fetched:1`.
-  if (
-    a.riskTier !== 'read'
-    || (operationPagination === undefined && legacyStyle === undefined)
-  ) {
-    return { result: a.firstResult };
-  }
+  // Non-read op / no dialect → no follow (the gated first result is returned as-is).
+  // `result_path` may be empty: that is the catalog convention for a bare array at
+  // `result`. `single_page` passes this gate too and short-circuits to `pages_fetched:1`.
+  const list = listPagesOf(a);
+  if (list === undefined) return { result: a.firstResult };
+  if (a.part !== undefined) return readListPart(a, list, a.part);
 
-  const recordsPath = resolveCatalogRecordsPath(a.manifest, a.operationKey);
+  const { declared: operationPagination, legacyStyle, recordsPath, hasContent } = list;
   const accumulated: unknown[] = [...asArrayValue(getByPath(a.firstResult, recordsPath))];
   let pages = 1;
   let lastPage: unknown = a.firstResult;
   let truncated = false;
-  let step =
-    operationPagination !== undefined
-      ? readOperationPaginationCursor(operationPagination, a.firstResult, api, a.connectionBaseUrl, {
-          pagesFetched: pages,
-          recordsPath,
-        })
-      : readLegacyPaginationCursor(legacyStyle!, a.firstResult);
+  let step = list.stepAfter(a.firstResult, pages);
 
   while (step.kind === 'next') {
     throwIfRunKilled(a.ctx);
@@ -1866,26 +2049,16 @@ const followPagination = async (
       truncated = true;
       break;
     }
-    const nextInput =
-      operationPagination !== undefined
-        ? buildOperationNextPageInput(operationPagination, a.firstExecInput, step.cursor, a.connectionName)
-        : buildLegacyNextPageInput(legacyStyle!, a.firstExecInput, step.cursor, a.connectionName);
     // Sequential by construction — each page's cursor comes from the prior response.
     // eslint-disable-next-line no-await-in-loop
     const pageVal = await a.ctx.ingredientExecutor(
-      a.slug, nextInput, a.output, a.stepOptions, a.surfaceMeta,
+      a.slug, list.inputAt(step.cursor), a.output, a.stepOptions, a.surfaceMeta,
     );
     throwIfRunKilled(a.ctx);
     pages += 1;
-    lastPage = pageVal;
+    if (hasContent(pageVal)) lastPage = pageVal;
     accumulated.push(...asArrayValue(getByPath(pageVal, recordsPath)));
-    step =
-      operationPagination !== undefined
-        ? readOperationPaginationCursor(operationPagination, pageVal, api, a.connectionBaseUrl, {
-            pagesFetched: pages,
-            recordsPath,
-          })
-        : readLegacyPaginationCursor(legacyStyle!, pageVal);
+    step = list.stepAfter(pageVal, pages);
   }
   // A next-page cursor existed but was refused as unsafe — incomplete, not terminal.
   if (step.kind === 'blocked') truncated = true;
@@ -2116,6 +2289,8 @@ type ProtocolResponseOutcome =
       readonly result: unknown;
       readonly pages_fetched?: number;
       readonly truncated?: boolean;
+      /** Where a list read in parts goes on, as the vendor gave it. `null`: it has ended. */
+      readonly next?: string | null;
     }
   | {
       readonly kind: 'fail';
@@ -2154,6 +2329,7 @@ interface ProtocolAdaptResponseArgs<B extends ApiExecutionBinding = ApiExecution
   readonly args: Record<string, unknown>;
   readonly connectionName: string;
   readonly connectionBaseUrl: string | undefined;
+  readonly part: OpenListPart | undefined;
 }
 
 /** Context for the OPTIONAL pre-dispatch wire-input tweak (rest read-tier page
@@ -2185,6 +2361,7 @@ interface ProtocolExecutor<B extends ApiExecutionBinding = ApiExecutionBinding> 
     binding: B,
     args: Record<string, unknown>,
     connectionName: string,
+    operation: OperationSpec | undefined,
   ): Record<string, unknown>;
   /** OPTIONAL in-place tweak of the built wire input before dispatch (rest
    *  read-tier page size). Omitted by protocols that need none. */
@@ -2203,8 +2380,8 @@ interface ProtocolExecutor<B extends ApiExecutionBinding = ApiExecutionBinding> 
 const REST_PROTOCOL_EXECUTOR: ProtocolExecutor<RestExecutionBinding> = {
   family: 'http',
   producesDispatch: () => true,
-  buildDispatchInput: (binding, args, connectionName) =>
-    buildApiDispatchInput(binding, args, connectionName),
+  buildDispatchInput: (binding, args, connectionName, operation) =>
+    buildApiDispatchInput(binding, args, connectionName, operation),
   beforeDispatch: (input, a) => {
     const operation = a.manifest.operations?.[a.operationKey];
     // Seed a bounded FIRST page from the AUTHORED read contract even when a
@@ -2284,10 +2461,12 @@ const REST_PROTOCOL_EXECUTOR: ProtocolExecutor<RestExecutionBinding> = {
       firstResult: a.firstResult,
       connectionName: a.connectionName,
       connectionBaseUrl: a.connectionBaseUrl,
+      part: a.part,
     });
     return {
       kind: 'ok',
       result: paged.result,
+      ...(paged.next !== undefined ? { next: paged.next } : {}),
       ...(paged.pages_fetched !== undefined ? { pages_fetched: paged.pages_fetched } : {}),
       ...(paged.truncated ? { truncated: true } : {}),
     };
@@ -2373,10 +2552,12 @@ const GRAPHQL_PROTOCOL_EXECUTOR: ProtocolExecutor<GraphQLExecutionBinding> = {
       // graphql only walks its own op-local `graphql_relay` contract — the legacy
       // surface dialects are REST-shaped.
       allowLegacyDialect: false,
+      part: a.part,
     });
     return {
       kind: 'ok',
       result: paged.result,
+      ...(paged.next !== undefined ? { next: paged.next } : {}),
       ...(paged.pages_fetched !== undefined ? { pages_fetched: paged.pages_fetched } : {}),
       ...(paged.truncated ? { truncated: true } : {}),
     };
@@ -2578,7 +2759,7 @@ const describeCatalogApiDispatch = (
   const protocol = protocolExecutorFor(binding);
   if (binding && protocol?.producesDispatch(binding)) return {
     family: protocol.family, binding,
-    input: protocol.buildDispatchInput(binding, args, connectionName),
+    input: protocol.buildDispatchInput(binding, args, connectionName, manifest.operations?.[operationKey]),
   };
   return null;
 };
@@ -3319,16 +3500,22 @@ export const runCatalogOperation = async (
   const hooks = ctx.reviewedExecution;
   // D-348 slice 6 — the call as the gate admitted it, for the rule's host to keep what a read found.
   const admitted: AdmittedRead = {};
-  const result = !hooks
-    ? await runCatalogOperationInner(ctx, manifest, slug, input, connectionName, output, stepOptions, stepMeta, admitted)
-    : await hooks.invoke({ slug, input, output, catalog: true, connection_name: connectionName, stepMeta },
+  const run = (options: StepOptions | undefined): Promise<unknown> => (!hooks
+    ? runCatalogOperationInner(ctx, manifest, slug, input, connectionName, output, options, stepMeta, admitted)
+    : hooks.invoke({ slug, input, output, catalog: true, connection_name: connectionName, stepMeta },
       // Reviewed execution never reads a cache; a step's `pages` still applies.
       () => runCatalogOperationInner(
-        { ...ctx, ingredientExecutor: (delegateSlug, delegateInput, delegateOutput, options, meta) =>
+        { ...ctx, ingredientExecutor: (delegateSlug, delegateInput, delegateOutput, delegateOptions, meta) =>
           hooks.delegate({ slug: delegateSlug, input: delegateInput, stepMeta: meta },
-            () => ctx.ingredientExecutor(delegateSlug, delegateInput, delegateOutput, options, meta)) },
-        manifest, slug, input, connectionName, output, { ...stepOptions, cache: 'fresh' }, stepMeta, admitted,
-      ));
+            () => ctx.ingredientExecutor(delegateSlug, delegateInput, delegateOutput, delegateOptions, meta)) },
+        manifest, slug, input, connectionName, output, { ...options, cache: 'fresh' }, stepMeta, admitted,
+      )));
+  const result = await run(stepOptions).catch((error: unknown) => {
+    const part = stepOptions?.part;
+    const tooBig = (error as { details?: { max_bytes?: unknown } } | undefined)?.details?.max_bytes !== undefined;
+    if (part === undefined || part.usual_pages || !tooBig || !admitted.larger_page) throw error;
+    return run({ ...stepOptions, part: { ...part, usual_pages: true } });
+  });
   if (admitted.args !== undefined && admitted.operation_key !== undefined && ctx.chainRules?.found !== undefined) {
     try {
       ctx.chainRules.found({
@@ -3347,6 +3534,7 @@ export const runCatalogOperation = async (
 
 /** D-348 slice 6 — a read the gate admitted: its op, account and the arguments it is sent with. */
 interface AdmittedRead {
+  larger_page?: boolean;
   args?: Record<string, unknown>;
   operation_key?: string;
   connection_name?: string;
@@ -4074,6 +4262,10 @@ const runCatalogOperationInner = async (
     }
     throw refused;
   }
+
+  const lists = stepOptions?.part === undefined || stepOptions.part.usual_pages ? manifest : withLargestPages(manifest, call.operation_id);
+  const part = stepOptions?.part === undefined ? undefined
+    : openListPart(ctx, lists, slug, call.operation_id, resolution.effective_risk_tier, connectionName, stepOptions.part, auditArgHash);
 
   // D-336 (spec §53) — the host's look at a change to one record, before it is asked about,
   // routed or made: a CRM contact the user named only in part, which the run found itself.
@@ -5059,6 +5251,7 @@ const runCatalogOperationInner = async (
             args,
             principal,
             ...(ctx.outputRecipeHash ? { recipe_digest: ctx.outputRecipeHash } : {}),
+            ...(ctx.runAbortSignal ? { signal: ctx.runAbortSignal } : {}),
             ...(ctx.recordsMutationContext ?? {}),
           });
           // A write can commit and synchronously notify a sink that kills the
@@ -5157,7 +5350,7 @@ const runCatalogOperationInner = async (
       };
       // Rebuild only after trusted injection. The Source-validated effective
       // args remain the request-schema, approval/grant-hash, and audit basis.
-      execInput = protocolEx!.buildDispatchInput(binding, dispatchArgs, connectionName);
+      execInput = protocolEx!.buildDispatchInput(binding, dispatchArgs, connectionName, manifest.operations?.[call.operation_id]);
       prepared.validateDispatchInput(execInput);
     }
     if (cliBinding) {
@@ -5207,7 +5400,7 @@ const runCatalogOperationInner = async (
     }
 
     // D-192 Gate E′ Gap 4a — pre-dispatch protocol hook (rest read-tier page size).
-    normalizeCatalogDispatchInput(manifest, call.operation_id, execInput, resolution.effective_risk_tier);
+    normalizeCatalogDispatchInput(lists, call.operation_id, execInput, resolution.effective_risk_tier);
     // A future protocol hook must not rewrite an adapter-owned callback field
     // after the initial catalog lowering check above.
     operationBoundDispatch?.validateDispatchInput(execInput);
@@ -5220,8 +5413,20 @@ const runCatalogOperationInner = async (
     }
     operationBoundFailurePhase = 'provider';
 
+    const list = part === undefined ? undefined : listPagesOf({
+      manifest: lists, operationKey: call.operation_id, riskTier: resolution.effective_risk_tier, firstExecInput: execInput,
+      connectionName, connectionBaseUrl, allowLegacyDialect: binding.kind === 'rest', part,
+    });
+    const start = list?.partFrom(part?.at);
+    if (admitted && start) {
+      // D-437: retry only when the usual page would be smaller. A pack can already
+      // request its maximum, and a continuation URL can carry its own page size.
+      const size = declaredOp?.pagination?.page_size;
+      admitted.larger_page = list?.largerLegacyPage === true || (size !== undefined && 'placement' in size
+        && Number(start[pageParamKey(size.placement, size.param)]) > size.value);
+    }
     const firstResult = await ctx.ingredientExecutor(
-      slug, execInput, output, stepOptions, providerSurfaceMeta,
+      slug, start ?? execInput, output, stepOptions, providerSurfaceMeta,
     );
     throwIfRunKilled(ctx);
 
@@ -5238,7 +5443,7 @@ const runCatalogOperationInner = async (
       firstResult,
       firstExecInput: execInput,
       ctx,
-      manifest,
+      manifest: lists,
       call,
       resolution,
       slug,
@@ -5249,6 +5454,7 @@ const runCatalogOperationInner = async (
       args: dispatchArgs,
       connectionName,
       connectionBaseUrl,
+      part,
     });
     throwIfRunKilled(ctx);
     if (adapted.kind === 'fail') {
@@ -5301,7 +5507,12 @@ const runCatalogOperationInner = async (
       ...(ownerChecksAudit !== undefined ? { owner_checks: ownerChecksAudit } : {}),
     });
     stampLedger(effectiveArgs, projectedResult);
-    return projectedResult;
+    if (part === undefined || adapted.next === undefined) return projectedResult;
+    return {
+      ...asRecord(projectedResult),
+      next_position: adapted.next === null ? null
+        : ctx.listPositions!.keep(countedPlace(lists.operations?.[call.operation_id]?.pagination).keep(adapted.next), part.of),
+    };
   } catch (e) {
     // A preflight pause raised downstream (e.g. the commit gateway around
     // `ingredientExecutor`) is control flow, not a failed call — re-throw

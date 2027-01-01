@@ -713,6 +713,8 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // D-419 — a goal's words, its number and what waits in its automations are the owner's to read and to set.
       'goals.',
       'housekeeping.',
+      // D-437 — the owner's long imports, and their yes to what one saves.
+      'imports.',
       'ingredient.',
       // R26.4 Delta 3 (D-148 § A.11) — Key Health + Rotation Center
       // (operator-only; `key.rotate` de-pairs clients / cascades

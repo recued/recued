@@ -1,7 +1,7 @@
 /** D-201 Slice 9AU — closed segmented ASCII-token parser.
  *
  * Trusted preset data selects one bounded ASCII prefix, underscore or dash as
- * a separator, and one through eight exact alphanumeric segment lengths.
+ * a separator, and one through eight exact segment lengths.
  * Runtime values must be primitive strings matching that fixed shape. Because
  * the accepted alphabet is ASCII, character and UTF-8 byte lengths are
  * identical. There is no regex input, callback, coercion, field name, profile
@@ -30,7 +30,8 @@ const PRESET_KEYS = new Set([
   'segment_lengths',
 ]);
 const ASCII_PREFIX_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const ASCII_ALPHANUMERIC_RE = /^[A-Za-z0-9]+$/;
+/** Letters, digits, `+` and `/`: a vendor that documents letters and digits may still issue base64 keys. */
+const SEGMENT_RE = /^[A-Za-z0-9+/]+$/;
 const ARRAY_INDEX_RE = /^(0|[1-9][0-9]*)$/;
 
 const exactDataValues = (
@@ -146,7 +147,7 @@ export const createWebhookSegmentedAsciiTokenParser = (
       return segments.length === preset.segment_lengths.length
         && segments.every((segment, index) =>
           segment.length === preset.segment_lengths[index]
-          && ASCII_ALPHANUMERIC_RE.test(segment))
+          && SEGMENT_RE.test(segment))
         ? value
         : null;
     },

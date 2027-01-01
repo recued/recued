@@ -4,13 +4,13 @@
  *  ⛔ A goal never goes around an approval. What waits for the owner, in the goal or in one of its automations, is not
  *  asked for again under another name, and what they refused is planned without. */
 
-import { GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL, assetDateAt, type GoalActState, type GoalTurnReason } from '@recued/contracts';
+import { GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_LOOK_UP_TOOL, GOAL_SUGGEST_TOOL, assetDateAt, type GoalActState, type GoalTurnReason } from '@recued/contracts';
 
 import { goalEmailId, type GoalCameBack, type GoalSentEmail } from './goal-email.js';
 import { goalDayText, type GoalLine, type GoalWaitOutcome } from './goal-look.js';
 import type { GoalWaitNow } from './goal-facts.js';
 import type { GoalActKept, GoalRefused } from './goal-store.js';
-import { goalAddressTarget, goalTargetAddress, goalTargetsMeet } from './goal-targets.js';
+import { goalAddressTarget, goalTargetAddress, goalTargetPack, goalTargetsMeet } from './goal-targets.js';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -27,7 +27,7 @@ const ENDS_WITHIN_MS = 60 * MINUTE;
 const REFUSED_KEPT = 40;
 /** What a yes leaves nothing to decide about: after an email it waits for the answer, which wakes it itself, and an automation
  *  it suggested has to run first. ⛔ Not what else it asks for: its next step may stand on a time in their calendar, or on a
- *  record in one of their apps.
+ *  record in one of their apps, and a question for the web is looked up now.
  *  LIVE, 2026-12-23 to 26: five turns started for a yes to an email, and three of them only wrote on its page that it had gone. */
 const YES_IS_ALL: readonly (string | undefined)[] = [GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL];
 /** How long an answer to an email is news to the goal that sent it. */
@@ -57,6 +57,7 @@ export const settleGoalActs = (waiting: readonly GoalActKept[], from: {
   readonly asks: ReadonlyMap<string, Pick<GoalWaitNow, 'ask_id'>>;
   readonly outcomes: Readonly<Record<string, GoalWaitOutcome>>;
   readonly tasks: ReadonlyMap<string, 'open' | 'done' | 'gone'>;
+  readonly packHere: (slug: string) => boolean;
 }): GoalActsNow => {
   const acts: GoalActKept[] = []; const lines: GoalLine[] = []; const reasons = new Set<GoalTurnReason>();
   for (const act of waiting) {
@@ -67,9 +68,11 @@ export const settleGoalActs = (waiting: readonly GoalActKept[], from: {
       if (reason !== 'later') reasons.add(reason);
     };
     if (act.kind === 'task') {
-      const at = from.tasks.get(act.ref);
+      const at = from.tasks.get(act.ref); const pack = goalTargetPack(act.targets);
       if (at === 'done') settle('done', `You did what it asked of you: ${what}`, 'task_done');
       else if (at === 'gone') settle('gone', `A task it gave you is off your list: ${what}`, 'task_done');
+      // Ticked off or not: what it was for is there, and the goal can go on with it.
+      else if (pack !== undefined && from.packHere(pack)) settle('done', `“${act.opens?.name ?? pack}” is there now, as it asked.`, 'task_done');
       continue;
     }
     const open = from.asks.get(act.ref);
@@ -86,7 +89,8 @@ export const settleGoalActs = (waiting: readonly GoalActKept[], from: {
       // The call, or why it failed, is still on its way: how it ended is what counts.
       if (ended === undefined) continue;
       if (ended === 'unsure') settle('unsure', `You said yes, but Recued could not tell whether it was done: ${what} Look there before it is asked again.${note}`, 'answered', said);
-      else if (ended === 'done') settle('done', `You said yes, and it is done: ${what}${note}`, said === undefined && YES_IS_ALL.includes(act.tool) ? 'later' : 'answered', said);
+      // A question for the web goes out after this, and its own line says so.
+      else if (ended === 'done') settle('done', `You said yes${act.tool === GOAL_LOOK_UP_TOOL ? '' : ', and it is done'}: ${what}${note}`, said === undefined && YES_IS_ALL.includes(act.tool) ? 'later' : 'answered', said);
       else settle('failed', `You said yes, but it did not go through: ${what}${act.note === undefined ? '' : ` ${sentence(act.note)}`}${note}`, 'answered', act.note ?? said);
     } else if (became.outcome === 'no' || became.outcome === 'answered') {
       // Without a word there is nothing in it to work from: it goes on without that step (§5.11).
@@ -125,7 +129,7 @@ export const goalAnswersBack = (acts: readonly GoalActKept[], cameBack: (sent: G
     if (sent === undefined || came === undefined || said.has(came.record_id) || came.received_at <= (act.came_back?.received_at ?? 0)) continue;
     const reason = came.undelivered === true ? 'returned' as const : 'replied' as const;
     said.add(came.record_id); reasons.add(reason);
-    changed.push({ ...act, came_back: came }); lines.push({ kind: 'reply', text: cameBackText(sent.to, came), would_start: reason });
+    changed.push({ ...act, came_back: came, came_back_at: now }); lines.push({ kind: 'reply', text: cameBackText(sent.to, came), would_start: reason });
   }
   return { acts: changed, lines, reasons: [...reasons] };
 };

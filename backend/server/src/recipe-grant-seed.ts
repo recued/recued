@@ -61,7 +61,7 @@ import {
 
 import { recipeTopRisk, type RecipeRiskLookups } from './pack-install-preview.js';
 
-import type { ContractDefinitionStore } from './storage/contract-definition-store.js';
+import { createContractDefinitionStore, type ContractDefinitionStore } from './storage/contract-definition-store.js';
 import { createContractGrantEntryStore, packsSharing, type ContractGrantEntryStore, type GrantEntryRow } from './storage/contract-grant-entry-store.js';
 import type { ContractStore } from './storage/contract-store.js';
 import { recipeGrantKeyFor } from './recipe-grant-identity.js';
@@ -281,6 +281,11 @@ const levelCovers = (level: OwnerPackLevel, recipe: RecipeDefinition, lookups: R
 const turnedOnByInstall = ({ recipe }: PackRecipe, level: OwnerPackLevel, lookups: RecipeRiskLookups): boolean =>
   offeredToAIs(recipe) && levelCovers(level, recipe, lookups);
 
+/** D-196 R6 — the ones a seller's customers get of a pack shared with them at this level, by the name their keys read.
+ *  Until 2026-12-31 they got them all: at "Read only" too, the ones that change something. */
+export const recipesForCustomers = (recipes: ReadonlyArray<PackRecipe>, access: InstallAccessTier, lookups: RecipeRiskLookups): string[] =>
+  recipes.filter(({ recipe }) => levelCovers(access, recipe, lookups)).map(({ publisher_id, recipe_id }) => `${publisher_id}/${recipe_id}`);
+
 /** D-247 D15.1 — write the switch of each pack recipe that has none yet, at the owner's
  *  chosen level, BEFORE the recipes are saved.
  *
@@ -365,7 +370,9 @@ export const ownerSwitchesBefore = (
     const stays = decided_by === 'hand' || (decided_by === undefined && !writtenByTheServer())
       ? 'set' as const
       : on && anotherPackHasItOn() ? 'other_pack' as const : undefined;
-    const level = pack.filedUnder.map((name) => levels[name]).find((picked) => picked !== undefined);
+    // A level decides nothing for one its author kept from AIs, so its switch still says the one it was saved at.
+    const had = deps.store.get(recipe_id);
+    const level = had !== null && !offeredToAIs(had) ? undefined : pack.filedUnder.map((name) => levels[name]).find((picked) => picked !== undefined);
     out.set(recipe_id, { on, others, ...(stays === undefined ? {} : { stays }), ...(level === undefined ? {} : { level }) });
   }
   return out;
@@ -384,7 +391,8 @@ export const ownerSwitchesBefore = (
  *
  *  `picked` undefined is an update nobody picked a level for (a pack another one brought up to date): the pack keeps the
  *  level of its last install, read against each recipe as it is now. Where that is not known, a switch that is there
- *  stays as it is, and a recipe new to this server starts at "Read only". */
+ *  stays as it is, and a recipe new to this server starts at "Read only". ⛔ Which its switch does not remember as the
+ *  pack's level: the next such update would take the others down to it (until 2027-01-01). */
 export const followPackLevel = (
   deps: Pick<RecipeGrantSeedDeps, 'grants' | 'now'> & RecipeRiskLookups,
   pack: InstalledAs,
@@ -392,14 +400,14 @@ export const followPackLevel = (
   before: ReadonlyMap<string, OwnerSwitchBefore>,
   picked: OwnerPackLevel | undefined,
 ): void => {
-  const kept = levelAtLastInstall(before);
+  const known = picked ?? levelAtLastInstall(before) ?? (before.size === 0 ? 'read' : undefined);
   for (const entry of recipes) {
     const was = before.get(entry.recipe_id);
-    const level = picked ?? kept ?? (was === undefined ? 'read' : undefined);
+    const level = known ?? (was === undefined ? 'read' : undefined);
     if (level === undefined || was?.stays === 'set' || !offeredToAIs(entry.recipe)) continue;
     const key = recipeGrantEntry(entry.publisher_id, entry.recipe_id);
     const on = was?.stays === 'other_pack' || turnedOnByInstall(entry, level, deps);
-    const decided_by = { ...was?.others, [pack.name]: level };
+    const decided_by = { ...was?.others, ...(known === undefined ? {} : { [pack.name]: known }) };
     const row = deps.grants.getRow(OWNER_CONTRACT_ID, key);
     if (row?.granted === on && isDeepStrictEqual(row.decided_by, decided_by)) continue;
     deps.grants.set(OWNER_CONTRACT_ID, key, on, deps.now(), undefined, decided_by);
@@ -413,45 +421,63 @@ const levelAtLastInstall = (switches: ReadonlyMap<string, OwnerSwitchBefore>): O
   return (['none', ...INSTALL_ACCESS_TIERS] as const).find((level) => levels.has(level));
 };
 
-/** D-247 D15.1 — the level an installed pack's recipes are at, where its actions cannot tell (`currentPackAccess`): where
- *  an update's choice starts. Starting every update at "Read only" would take away what the owner's AI uses today, on
- *  nobody's word.
+/** D-247 D15.1 — what is known of the level an installed pack's recipes are at. Starting every update at "Read only" would
+ *  take away what the owner's AI uses today, on nobody's word.
  *
- *  What its last install picked, where its switches remember it. Else, for a pack whose level decides nothing but its
- *  recipes (`onlyRecipes`), the lowest level that covers every one that is on now: for the apps it is shared with, or,
- *  shared with nobody, for the owner, leaving out what stays on whatever is picked. A pack with actions of its own is
- *  never raised by its recipes: that would give out actions nobody picked.
+ *  `picked` is what its last install picked, where the pack's row remembers it, or, from before it did, the owner's own
+ *  switches.
+ *
+ *  `startsAt` is where an update's choice starts, where the pack's actions cannot tell (`currentPackAccess`): at the level
+ *  picked, else, for a pack whose level decides nothing but its recipes (`onlyRecipes`), at the lowest that covers every one
+ *  that is on now: for the apps it is shared with, else for a seller's customers, or, shared with nobody, for the owner,
+ *  leaving out what stays on whatever is picked. A pack with actions of its own is never raised by its recipes: that would
+ *  give out actions nobody picked.
+ *
+ *  `customers` is the lowest level that covers all that a seller's customers have of them. ⛔ It says what to leave them
+ *  where no level is remembered, and is none that was picked: until 2026-12-31 they were given every recipe.
  *
  *  ⛔ `includes` ARE THE RECIPES ITS MANIFEST NAMES, for the ones another pack saved: a starter pack can have all of its
  *  own under the packs it brought in, and none under itself. */
-export const currentPackRecipeAccess = (
+export const packRecipeAccess = (
   deps: { readonly store: RecipeStore; readonly contractStore: ContractStore; readonly isInstalled: (name: string) => boolean } & RecipeRiskLookups,
-  pack: InstalledAs & { readonly includes: readonly string[]; readonly onlyRecipes: boolean },
-): InstallAccessTier | undefined => {
+  pack: InstalledAs & { readonly includes: readonly string[]; readonly onlyRecipes: boolean; readonly picked: InstallAccessTier | undefined },
+): { readonly picked?: InstallAccessTier; readonly startsAt?: InstallAccessTier; readonly customers?: InstallAccessTier } => {
   const ids = new Set([...pack.filedUnder.flatMap((name) => deps.store.listForPack(name)), ...pack.includes]);
-  const recipes = [...ids].flatMap((recipe_id): PackRecipe[] => {
+  const saved = [...ids].flatMap((recipe_id): PackRecipe[] => {
     const recipe = deps.store.get(recipe_id);
     const publisher_id = deps.store.getStored(recipe_id)?.publisher_id;
-    return recipe === null || publisher_id === undefined || !offeredToAIs(recipe) ? [] : [{ recipe_id, publisher_id, recipe }];
+    return recipe === null || publisher_id === undefined ? [] : [{ recipe_id, publisher_id, recipe }];
   });
-  if (recipes.length === 0) return undefined;
+  const recipes = saved.filter(({ recipe }) => offeredToAIs(recipe));
   const switches = ownerSwitchesBefore({ ...deps, grants: createContractGrantEntryStore(deps.contractStore) }, pack, recipes);
-  const picked = levelAtLastInstall(switches);
-  if (picked !== undefined && picked !== 'none') return picked;
-  if (!pack.onlyRecipes) return undefined;
-  const shared = new Set(deps.contractStore.scan('contract_grant', []).flatMap(({ segments: [contract_id, entry_key], value }) => {
+  const last = pack.picked ?? levelAtLastInstall(switches);
+  const picked = last === 'none' ? undefined : last;
+  const contracts = new Map(createContractDefinitionStore(deps.contractStore).list().map((contract) => [contract.contract_id, contract]));
+  const shares = deps.contractStore.scan('contract_grant', []).flatMap(({ segments: [contract_id = '', entry_key = ''], value }) => {
     const row = value as Partial<GrantEntryRow> | null;
     return contract_id !== OWNER_CONTRACT_ID && row?.granted === true && packsSharing(row).some((name) => pack.filedUnder.includes(name))
-      ? [entry_key]
+      ? [{ contract: contracts.get(contract_id), entry_key }]
       : [];
-  }));
-  const on = recipes.filter(({ recipe_id, publisher_id }) => {
-    if (shared.size > 0) return shared.has(recipeGrantEntry(publisher_id, recipe_id));
-    const now = switches.get(recipe_id);
-    return now?.on === true && now.stays === undefined;
   });
-  return INSTALL_ACCESS_TIERS[Math.max(0, ...on.map(({ recipe }) =>
-    INSTALL_ACCESS_TIERS.indexOf(installAccessFor(recipeTopRisk(recipe, deps)))))];
+  const apps = new Set(shares.flatMap(({ contract, entry_key }) => (contract && isKeyAuthorityContract(contract) ? [entry_key] : [])));
+  const customers = new Set(shares.flatMap(({ contract, entry_key }) => (contract?.grant_kind === 'customer_instance' ? [entry_key] : [])));
+  const customersHave = ({ recipe_id, publisher_id }: PackRecipe): boolean => customers.has(`${publisher_id}/${recipe_id}`);
+  const isOn = (entry: PackRecipe): boolean => {
+    // ⛔ The apps' first: a customer given the pack before 2026-12-31 has every recipe of it, whatever was picked.
+    if (apps.size > 0) return apps.has(recipeGrantEntry(entry.publisher_id, entry.recipe_id));
+    if (shares.length > 0) return customersHave(entry);
+    const now = switches.get(entry.recipe_id);
+    return now?.on === true && now.stays === undefined;
+  };
+  const covering = (on: readonly PackRecipe[]): InstallAccessTier =>
+    INSTALL_ACCESS_TIERS[Math.max(0, ...on.map(({ recipe }) => INSTALL_ACCESS_TIERS.indexOf(installAccessFor(recipeTopRisk(recipe, deps)))))]!;
+  const startsAt = recipes.length === 0 ? undefined : picked ?? (pack.onlyRecipes ? covering(recipes.filter(isOn)) : undefined);
+  const theirs = saved.filter(customersHave);
+  return {
+    ...(picked === undefined ? {} : { picked }),
+    ...(startsAt === undefined ? {} : { startsAt }),
+    ...(theirs.length === 0 ? {} : { customers: covering(theirs) }),
+  };
 };
 
 /** The same recipes, turned on for each app a pack is shared with.

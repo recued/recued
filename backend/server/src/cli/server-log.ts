@@ -18,7 +18,8 @@
  *
  *  - **Nothing else is taken.** A terminal, a pipe (Docker, a test harness),
  *    the systemd journal and a file of the operator's own choosing are left
- *    alone — each is somewhere the operator chose to keep the output.
+ *    alone — each is somewhere the operator chose to keep the output. Once
+ *    nobody reads it there, {@link outliveReaders} drops it.
  *  - **Bounded.** Past {@link SERVER_LOG_MAX_BYTES} the file is copied to
  *    `recued-server.log.1` (replacing the older copy) and emptied, so the log
  *    never holds much more than twice that. Copied and emptied, not renamed:
@@ -155,6 +156,16 @@ export const openRotatingLog = (opts: {
       }
     },
   };
+};
+
+/** Whoever reads the output may go before the server does: its window is closed, the program that started it ends. Every
+ *  line fails from then on, and what nobody reads is dropped.
+ *
+ *  ⛔ Node's console does this for ONE line at a time. Of two in the same moment, the second one's failure was an uncaught
+ *  exception: the server logged that it crashes, which failed too, and so on. It ran at full load for 72 seconds, deaf to
+ *  SIGTERM, and was then ended by signal 6 (measured 2027-01-01, a closed terminal window). */
+export const outliveReaders = (): void => {
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
 };
 
 type WriteCallback = (err?: Error | null) => void;

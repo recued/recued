@@ -171,6 +171,7 @@ const renderLine = (
   const next = dishNextRun(dish, rows, {
     recipe: view.recipe,
     ...(view.timeZone !== undefined ? { timeZone: view.timeZone } : {}),
+    ...(last !== undefined ? { last } : {}),
   });
   const menuOpen = view.openMenu === dish.dish_id;
   const confirming = view.confirmingRemove === dish.dish_id;

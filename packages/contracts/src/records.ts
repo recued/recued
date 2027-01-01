@@ -440,7 +440,8 @@ export interface RecordsImportResult {
   /** Set when the import stopped early because a refusal was a fact about the
    *  NAMESPACE (quota, fence, coherence) rather than about one row — retrying
    *  the remaining rows could only reproduce it, and reporting 195,000 identical
-   *  failures would bury the one thing that actually happened. */
+   *  failures would bury the one thing that actually happened. Also when the
+   *  run was stopped, or Recued locked, before the end of the file (D-437). */
   halted_reason?: string;
   /** ⛔⛔ PRESENT ⇒ NOTHING WAS WRITTEN, and every count above is what WOULD
    *  have happened. The rows were planned and put through the real write path —
@@ -689,6 +690,8 @@ export interface RecordsSearchResult {
 
 export type RecordsMutationCause =
   | 'recipe'
+  /** A row a file import wrote: in the record's history, and no watcher starts from it (D-437 ruling 3). */
+  | 'import'
   | 'owner_field_edit'
   | 'owner_delete'
   | 'migration'
@@ -786,6 +789,8 @@ export interface RecordsExecutionCall {
   recipe_digest?: string;
   /** Host execution identity used to find an exact import receipt from its run. */
   import_run_id?: string;
+  /** The run's own. A file import ends between two slices once it is aborted; every other action is over in one go. */
+  signal?: AbortSignal;
   /** Host-minted run lease. The Records store validates this against its
    * process-local namespace admission registry when an update/uninstall fence
    * is active; recipe/config/context data can never mint a useful value. */

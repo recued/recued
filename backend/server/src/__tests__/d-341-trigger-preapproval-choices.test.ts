@@ -139,7 +139,7 @@ describe('D-341 slice B2b — the writes a trigger\'s page offers', () => {
     expect(save!.writes).toEqual([
       { op: BATCH, label: expect.any(String), offerable: true },
       { op: 'post-note', label: expect.any(String), offerable: true },
-      { op: REMOVE, label: expect.any(String), offerable: false, reason: 'It deletes or can\'t be undone.' },
+      { op: REMOVE, label: expect.any(String), offerable: false, reason: 'It deletes or can\'t always be undone.' },
       { op: RESET, label: expect.any(String), offerable: false, reason: 'It\'s set to ask every time.' },
     ]);
   });

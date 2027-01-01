@@ -382,6 +382,16 @@ describe('liveVendorRegistry', () => {
     expect(reg.filter((e) => e.vendor === 'dynamics').map((e) => e.entity).sort()).toEqual(['email', 'task']);
   });
 
+  it('CROSS-PACK: two packs of one vendor that declare the same kind of record → the first one\'s, once', () => {
+    const contact = (source_path: string) => ({ ...mkEntitySchema('acme_crm', { crm_alias: 'contact' }, 'contact'), meta_fields: [{ key: 'id', type: 'string' as const, source_path }] });
+    const reg = liveVendorRegistry(localManifestStoreOf(new Map([
+      ['pack-a', [contact('id')]],
+      ['pack-b', [contact('contact_id'), mkEntitySchema('acme_crm', { crm_alias: 'deal' }, 'deal')]],
+    ])));
+    expect(reg.filter((e) => e.vendor === 'acme_crm').map((e) => [e.entity, e.meta_fields[0]?.source_path]))
+      .toEqual([['contact', 'id'], ['deal', 'id']]);
+  });
+
   // ── D-192 unit-3 — reserved-namespace shadow guard ──
   it('a pack vendor named after a RESERVED data.* sub-namespace (contact) is dropped (fail-closed)', () => {
     // `contact` is a reserved first-class data.* namespace (the personal contact

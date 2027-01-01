@@ -21,6 +21,7 @@ import {
   BROWSER_SECRET_ALWAYS_OPTION,
   BROWSER_SECRET_OFFER_OPTION,
   CONNECTION_AUTH_TYPES,
+  approvalHides,
   askConfirmLabel,
   askConfirmWords,
   connectionCredentialRejectionCorrection,
@@ -35,7 +36,7 @@ import type {
 } from '@recued/contracts';
 import { tookOverWords } from '../chat/ai-automation-case-bar.js';
 import { goalHref } from '../goals/goal-links.js';
-import { serializeChatSessionAddress } from '../shell/route.js';
+import { serializeChatSessionAddress, serializeShellRoute } from '../shell/route.js';
 
 import type {
   ApprovalChangedSubscriber,
@@ -91,6 +92,9 @@ export const ATTENTION_GATEWAY_ASK_ROW_ATTR =
 /** D-270 — the held operation's resolved values on a gateway-ask row. */
 export const ATTENTION_GATEWAY_ASK_DETAILS_ATTR =
   'data-recued-attention-gateway-ask-details';
+/** The link to an approval's own card, where the owner can see what its rows cover (value: the ask id). */
+export const ATTENTION_GATEWAY_ASK_HIDDEN_ATTR =
+  'data-recued-attention-gateway-ask-hidden';
 /** D-336 slice N — a held chat write's link to its card in Chat, on its gateway-ask row. */
 export const ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR =
   'data-recued-attention-gateway-ask-chat-link';
@@ -1391,7 +1395,11 @@ const renderGatewayAskBody = (text: string, rowsShown = false, caseNamed = false
 const renderGatewayAskDetails = (ask: ServerPendingAsk): string => {
   // 2026-12-24 — a value no person can read (`detail`) is on that card alone, under "The technical bits".
   const shown = (ask.details ?? []).filter((row) => row.detail !== true);
-  if (shown.length === 0) return '';
+  // What an approval covers is shown on its own card, once the owner asks there.
+  const hidden = !approvalHides(ask) ? '' : `
+        <a class="attention-row-case" href="${escapeHtml(serializeShellRoute('approvals', ask.ask_id))}" data-action="open-approvals"
+          ${ATTENTION_GATEWAY_ASK_HIDDEN_ATTR}="${escapeHtml(ask.ask_id)}">See what is hidden</a>`;
+  if (shown.length === 0) return hidden;
   const rows = shown.map((row) => `
           <div class="attention-row-detail">
             <dt>${escapeHtml(askDetailLabel(row.label))}</dt>
@@ -1399,7 +1407,7 @@ const renderGatewayAskDetails = (ask: ServerPendingAsk): string => {
           </div>`).join('');
   return `
         <dl class="attention-row-details" ${ATTENTION_GATEWAY_ASK_DETAILS_ATTR}>${rows}
-        </dl>`;
+        </dl>${hidden}`;
 };
 
 /** D-410 slice 4a, part 2 — why an AI automation's call asks, collapsed as the payload is: the tray is the compact

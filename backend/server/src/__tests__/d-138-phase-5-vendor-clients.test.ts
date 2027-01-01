@@ -151,6 +151,37 @@ describe('D-138 P5 — HubSpot contact merge client', () => {
   });
 });
 
+describe('what HubSpot keeps when two contacts are merged', () => {
+  // As the real API answers (2026-12-29): a blank property is null, `lastmodifieddate` always comes along, and a contact
+  // has no `hs_lastmodifieddate`. The rule: https://knowledge.hubspot.com/records/merge-records
+  const contacts: Record<string, Record<string, string | null>> = {
+    stays: { email: 'ana@acme.test', firstname: 'Ana', lastname: 'Ruiz', phone: null, company: null, lastmodifieddate: '2026-01-05T10:00:00.000Z' },
+    goes: { email: 'ana.ruiz@acme.test', firstname: 'Anna', lastname: null, phone: '+34 600 000 000', company: null, lastmodifieddate: '2026-07-03T10:11:04.911Z' },
+  };
+  const describePair = () => createHubSpotContactMergeClient({
+    fetcher: (async (url: string) => {
+      const id = new URL(url).pathname.split('/').pop()!;
+      return new Response(JSON.stringify({ id, properties: contacts[id] }), { status: 200 });
+    }) as unknown as typeof fetch,
+    refreshAuth: async (c) => c.auth,
+  }).describe(fakeConnection('hubspot'), { survivor_platform_id: 'stays', loser_platform_id: 'goes' });
+
+  it('shows the value of the contact that stays, and the other only where that one has none, whichever changed last', async () => {
+    const preview = await describePair();
+    expect(preview.field_outcomes.map(({ field, winner }) => [field, winner])).toEqual([
+      ['email', 'survivor'], ['firstname', 'survivor'], ['lastname', 'survivor'], ['phone', 'loser'],
+    ]);
+  });
+
+  it('says the same in words, and when each contact was last changed', async () => {
+    const preview = await describePair();
+    expect(preview.vendor_semantics_summary).toContain("takes the loser's only where the survivor has none");
+    expect(preview.vendor_semantics_summary).not.toMatch(/recent/i);
+    expect([preview.survivor_last_modified, preview.loser_last_modified])
+      .toEqual(['2026-01-05T10:00:00.000Z', '2026-07-03T10:11:04.911Z']);
+  });
+});
+
 describe('D-138 P5 — Salesforce merge client (Lead + Account)', () => {
   it('POSTs SOAP envelope to /services/Soap/c/v60.0 with merge() body for Lead', async () => {
     let calledUrl = '';

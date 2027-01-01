@@ -84,7 +84,7 @@ describe('D-129 P1 — HubSpot constants', () => {
 
   it('uses production HubSpot OAuth endpoints (not sandbox / EU variant)', () => {
     expect(HUBSPOT_OAUTH_AUTHORIZE_URL).toBe('https://app.hubspot.com/oauth/authorize');
-    expect(HUBSPOT_OAUTH_TOKEN_URL).toBe('https://api.hubapi.com/oauth/v1/token');
+    expect(HUBSPOT_OAUTH_TOKEN_URL).toBe('https://api.hubapi.com/oauth/2026-09/token');
     expect(HUBSPOT_API_BASE).toBe('https://api.hubapi.com');
   });
 

@@ -15,7 +15,7 @@
  *      `data.file.received` from a row of this exact shape) + the bytes in the
  *      CAS at `content_hash`.
  *    - resume via the GET probe reports the persisted offset.
- *    - the chunk data plane bypasses the drop_link 5/hr per-IP limiter (a
+ *    - the chunk data plane bypasses the drop_link 60/hr per-IP limiter (a
  *      >5-chunk upload completes — proving the routing decision that lets a
  *      chunked GiB upload through).
  *    - abuse-cap rejections: daily cap (429), per-create size cap (413), stale
@@ -321,7 +321,7 @@ describe('D-172 P5a — dispatch happy path + resume', () => {
     const wrong = fakeRes();
     await handler(fakeReq('GET', u('', EP, 'wrong')), wrong);
     expect(wrong.status).toBe(401);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 58; i++) {
       const res = fakeRes(); await handler(fakeReq('GET', u()), res);
       expect(res.status).toBe(200);
     }
@@ -410,14 +410,14 @@ describe('D-172 P5a — dispatch happy path + resume', () => {
 });
 
 describe('D-172 P5a — chunk data plane bypasses the link request limiter', () => {
-  it('a >5-chunk upload completes (chunks never consume the drop_link 5/hr per-IP bucket)', async () => {
+  it('an upload of more than 60 chunks completes (chunks never consume the drop_link 60/hr per-IP bucket)', async () => {
     const env = buildEnv();
     insertEndpoint(env, EP, BEARER);
     const handler = buildHandler(env);
-    // 6 chunks of 10 bytes — if chunks went through the per-IP pre-verify, the
-    // 5th chunk (the 6th drop_link request incl. create) would 429 on the
-    // 5/hr per-endpoint-kind bucket. They bypass it, so all 6 succeed.
-    const body = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(60 - 9, 0x41)]);
+    // 61 chunks of 10 bytes — if chunks went through the per-IP pre-verify, the
+    // 60th chunk (the 61st drop_link request incl. create) would 429 on the
+    // 60/hr per-endpoint-kind bucket. They bypass it, so all 61 succeed.
+    const body = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(610 - 9, 0x41)]);
     const nonce = env.nonce.issue(EP, clock);
     const upload_id = (await create(handler, {
       filename: 'big.pdf',
@@ -428,7 +428,7 @@ describe('D-172 P5a — chunk data plane bypasses the link request limiter', () 
 
     let offset = 0;
     const step = 10;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 61; i++) {
       const slice = body.subarray(offset, offset + step);
       const r = await chunk(handler, upload_id, offset, slice);
       expect(r.status).toBe(200);

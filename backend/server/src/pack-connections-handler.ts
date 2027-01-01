@@ -17,8 +17,10 @@ import {
   RpcError,
   catalogSlugForVendor,
   connectionViewFromRow,
+  isAnotherServices,
   endpointHost,
   findEndpointCandidates,
+  matchesPackService,
   type BulkPackManifest,
   type ConnectionAuthType,
   type ConnectionRequirement,
@@ -36,6 +38,7 @@ import {
 import { resolveBundledPackManifest } from './bundled-pack-source.js';
 import { decodeAuthFromStorage, type ConnectionRpcDeps } from './connection-handler.js';
 import type { PackInstallRpcDeps } from './pack-install-handler.js';
+import type { AccountLookup } from './pack-install-accounts.js';
 import { getInstalledPack, installedPackSignIn, listInstalledPacks, packIngredientIds } from './pack-inventory.js';
 import { createConnectionCatalogBindingStore } from './storage/connection-catalog-binding-store.js';
 import type { ConnectionStoreSqlite } from './storage/connection-store.js';
@@ -171,11 +174,15 @@ const packManifests = (deps: PackConnectionsDeps) => {
   return { manifestOf, requirementOf, nameOf };
 };
 
+/** The connections set up for a pack that signs in to `service`, by name. A name given to another service's account since is
+ *  none, as for a run (`catalogsServedBy`). */
+const setUpFor = (rows: readonly ConnectionRow[], service: ConnectionRequirement | undefined): Set<string> =>
+  new Set(rows.filter((row) => !(service && isAnotherServices(service, connectionViewFromRow(row)))).map((row) => row.name));
+
 /** What one read needs once: the connection rows and their views, the bindings,
  *  the holders, and the manifests it resolves. */
 interface ViewContext extends ReturnType<typeof packManifests> {
   rows: ConnectionRow[];
-  enrolled: Set<string>;
   scan: ReturnType<typeof createContractScanFn>;
   all: ReturnType<ReturnType<typeof createConnectionCatalogBindingStore>['list']>;
   views: ConnectionView[];
@@ -187,7 +194,6 @@ const viewContext = async (deps: PackConnectionsDeps): Promise<ViewContext> => {
   return {
     ...packManifests(deps),
     rows,
-    enrolled: new Set(rows.map((r) => r.name)),
     scan: createContractScanFn(deps.contractStore),
     all: createConnectionCatalogBindingStore(deps.contractStore).list(),
     views: await apiViews(deps, rows),
@@ -245,8 +251,9 @@ const ownView = (
   ctx: ViewContext,
   pack_slug: string,
 ): PackConnectionsView => {
-  const { all, rows, enrolled, scan, views } = ctx;
+  const { all, rows, scan, views } = ctx;
   const requirement = ctx.requirementOf(pack_slug);
+  const enrolled = setUpFor(rows, requirement);
   // The pack's own catalogs: the ones it installed that a connection can serve.
   const catalogs = connectionCatalogsOf(deps, pack_slug);
   const borrowers = ctx.holders.borrowersOf(pack_slug);
@@ -543,7 +550,7 @@ export const addConnectionToPacks = async (deps: PackConnectionsDeps, args: unkn
           step.catalogs,
           step.slot,
           request.connection_name,
-          (name) => ctx.enrolled.has(name),
+          (name) => setUpFor(ctx.rows, ctx.requirementOf(step.pack_slug)).has(name),
         );
       }
       if (request.make_default === true) defaults.set(step.pack_slug, step.slot, request.connection_name);
@@ -615,7 +622,7 @@ export const connectionRemovalView = (
 ): ConnectionRemovalView => {
   const connection = args.connection_name;
   const rows = deps.connectionStore.list();
-  const enrolled = new Set(rows.map((row) => row.name));
+  const names = new Set(rows.map((row) => row.name));
   const deleting = args.delete_kind !== undefined;
   // Deleting one row leaves the name set up when a row of another kind has it,
   // and then the packs keep it: nothing changes.
@@ -641,9 +648,10 @@ export const connectionRemovalView = (
     ? [deciderOf(args.pack_slug)]
     : [...new Set(all.filter((b) => b.connection_name === connection).map((b) => deciderOf(b.installed_pack_id)))].sort();
   const ref = (name: string) => ({ connection_name: name, display_name: displayNameOf(rows, name) });
-  const { manifestOf, nameOf } = packManifests(deps);
+  const { manifestOf, nameOf, requirementOf } = packManifests(deps);
   const packs: ConnectionRemovalView['packs'] = [];
   for (const pack of deciders) {
+    const enrolled = setUpFor(rows, requirementOf(pack));
     const catalogs = connectionCatalogsOf(deps, pack);
     const mine = all.filter((b) => b.installed_pack_id === pack && catalogs.includes(b.catalog_slug));
     const manifest = manifestOf(pack);
@@ -693,8 +701,8 @@ export const connectionRemovalView = (
     // the bindings and takes the connection out of the set-up ones instead.
     leaves: (binding) => !deleting
       && (args.pack_slug === undefined || deciderOf(binding.installed_pack_id) === deciderOf(args.pack_slug)),
-    enrolled,
-    enrolledAfter: deleting ? new Set([...enrolled].filter((name) => name !== connection)) : enrolled,
+    enrolled: names,
+    enrolledAfter: deleting ? new Set([...names].filter((name) => name !== connection)) : names,
     deciderOf,
     reachesSlot: leavesSlot,
   }).map((effect) => ({
@@ -903,12 +911,16 @@ export const catalogsByVendor = (
   return byName;
 };
 
-/** D-320 audit — a connection is set up while a row of its name is (the Access tab's
- *  rule): a deleted connection's binding stays, dormant, and must not count. */
+/** A dormant binding alone proves nothing about the service a name
+ *  belongs to now. This needs only the saved address and vendor. */
 export const isConnectionSetUpIn = (
   store: Pick<PackConnectionsDeps['connectionStore'], 'list'>,
-): ((connection_name: string) => boolean) =>
-  (connection_name) => store.list().some((row) => row.name === connection_name);
+): AccountLookup =>
+  (name: string, service?: ConnectionRequirement | 'api') => store.list().some(row => {
+    if (row.name !== name) return false;
+    if (typeof service === 'object') return matchesPackService(service, connectionViewFromRow(row));
+    return service !== 'api' || row.kind === 'api';
+  });
 
 /** D-320 slice 2j — the pack install rpc deps with the shared-connections read,
  *  when a pack's connections are wired; otherwise as given (no connection is

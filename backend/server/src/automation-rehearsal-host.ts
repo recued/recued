@@ -5,7 +5,7 @@ import { createAutoRunScheduler, MIN_CRON_INTERVAL_MS, validateCronInterval } fr
 import { isValidPattern, type WarehouseEvent } from '@recued/warehouse-events';
 import type { ScheduleHandlerDeps } from './schedule-handler.js';
 import { readScheduleWorkingDayClosures, updateSchedule } from './schedule-handler.js';
-import type { TriggersRpcDeps } from './triggers/handler.js';
+import { requireFileArrival, type TriggersRpcDeps } from './triggers/handler.js';
 import { triggerPreapprovalMaterial } from './triggers/store.js';
 import type { AutoRunRpcDeps } from './auto-run-handler.js';
 import { resolveRecipePublisher } from './recipe-grant-identity.js';
@@ -92,6 +92,7 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
     if (candidate.kind !== target.kind) throw new RpcError('bad_request', 'The proposed configuration must match the automation kind.', 400);
     if (candidate.kind === 'trigger') {
       if (!isValidPattern(candidate.pattern)) throw new RpcError('bad_request', 'Use a valid warehouse event pattern.', 400);
+      if (live.trigger?.fills !== undefined) requireFileArrival(candidate.pattern);
       if (live.trigger?.origin === 'recipe' && digest({ ...candidate, enabled: live.current.enabled }) !== digest(live.current)) {
         throw new RpcError('automation_rehearsal_unsupported', 'This trigger comes from its recipe. Only its switch can change here; edit its pattern and filters in the recipe.', 409);
       }
@@ -103,7 +104,7 @@ export const createAutomationRehearsalHost = (deps: AutomationRehearsalHostDeps)
     }
     if (candidate.enabled) {
       const gate = target.kind === 'trigger' ? deps.triggers.unattendedSettings : target.kind === 'timer' ? deps.timers.unattendedSettings : deps.schedules.unattendedSettings;
-      gate?.assertStart({ recipe_id: live.recipe_id!, dish_id: live.dish_id! });
+      gate?.assertStart({ recipe_id: live.recipe_id!, dish_id: live.dish_id!, ...(live.trigger?.fills !== undefined ? { fills: live.trigger.fills } : {}) });
       const missing = deps.schedules.missingPackDepsForRecipe?.(live.recipe_id!) ?? [];
       if (missing.length) throw new RpcError('automation_rehearsal_unsupported', 'Install the recipe’s required packs before enabling this automation.', 409);
     }

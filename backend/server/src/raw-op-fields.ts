@@ -127,7 +127,7 @@ export const fieldsWithNoPlace = (manifest: IngredientManifest, operation: strin
   const filename = call.response_capture?.filename_source;
   const known = new Set([
     ...READ_WHOLE, ...namesInPath(call), ...namesIn(listedFields(manifest, operation)),
-    call.upload?.arg, spec?.record_id_arg, ...(filename?.kind === 'arg' ? [filename.arg] : []),
+    call.upload?.arg, ...Object.values(call.upload?.tus?.metadata ?? {}), spec?.record_id_arg, ...(filename?.kind === 'arg' ? [filename.arg] : []),
   ]);
   return given.filter((name) => !known.has(name) && !/^(?:query|header|body|body_file)\../u.test(name));
 };

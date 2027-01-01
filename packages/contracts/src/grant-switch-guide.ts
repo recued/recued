@@ -24,7 +24,7 @@
  *  with the handlers' own constants. */
 
 import { AI_AUTOMATION_COMMENT_REPLY_TOOL, AI_AUTOMATION_REPLY_TOOL } from './ai-automation.js';
-import { GOAL_EMAIL_TOOL, GOAL_SUGGEST_TOOL, type GoalSuggests } from './goal-work.js';
+import { GOAL_EMAIL_TOOL, GOAL_LOOK_UP_TOOL, GOAL_SUGGEST_TOOL, type GoalSuggests } from './goal-work.js';
 import { ANY_ARGUMENT, approvalValueLabel, humanizeAskField, type ApprovalValueLabels } from './ask-detail-label.js';
 import { isAssetDate } from './assets.js';
 import { calendarAlertArg, calendarAlertWords } from './calendar-alert.js';
@@ -161,6 +161,8 @@ export const KERNEL_OP_GUIDE: Readonly<Record<string, GrantSwitchText>> = {
   'core.work-entity.list': t('List tasks, notes and more', 'Lets a recipe list the items of one kind: tasks, notes, commitments, projects, bookings or things you own.'),
   'core.work-entity.get': t('Read one task, note or more', 'Lets a recipe read one item, like a task or a note, by its id.'),
   'core.work-entity.read': t('Read tasks, notes and more', 'Lets an AI read and search your tasks, notes, commitments, projects, bookings and things you own. Each kind also needs its own data switch.'),
+  'core.work-entity.campaign.review': t('Read shared campaigns', 'Lets Marketing Desk list shared campaigns. You share public finds and company samples separately. Your private notes stay in Recued.'),
+  'core.work-entity.campaign.decide': t('Keep or dismiss a campaign find', 'Lets Marketing Desk ask to keep a group of finds, dismiss one find or decide on one company. You allow decisions separately for each review. Nothing is sent or posted.'),
   'core.work-entity.approval-workflow.continue': t('Carry on a job a customer accepted', 'After you approve, finishes a task, keeps a commitment or starts a saved recipe that a customer accepted.'),
   'core.work-entity.customer-invoice.credit': t('Credit a customer invoice', 'After you check it, records a credit on an invoice and lowers what is still owed.'),
   'core.work-entity.customer-invoice.credit.correct': t('Correct an invoice credit', 'After you check it, undoes a credit on an invoice and can add a new one in its place.'),
@@ -485,6 +487,8 @@ export const tier1CallTitle = (tool: string, args: unknown, labels?: unknown): s
   if (tool === AI_AUTOMATION_COMMENT_REPLY_TOOL) return call.discord_channel ? 'Reply to a message on Discord' : 'Reply under a comment on your video';
   // D-419 slice 3 — an email a goal wrote: no AI tool of the owner's either.
   if (tool === GOAL_EMAIL_TOOL) return call.answers !== undefined ? 'Reply to an email' : 'Send an email';
+  // D-419 §5.8 — a question with a name in it that the goal read.
+  if (tool === GOAL_LOOK_UP_TOOL) return 'Ask the web a question';
   // D-419 slice 4 — what a goal suggests about an automation, by its name.
   if (tool === GOAL_SUGGEST_TOOL) {
     const verb = typeof call.do === 'string' && Object.hasOwn(GOAL_SUGGEST_WORDS, call.do) ? GOAL_SUGGEST_WORDS[call.do as GoalSuggests] : 'Change';
@@ -814,7 +818,20 @@ const goalStartRows = (args: Readonly<Record<string, unknown>>, labels?: Approva
   rows.Automations ??= args.works === false ? 'None yet, so nothing works on it until you add one' : 'None yet';
   row('Recued\'s own work', 'work', [args.works === false ? 'None: it only watches' : undefined]);
   row('Reads by itself', 'reads', Array.isArray(args.may_use) ? args.may_use : []);
+  row('Does not read', 'closed', Array.isArray(args.may_not_use) ? args.may_not_use : []);
   row('Still asks you first', 'asks');
+  return rows;
+};
+/** 2026-12-23 — what the owner has a goal told, and which goal, by its words; and (2026-12-31, D-419 §5.13) what it may read from
+ *  then on that it does not now, or not any more. */
+const goalTellRows = (args: Readonly<Record<string, unknown>>, labels?: ApprovalValueLabels): Record<string, unknown> => {
+  const rows: Record<string, unknown> = { Goal: approvalValueLabel(labels, 'goal', args.goal) ?? args.goal, 'You tell it': args.text };
+  // Where the server read the goal, a source that changes nothing has no row. Where it could not, the call's own words stand in.
+  const read = labels?.goal !== undefined;
+  for (const [name, group, called] of [['It may read from now on', 'opens', args.may_use], ['It may not read any more', 'closes', args.may_not_use]] as const) {
+    const list = read ? labelLines(labels, group) : Array.isArray(called) ? called.map(String) : [];
+    if (list.length > 0) rows[name] = list.length === 1 ? list[0] : list;
+  }
   return rows;
 };
 /** The tools whose approval says what a schedule runs, or which recipe stops, and every argument of theirs its rows say. */
@@ -979,8 +996,7 @@ export const tier1CallDetails = (
   if (scheduled !== undefined) return { args: scheduled };
   const repeating = tool === 'calendar.create' ? repeatingEventRows(args) : undefined;
   if (repeating !== undefined) return { args: withSameTime(repeating, labels) };
-  // 2026-12-23 — what the owner has a goal told, and which goal, by its words.
-  if (tool === 'goal.tell') return { args: { Goal: approvalValueLabel(labels, 'goal', args.goal) ?? args.goal, 'You tell it': args.text } };
+  if (tool === 'goal.tell') return { args: goalTellRows(args, labels) };
   // D-407 slice 1 — a new occasion in the owner's words: when, who, where, whether it is private, and what comes first.
   if (tool === 'work.create' && args.kind === 'occasion') return { args: occasionCreateRows(args, labels) };
   // A key's name on the approval, or `null` for a key the title already says.
@@ -1296,7 +1312,7 @@ export const TIER1_TOOL_GUIDE: Readonly<Record<Tier1ToolName, Tier1ToolGuide>> =
     title: 'Tell a goal something',
     summary: 'Passes on to one of your goals what you said in your own chat, so Recued uses it there. You approve each one.',
     needs: [],
-    note: 'It changes nothing else about the goal. Its number, its date and what it may use stay yours to change, on its page.',
+    note: 'If you say where the goal may look, or may not, that changes too. Its number, its date and its automations stay yours to change, on its page.',
   },
   'file.search': {
     title: 'Search your files',

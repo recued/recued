@@ -2,10 +2,10 @@ import {
   matchesTriggerDispatchFilter, recipeAiAutomationWorks,
   type EventTrigger, type RecipeDefinition, type RecipeStep,
 } from '@recued/contracts';
-import { eventTriggerInWords } from '@recued/ui-shared';
 import { eventPath, matchesPattern } from '@recued/warehouse-events';
 import { serializeChatSessionAddress, serializeShellRoute } from '../shell/route.js';
 import { aiPlan } from './flow-ai-plan.js';
+import { sentence, startInWords } from './flow-email-step.js';
 import { flowHref, settingsLink, when, words, type Flow, type FlowLink, type FlowSource, type FlowStep } from './flow-model.js';
 import { promptSearchTimingText } from './prompt-search-timing.js';
 import { belongsToFlow, startStep } from './flow-starts.js';
@@ -75,7 +75,8 @@ const recipeSteps = (source: FlowSource, recipe: RecipeDefinition, links: FlowLi
     ...(recipe.steps ?? []).map(step => recipeStep(step, 'Recipe', links))];
 };
 
-/** Traverse actual outcome subscriptions. Carry the origin rule like the dispatcher, and bound cycles and fan-out. */
+/** Traverse actual outcome subscriptions. Carry the origin rule like the dispatcher, and bound cycles and fan-out.
+ *  Beside them the emails that a flow waits for (D-444): those start whatever became of a run, so they stand apart. */
 const connections = (source: FlowSource): FlowStep[] => {
   if (!source.recipeId || !source.dish) return [];
   const dishes = new Map(source.dishes.map(d => [d.dish_id, d]));
@@ -83,6 +84,33 @@ const connections = (source: FlowSource): FlowStep[] => {
   const initial = source.target.section === 'triggers' ? source.target.id : undefined;
   const parents = new Set([source.dish.dish_id]);
   let remaining = 80;
+  const more: FlowStep = { title: 'More connections', text: 'Open a linked flow to continue.' };
+  const branch = (next: EventTrigger, tag: string, text: string, facts: string[], follows?: string): FlowStep => {
+    const id = next.dish_id;
+    const again = id && parents.has(id);
+    const title = id && dishes.get(id)?.name || words(next.recipe_id);
+    let children: FlowStep[] = [];
+    if (id && !again && parents.size < 6) {
+      parents.add(id);
+      children = [...follow(next.recipe_id, id, next.trigger_id), ...answered(id)];
+      parents.delete(id);
+    }
+    return { title, text: again ? 'This returns to an earlier automation.' : id && parents.size >= 6
+      ? 'Open its flow to see further connections.' : text, tag, facts, ...(follows && { follows }),
+      links: [{ label: 'View related flow', href: flowHref('triggers', next.trigger_id) }, settingsLink('triggers', next.trigger_id)],
+      ...(children.length ? { paths: children } : {}) };
+  };
+  /** A paused one is shown too: it is what the owner set up to come next. */
+  const answered = (dish: string): FlowStep[] => {
+    const paths: FlowStep[] = [];
+    for (const next of source.triggers.filter(t => t.after_dish_ids?.includes(dish))) {
+      if (remaining-- <= 0) return [...paths, more];
+      const on = listeners.includes(next);
+      paths.push(branch(next, on ? 'By email' : 'Off', (on ? '' : 'Paused · ') + sentence(startInWords(source, next)),
+        ['The email starts it, whether or not a run came before.'], dish === source.dish!.dish_id ? next.trigger_id : undefined));
+    }
+    return paths;
+  };
   const follow = (recipe: string, dish: string, origin?: string): FlowStep[] => {
     const paths: FlowStep[] = [];
     for (const outcome of ['completed', 'failed']) {
@@ -93,31 +121,20 @@ const connections = (source: FlowSource): FlowStep[] => {
           record: { recipe_id: recipe, dish_id: dish, outcome } });
       for (const next of listeners) {
         if (!matches(next)) continue;
-        if (remaining-- <= 0) {
-          paths.push({ title: 'More connections', text: 'Open a linked flow to continue.' });
-          return paths;
-        }
-        const id = next.dish_id;
-        const again = id && parents.has(id);
-        const title = id && dishes.get(id)?.name || words(next.recipe_id);
-        let children: FlowStep[] = [];
-        if (id && !again && parents.size < 6) {
-          parents.add(id);
-          children = follow(next.recipe_id, id, next.trigger_id);
-          parents.delete(id);
-        }
-        const extra = again ? 'This returns to an earlier automation.' : id && parents.size >= 6
-          ? 'Open its flow to see further connections.' : eventTriggerInWords(next);
-        paths.push({ title, text: extra, tag: outcome === 'completed' ? 'On success' : 'On failure',
-          facts: [next.pattern, 'This rule runs only if the event and its filters match.'],
-          links: [{ label: 'View related flow', href: flowHref('triggers', next.trigger_id) }, settingsLink('triggers', next.trigger_id)],
-          ...(children.length ? { paths: children } : {}) });
+        if (remaining-- <= 0) return [...paths, more];
+        paths.push(branch(next, outcome === 'completed' ? 'On success' : 'On failure', startInWords(source, next),
+          [next.pattern, 'This rule runs only if the event and its filters match.']));
       }
     }
     return paths;
   };
   const paths = follow(source.recipeId, source.dish.dish_id, initial);
-  return paths.length ? [{ role: 'connections', title: 'After the recipe runs', text: 'These rules can start from the run result.', paths }] : [];
+  const emails = answered(source.dish.dish_id);
+  return [
+    ...(paths.length ? [{ role: 'connections' as const, title: 'After the recipe runs', text: 'These rules can start from the run result.', paths }] : []),
+    ...(emails.length ? [{ role: 'connections' as const, title: 'When an email is read',
+      text: 'These wait for an email, however long it takes. The email starts them, not this run.', paths: emails }] : []),
+  ];
 };
 
 export const plannedFlow = (source: FlowSource, unverified = false): Flow => {

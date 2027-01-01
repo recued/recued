@@ -52,6 +52,8 @@ export const AUTO_LOCK_IDLE_EXEMPT = new Set<string>([
   'passport.fetch',
   'automation.trace.get',
   'automation.deal_pauses.list',
+  // The page of a run approved in advance reads it again by itself each time it changed.
+  'preapproval.get',
   // Settings refreshes these on reconnect and during a transfer. Receiving
   // delivery history is not an owner action that should postpone locking.
   'server.archive.destinations',

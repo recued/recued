@@ -121,6 +121,13 @@ describe('D-149 P3 § A.16.1 — source-IP hash discipline', () => {
     expect(h1).toBe(h2);
   });
 
+  it('server-wide, a visitor is their whole /64 of IPv6: they may write from any address in it', () => {
+    const [one, same, next] = ['2001:db8:0:1::9', '2001:db8:0:1:ffff::1', '2001:db8:0:2::9'].map((ip) => hashSourceIpServerWide(ip, pepper));
+    expect(same).toBe(one);
+    expect(next).not.toBe(one);
+    expect(hashSourceIpServerWide('::ffff:203.0.113.5', pepper)).toBe(hashSourceIpServerWide('203.0.113.5', pepper));
+  });
+
   it('pepper rotation flips every hash (I-8 rotation)', () => {
     const pepper2 = deriveReceptionPepper(Buffer.alloc(32, 0x55));
     expect(hashSourceIpEndpointScoped('203.0.113.5', 'endpoint-A', pepper2)).not.toBe(

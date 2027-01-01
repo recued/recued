@@ -79,8 +79,11 @@ export const makeGoalsHandlers = (deps: GoalsRpcDeps | undefined): HandlerSlice<
         }) };
       },
       'goals.start': async (raw, client) => {
-        const goals = owned(client); const value = fields(raw, ['goal_id', 'revision', 'value']);
-        return { goal: await goals.start(goalId(value.goal_id), revisionOf(value.revision), value.value === undefined ? undefined : numberOf(value.value)) };
+        const goals = owned(client); const value = fields(raw, ['goal_id', 'revision', 'value', 'count_from']);
+        if (value.count_from !== undefined && !isAssetDate(value.count_from)) return invalid('Invalid goal fields.');
+        return { goal: await goals.start(goalId(value.goal_id), revisionOf(value.revision), {
+          ...(value.value !== undefined ? { value: numberOf(value.value) } : {}), ...(value.count_from !== undefined ? { count_from: value.count_from } : {}),
+        }) };
       },
       'goals.end': async (raw, client) => {
         const goals = owned(client); const value = fields(raw, ['goal_id', 'revision']);

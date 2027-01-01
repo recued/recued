@@ -16,6 +16,8 @@
  *                        email that caused it (§6.4); it goes with the email
  *   mail_fact_sender_dismissed  senders the owner dismissed from "Senders
  *                        without a template" (§6.5); they stay dismissed
+ *   mail_fact_signature_line  a line under an answer that the owner has seen
+ *                        this address sign with (D-444 §10.3), by its digest
  *   mail_fact_ai_job     the AI pass queued per email and template (§4.3), so
  *                        a restart loses nothing; it goes with the email
  *   mail_fact_email      each email the writer has read: what it read (so a
@@ -37,6 +39,7 @@ import type {
   MailFact,
   MailFactAi,
   MailFactEmailRef,
+  MailFactOwnerAsk,
   MailFactPass,
   MailFactRefusal,
   MailFactRowsCursor,
@@ -225,6 +228,11 @@ export interface MailFactStore {
    *  announced. */
   factRecordsForThing(thing_id: string): StoredMailFact[];
   listFacts(query?: MailFactListQuery): MailFact[];
+  /** Every fact of the things of a kind that an email dated on or after `since` is about, and those since then that are in
+   *  no thing: for whoever says when each thing became what it is (D-444). The oldest first, as `factRecordsForThing`. */
+  factRecordsSince(type: string, since: number): StoredMailFact[];
+  /** What changes whenever a fact of the kind is added, read again or removed. */
+  factsState(type: string): { readonly facts: number; readonly things: number; readonly revisions: number; readonly newest: number };
   insertFact(fact: MailFact & Partial<Pick<StoredMailFact, 'template_revision' | 'announced' | 'prior_thing_id'>>): void;
   /** Rewrite a fact in place, keeping its id: a re-read replaces its reading,
    *  and the AI pass fills it and places it (§4.3). */
@@ -320,6 +328,16 @@ export interface MailFactStore {
   dismissedSenders(): string[];
   setSenderDismissed(address: string, dismissed: boolean): void;
 
+  /** D-444 §10.2 — the facts whose value the owner is to be asked for, or is being asked for, oldest email first. */
+  factsAskingOwner(): StoredMailFact[];
+  /** The fact an open question is about. */
+  factAskedBy(ask_id: string): StoredMailFact | null;
+  /** Only over the state that was read: an answer that came meanwhile stands. Whether it was set. */
+  setFactOwner(fact_id: string, was: MailFactOwnerAsk, owner: MailFactOwnerAsk): boolean;
+  /** D-444 §10.3 — whether the owner has seen this address sign with a line, by its digest. */
+  signatureSeen(address: string, digest: string): boolean;
+  rememberSignature(address: string, digests: readonly string[]): void;
+
   getThing(thing_id: string): MailFactThing | null;
   listThings(query?: MailFactThingListQuery): MailFactThing[];
   /** The oldest thing that holds any of these keys. */
@@ -363,7 +381,8 @@ const MAIL_FACT_TABLE = `
       ai_blob            TEXT,
       template_revision  INTEGER,
       announced          INTEGER NOT NULL DEFAULT 0,
-      prior_thing_id     TEXT
+      prior_thing_id     TEXT,
+      owner_blob         TEXT
     );
 `;
 
@@ -559,6 +578,14 @@ export const ensureMailFactSchema = (db: Database.Database): void => {
       db.exec('UPDATE mail_fact SET announced = 1');
     })();
   }
+  // D-444 §10.2 adds asking the owner for a value.
+  if (!factColumns.includes('owner_blob')) db.exec('ALTER TABLE mail_fact ADD COLUMN owner_blob TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS mail_fact_signature_line (
+      address TEXT NOT NULL,
+      digest  TEXT NOT NULL,
+      seen_at INTEGER NOT NULL,
+      PRIMARY KEY (address, digest)
+    )`);
   // Ruling 44 adds when a thing's newest email arrived, taken once from its facts.
   const thingColumns = (db.prepare('PRAGMA table_info(mail_fact_thing)').all() as { name: string }[]).map((column) => column.name);
   if (!thingColumns.includes('last_email_at')) {
@@ -572,6 +599,7 @@ export const ensureMailFactSchema = (db: Database.Database): void => {
     CREATE INDEX IF NOT EXISTS idx_mail_fact_email ON mail_fact(email_slug, email_record_id);
     CREATE INDEX IF NOT EXISTS idx_mail_fact_thing ON mail_fact(thing_id);
     CREATE INDEX IF NOT EXISTS idx_mail_fact_type_at ON mail_fact(type, email_at);
+    CREATE INDEX IF NOT EXISTS idx_mail_fact_owner ON mail_fact(email_at) WHERE owner_blob IS NOT NULL;
   `);
 };
 
@@ -620,6 +648,7 @@ interface FactRow {
   template_revision: number | null;
   announced: number;
   prior_thing_id: string | null;
+  owner_blob: string | null;
 }
 
 interface ThingRow {
@@ -674,6 +703,7 @@ const factFromRow = (row: FactRow): MailFact => ({
   revision: row.revision,
   created_at: row.created_at,
   ...(row.ai_blob !== null && row.ai_blob !== undefined ? { ai: parse<MailFactAi>(row.ai_blob, { state: 'not_read', reason: 'unreadable', at: 0 }) } : {}),
+  ...(row.owner_blob !== null && row.owner_blob !== undefined ? { owner: parse<MailFactOwnerAsk>(row.owner_blob, { state: 'none', at: 0 }) } : {}),
 });
 
 const factRecordFromRow = (row: FactRow): StoredMailFact => ({
@@ -732,6 +762,7 @@ const definitionOf = (template: MailTemplateDefinition): MailTemplateDefinition 
   ...(template.repeat !== undefined ? { repeat: template.repeat } : {}),
   html: template.html,
   ai: template.ai,
+  ...(template.ask_owner !== undefined ? { ask_owner: template.ask_owner } : {}),
 });
 
 interface RunRow {
@@ -841,6 +872,16 @@ export const createMailFactStore = (
   );
   const getFactRow = db.prepare<[string], FactRow>('SELECT * FROM mail_fact WHERE fact_id = ?');
   const getThingRow = db.prepare<[string], ThingRow>('SELECT * FROM mail_fact_thing WHERE thing_id = ?');
+
+  /** Facts with their emails' places in the order mail was first read, the oldest first. */
+  const arrivedRecords = (where: string, ...params: readonly unknown[]): StoredMailFact[] => (db.prepare(
+    `SELECT f.*, e.arrival AS email_arrival FROM mail_fact f
+       LEFT JOIN mail_fact_email e ON e.email_slug = f.email_slug AND e.email_record_id = f.email_record_id
+      WHERE ${where} ORDER BY f.email_at, e.arrival, f.created_at, f.fact_id`,
+  ).all(...params) as (FactRow & { email_arrival: number | null })[]).map((row) => ({
+    ...factRecordFromRow(row),
+    ...(row.email_arrival !== null ? { arrival: row.email_arrival } : {}),
+  }));
 
   const store: MailFactStore = {
     transaction: <T>(fn: () => T): T => db.transaction(fn)(),
@@ -999,15 +1040,16 @@ export const createMailFactStore = (
       (db.prepare('SELECT * FROM mail_fact WHERE thing_id = ? ORDER BY email_at, created_at, fact_id')
         .all(thing_id) as FactRow[]).map(factFromRow),
 
-    factRecordsForThing: (thing_id) =>
-      (db.prepare(
-        `SELECT f.*, e.arrival AS email_arrival FROM mail_fact f
-           LEFT JOIN mail_fact_email e ON e.email_slug = f.email_slug AND e.email_record_id = f.email_record_id
-          WHERE f.thing_id = ? ORDER BY f.email_at, e.arrival, f.created_at, f.fact_id`,
-      ).all(thing_id) as (FactRow & { email_arrival: number | null })[]).map((row) => ({
-        ...factRecordFromRow(row),
-        ...(row.email_arrival !== null ? { arrival: row.email_arrival } : {}),
-      })),
+    factRecordsForThing: (thing_id) => arrivedRecords('f.thing_id = ?', thing_id),
+
+    factRecordsSince: (type, since) => arrivedRecords(
+      `f.type = ? AND (f.thing_id IN (SELECT thing_id FROM mail_fact WHERE type = ? AND email_at >= ?)
+        OR (f.thing_id IS NULL AND f.email_at >= ?))`, type, type, since, since),
+
+    factsState: (type) => db.prepare<[string], { facts: number; things: number; revisions: number; newest: number }>(
+      `SELECT COUNT(*) AS facts, COUNT(DISTINCT thing_id) AS things, COALESCE(SUM(revision), 0) AS revisions,
+              COALESCE(MAX(created_at), 0) AS newest FROM mail_fact WHERE type = ?`,
+    ).get(type)!,
 
     listFacts: (query = {}) => {
       const where: string[] = [];
@@ -1038,8 +1080,8 @@ export const createMailFactStore = (
         `INSERT INTO mail_fact
            (fact_id, type, template_id, email_slug, email_record_id, email_at, position, thing_id,
             identity_keys_blob, variables_blob, passes_blob, data_blob, missing_blob, refused_blob,
-            complete, source_hash, revision, created_at, ai_blob, template_revision, announced, prior_thing_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            complete, source_hash, revision, created_at, ai_blob, template_revision, announced, prior_thing_id, owner_blob)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         fact.fact_id,
         fact.type,
@@ -1063,6 +1105,7 @@ export const createMailFactStore = (
         fact.template_revision ?? null,
         fact.announced === true ? 1 : 0,
         fact.prior_thing_id ?? null,
+        fact.owner === undefined ? null : JSON.stringify(fact.owner),
       );
     },
 
@@ -1074,7 +1117,7 @@ export const createMailFactStore = (
                 complete = ?, source_hash = ?, revision = ?, ai_blob = ?,
                 template_revision = COALESCE(?, template_revision),
                 announced = COALESCE(?, announced),
-                prior_thing_id = ?
+                prior_thing_id = ?, owner_blob = ?
           WHERE fact_id = ?`,
       ).run(
         fact.template_id,
@@ -1094,6 +1137,7 @@ export const createMailFactStore = (
         fact.template_revision === undefined ? null : fact.template_revision,
         fact.announced === undefined ? null : (fact.announced ? 1 : 0),
         fact.prior_thing_id ?? null,
+        fact.owner === undefined ? null : JSON.stringify(fact.owner),
         fact.fact_id,
       );
     },
@@ -1350,6 +1394,32 @@ export const createMailFactStore = (
       } else {
         db.prepare('DELETE FROM mail_fact_sender_dismissed WHERE address = ?').run(key);
       }
+    },
+
+    factsAskingOwner: () =>
+      (db.prepare(
+        `SELECT * FROM mail_fact WHERE owner_blob IS NOT NULL AND json_extract(owner_blob, '$.state') IN ('waiting', 'asked')
+          ORDER BY email_at, fact_id`,
+      ).all() as FactRow[]).map(factRecordFromRow),
+
+    factAskedBy: (ask_id) => {
+      const row = db.prepare(
+        `SELECT * FROM mail_fact WHERE owner_blob IS NOT NULL AND json_extract(owner_blob, '$.ask_id') = ?`,
+      ).get(ask_id) as FactRow | undefined;
+      return row === undefined ? null : factRecordFromRow(row);
+    },
+
+    setFactOwner: (fact_id, was, owner) =>
+      db.prepare('UPDATE mail_fact SET owner_blob = ? WHERE fact_id = ? AND owner_blob = ?')
+        .run(JSON.stringify(owner), fact_id, JSON.stringify(was)).changes === 1,
+
+    signatureSeen: (address, digest) =>
+      db.prepare('SELECT 1 FROM mail_fact_signature_line WHERE address = ? AND digest = ?')
+        .get(address.trim().toLowerCase(), digest) !== undefined,
+
+    rememberSignature: (address, digests) => {
+      const add = db.prepare('INSERT OR IGNORE INTO mail_fact_signature_line (address, digest, seen_at) VALUES (?, ?, ?)');
+      for (const digest of digests) add.run(address.trim().toLowerCase(), digest, now());
     },
 
     getThing: (thing_id) => {

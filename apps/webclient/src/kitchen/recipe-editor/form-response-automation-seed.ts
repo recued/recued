@@ -13,6 +13,7 @@ import type {
 } from '@recued/contracts';
 import {
   FORM_RESPONSE_ON_SHORTHAND,
+  kernelOpBackingSlug,
   parseRecipeBundleKey,
 } from '@recued/contracts';
 
@@ -43,20 +44,32 @@ const assertSeedIdentity = (formDefinitionId: string, draftKey: string): void =>
   }
 };
 
-const hasCanonicalAcceptedResponseReader = (recipe: Record<string, unknown>): boolean => {
-  if (!Array.isArray(recipe.prefetch_steps)) return false;
-  return recipe.prefetch_steps.some((step) => {
-    if (!isRecord(step) || !isRecord(step.args)) return false;
-    return step.op === FORM_RESPONSE_READER_OP
-      && step.args.submission_id === FORM_RESPONSE_EVENT_RECORD_ID_REF;
-  });
+/** What a step that reads one accepted answer is given, or null for any other step.
+ * ⛔ Known by either spelling: a pack's install keeps a kernel step as the ingredient
+ * behind it (`{ ingredient, input }`). Until 2026-12-31 only `{ op, args }` counted,
+ * so no template that came in a pack was ever offered. */
+export const formResponseReaderArgs = (step: unknown): Readonly<Record<string, unknown>> | null => {
+  if (!isRecord(step)) return null;
+  const installed = step.ingredient === kernelOpBackingSlug(FORM_RESPONSE_READER_OP);
+  if (!installed && step.op !== FORM_RESPONSE_READER_OP) return null;
+  const args = installed ? step.input : step.args;
+  return isRecord(args) ? args : {};
 };
+
+const hasCanonicalAcceptedResponseReader = (recipe: Record<string, unknown>): boolean =>
+  Array.isArray(recipe.prefetch_steps) && recipe.prefetch_steps.some((step) =>
+    formResponseReaderArgs(step)?.submission_id === FORM_RESPONSE_EVENT_RECORD_ID_REF);
 
 /** Everything a `recipe.list` ROW can prove about a form-response workflow
  * template: installed, inert, and its carrier's identity. A pack install
  * persists the selected member and `recipe.list` returns that stored row as
  * `pair-sync`; bundled availability or an inline authoring row is not proof
  * that the owner installed its carrier.
+ *
+ * The carrier is the pack a recipe names, or the recipe itself when it names
+ * none and was installed alone: then its author is who published it. A recipe
+ * the owner wrote is stored under another publisher than its author's name, so
+ * their own copy of a template is not offered as one.
  *
  * ⛔ NOT THE WHOLE TEST. The canonical accepted-response reader lives in
  * `prefetch_steps`, and a list row has carried no step bodies since f95faec10.
@@ -69,10 +82,11 @@ export const isFormResponseWorkflowTemplateCandidate = (
   const recipe = entry.recipe;
   if (!isRecord(recipe.metadata)) return false;
   const bundle = recipe.metadata.recipe_bundle;
-  const bundleParts = typeof bundle === 'string' ? parseRecipeBundleKey(bundle) : null;
+  const carrier = bundle === undefined ? recipe.metadata.author
+    : typeof bundle === 'string' ? parseRecipeBundleKey(bundle)?.publisher : undefined;
   return recipe.recipe_id === entry.recipe_id
     && recipe.version === entry.version
-    && bundleParts?.publisher === entry.publisher_id
+    && carrier !== undefined && carrier === entry.publisher_id
     && Array.isArray(recipe.metadata.tags)
     && recipe.metadata.tags.includes(FORM_RESPONSE_WORKFLOW_TEMPLATE_TAG)
     && isEmptyOptionalArray(recipe.event_triggers)

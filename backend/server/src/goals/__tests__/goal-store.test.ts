@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Goal, GoalReading } from '@recued/contracts';
 
 import { createPreapprovalCodec } from '../../storage/preapproval-codec.js';
-import { createGoalStore, GOALS_OPEN_MAX, type GoalStore } from '../goal-store.js';
+import { createGoalStore, GOAL_FINDINGS_KEPT, GOALS_OPEN_MAX, type GoalStore } from '../goal-store.js';
 
 const KEY = new Uint8Array(32).fill(7);
 let db: Database.Database; let key: Uint8Array | null; let store: GoalStore;
-const open = (): GoalStore => {
-  db = new Database(':memory:'); key = KEY;
+/** `again`: a server that starts once more on what the last one kept. */
+const open = (again = false): GoalStore => {
+  if (!again) db = new Database(':memory:');
+  key = KEY;
   store = createGoalStore(db, createPreapprovalCodec(() => key, 'Unlock Recued to see your goals.') as Parameters<typeof createGoalStore>[1]);
   return store;
 };
@@ -29,7 +31,7 @@ describe('D-419 — the goals store', () => {
   it('⛔ writes nothing until the owner sets a goal: a restore sees an empty server as empty', () => {
     open();
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'goal%'").all() as { name: string }[]).map((row) => row.name);
-    expect(tables.sort()).toEqual(['goal_acts', 'goal_entries', 'goal_readings', 'goal_results', 'goal_runs', 'goal_wakes', 'goal_work', 'goals']);
+    expect(tables.sort()).toEqual(['goal_acts', 'goal_counted', 'goal_entries', 'goal_findings', 'goal_readings', 'goal_results', 'goal_runs', 'goal_wakes', 'goal_work', 'goals']);
     for (const table of tables) expect(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
   });
 
@@ -96,6 +98,57 @@ describe('D-419 — the goals store', () => {
     expect(store.runEnds('goal_00001').get('dish:dsh_remind')?.ended).toBe(3);
     store.save(goal({ revision: 3, automations: [] }), 2, { at: 51 });
     expect(store.runEnds('goal_00001').size).toBe(0);
+  });
+
+  it('keeps what the runs of its automations showed, sealed, until a turn has read it', () => {
+    open().save(goal(), null, { at: 10 }); const KEY_ = 'dish:dsh_remind'; const read = (): void => { store.worked('goal_00001', { at: 99, heard: store.findings('goal_00001') }); };
+    store.found('goal_00001', KEY_, { at: 20, text: 'The Garden Post takes guests.' }); store.found('goal_00001', KEY_, { at: 30, text: 'The Garden Post takes guests.' });
+    expect(store.findings('goal_00001')).toEqual([{ finding_id: expect.any(String), automation: KEY_, at: 30, text: 'The Garden Post takes guests.' }]);
+    expect(JSON.stringify(db.prepare('SELECT * FROM goal_findings').all())).not.toContain('Garden');
+    read(); expect(store.findings('goal_00001')).toEqual([]);
+    // The same once more is heard as of then, and is known to be no news; something else is.
+    store.found('goal_00001', KEY_, { at: 40, text: 'The Garden Post takes guests.' }); expect(store.findings('goal_00001')).toMatchObject([{ at: 40, again: true }]);
+    store.found('goal_00001', KEY_, { at: 50, text: 'None.' }); expect(store.findings('goal_00001').map((one) => [one.at, one.again])).toEqual([[50, undefined], [40, true]]);
+    // ⛔ Shown again while the turn ran that had read it: that turn did not hear of the later one.
+    const given = store.findings('goal_00001'); store.found('goal_00001', KEY_, { at: 60, text: 'None.' }); store.worked('goal_00001', { at: 99, heard: given });
+    expect(store.findings('goal_00001')).toMatchObject([{ at: 60, text: 'None.' }]);
+    key = null; expect(code(() => store.found('goal_00001', KEY_, { at: 91, text: 'x' }))).toBe('server_locked'); key = KEY;
+    store.remove('goal_00001'); expect(db.prepare('SELECT count(*) AS n FROM goal_findings').get()).toEqual({ n: 0 });
+  });
+
+  it('⛔ keeps the newest of each, and how many went before a turn had read them', () => {
+    open().save(goal(), null, { at: 10 }); const KEY_ = 'dish:dsh_remind'; const all = (): (string | number | undefined)[] => { const found = store.findings('goal_00001'); return [found[0]?.text, found.at(-1)?.text, found.at(-1)?.missing, found.length]; };
+    let n = 0; const show = (more: number): void => { for (const to = n + more; n < to;) { n += 1; store.found('goal_00001', KEY_, { at: 20 + n, text: `Place ${String(n)}` }); } };
+    show(GOAL_FINDINGS_KEPT); expect(all()).toEqual(['Place 20', 'Place 1', undefined, 20]);
+    show(1); expect(all()).toEqual(['Place 21', 'Place 2', 1, 20]); show(7); expect(all()).toEqual(['Place 28', 'Place 9', 8, 20]);
+    store.worked('goal_00001', { at: 99, heard: store.findings('goal_00001') }); expect(all()).toEqual([undefined, undefined, undefined, 0]);
+    // What goes now has been read: nothing of it is missing.
+    show(3); expect(all()).toEqual(['Place 31', 'Place 29', undefined, 3]); show(20); expect(all()).toEqual(['Place 51', 'Place 32', 3, 20]);
+    expect(db.prepare('SELECT count(*) AS n FROM goal_findings').get()).toEqual({ n: GOAL_FINDINGS_KEPT });
+  });
+
+  it('⛔ lets go of what was found for a goal that an older release deleted', () => {
+    open().save(goal(), null, { at: 10 }); store.save(goal({ goal_id: 'goal_00002' }), null, { at: 10 });
+    for (const goal_id of ['goal_00001', 'goal_00002']) store.found(goal_id, 'dish:dsh_remind', { at: 20, text: 'Three owe.' });
+    db.prepare("DELETE FROM goals WHERE goal_id='goal_00001'").run(); open(true);
+    expect(db.prepare('SELECT goal_id FROM goal_findings').all()).toEqual([{ goal_id: 'goal_00002' }]); expect(store.findings('goal_00002')).toHaveLength(1);
+  });
+
+  it('⛔ begins anew with a goal that is started again', () => {
+    open().save(goal({ started_at: 5 }), null, { at: 10 }); store.found('goal_00001', 'dish:dsh_remind', { at: 20, text: 'Three owe.' });
+    store.save(goal({ revision: 2, started_at: 5, words: 'All of it paid' }), 1, { at: 21 }); expect(store.findings('goal_00001')).toHaveLength(1);
+    store.save(goal({ revision: 3, started_at: 30 }), 2, { at: 30 }); expect(store.findings('goal_00001')).toEqual([]);
+  });
+
+  it('⛔ keeps nothing for a goal that does not run or has the automation no more, and lets go of it with the automation', () => {
+    const other = { ref: { kind: 'dish' as const, dish_id: 'dsh_ai' }, counts: { kind: 'cases' as const, playbook: 'support' as const }, since: 10 };
+    open().save(goal({ automations: [...goal().automations, other] }), null, { at: 10 }); store.save(goal({ goal_id: 'goal_00002', state: 'draft' }), null, { at: 10 });
+    expect([store.countedFor('dish:dsh_remind'), store.countedFor('dish:dsh_ai'), store.countedFor('dish:dsh_none')]).toEqual([['goal_00001'], [], []]);
+    for (const [goal_id, automation] of [['goal_00002', 'dish:dsh_remind'], ['goal_00001', 'dish:dsh_ai'], ['goal_00001', 'dish:dsh_none'], ['goal_00003', 'dish:dsh_remind']] as const) store.found(goal_id, automation, { at: 20, text: 'x' });
+    expect(db.prepare('SELECT count(*) AS n FROM goal_findings').get()).toEqual({ n: 0 });
+    store.found('goal_00001', 'dish:dsh_remind', { at: 20, text: 'Three owe.' }); store.save(goal({ revision: 2, words: 'Paid by then', automations: [...goal().automations, other] }), 1, { at: 21 });
+    expect(store.findings('goal_00001')).toHaveLength(1);
+    store.save(goal({ revision: 3, automations: [other] }), 2, { at: 22 }); expect(store.findings('goal_00001')).toEqual([]);
   });
 
   it('lets go of the readings a later one of their day replaced, and only of that goal', () => {

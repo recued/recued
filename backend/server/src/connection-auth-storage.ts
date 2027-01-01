@@ -1,5 +1,5 @@
 /** Shared connection credential codec for enrollment, renewal and app rotation. */
-import { RpcError, type ConnectionAuth, type ConnectionKind } from '@recued/contracts';
+import { currentConnectionAddress, RpcError, type ConnectionAuth, type ConnectionKind } from '@recued/contracts';
 import { encrypt, decrypt, encodeCiphertext, decodeCiphertext, bytesToBase64, base64ToBytes } from '@recued/crypto';
 
 /** AAD binding domain — separates connection-row ciphertext from
@@ -24,6 +24,14 @@ const requireConnectionKey = (
   return key;
 };
 
+/** Renewals, saved-app comparisons and credentials restored from a backup
+ * all see the same endpoint. Reading never has to rewrite ciphertext. */
+export function currentConnectionAuth(auth: ConnectionAuth): ConnectionAuth {
+  if (auth?.type !== 'oauth2_refresh' && auth?.type !== 'oauth2_client_credentials') return auth;
+  const token_endpoint = currentConnectionAddress('sign-in', auth.token_endpoint);
+  return token_endpoint === auth.token_endpoint ? auth : { ...auth, token_endpoint };
+}
+
 /** Encode a `ConnectionAuth` for at-rest storage. AEAD-encrypts under
  *  the connection sub-DEK with AAD = `recued/v1/connection/${kind}/${name}`
  *  when a keyProvider is wired through. Falls back to the P2.1
@@ -46,7 +54,7 @@ export const encodeAuthForStorage = async (
     connection_id: auth.connection_id, target_origin: auth.target_origin, requested_scopes: auth.requested_scopes,
     ...(auth.required_scopes === undefined ? {} : { required_scopes: auth.required_scopes }),
     ...(auth.imported === true ? { imported: true } : {}),
-  } : auth;
+  } : currentConnectionAuth(auth);
   const plaintext = new TextEncoder().encode(JSON.stringify(storedAuth));
   if (!getEncryptionKey) {
     return bytesToBase64(plaintext);
@@ -66,11 +74,8 @@ export const decodeAuthFromStorage = async (
   identity: { kind: ConnectionKind; name: string },
   getEncryptionKey?: () => Uint8Array | null,
 ): Promise<ConnectionAuth> => {
-  if (!getEncryptionKey) {
-    return JSON.parse(new TextDecoder().decode(base64ToBytes(blob))) as ConnectionAuth;
-  }
-  const key = requireConnectionKey(getEncryptionKey);
-  const ct = decodeCiphertext(blob);
-  const plaintext = await decrypt(key, ct, aadFor(identity));
-  return JSON.parse(new TextDecoder().decode(plaintext)) as ConnectionAuth;
+  const plaintext = getEncryptionKey
+    ? await decrypt(requireConnectionKey(getEncryptionKey), decodeCiphertext(blob), aadFor(identity))
+    : base64ToBytes(blob);
+  return currentConnectionAuth(JSON.parse(new TextDecoder().decode(plaintext)) as ConnectionAuth);
 };

@@ -46,7 +46,7 @@ const fixture = async (page: Page, legacy = false, booking = false, attention: b
   await page.context().exposeFunction('__flowFixture', async (method: string, args: Record<string, unknown>) => {
     calls.push(method);
     if (failures.delete(method)) return {error:{code:'unavailable',message:'The connection was interrupted.'}};
-    if (['dishes.update', 'dishes.create', 'recipe.save', 'triggers.create', 'chat.schedule.update', 'ai_automation.case.take_over', 'ai_automation.case.hand_back'].includes(method)) {
+    if (['dishes.update', 'dishes.create', 'recipe.save', 'triggers.create', 'triggers.update', 'chat.schedule.update', 'ai_automation.case.take_over', 'ai_automation.case.hand_back'].includes(method)) {
       writes.push({ method, args });
     }
     const override = overrides.get(method);
@@ -86,15 +86,25 @@ const fixture = async (page: Page, legacy = false, booking = false, attention: b
         hasCase = false;
         return { result: { working_newest: true } };
       case 'triggers.create': {
-        const row = { ...triggers[2]!, ...args, trigger_id: 'new', origin: 'user' };
+        const { on, where, after_dish_id, ...rest } = args as { on?: string; where?: object; after_dish_id?: string };
+        const row = { ...triggers[2]!, ...rest, trigger_id: 'new', origin: 'user', ...(on && { pattern: `data.${on}.thing.*`, after_dish_ids: [after_dish_id],
+          ...(where && { filter: Object.fromEntries(Object.entries(where).map(([name, value]) => ['record.' + name, value])) }) }) };
         triggers.push(row);
         return { result: { trigger: row } };
       }
+      case 'triggers.update': {
+        const row = triggers.find(item => item.trigger_id === args.trigger_id)!;
+        return { result: { trigger: Object.assign(row, args) } };
+      }
+      case 'mail_fact.type.list': return { result: { types: ['order', 'visit'].map(what => ({
+        id: `custom_${what}_answer`, name: `Answer to the ${what}`, description: `Whether the ${what} is approved.`, states: [], notices: [], identity: [['number']],
+        variables: [{ name: 'number', kind: 'id', required: true }, { name: 'approved', kind: 'boolean', required: true }] })) } };
+      case 'mail_fact.template.list': return { result: { templates: [{ template_id: 'mtpl_1', name: 'Order answers', type: 'custom_order_answer', active: true }] } };
       case 'chat.schedule.update': {
         Object.assign(prompt, { prompt: args.prompt, revision: prompt.revision + 1 });
         return { result: prompt };
       }
-      case 'dishes.list': return { result: { dishes, last_runs: {}, automation_limits: { booking_days: true, draft_only: true } } };
+      case 'dishes.list': return { result: { dishes, last_runs: {}, automation_limits: { booking_days: true, draft_only: true, email_steps: true } } };
       case 'recipe.list': return { result: { recipes: entries } };
       case 'recipe.get': return { result: { recipe: entries.find(row => row.recipe_id === args.recipe_id) } };
       case 'schedules.list': return { result: { schedules: [] } };
@@ -551,7 +561,7 @@ test('a phone rejects a duplicate success rule and adds the exact reviewed failu
   await dialog.getByRole('combobox', { name: 'Automation', exact: true }).selectOption('dsh_receipt');
   await dialog.getByRole('button', { name: 'Review new step' }).click();
   await expect(dialog).toContainText('already connects');
-  await dialog.getByLabel('When the recipe').selectOption('failed');
+  await dialog.getByRole('combobox', { name: 'When', exact: true }).selectOption('failed');
   await dialog.getByRole('button', { name: 'Review new step' }).click();
   await expect(dialog).toContainText('fails or is refused');
   expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
@@ -560,6 +570,73 @@ test('a phone rejects a duplicate success rule and adds the exact reviewed failu
   await expect(page.getByRole('button', { name: /Customer receipts.*On failure/ })).toBeVisible();
   expect(writes).toMatchObject([{ method: 'triggers.create', args: { after_dish_id: 'dsh_order',
     dish_id: 'dsh_receipt', recipe_id: 'send-receipt', enabled: true, pattern: 'run.record-order.dsh_order.failed' } }]);
+});
+
+test('on a phone, an email of the owner’s kind starts the next automation once the owner said when', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  const { writes } = await fixture(page);
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/flow/dishes/dsh_order`);
+  await page.getByRole('button', { name: 'Add a step' }).click();
+  const dialog = page.getByRole('dialog');
+  const field = (name: string) => dialog.getByRole('combobox', { name, exact: true });
+  const review = dialog.getByRole('button', { name: 'Review new step' });
+  await expect(field('When')).toBeVisible();
+  await expect(field('Kind of email')).toBeHidden();
+  await field('When').selectOption({ label: 'An email is read' });
+  await field('Automation').selectOption('dsh_receipt');
+  // Nothing was chosen for the owner: no kind, and then no "only when" either.
+  await review.click();
+  await expect(field('Only when')).toHaveCount(0);
+  await field('Kind of email').selectOption({ label: 'Answer to the order' });
+  await expect(dialog).toContainText('Whether the order is approved.');
+  await review.click();
+  await expect(field('Must be')).toHaveCount(0);
+  await field('Only when').selectOption({ label: 'Approved' });
+  await field('Must be').selectOption({ label: 'Yes' });
+  await expect(dialog).toContainText('receives what was read from the email');
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await review.click();
+  await expect(dialog).toContainText('“Customer receipts” starts on an answer to the order read from mail, when approved becomes yes.');
+  expect(writes).toEqual([]);
+  await dialog.getByRole('button', { name: 'Add this start' }).click();
+  await expect(page.getByRole('button', { name: /Customer receipts.*By email/ })).toBeVisible();
+  expect(writes).toEqual([{ method: 'triggers.create', args: { recipe_id: 'send-receipt', publisher_id: 'recued-core', dish_id: 'dsh_receipt',
+    after_dish_id: 'dsh_order', on: 'mail_fact.custom_order_answer', fields: ['approved'], where: { approved: true }, enabled: true } }]);
+});
+
+test('at a desk, the fields of an email come and go with the choice, and the step can be taken out again', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const { writes } = await fixture(page);
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/flow/dishes/dsh_order`);
+  await page.getByRole('button', { name: 'Add a step' }).click();
+  const dialog = page.getByRole('dialog');
+  const field = (name: string) => dialog.getByRole('combobox', { name, exact: true });
+  await field('When').selectOption({ label: 'An email is read' });
+  await field('Kind of email').selectOption({ label: 'Answer to the visit' });
+  await expect(dialog).toContainText('No template reads this kind now');
+  await field('Only when').selectOption({ label: 'Number' });
+  await expect(dialog.getByRole('textbox', { name: 'Must be' })).toBeVisible();
+  await field('Only when').selectOption({ label: 'Always: any such email' });
+  await expect(dialog.getByRole('textbox', { name: 'Must be' })).toHaveCount(0);
+  await field('Next step').selectOption('notice');
+  await dialog.getByLabel('Message').fill('The visit was answered.');
+  // Back to the run and hidden again, the fields of the email stop nothing.
+  await field('When').selectOption({ label: 'The recipe succeeds' });
+  await expect(field('Kind of email')).toBeHidden();
+  await dialog.getByRole('button', { name: 'Review new step' }).click();
+  await expect(dialog).toContainText('After every future run of “New orders” that succeeds.');
+  await dialog.getByRole('button', { name: 'Back' }).click();
+  await field('When').selectOption({ label: 'An email is read' });
+  await dialog.getByRole('button', { name: 'Review new step' }).click();
+  await expect(dialog).toContainText('It comes with an answer to the visit read from mail, on every change.');
+  await dialog.getByRole('button', { name: 'Add this step' }).click();
+  await page.getByRole('button', { name: /Notification.*By email/ }).click();
+  await page.getByRole('button', { name: 'Take out of this flow' }).click();
+  await dialog.getByRole('button', { name: 'Take it out' }).click();
+  await expect(page.getByRole('button', { name: /By email/ })).toHaveCount(0);
+  expect(writes.map(({ method }) => method)).toEqual(['recipe.save', 'dishes.create', 'triggers.create', 'triggers.update']);
+  expect(writes[2]!.args).toMatchObject({ after_dish_id: 'dsh_order', dish_id: 'dsh_follow', on: 'mail_fact.custom_visit_answer' });
+  expect(writes[3]!.args).toEqual({ trigger_id: 'new', after_dish_ids: [] });
 });
 
 test('changing instructions pins the revision and keeps the existing schedule', async ({ page }) => {
@@ -640,9 +717,9 @@ test('changing case reminders and connecting a real resolution never treats a fi
   await dialog.getByRole('button', { name: 'Save case steps' }).click();
   await expect(page.getByRole('button', { name: /No reply for 2 days/ })).toBeVisible();
   await page.getByRole('button', { name: 'Add a step' }).click();
-  await expect(dialog.getByLabel('When the recipe')).toBeVisible();
+  await expect(dialog.getByRole('combobox', { name: 'When', exact: true })).toBeVisible();
   await dialog.getByLabel('Start from').selectOption('resolved');
-  await expect(dialog.getByLabel('When the recipe')).toBeHidden();
+  await expect(dialog.getByRole('combobox', { name: 'When', exact: true })).toBeHidden();
   await dialog.getByRole('combobox', { name: 'Automation', exact: true }).selectOption('dsh_receipt');
   await dialog.getByRole('button', { name: 'Review new step' }).click();
   await dialog.getByRole('button', { name: 'Connect automations' }).click();

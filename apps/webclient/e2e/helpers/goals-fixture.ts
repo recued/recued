@@ -7,15 +7,18 @@ import { randomBytes } from 'node:crypto';
 import Database from 'better-sqlite3';
 import type { Page } from '@playwright/test';
 import {
-  GOAL_OPENS_CONNECTIONS, RpcError, goalAutomationKey, goalTurnSource, type Goal, type GoalDraft, type GoalNumberOption, type GoalOpportunities, type GoalPackChoice, type GoalUses, type PromptModelOptions, type ServerPendingAsk,
+  GOAL_OPENS_CONNECTIONS, RpcError, goalAutomationKey, goalTurnSource, type Goal, type GoalDraft, type GoalNumberOption, type GoalOpportunities, type GoalPackChoice, type GoalUses, type MailFactTypeSpec, type MailFactValue, type PromptModelOptions, type ServerPendingAsk,
 } from '@recued/contracts';
+import type { WarehouseEvent } from '@recued/warehouse-events';
 import { makeGoalsHandlers } from '../../../../backend/server/src/goals-handler.js';
 import { goalOwnKey, type GoalAutomationNow, type GoalWaitNow } from '../../../../backend/server/src/goals/goal-facts.js';
+import { createGoalMailNumbers } from '../../../../backend/server/src/goals/goal-mail-number.js';
 import type { GoalNumberRead } from '../../../../backend/server/src/goals/goal-number.js';
 import { createGoalService } from '../../../../backend/server/src/goals/goal-service.js';
 import { createGoalStore } from '../../../../backend/server/src/goals/goal-store.js';
 import { createGoalTools } from '../../../../backend/server/src/goals/goal-tools.js';
 import type { ClientTokenStore } from '../../../../backend/server/src/pairing/client-tokens.js';
+import { createMailFactStore } from '../../../../backend/server/src/storage/mail-fact-store.js';
 import { createPreapprovalCodec } from '../../../../backend/server/src/storage/preapproval-codec.js';
 import { webclientCaller } from './handler-fixtures.js';
 
@@ -44,6 +47,12 @@ export const SIGNED_GOAL: GoalDraft = {
   target: { value: 10, way: 'up' }, target_on: '2027-03-31', automations: [],
 };
 
+/** A kind of email the owner made, which a template of theirs reads. */
+const QUOTES: MailFactTypeSpec = {
+  id: 'custom_quotes', name: 'Quote answers', description: 'What clients say of our quotes.', states: [], notices: [], identity: [],
+  variables: [{ name: 'answer', kind: 'enum', required: true, values: ['yes', 'no'] }, { name: 'client', kind: 'text', required: false }, { name: 'total', kind: 'money', required: false }],
+};
+
 /** A reminder held for the owner's yes, as the server lists it: it says which goal it serves. */
 export const heldReminder = (ask_id: string, client: string, at: number, goal?: Goal): ServerPendingAsk => ({
   ask_id, title: `Send ${client} a reminder?`, text: `“Remind clients” wants to email ${client} about an invoice that is late.`,
@@ -63,6 +72,8 @@ export interface GoalsFixture {
     turn: ((call: (tool: string, args: Record<string, unknown>) => Promise<unknown>, looks_up: boolean) => Promise<string | void>) | undefined;
     /** A web search pack is here, with its key. */
     web: boolean;
+    /** The packs a goal can be let use. */
+    packs: GoalPackChoice[];
     /** The tasks on the owner's list. */
     tasks: string[];
   };
@@ -76,6 +87,8 @@ export interface GoalsFixture {
   look(at: number, value?: number): Promise<void>;
   /** The page's clock and the server's, from now on. */
   at(now: number): Promise<void>;
+  /** An email came in, and this was read from it. */
+  email(id: string, says: Record<string, MailFactValue>): void;
   /** An approval was raised or closed: the list and a goal's own waits change together, and every page is told. */
   raise(asks: readonly ServerPendingAsk[], automation?: string): Promise<void>;
   /** The same for one the goal's own work asked. */
@@ -96,7 +109,7 @@ export const setupGoals = async (page: Page, now: number, work?: {
     now, read: { state: 'read', value: 3_000, unit: 'EUR', by: 'recipe' }, asks: [],
     automations: { [`dish:${REMIND}`]: { name: 'Remind clients', on: true, stuck: [], waiting: [] }, [`dish:${BRIEF}`]: { name: 'Morning digest', on: false, stuck: [], waiting: [] } },
     models: { default_source: 'automatic', slot_1: { model: 'model-1', provider: 'A provider', status: 'ready' }, free_pool: [], account_pool: [] },
-    turn: undefined, web: false, tasks: [],
+    turn: undefined, web: false, packs: PACKS, tasks: [],
   };
   const web = async () => (state.web ? { packs: ['recued-core.exa'], reads: ['recued-core/read-web-address'] } : undefined);
   const reads = async ({ packs }: GoalUses): Promise<string[]> => (packs.length > 0 ? [READS] : []);
@@ -108,6 +121,11 @@ export const setupGoals = async (page: Page, now: number, work?: {
     await page.evaluate((sent) => (window as unknown as { __app: { fireMessage(message: unknown): void } }).__app.fireMessage({ type: 'server_event', event: sent }),
       { ...event, cursor: ++cursor });
   };
+  const facts = createMailFactStore(db, { now: () => state.now }); const emails = new Map<string, number>();
+  facts.saveCustomType(QUOTES);
+  facts.createTemplate({ origin: { kind: 'owner' }, definition: { type: QUOTES.id, name: 'What clients answer', match: { from: { domains: ['client.example'] } }, bindings: [], entrance: { variables: [] } } as never });
+  const mailbox = { slug: 'work', accountEmail: 'me@studio.example', receiveCapable: true, health: () => ({ state: 'idle', auth_state: 'healthy', last_indexed_at: state.now, pending_queue_size: 0, error_count_24h: 0 }),
+    get: (record_id: string) => (emails.has(record_id) ? { record_id, source_id: record_id, received_at: emails.get(record_id), hot_fields: { from: 'anna@client.example', direction: 'inbound' } } : null) };
   const store = createGoalStore(db, createPreapprovalCodec(() => key, 'Unlock Recued to see your goals.'));
   const service: ReturnType<typeof createGoalService> = createGoalService({
     store,
@@ -120,9 +138,11 @@ export const setupGoals = async (page: Page, now: number, work?: {
       }, own: (goal_id) => own.filter((wait) => wait.automation === goalOwnKey(goal_id)) }),
       outcomes: async (gone) => Object.fromEntries(gone.map(({ id }) => [id, { outcome: 'yes' as const }])),
     },
-    numbers: { list: async () => [owed, ...(work?.numbers ?? [])], problem: async () => undefined, read: async () => state.read, records: () => ({}) },
+    numbers: { list: async () => [owed, ...(work?.numbers ?? [])], problem: async () => undefined, read: async () => state.read, records: () => ({}),
+      firstDay: ({ recipe_id }) => work?.numbers?.find((one) => one.recipe_id === recipe_id)?.settings.find((one) => one.type === 'date')?.key },
+    mail: createGoalMailNumbers({ facts: () => facts, mailboxes: () => [mailbox] as never, timeZone: () => TIME_ZONE, now: () => state.now }),
     timeZone: () => TIME_ZONE, unlocked: () => true, mayRun: () => true, quiet: () => false,
-    cameBack: () => undefined, answers: () => false, switchOff: async (ref) => { const one = goalAutomationKey(ref); state.automations[one] = { ...state.automations[one]!, on: false }; },
+    cameBack: () => undefined, answers: () => false, promptAnswers: async () => ({ last: [], more: false }), switchOff: async (ref) => { const one = goalAutomationKey(ref); state.automations[one] = { ...state.automations[one]!, on: false }; },
     tell: async () => {}, question: { ask: async () => {}, close: async () => {} },
     work: {
       reads, web, stopTurn: async () => {}, modelIssue: () => undefined, silentSince: () => undefined, aiPaused: () => false, question: { ask: async () => {}, close: async () => {} },
@@ -144,13 +164,13 @@ export const setupGoals = async (page: Page, now: number, work?: {
         return { kind: 'answered', ...(typeof said === 'string' ? { text: said } : {}) };
       },
     },
-    tasks: (ids) => new Map(ids.map((id) => [id, 'open' as const])), packs: async () => PACKS, models: () => state.models, forgetChat: async () => {},
-    packNames: async (packs) => packs.map((pack) => PACKS.find((one) => one.pack === pack)?.name ?? pack),
+    tasks: (ids) => new Map(ids.map((id) => [id, 'open' as const])), packs: async () => state.packs, packHere: () => false, models: () => state.models, forgetChat: async () => {},
+    packNames: async (packs) => packs.map((pack) => state.packs.find((one) => one.pack === pack)?.name ?? pack),
     changed: (goal_id) => { void tell({ kind: 'goals_changed', goal_id }).catch(() => {}); }, now: () => state.now, soonMs: 1,
   });
   const none = async (): Promise<never> => { throw new Error('No automation is suggested here.'); };
   const tools = createGoalTools({
-    store, service, reads, web, automations: { told: none, doing: async () => new Map(), opens: async (name) => (name === GOAL_OPENS_CONNECTIONS ? { kind: 'connections', name } : undefined) }, suggestions: { prepare: none, asked: none, apply: none }, timeZone: () => TIME_ZONE, now: () => state.now,
+    store, service, reads, web, automations: { told: none, packHere: () => false, doing: async () => new Map(), opens: async (name) => (name === GOAL_OPENS_CONNECTIONS ? { kind: 'connections', name } : undefined) }, suggestions: { prepare: none, asked: none, apply: none }, timeZone: () => TIME_ZONE, now: () => state.now,
     addTask: async (task) => { state.tasks.push(task.title); return { id: `task:${String(state.tasks.length)}` }; },
     mail: { mailboxes: () => [], email: () => undefined, cameBack: () => undefined, answers: () => false, silentSince: () => undefined, newestFrom: () => undefined, nameOf: () => undefined, send: async () => { throw new Error('No mailbox here.'); }, claim: () => null, unsure: async () => {} },
   });
@@ -188,6 +208,7 @@ export const setupGoals = async (page: Page, now: number, work?: {
       }
       switch (method) {
         case 'notification.pending_asks': return { result: { asks: state.asks } };
+        case 'notification.askHiddenValues': return { result: { details: [{ label: 'Portal password', value: `sesame-${String(args.ask_id)}` }] } };
         case 'notification.submitAnswer': calls.push({ method, args }); await close(String(args.ask_id)); return { result: { ok: true } };
         case 'dishes.list': return { result: { dishes: [dish(REMIND, 'Remind clients', true), dish(BRIEF, 'Morning digest', false)], last_runs: {} } };
         case 'schedules.list': return { result: { schedules: [{ schedule_id: 'sch_remind', recipe_id: 'daily-brief', publisher_id: 'recued-core', dish_id: REMIND,
@@ -208,7 +229,7 @@ export const setupGoals = async (page: Page, now: number, work?: {
       const back = state.now; state.now = day;
       const goal_id = `goal-${randomBytes(6).toString('hex')}`;
       const { revision } = await service.save({ goal_id, revision: null, draft });
-      const goal = await service.start(goal_id, revision, value);
+      const goal = await service.start(goal_id, revision, value === undefined ? {} : { value });
       state.now = back;
       return goal;
     },
@@ -224,6 +245,16 @@ export const setupGoals = async (page: Page, now: number, work?: {
       state.now = back;
     },
     at: async (next) => { state.now = next; await page.clock.setFixedTime(next); },
+    email: (id, says) => {
+      const at = state.now; const thing_id = `mthg_${id}`; const variables = { answer: null, client: null, total: null, ...says }; const email = { slug: 'work', record_id: id };
+      emails.set(id, at);
+      facts.saveThing({ thing_id, type: QUOTES.id, identity_keys: [], variables, passes: {}, variable_email_at: {}, last_email_at: at, missing: [], complete: true, created_at: at, updated_at: at });
+      facts.insertFact({ fact_id: `fact_${id}`, type: QUOTES.id, template_id: 'mtpl_1', email, email_at: at, position: 0, identity_keys: [], thing_id, variables, passes: {}, data: null, missing: [], refused: [],
+        complete: true, source_hash: 'h', revision: 1, created_at: at });
+      service.mailRead();
+      service.mailFact({ platform: 'mail_fact', slug: QUOTES.id, entity_type: 'thing', event_kind: 'created', record_id: thing_id, at, changed_fields: Object.keys(says),
+        record: { ...variables, complete: true, template: 'mtpl_1', fact: { email, email_at: at } } } as WarehouseEvent);
+    },
     raise: async (asks, automation = `dish:${REMIND}`) => {
       state.asks = [...state.asks, ...asks];
       const facts = state.automations[automation]!;

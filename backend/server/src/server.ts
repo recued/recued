@@ -68,6 +68,7 @@ import { createHostnameSniBindingLookup } from './hostname/index.js';
 import type { PairingManager } from './pairing.js';
 import { isClientKind, type ClientKind } from './pairing/client-tokens.js';
 import { createPairAttemptLimiter } from './pairing/pair-attempt-limiter.js';
+import { visitorOfSettings } from './network/visitor.js';
 import { handlePassportFetch } from './passport/fetch-handler.js';
 import type { ScheduleHandlerDeps } from './schedule-handler.js';
 import type { CacheRpcDeps } from './cache-rpc-handler.js';
@@ -434,6 +435,7 @@ export interface ServerConfig {
   arrivalOffersRpcDeps?: import('./arrival-offers-handler.js').ArrivalOffersRpcDeps;
   /** D-419 slice 1 — the owner's goals. */
   goalsRpcDeps?: import('./goals-handler.js').GoalsRpcDeps;
+  importsRpcDeps?: import('./imports-handler.js').ImportsRpcDeps;
   arrivalSuggestionsRpcDeps?: import('./arrival-suggestions-handler.js').ArrivalSuggestionsRpcDeps;
   permissionRegressionDeps?: import('./permission-regression-handler.js').PermissionRegressionDeps;
   packUpdateDeps?: import('./pack-update-handler.js').PackUpdateDeps;
@@ -881,6 +883,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
   const now = config.now ?? (() => Date.now());
   // Failed `/auth/pair` checks, bounded per source and in total (see the module).
   const pairAttempts = createPairAttemptLimiter();
+  const visitorOf = visitorOfSettings(config.runtimeConfig);
 
   // ─── health role ────────────────────────────────────────────────
   const healthHandler: PortRequestHandler = (req, res) => {
@@ -998,7 +1001,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
           return;
         }
         // Refused BEFORE any check, so a source past its limit learns nothing.
-        const pairSource = req.socket?.remoteAddress ?? 'unknown';
+        const { address: pairSource, many } = visitorOf(req);
         if (pairAttempts.refused(pairSource, now())) {
           res.setHeader('Retry-After', '60');
           respond(res, { ok: false, status: 429, error: { code: 'too_many_attempts', message: 'Too many wrong codes or recovery keys. Wait a minute, then try again.' } });
@@ -1019,7 +1022,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
         // the caller held a valid code, so the key that bound the realm is
         // theirs, and their retry with a fresh code verifies against it.
         if (code && !config.pairing.checkCode(code)) {
-          pairAttempts.failed(pairSource, now());
+          pairAttempts.failed(pairSource, now(), many);
           respond(res, { ok: false, status: 401, error: { code: 'invalid_code', message: 'Invalid, expired, or already-used pairing code' } });
           return;
         }
@@ -1078,7 +1081,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
             database: config.database,
           });
           if (!verify.ok) {
-            if (verify.code === 'mismatch') pairAttempts.failed(pairSource, now());
+            if (verify.code === 'mismatch') pairAttempts.failed(pairSource, now(), many);
             respond(res, {
               ok: false,
               status: verify.code === 'mismatch'
@@ -1688,6 +1691,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
     automationRehearsalDeps: config.automationRehearsalDeps,
     arrivalOffersRpcDeps: config.arrivalOffersRpcDeps,
     goalsRpcDeps: config.goalsRpcDeps,
+    importsRpcDeps: config.importsRpcDeps,
     arrivalSuggestionsRpcDeps: config.arrivalSuggestionsRpcDeps,
     permissionRegressionDeps: config.permissionRegressionDeps,
     packUpdateDeps: config.packUpdateDeps,

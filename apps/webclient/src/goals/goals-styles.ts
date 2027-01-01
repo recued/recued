@@ -19,7 +19,7 @@ export const GOALS_STYLES = `
   min-width: 0; min-height: 0; display: inline; flex: 1 1 12rem; font-size: 15px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere;
 }
 [data-recued-automation-route] .goal-line-head > a.goal-line-words:hover { color: var(--accent); background: none; }
-[data-recued-automation-route] :is(.goals, .goal-page) p > a { display: inline; min-height: 0; padding: 0; font-size: inherit; }
+[data-recued-automation-route] :is(.goals, .goal-page) :is(p, .goal-lines span) > a { display: inline; min-height: 0; padding: 0; font-size: inherit; }
 .goals-list > li > p { color: var(--muted); font-size: 13px; line-height: 1.5; }
 .goals-list > li > p:is(.goal-line-waits, .goal-problem) { color: var(--fg); }
 .goals-list > li > p.goal-line-waits { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }
@@ -44,6 +44,8 @@ export const GOALS_STYLES = `
 .goal-confirm > p { flex: 1 1 100%; }
 .goal-ask > form { display: grid; gap: 10px; justify-items: start; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-sunk); }
 .goal-ask > form[data-due] { border-color: var(--accent); }
+.goal-again { display: grid; gap: 4px; justify-items: start; min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.goal-again > legend { padding: 0; margin-block-end: 4px; }
 .goal-tell > form { display: grid; gap: 8px; justify-items: start; max-width: 46rem; }
 .goal-tell .goal-field { inline-size: 100%; }
 .goal-tell .goal-field > strong { font-size: 14px; font-weight: 650; }
@@ -115,7 +117,9 @@ export const GOALS_STYLES = `
 .goal-chosen-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .goal-chosen-head > strong { flex: 1 1 auto; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
 .goal-off { color: var(--muted); font-size: 12px; }
-.goal-form fieldset.goal-choice > :is(small, details) { flex: 1 1 100%; }
+.goal-mail-when { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); align-items: start; }
+.goal-wakes > button, .goal-wakes li > button { justify-self: start; }
+.goal-form fieldset.goal-choice > :is(small, details, .goal-actions) { flex: 1 1 100%; }
 .goal-form details > summary { cursor: pointer; font-size: 13px; padding-block: 6px; }
 .goal-quota { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); align-items: start; }
 .goal-model-info { font-size: 13px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }

@@ -59,6 +59,8 @@ const conversation = (options: { answers?: ReadonlyArray<string | Error | ((pack
   const packets: Array<Array<Record<string, unknown>>> = []; const sent: string[] = [];
   const notes: Array<{ packet: Record<string, unknown>; told: string }> = [];
   const readings: Array<{ acted: Acted; told: string; recalled?: unknown }> = [];
+  /** The model each call was put to, as it names it. */
+  const models = new Set<string>();
   let release = (): void => {};
   let held = options.holdReadings ? new Promise<void>((resolve) => { release = resolve; }) : undefined;
   let answered = (): void => {}; let cancelled = 0; const running: Array<Promise<unknown>> = [];
@@ -71,6 +73,7 @@ const conversation = (options: { answers?: ReadonlyArray<string | Error | ((pack
         CANONICAL_PII_ENTITY_SCHEMAS, CANONICAL_PII_CATALOG_MANIFESTS, CANONICAL_PII_ENTITY_PRIVACY_TAGS) } : {}),
     executeAiCall: async (_manifest, input, opts) => {
       const text = String(input['llm.prompt']); const told = String(input['llm.system_prompt']); sent.push(text);
+      models.add(`${String(input['llm.model_hint'])} of ${String(input['llm.force_layer'])}`);
       const packet = JSON.parse(text) as Record<string, unknown>;
       if ('open' in ((packet.emit ?? {}) as object)) {
         const acted = packet.acted_on_user_statements as Acted;
@@ -104,7 +107,7 @@ const conversation = (options: { answers?: ReadonlyArray<string | Error | ((pack
     await Promise.race([reply, run]); await new Promise((resolve) => { setImmediate(resolve); });
     return mine;
   };
-  return { sid, send, notes, readings, sent, store, cancelled: () => cancelled,
+  return { sid, send, notes, readings, sent, models, store, cancelled: () => cancelled,
     /** Until every turn so far has closed, note or none. */
     closed: async () => { await Promise.all(running); },
     turns: async () => (await store.listMessages(sid)).filter((m) => m.role === 'user').map((m) => m.turn_id!),
@@ -133,6 +136,8 @@ describe('D-347 §19 — a chat\'s note and the requests that were acted on', ()
     expect(c.notes[0]!.packet).not.toHaveProperty('pending_user_statements');
     expect(c.notes[0]!.told.split('\n\n')).toContain(ACTED_ON_BRIEF_GUIDANCE);
     expect(c.readings).toEqual([{ acted: [{ ...acted[0], reply_given }], told: ACTED_ON_WORDS_INSTRUCTION }]);
+    // The answer, the note and the reading, all by the model the chat runs on.
+    expect([...c.models]).toEqual(['fast of byok']);
     await c.end();
   });
 

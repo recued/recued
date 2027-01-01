@@ -33,7 +33,7 @@ const RECIPES: Readonly<Record<TriggerPreapprovalKind, Recipe>> = {
       { op: 'recued-core.body-signals.daily_metric.batch',
         label: 'Save up to 100 daily readings in one transaction, all or none', offerable: true },
       { op: 'recued-core.body-signals.daily_metric.delete', label: 'Delete one daily reading', offerable: false,
-        reason: 'It deletes or can\'t be undone.' },
+        reason: 'It deletes or can\'t always be undone.' },
     ],
   },
   schedule: {

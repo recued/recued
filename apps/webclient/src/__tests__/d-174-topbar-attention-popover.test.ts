@@ -1,7 +1,7 @@
 /** D-174 - global top-bar approval attention popover. */
 
 import { describe, expect, it, vi } from 'vitest';
-import { RpcError } from '@recued/contracts';
+import { HIDDEN_SECRET_VALUE, RpcError } from '@recued/contracts';
 import { formatGoesAt } from '@recued/ui-shared/approval-card';
 import type {
   AiAutomationTakeOverResult,
@@ -26,6 +26,7 @@ import {
   ATTENTION_GATEWAY_ASK_CASE_HELD_ATTR,
   ATTENTION_GATEWAY_ASK_CHAT_LINK_ATTR,
   ATTENTION_GATEWAY_ASK_DETAILS_ATTR,
+  ATTENTION_GATEWAY_ASK_HIDDEN_ATTR,
   ATTENTION_GATEWAY_ASK_GOES_ATTR,
   ATTENTION_GATEWAY_ASK_PAUSED_ATTR,
   ATTENTION_GATEWAY_ASK_PAUSED_OPTION_ATTR,
@@ -2928,6 +2929,25 @@ describe('D-174 - approval attention top-bar adapter', () => {
     handle.dispose();
   });
 
+  it('leads to the card of an approval that hides a value, where the owner can see it (2026-12-28)', async () => {
+    const typed = 'Types into the password field “Password”. The text is not shown here, because the field is for a password, a sign-in code or a card.';
+    const { topbar, handle } = mountFor({
+      rows: () => [],
+      asks: () => [
+        ask('gw/hides', { details: [{ label: 'password', value: HIDDEN_SECRET_VALUE }] }),
+        ask('gw-folded', { details: [{ label: 'address', value: 'postgres://mia:•••@db.example.org', detail: true }] }),
+        ask('gw-types', { text: typed, details: [{ label: 'steps', value: '2 steps, listed below' }] }),
+        ask('gw-hides-nothing', { details: [{ label: 'to', value: 'dana@example.com' }] }),
+      ],
+    });
+    await handle.whenLoaded();
+    topbar.fireAction({ 'data-action': 'open-attention' });
+    const links = [...topbar.innerHTML.matchAll(/<a [^>]*href="([^"]+)"[^>]*data-recued-attention-gateway-ask-hidden="([^"]+)">([^<]+)</gu)].map(([, href, id, words]) => [id, href, words]).sort();
+    expect(links).toEqual([['gw-folded', '#approvals/gw-folded', 'See what is hidden'], ['gw-types', '#approvals/gw-types', 'See what is hidden'], ['gw/hides', '#approvals/gw%2Fhides', 'See what is hidden']]);
+    expect(ATTENTION_GATEWAY_ASK_HIDDEN_ATTR).toBe('data-recued-attention-gateway-ask-hidden');
+    handle.dispose();
+  });
+
   it('D-336 slice N — leads a held chat write to its card in Chat, and closes as it goes', async () => {
     // The row stays read-only (D-270: the link owns editing). A held save's card in Chat
     // can change it before the yes; another held write's card is there to review.
@@ -4051,7 +4071,7 @@ describe('D-174 / R20 - bell popover: chat plans + destructive confirm', () => {
     topbar.fireAction({ 'data-action': 'approval-arm', 'data-approval-id': 'd1' });
     expect(runApprovalResolve).not.toHaveBeenCalled();
     expect(topbar.innerHTML).toContain('Confirm');
-    expect(topbar.innerHTML).toContain('cannot be undone');
+    expect(topbar.innerHTML).toContain('can’t always be undone');
     expect(topbar.innerHTML).toContain('data-action="approval-disarm"');
 
     // Confirm routes through approval-decide-server with decision=approve.

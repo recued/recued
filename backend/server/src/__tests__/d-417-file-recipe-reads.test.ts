@@ -362,7 +362,7 @@ describe('a folder\'s file still being written is waited for', () => {
         return { exists: true, size_bytes: done.length, changed_at_ms: changed, modified_at_ms: options.modified ?? changed };
       },
     };
-    return { settle: () => settleFolderFile(deps, scan), waited: () => time - start, looks: () => looks };
+    return { deps, settle: () => settleFolderFile(deps, scan), waited: () => time - start, looks: () => looks };
   };
 
   it('takes a file unchanged for ten minutes at the first look, and never looks for one that is not a folder\'s', async () => {
@@ -402,6 +402,12 @@ describe('a folder\'s file still being written is waited for', () => {
     expect(endless.waited()).toBe(FILE_SETTLE_MAX_MS);
     await expect(disk([0], { gone_at: 2_000 }).settle()).resolves.toBe('still');
     await expect(settleFolderFile({ stat: async () => { throw new Error('unplugged'); } }, scan)).resolves.toBe('still');
+  });
+
+  it('D-427 — waits no longer once the server stops: what follows is refused, and kept for its next start', async () => {
+    const pages = disk([0, 6_000, 12_000]);
+    await expect(settleFolderFile({ ...pages.deps, stopping: () => pages.waited() >= 2_000 }, scan)).resolves.toBe('still');
+    expect(pages.waited()).toBe(2_000);
   });
 
   it('reads the change time off a real disk, whatever date the file was given', async () => {

@@ -22,6 +22,7 @@ import {
   isSellerOrderTransitionAllowed,
   isSellerOrderKey,
   isSellerOrderHandle,
+  paidOrderSells,
   sellerOrderKey,
   sellerOrderKeyParts,
   sellerOrderCheckoutCorrelation,
@@ -230,5 +231,16 @@ describe('D-207 slice 3a — F6: one correlation source fans out to every provid
       order_key: key,
       order_handle: key,
     })).toBeNull();
+  });
+});
+
+describe('D-196 §4.7 — what a paid order sells', () => {
+  it('a pass or a plan only where the order names a package at a price: nothing else gives access by itself', () => {
+    const sells = (pricing_kind: Parameters<typeof paidOrderSells>[0]['pricing_kind'], entitlement_key: string | null) =>
+      paidOrderSells({ pricing_kind, entitlement_key });
+    expect([sells('fixed', 'week'), sells('recurring', 'pro')]).toEqual(['pass', 'plan']);
+    // A document, a quote request and a free offer.
+    expect([sells('fixed', null), sells('recurring', null), sells('unspecified', 'week'), sells('free', 'week')])
+      .toEqual(['other', 'other', 'other', 'other']);
   });
 });

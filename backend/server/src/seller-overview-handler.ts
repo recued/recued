@@ -1337,6 +1337,8 @@ export const issueSellerManualCustomer = async (
       ...(email !== undefined ? { email } : {}),
       ...(current_period_end !== undefined ? { current_period_end } : {}),
       ...(source_status !== undefined ? { source_status } : {}),
+      // D-443 — the owner says so themselves, and sees that the earlier access is closed.
+      former_customer_may_return: true,
     });
   } catch (error) {
     return mapManualCustomerLifecycleError(SELLER_MANUAL_CUSTOMER_METHOD, error);
@@ -1520,12 +1522,13 @@ export const reissueSellerManualCustomerToken = async (
     'send_claim_email',
     badRequest,
   );
-  const target = manualCustomerTarget(request, method);
+  // Named by id, this is any customer: a new link leaves alone what a provider decides, which is how long
+  // they have access. The other form names one by the seller's own reference, and that is a manual customer's.
+  const { lifecycle_source, ...named } = manualCustomerTarget(request, method);
+  const target = named.customer_id === undefined ? { ...named, lifecycle_source } : named;
 
   try {
-    const result = lifecycle.reissueCustomerToken({
-      ...target,
-    });
+    const result = lifecycle.reissueCustomerToken(target);
     if (result.issued_claim === null) {
       throw new Error('seller claim invariant violated after customer token reissue');
     }

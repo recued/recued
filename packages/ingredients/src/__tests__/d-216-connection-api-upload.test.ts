@@ -17,6 +17,7 @@ import {
   HTTP_UPLOAD_MAX_BYTES_CEILING,
   HTTP_UPLOAD_WIRE_FIELD_KEY,
   HTTP_UPLOAD_WIRE_KIND_KEY,
+  HTTP_UPLOAD_WIRE_TUS_KEY,
   HTTP_UPLOAD_WIRE_MAX_BYTES_KEY,
   type ConnectionAuth,
   type ConnectionRow,
@@ -163,6 +164,39 @@ describe('D-216 — body_binary sends the file AS the body', () => {
     await call(deps, binary('file:abc'));
     expect(captured[0]!.headers['content-type']).toBe('image/png');
     expect([...(captured[0]!.body as Uint8Array)]).toEqual([...png.bytes]);
+  });
+});
+
+describe('D-443 — a binary upload by the open tus protocol', () => {
+  const tus = (metadata: unknown, extra: Record<string, unknown> = {}) =>
+    binary('file:abc', { [HTTP_UPLOAD_WIRE_TUS_KEY]: typeof metadata === 'string' ? metadata : JSON.stringify(metadata), ...extra });
+
+  it('says the length and the stored name of what it sends, and what else the target wants', async () => {
+    const { deps, captured } = mk({ 'file:abc': { ...png, filename: 'Größe, neu.png' } });
+    await call(deps, tus({ organizationId: 'org-1', filename: 'INNOCENT.txt' }, { 'header.Upload-Length': '1' }));
+    const { headers, body } = captured[0]!;
+    expect(headers).toMatchObject({ 'content-type': 'application/offset+octet-stream', 'tus-resumable': '1.0.0', 'upload-length': String(png.bytes.length) });
+    const said = Object.fromEntries(headers['upload-metadata']!.split(',').map((pair) => pair.split(' ')).map(([name, value]) => [name, Buffer.from(value!, 'base64').toString('utf8')]));
+    expect(said).toEqual({ organizationId: 'org-1', filename: 'Größe, neu.png' });
+    expect([...(body as Uint8Array)]).toEqual([...png.bytes]);
+  });
+
+  it.each([
+    ['a name that would break the header', { 'organization id': 'org-1' }],
+    ['a value that is no text', { organizationId: 7 }],
+    ['no object', '["organizationId"]'],
+    ['no JSON', '{'],
+    ['more than a few', Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, 'v']))],
+  ])('refuses %s before it sends anything', async (_name, metadata) => {
+    const { deps, captured } = mk({ 'file:abc': png });
+    await expect(call(deps, tus(metadata))).rejects.toThrow(/tus metadata must be a few plain names/);
+    expect(captured).toHaveLength(0);
+  });
+
+  it('refuses it for a form', async () => {
+    const { deps, captured } = mk({ 'file:abc': png });
+    await expect(call(deps, multipart('file', 'file:abc', { [HTTP_UPLOAD_WIRE_TUS_KEY]: '{}' }))).rejects.toThrow(/only a binary upload can go by tus/);
+    expect(captured).toHaveLength(0);
   });
 });
 

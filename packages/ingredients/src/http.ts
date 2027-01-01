@@ -3,6 +3,7 @@ import { IngredientError, type ResolvedCall } from './types.js';
 import { resolveTimeoutMs, isWriteRiskTier } from './timeout.js';
 import { assertUrlSafe, interpolateUrl, UrlRefInvalidError } from './url-template.js';
 import { CrossOriginRedirectError, fetchOriginPinned } from './origin-pinned-fetch.js';
+import { limitReached, vendorLimit } from './vendor-limit.js';
 import {
   discardResponseBody,
   readBoundedResponseText,
@@ -227,14 +228,14 @@ const classifyHttpError = (response: Response, slug: string, isWrite: boolean): 
   discardResponseBody(response);
 
   const status = response.status;
+  // By its headers alone: GitHub, which answers 60 calls an hour without a sign-in, and every 429.
+  const limit = vendorLimit(status, response.headers, undefined, Date.now());
+  if (limit !== undefined) throw limitReached(`${slug} returned ${status} ${response.statusText}`, limit, { status });
   if (status === 401 || status === 403) {
     throw new IngredientError('OAUTH_EXPIRED', `${slug} returned ${status} ${response.statusText}`);
   }
   if (status === 404) {
     throw new IngredientError('API_NOT_FOUND', `${slug} returned 404 ${response.statusText}`);
-  }
-  if (status === 429) {
-    throw new IngredientError('API_RATE_LIMITED', `${slug} rate limited (429)`);
   }
   if (status >= 500) {
     if (isWrite) {

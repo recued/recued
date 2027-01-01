@@ -99,9 +99,29 @@ describe('API access observations from real encrypted connection rows', () => {
       expect(f.health()).toMatchObject({ status: 'ok', access_verified_at: clock });
     } else {
       await expect(handler(f.row(), { method: 'GET', path: '/items' }, call)).rejects.toBeDefined();
-      expect(f.health().status).toBe(status === 401 || status === 403 ? 'auth_failed' : status === 404 ? undefined : 'unreachable');
+      // 429 is a reached limit (D-437 §4.7): the service answered, and said nothing about the sign-in.
+      expect(f.health().status).toBe(status === 401 || status === 403 ? 'auth_failed' : status === 500 ? 'unreachable' : undefined);
     }
     expect(network).toHaveBeenCalledTimes(1); expect(JSON.stringify(f.health())).not.toContain('fixture-access-secret');
+  });
+
+  it('sends the owner no alert for a limit that a vendor reports with 403, and still does for a missing permission', async () => {
+    const f = await fixture(); let answer: unknown = [{ message: 'TotalRequests Limit exceeded.', errorCode: 'REQUEST_LIMIT_EXCEEDED' }];
+    const notify = vi.fn<NotificationBlock['notify']>(async () => {});
+    const runtime = createAuthenticationAlertRuntime({ store: createAuthenticationAlertStore(f.db), notifier: { notify },
+      auditLog: createAuditLogStore(createInMemoryCollection<AuditEntry>(), createInMemoryCollection<ActivityEntry>()),
+      read: createAuthenticationRepairSnapshot({ connections: () => f.store.list(), decode: f.decode,
+        instances: () => [], sources: () => [], apps: () => [], now: () => clock }) });
+    const handler = f.dispatch(async () => new Response(JSON.stringify(answer), { status: 403, headers: { 'content-type': 'application/json' } }));
+    try {
+      await expect(handler(f.row(), { method: 'GET', path: '/query' }, call)).rejects.toMatchObject({ code: 'API_RATE_LIMITED' });
+      await runtime.tick(); await runtime.tick();
+      expect(f.health()).toEqual({}); expect(notify).not.toHaveBeenCalled();
+      answer = [{ message: 'The REST API is not enabled for this Organization.', errorCode: 'API_DISABLED_FOR_ORG' }];
+      await expect(handler(f.row(), { method: 'GET', path: '/query' }, call)).rejects.toMatchObject({ code: 'OAUTH_EXPIRED' });
+      await runtime.tick(); await runtime.tick();
+      expect(f.health()).toMatchObject({ status: 'auth_failed' }); expect(notify).toHaveBeenCalledTimes(1);
+    } finally { await runtime.stop(); }
   });
 
   it('records a network failure without changing an uncertain write into a retry', async () => {

@@ -13,12 +13,14 @@ import { fireExchangeOutput } from './fire-exchange-output.js';
 import type {
   FilterOutputSection,
   OutputSection,
+  RecipeImport,
   RecipeMeasure,
   RecipeStep,
   ResolvedFilterDescriptor,
   ResolvedRecordColumnsDescriptor,
   TableEditSpec,
   ResolvedOutputSection,
+  ResolvedImportPart,
   ResolvedRecipeMeasure,
   VariableDefault,
 } from '@recued/contracts';
@@ -592,6 +594,7 @@ const executeRecipeInner = async (ctx: ExecutionContext): Promise<ExecutionResul
   const result = buildResult(ctx, recipe_hash, errors.length === 0, logs, errors, start, render);
   if (stopped !== undefined) result.stopped = stopped;
   if (result.success && recipe.output?.measures !== undefined) result.measures = resolveMeasures(recipe.output.measures, ctx);
+  if (result.success && recipe.output?.import !== undefined) result.import_part = resolveImportPart(recipe.output.import, ctx);
 
   // D-115 Phase 5 — dynamic-interval hint. Authors opt into this path
   // by writing a step with id `next_run_at` whose result is an epoch
@@ -1332,15 +1335,28 @@ const resolveFilterDescriptor = (
   };
 };
 
+/** A value of the finished run for its host, with what the run had hidden from a model put back. */
+const resolveForHost = (ref: unknown, ctx: ExecutionContext): unknown => {
+  const value = resolveValue(ref, ctx.stores);
+  return ctx.piiLedgerStore ? ctx.piiLedgerStore.restoreAll(value) : value;
+};
+
+/** D-437 §4.2 — `save` is a name, not a value of the run: the import reads it from the recipe. */
+const resolveImportPart = ({ rows, next, list, last, total, account }: RecipeImport, ctx: ExecutionContext): ResolvedImportPart => ({
+  rows: resolveForHost(rows, ctx),
+  ...(next !== undefined ? { next: resolveForHost(next, ctx) } : {}),
+  ...(list !== undefined ? { list: resolveForHost(list, ctx) } : {}),
+  ...(last !== undefined ? { last: resolveForHost(last, ctx) } : {}),
+  ...(total !== undefined ? { total: resolveForHost(total, ctx) } : {}),
+  ...(account !== undefined ? { account: resolveForHost(account, ctx) } : {}),
+});
+
 /** D-419 §5.2 — the numbers a goal follows, read from the finished run's steps. A value is a number, or a decimal as
  *  Records writes one; anything else (a step that did not run, text) is no number, and `complete` is true only when the
  *  run says true: a goal keeps the rest as a read that failed, never as a zero. */
 const resolveMeasures = (measures: readonly RecipeMeasure[], ctx: ExecutionContext): ResolvedRecipeMeasure[] =>
   measures.map((measure) => {
-    const read = (ref: unknown): unknown => {
-      const value = resolveValue(ref, ctx.stores);
-      return ctx.piiLedgerStore ? ctx.piiLedgerStore.restoreAll(value) : value;
-    };
+    const read = (ref: unknown): unknown => resolveForHost(ref, ctx);
     const raw = read(measure.value);
     const value = typeof raw === 'string' && /^-?\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw) : raw;
     const unit = measure.unit === undefined ? undefined : read(measure.unit);
@@ -1547,7 +1563,8 @@ const buildCachedStepRunner = async (
     // A step's own `cache` wins; else a read the run makes before a write is
     // fresh (`step-seed.ts`); else the default.
     // D-410 ruling 16, part 5 — a check's evidence run reads everything fresh, above a step's own `cache`.
-    const freshness = ctx.allReadsFresh === true ? 'fresh'
+    // D-437 — so does a part of a vendor's list.
+    const freshness = ctx.allReadsFresh === true || ('ingredient' in step && step.from !== undefined) ? 'fresh'
       : step.cache ?? (ctx.readFreshSteps?.has(stepId) ? 'fresh' : 'acceptable');
 
     // `fresh` bypasses the cache before any lookup — matches L1 and the

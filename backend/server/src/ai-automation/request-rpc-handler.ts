@@ -22,7 +22,7 @@ export const makeAutomationRequestHandlers = (service: AutomationRequests | unde
       },
       'ai_automation.request.growth': async (raw, client) => {
         if (!service.growth) throw new RpcError('forbidden', 'Marketing & Audience Growth is unavailable.', 403);
-        return service.growth.command(raw,()=>service.owner(client));
+        return service.growth.command(raw,()=>service.owner(client),client);
       },
       'ai_automation.request.monitor': async (raw, client) => {
         service.owner(client);

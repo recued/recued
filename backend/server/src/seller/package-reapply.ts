@@ -13,9 +13,11 @@
  *  customer with no trace, or one on a package edited since. The repair cannot
  *  tell a bug from a choice; the owner can.
  *
- *  The length counts from when the customer got access: the later of when they
- *  joined, their last paid order for this package, and their last DeepTutor
- *  enrollment in it. ⚠ A pass still RUNNING whose length has run out ends NOW,
+ *  The length counts from when the customer got access: when they joined, or their
+ *  last DeepTutor enrollment in the package. Every further order they paid for it
+ *  adds the length once more, on top of what was left on that day: the rule by
+ *  which the pass was given (D-443), so re-applying takes away nothing that was
+ *  paid for. ⚠ A pass still RUNNING whose length has run out ends NOW,
  *  never in the past (the owner's grace then runs from the re-apply), the D-308
  *  rule. One already past its end keeps the package's end, so it gets no fresh
  *  grace, and one whose access has ended is left alone unless picked. A package
@@ -54,7 +56,7 @@ export class SellerPackageReapplyError extends Error {
 export interface PackageReapplyDeps {
   readonly sellerStore: Pick<SellerStore, 'getTier' | 'listCustomers' | 'customerStamps'>;
   /** Absent ⇒ no purchase is known, and a customer's length counts from when they joined. */
-  readonly orderStore?: Pick<SellerOrderStore, 'paidOrderSpan'>;
+  readonly orderStore?: Pick<SellerOrderStore, 'paidOrderTimes'>;
   /** Absent ⇒ no enrollment is known, likewise. */
   readonly records?: Pick<RecordsStore, 'exportNamespace'>;
   readonly lifecycle: Pick<SellerCustomerAccessLifecycle, 'reapplyTierToCustomers' | 'permissionsChangedByHand'>;
@@ -99,13 +101,18 @@ export const reapplyPackage = (
   const lengthMs = tier.pass_duration_seconds === null ? null : tier.pass_duration_seconds * 1000;
 
   const rows = customers.map((customer): SellerManualTierReapplyCustomer => {
-    const paid = deps.orderStore?.paidOrderSpan({
+    const paidAt = deps.orderStore?.paidOrderTimes({
       customer_id: customer.customer_id,
       entitlement_key: tier.entitlement_key,
-    }) ?? null;
+    }) ?? [];
     const enrollment = enrollmentFor(enrollments, customer, tier.entitlement_key);
-    const started_at = Math.max(customer.created_at, paid?.last_paid_at ?? 0, enrollment?.last_at ?? 0);
-    const packageEnd = lengthMs === null ? null : started_at + lengthMs;
+    const lastGiven = Math.max(customer.created_at, paidAt.at(-1) ?? 0, enrollment?.last_at ?? 0);
+    const packageEnd = lengthMs === null
+      ? null
+      : Math.max(endOfPasses(customer.created_at, paidAt, lengthMs), (enrollment?.last_at ?? 0) + lengthMs);
+    // ⛔ Always the package's end less one length: the page reads an end later than
+    // `started_at` plus the length as "ends now".
+    const started_at = packageEnd === null || lengthMs === null ? lastGiven : packageEnd - lengthMs;
     const stamps = deps.sellerStore.customerStamps(customer.customer_id);
     const open = customer.access_state !== 'closed';
     // The admission check's own period rule (`customer-access-admission.ts`): a
@@ -119,7 +126,9 @@ export const reapplyPackage = (
     const hasAccess = running || (customer.grace_until !== null && customer.grace_until > now);
     const changed_by_hand = {
       end_date: stamps?.period_set_by === 'hand'
-        || (stamps?.period_set_by == null && endDiffers(customer.current_period_end, packageEnd)),
+        // From before the record, when a second pass did not add to the first.
+        || (stamps?.period_set_by == null
+          && endDiffers(customer.current_period_end, lengthMs === null ? null : lastGiven + lengthMs)),
       permissions: open && deps.lifecycle.permissionsChangedByHand(customer.customer_id),
     };
     // A customer whose access has ended is not "still active": only a pick
@@ -161,6 +170,14 @@ export const reapplyPackage = (
     });
   }
   return { tier, customers: rows };
+};
+
+/** When the passes a customer paid for run out. The first order made the customer, so
+ *  its pass counts from then; one who was here before it had the package already. */
+const endOfPasses = (created_at: number, paidAt: readonly number[], lengthMs: number): number => {
+  const madeByOrder = paidAt.length > 0 && paidAt[0]! <= created_at;
+  return (madeByOrder ? paidAt.slice(1) : paidAt)
+    .reduce((end, paid_at) => Math.max(end, paid_at) + lengthMs, created_at + lengthMs);
 };
 
 /** A pre-record end date against the package's own: both open-ended agree, one

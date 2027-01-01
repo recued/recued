@@ -6,7 +6,7 @@ import { isExecutionSource, type ExecutionSource } from '../commits.js';
 import { goalTurnSource, goalWakeOf, isGoalTurnSource, type GoalSourceContext, type GoalUseKind } from '../goal-source.js';
 import {
   GOAL_ONLY_TOOL_ENTRIES, GOAL_QUOTA_DEFAULT, GOAL_SUGGESTS, goalAddressRefused, goalCallAsks, goalModelIssue, goalModelStart, goalOnlyToolEntriesFor, goalTurnAdmitsTool, goalUsesNames,
-  goalWorkStart, isGoalOnlyTool, parseGoalWork, type GoalPackChoice,
+  goalUsesAll, goalUsesBeyond, goalWorkStart, isGoalOnlyTool, parseGoalWork, type GoalPackChoice,
 } from '../goal-work.js';
 import { tier1CallTitle } from '../grant-switch-guide.js';
 import type { PromptModelOption, PromptModelOptions } from '../prompt-schedule.js';
@@ -84,6 +84,11 @@ describe('⛔ what a goal\'s turn may call', () => {
     expect(GOAL_ONLY_TOOL_ENTRIES.every((entry) => isGoalOnlyTool(entry.name))).toBe(true);
     expect(['goal.read', 'goal.start', 'goal.tell'].some(isGoalOnlyTool)).toBe(false);
   });
+
+  it('⛔ a price in such an email is the owner\'s own: where none is known, its AI makes none up and leaves them a task to decide it', () => {
+    expect(GOAL_ONLY_TOOL_ENTRIES.find((entry) => entry.name === 'goal.send_email')!.description).toContain('Any price, discount or promise in it is the user\'s own: one you have'
+      + ' read, or that they told you. When one is missing, do not make it up: leave them a task to decide it, with what you would propose, and write the email once they have.');
+  });
 });
 
 describe('⛔ whose turn it is', () => {
@@ -123,7 +128,7 @@ describe('how its owner sets it', () => {
     ['a kind that is none', { ...WORK, uses: { kinds: ['sms'], packs: [] } }, /from the list/u],
     ['the same twice', { ...WORK, uses: { kinds: ['mail', 'mail'], packs: [] } }, /from the list/u],
     ['a pack that is no pack\'s name', { ...WORK, uses: { kinds: [], packs: ['airtable'] } }, /from the list/u],
-    ['more packs than one goal can use', { ...WORK, uses: { kinds: [], packs: Array.from({ length: 41 }, (_, index) => `recued-core.p${String(index)}`) } }, /at most 40 packs/u],
+    ['more packs than one goal can use', { ...WORK, uses: { kinds: [], packs: Array.from({ length: 201 }, (_, index) => `recued-core.p${String(index)}`) } }, /at most 200 packs/u],
     ['no turns', { ...WORK, quota: { turns: 0, past: 'ask' } }, /from 1 to 200/u],
     ['too many turns', { ...WORK, quota: { turns: 201, past: 'ask' } }, /from 1 to 200/u],
     ['half a turn', { ...WORK, quota: { turns: 2.5, past: 'ask' } }, /from 1 to 200/u],
@@ -163,6 +168,24 @@ describe('the AI it uses', () => {
     const parts = [{ kinds: ['mail' as const], packs: ['recued-core.hubspot'] }, undefined, { kinds: ['calendar' as const, 'mail' as const], packs: ['recued-core.invoice-book', 'recued-core.gone'] }];
     expect(goalWorkStart({ packs, models: options({ free_pool: [one('ready')] }) }, parts))
       .toEqual({ uses: { kinds: ['mail', 'calendar'], packs: ['recued-core.invoice-book'] }, quota: GOAL_QUOTA_DEFAULT, model: 'free_pool' });
-    expect(goalWorkStart({ packs }, [])).toEqual({ uses: { kinds: [], packs: [] }, quota: { turns: 10, past: 'ask' } });
+    // Without the mail it writes to nobody and reads no answer.
+    expect(goalWorkStart({ packs }, [{ kinds: [], packs: ['recued-core.invoice-book'] }]).uses).toEqual({ kinds: ['mail'], packs: ['recued-core.invoice-book'] });
+  });
+  it('⛔ an open one starts with everything Chat may read but the web: where its parts name nothing, or nothing a goal can use', () => {
+    const packs: GoalPackChoice[] = [{ pack: 'recued-core.invoice-book', name: 'Invoice Book', kind: 'records' }, { pack: 'recued-core.airtable', name: 'Airtable', kind: 'app' },
+      { pack: 'recued-core.hubspot', name: 'HubSpot', kind: 'app', pick_account: true }];
+    const ALL = { kinds: ['mail', 'calendar', 'files', 'contacts'], packs: ['recued-core.airtable', 'recued-core.invoice-book'] };
+    for (const parts of [[], [undefined], [{ kinds: [], packs: [] }], [{ kinds: [], packs: ['recued-core.hubspot', 'recued-core.web-watch'] }]] as const) {
+      expect(goalWorkStart({ packs }, parts)).toEqual({ uses: ALL, quota: { turns: 10, past: 'ask' } });
+    }
+    expect(goalUsesAll(packs)).toEqual(ALL);
+    // However many packs its owner has, what it starts with can be kept.
+    const many = goalWorkStart({ packs: Array.from({ length: 260 }, (_, index) => ({ pack: `recued-core.p${String(index)}`, name: 'P', kind: 'app' as const })) }, []);
+    expect(many.uses.packs).toHaveLength(200); expect(parseGoalWork(many)).toEqual({ value: many });
+  });
+  it('tells what one list has and another has not', () => {
+    const [was, is] = [{ kinds: ['mail', 'contacts'], packs: ['recued-core.airtable'] }, { kinds: ['mail', 'files'], packs: ['recued-core.airtable', 'recued-core.invoice-book'] }] as const;
+    expect([goalUsesBeyond(is, was), goalUsesBeyond(was, is), goalUsesBeyond(was, was)])
+      .toEqual([{ kinds: ['files'], packs: ['recued-core.invoice-book'] }, { kinds: ['contacts'], packs: [] }, { kinds: [], packs: [] }]);
   });
 });

@@ -46,7 +46,7 @@ export interface ComposeSessionGrantPassesDeps {
   broadcast?: (event: ContractBroadcastEvent) => void;
   /** Clock seam (tests). */
   now?: () => number;
-  /** The manifests the list names a pass's actions from ("Send mail", not "send-email"), as the
+  /** The manifests the list names a pass's actions from ("Send an email", not "send-email"), as the
    *  rpc does (`passActionNamer`). Absent: the list keeps the ids. */
   getManifest?: (slug: string) => IngredientManifest | null;
 }

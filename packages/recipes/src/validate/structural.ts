@@ -54,8 +54,11 @@ import {
   spreadsheetImportProblems,
   mailTemplateStarterProblems,
   VALUE_HINT_KEYS,
+  hasInterpolation,
   isRecipePageBinding,
+  isRef,
   LIST_VOCABULARIES,
+  PAGINATION_MAX_PAGES,
   listSettingChoices,
   listVocabularyRef,
   type EnrichmentDefinition,
@@ -868,9 +871,22 @@ export const validateStepCache = (r: Record<string, unknown>, add: AddFn): void 
   }
 };
 
-/** `pages: "all"` — read a Records search page by page (`StepPages` in contracts).
+/** Whether an op step can run a list that is read in parts: a pack's own operation, or a vendor-neutral search. Whether that
+ *  operation is a list, and says how it goes on, is known at dispatch. */
+const canReadInParts = (op: unknown): boolean => {
+  if (typeof op !== 'string') return false;
+  const parsed = parseOpId(op);
+  if (parsed?.tier === 'pack') return true;
+  return op.endsWith('.search')
+    && (parsed === null || getKernelDomain(parsed.domain)?.class !== 'closed_kind');
+};
+
+/** `pages: "all"` — read a Records search page by page (`StepPages` in contracts); `from` — read one part of a vendor's list
+ *  (`StepListPart`), `pages` of its pages.
  *
- *  - `step_pages_invalid` — any value but `"all"`.
+ *  - `step_from_invalid` — `from` is one whole reference, or `""`. A place in a list is a name the server made up.
+ *  - `step_from_unsupported` — on a step that cannot read in parts. ⛔ Ignored, it would read the list's beginning each time.
+ *  - `step_pages_invalid` — any value but `"all"`, or beside `from` a number from 1 to 25.
  *  - `step_pages_without_operation` — on a sequential step that dispatches
  *    nothing (a transform or guard), where there is no search to read.
  *  - `step_pages_not_sequential` — on a prefetch or trigger step. Only the
@@ -886,11 +902,33 @@ export const validateStepPages = (r: Record<string, unknown>, add: AddFn): void 
     steps.forEach((step, i) => {
       if (step === null || typeof step !== 'object') return;
       const s = step as Record<string, unknown>;
-      if (s.pages === undefined) return;
       const path = `${key}[${i}].pages`;
+      // A transform has a `from` of its own (`compare`'s, a date's).
+      if (s.from !== undefined && ('op' in s || 'ingredient' in s)) {
+        const at = `${key}[${i}].from`;
+        if (typeof s.from !== 'string' || (s.from !== '' && (!isRef(s.from) || hasInterpolation(s.from)))) {
+          add('error', 'step_from_invalid', at,
+            'from is one reference to the `next_position` an earlier part gave, such as "{{context.import.position}}"');
+        }
+        if (key !== 'steps') {
+          add('error', 'step_from_unsupported', at,
+            `a ${key === 'prefetch_steps' ? 'prefetch' : 'trigger'} step cannot read a list in parts: it would read its beginning each time`);
+        } else if (s.foreach !== undefined) {
+          add('error', 'step_from_unsupported', at, 'a step that runs once for each item cannot read a list in parts');
+        } else if ('op' in s && !canReadInParts(s.op)) {
+          add('error', 'step_from_unsupported', at, `"${String(s.op)}" cannot be read in parts: only a pack's own list or a search of any CRM can`);
+        }
+        if (s.pages !== undefined && !(Number.isInteger(s.pages) && (s.pages as number) >= 1 && (s.pages as number) <= PAGINATION_MAX_PAGES)) {
+          add('error', 'step_pages_invalid', path,
+            `beside from, pages is a whole number from 1 to ${PAGINATION_MAX_PAGES} (got ${JSON.stringify(s.pages)})`);
+        }
+        return;
+      }
+      if (s.pages === undefined) return;
       if (s.pages !== 'all') {
-        add('error', 'step_pages_invalid', path,
-          `pages takes one value, "all" (got ${JSON.stringify(s.pages)})`);
+        add('error', 'step_pages_invalid', path, typeof s.pages === 'number'
+          ? 'a number of pages goes with from, on a step that reads a list in parts'
+          : `pages takes one value, "all" (got ${JSON.stringify(s.pages)})`);
         return;
       }
       if (key !== 'steps') {
@@ -2141,7 +2179,7 @@ const validateEnumVariable = (name: string, value: unknown[], add: AddFn): void 
  *  and `RecipeOutput` is `{render?, sidebar?}`. Widen a shape in contracts and widen the
  *  admission registry in contracts in the same change. Section keys are shared directly
  *  with editor help through outputSectionKeys. */
-const KNOWN_OUTPUT_KEYS: ReadonlySet<string> = new Set(['render', 'sidebar', 'exchange', 'measures']);
+const KNOWN_OUTPUT_KEYS: ReadonlySet<string> = new Set(['render', 'sidebar', 'exchange', 'measures', 'import']);
 const KNOWN_MEASURE_KEYS: ReadonlySet<string> = new Set(['label', 'value', 'unit', 'complete', 'not_counted', 'date_setting']);
 /** One ref to a step's result and nothing around it: the value arrives as it is, not as text. */
 const ONE_STEP_REF = /^\{\{\s*step\.[A-Za-z_][A-Za-z0-9_.-]*\s*\}\}$/;

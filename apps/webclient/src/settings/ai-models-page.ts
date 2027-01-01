@@ -373,12 +373,13 @@ const CHAT_SETUP_PROVIDERS: ReadonlyArray<{
    *  one with HTTP 404 ("no longer available to new users") before its
    *  announced shutdown date: `gemini-2.5-flash` did, checked live 2026-11-16.
    *  ⚠ A newer name is not safe by being newer: check it against the adapter
-   *  that will call it. OpenAI shuts `gpt-4.1-mini` down on 2027-01-14 and
-   *  names `gpt-6-luna`, a reasoning model, to replace it. The OpenAI adapter
-   *  speaks to those since 2026-11-16 (`max_completion_tokens`, "off" as low
-   *  as the model goes) but has not been run against OpenAI itself. The
-   *  Claude 5.x models refuse the Anthropic adapter's thinking switch
-   *  (`budget_tokens`). */
+   *  that will call it. OpenAI shuts `gpt-4.1-mini`, suggested here until
+   *  2026-12-30, down on 2027-01-14 and names `gpt-6-luna` to replace it, a
+   *  reasoning model. By OpenAI's page (read 2026-12-30) it takes what the
+   *  OpenAI adapter sends: Chat Completions, `max_completion_tokens`, "off" as
+   *  `none`. It takes tools there only with thinking off, and the adapter
+   *  sends none. Not run against OpenAI itself: there is no key here, so the
+   *  one real call before saving (`checkNewChatSource`) is the check. */
   suggestedModel: string;
   keyPlaceholder: string;
   modelHint: string;
@@ -387,7 +388,7 @@ const CHAT_SETUP_PROVIDERS: ReadonlyArray<{
   {
     id: 'openai',
     label: 'OpenAI',
-    suggestedModel: 'gpt-4.1-mini',
+    suggestedModel: 'gpt-6-luna',
     keyPlaceholder: 'sk-…',
     modelHint: CHAT_SETUP_SUGGESTED_MODEL_HINT,
     keyHint: CHAT_SETUP_KEY_KEPT_COPY,
@@ -1229,7 +1230,7 @@ export const lastCallText = (last: ServerLlmSourceLastCall, now: number): string
     case 'model_missing':
       return `${when}: the provider does not have this model. It may have been retired or renamed. Choose another model here.`;
     case 'output_limit':
-      return `${when}: the model used its whole output allowance before it answered, most likely on thinking. If this keeps happening, turn its thinking off here.`;
+      return `${when}: the model reached its output limit before it could answer. If this keeps happening, try another model here.`;
     case 'auth':
       return `${when}: the key was refused.`;
     case 'rate_limited':
@@ -2881,7 +2882,7 @@ export const mountAiModelsPage = (
       ],
     );
     const model = appendInput(doc, fieldGrid, 'Model', draft.model, [
-      ['placeholder', 'e.g. whisper-1, whisper-large-v3'],
+      ['placeholder', 'e.g. gpt-transcribe, whisper-large-v3'],
       [AI_MODELS_TRANSCRIPTION_FIELD_ATTR, 'model'],
       ['aria-label', 'Transcription slot model'],
     ]);

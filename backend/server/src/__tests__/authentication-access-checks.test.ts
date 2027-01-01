@@ -74,6 +74,15 @@ describe('saved API authentication protected reads', () => {
     const result = await check.run({ target_id: 'chosen', url: 'https://vendor.test/v1/me' });
     expect(result[0]!.status).toBe(status === 401 || status === 403 ? 'failed' : 'unconfirmed'); expect(f.fetchImpl).toHaveBeenCalledTimes(1);
   });
+  it('leaves the sign-in unconfirmed when the vendor reports a reached limit, with the key and without it', async () => {
+    const limited = () => new Response('{}', { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+    const f = await fixture(); const check = await f.prepare({ kind: 'connection', name: 'work' });
+    const run = async () => (await check.run({ target_id: 'chosen', url: 'https://vendor.test/v1/me' }))[0];
+    f.fetchImpl.mockImplementation(async () => limited());
+    expect(await run()).toEqual({ kind: 'api_read', status: 'unconfirmed', reason: 'inconclusive' });
+    f.fetchImpl.mockImplementation(async (_url, init) => new Headers(init?.headers).has('authorization') ? new Response('{}') : limited());
+    expect(await run()).toEqual({ kind: 'api_read', status: 'unconfirmed', reason: 'inconclusive' });
+  });
   it('requires a chosen API resource and prevents off-vendor reads', async () => {
     const f = await fixture(); const check = await f.prepare({ kind: 'connection', name: 'work' });
     for (const url of [undefined, '', 'https://other.test/v1/me', 'https://vendor.test/private', 'https://vendor.test/v1/me?api_key=secret']) {

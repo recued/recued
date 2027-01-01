@@ -17,6 +17,7 @@
     "./icons.generated": "./src/icons.generated.ts",
     "./variable-widgets": "./src/variable-widgets.ts",
     "./dish-lead": "./src/dish-lead.ts",
+    "./time-window": "./src/time-window.ts",
     "./output-filter": "./src/output-filter.ts",
     "./action-dispatcher": "./src/action-dispatcher.ts",
     "./field-dispatcher": "./src/field-dispatcher.ts",

@@ -20,6 +20,7 @@
  */
 
 import {
+  mailFactEnumValueOf,
   MAIL_FACT_VARIABLE_KINDS,
   type MailFactDataFieldSpec,
   type MailFactTypeSpec,
@@ -28,6 +29,7 @@ import {
 import { e } from '@recued/ui-shared';
 
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { answerWords } from './one-word-answer.js';
 
 export interface MailFactTypeCallers {
   readonly listTypes?: () => Promise<{ readonly types: readonly MailFactTypeSpec[] }>;
@@ -110,6 +112,10 @@ const variableName = wordOf;
 
 const words = (text: string): string[] =>
   [...new Set(text.split(',').map(wordOf).filter((word) => word.length > 0))];
+/** A list's values keep the owner's alphabet (D-444 §10.5): `zurückgestellt`, `同意`. One that cannot be a value goes to
+ *  the server as it is, which says why. */
+const listValues = (text: string): string[] =>
+  [...new Set(answerWords(text).map((word) => mailFactEnumValueOf(word) ?? wordOf(word)).filter((word) => word.length > 0))];
 
 /** A data path as it is saved: its parts, each a name, joined by dots. */
 const dataPath = (raw: string): string => raw.split('.').map(wordOf).filter((part) => part.length > 0).join('.');
@@ -153,7 +159,7 @@ export const specFromTypeForm = (form: Pick<TypeForm, 'original' | 'name' | 'des
       name: variableName(variable.name),
       kind: variable.kind,
       required: variable.required,
-      ...(variable.kind === 'enum' ? { values: words(variable.values) } : {}),
+      ...(variable.kind === 'enum' ? { values: listValues(variable.values) } : {}),
       ...(variable.description.trim().length > 0 ? { description: variable.description.trim() } : {}),
     }));
   const telling = [...new Set(named

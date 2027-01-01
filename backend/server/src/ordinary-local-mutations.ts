@@ -115,6 +115,8 @@ export const createOrdinaryLocalMutations = (db: Database.Database, now: () => n
           // Records does not traverse the ingredient Commit gateway. Its exact
           // private values remain in the existing review, not this audit log.
           args: {}, idempotency_key: randomUUID(), dispatched_at: now(),
+          sent_by: { ...(call.stepMeta?.step_id !== undefined ? { step_id: call.stepMeta.step_id } : {}),
+            ...(typeof call.input.operation === 'string' ? { operation: call.input.operation } : {}) },
           // D-348 — the request's rule that let it through, for an undo of it to end.
           ...(call.chain_rule_id !== undefined ? { chain_rule: { id: call.chain_rule_id } } : {}) });
         if (pending.preapproval || pending.request_id !== options.identity.request_id

@@ -34,7 +34,7 @@ const boot = (runTurn: (input: ChatTurnInput) => Promise<ChatTurnAck>, path = ':
 const turn = (wake_id: string, over: Partial<GoalTurn> = {}): GoalTurn & { readonly began: string[] } => {
   const began: string[] = [];
   return { goal: { goal_id: 'g1', words: 'Everything owed is paid', work: { uses: { kinds: ['mail'], packs: [] }, quota: { turns: 10, past: 'ask' }, model: 'slot_2' } } as unknown as Goal,
-    source: { goal_id: 'g1', wake_id, uses: { kinds: ['mail'], packs: [] } }, session_id: 'goal_g1', message: 'What the model reads', shown: 'What its Chat shows',
+    source: { goal_id: 'g1', wake_id, uses: { kinds: ['mail'], packs: [] } }, session_id: 'goal_g1', message: 'What the model reads', shown: 'What its Chat shows', opens: [],
     begun: (turn_id) => { began.push(turn_id); }, began, ...over };
 };
 
@@ -47,8 +47,10 @@ describe('D-419 — a goal\'s turn in its Chat\'s line', () => {
     expect(store.getSession('goal_g1')).toMatchObject({ title: 'Everything owed is paid' });
     expect(ran).toEqual([expect.objectContaining({ session_id: 'goal_g1', message: 'What its Chat shows', model_message: 'What the model reads', time_zone: 'Europe/Madrid',
       goal_turn: one.source, queue_turn_id: one.began[0], model_pref: { current: 'byok', model_hint: 'quality', source_id: 'slot_2' } })]);
-    // The next one, of the very same words, is another turn.
-    await turns.run(turn('w2')); expect(ran).toHaveLength(2); expect(await status()).toEqual(['completed', 'completed']);
+    expect(ran[0]).not.toHaveProperty('goal_opens');
+    // The next one, of the very same words, is another turn, with what is read for it before it starts.
+    const opens = [{ tool: 'mail.read', args: { slug: 'work', record_id: 'mail:1' } }];
+    await turns.run(turn('w2', { opens })); expect(ran).toHaveLength(2); expect(ran[1]).toMatchObject({ goal_opens: opens }); expect(await status()).toEqual(['completed', 'completed']);
   });
 
   it.each<[string, () => Promise<ChatTurnAck>, string]>([
@@ -61,6 +63,10 @@ describe('D-419 — a goal\'s turn in its Chat\'s line', () => {
   it.each([CHAT_TOOL_BUDGET_EXHAUSTED_MESSAGE, `So far this turn reached https://a.example/. ${CHAT_TOOL_BUDGET_EXHAUSTED_MESSAGE}`])('⛔ out of rounds, it said nothing: %s', async (words) => {
     const { turns } = boot(async (input) => ({ turn_id: input.queue_turn_id!, answered: true }), ':memory:', async () => words);
     expect(await turns.run(turn('w1'))).toEqual({ kind: 'answered' });
+  });
+  it('⛔ an answer of notes for Chat alone, with no word, is none: it failed, and is tried again', async () => {
+    const { turns } = boot(async (input) => ({ turn_id: input.queue_turn_id!, answered: true }), ':memory:', async () => ' ');
+    expect(await turns.run(turn('w1'))).toEqual({ kind: 'failed' });
   });
 
   it('stopped by its owner or its goal, it says so, whatever the model says afterwards', async () => {

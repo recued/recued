@@ -28,33 +28,16 @@ export const recipeNamer = (preview: NamedRecipes | undefined): ((slug: string) 
   return (slug) => names.get(slug) ?? slugInWords(slug);
 };
 
-/** An action's id in words ("deal.update", "acme/crm.deal.update": "Update deal"), or the id where it holds none. */
-export const operationInWords = (id: string): string => {
-  const key = id.slice(id.lastIndexOf('/') + 1).split('.').slice(-2).join('.');
-  return describeCatalogOperation({ operation_key: key, operation_id: id });
-};
+/** An action's id in words: "deal.update" and "acme/crm.deal.update" are "Update deal". */
+export const operationInWords = (id: string): string => describeCatalogOperation({
+  operation_key: /^[^/]+\/[^/.]+\.(.+)$/u.exec(id)?.[1] ?? id.split('.').slice(-2).join('.'),
+});
 
 /** The same with its id behind it, where the id decides something: a rule the owner set stays with it. */
-export const operationNamed = (id: string): string => {
-  const words = operationInWords(id);
-  return words === id ? id : `${words} (${id})`;
-};
+export const operationNamed = (id: string): string => `${operationInWords(id)} (${id})`;
 
-/** An action's name in a list that prints its id under it, by its key in the pack: in words as above, else the key's own
- *  words in the order they stand ("opencode.status" is "Opencode status"), so that nothing is guessed. */
-export const actionName = (operation_key: string): string => {
-  const segments = operation_key.split('.');
-  const action = segments.pop() ?? '';
-  const entity = segments.join('_');
-  const composed = describeCatalogOperation({ operation_key: `${entity}.${action}`, operation_id: '' });
-  if (composed !== '') return composed;
-  const wordsOf = (part: string): string[] => part.split(/[_-]+/).filter(Boolean);
-  const said = wordsOf(action);
-  const about = wordsOf(entity);
-  const repeats = about.every((word) => said.some((other) => other === word || `${other}s` === word || other === `${word}s`));
-  const sentence = [...(repeats ? [] : about), ...said].join(' ');
-  return sentence === '' ? operation_key : sentence.charAt(0).toUpperCase() + sentence.slice(1);
-};
+/** An action's name in a list that prints its id under it, by its key in the pack. */
+export const actionName = (operation_key: string): string => describeCatalogOperation({ operation_key });
 
 /** Decision numbers stay searchable in the catalog. Product names such as D1 are ordinary tags. */
 export const isDecisionTag = (tag: string): boolean => /^d-\d+$/iu.test(tag);

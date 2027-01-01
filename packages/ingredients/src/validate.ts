@@ -1053,6 +1053,23 @@ const validateOperationPagination = (
     }
     return;
   }
+  if (raw.style === 'last_id') {
+    if (!isNonEmptyStr(raw.id_from)) {
+      add('error', 'CATALOG_OPERATION_INVALID', `${path}.id_from`, 'id_from must be a non-empty string');
+    }
+    const after = raw.after;
+    if (!isObjectRecord(after)) {
+      add('error', 'CATALOG_OPERATION_INVALID', `${path}.after`, 'after must be an object');
+    } else {
+      if (after.placement !== 'variable') validatePaginationPlacementParam(after, `${path}.after`, add);
+      else if (!isNonEmptyStr(after.param)) add('error', 'CATALOG_OPERATION_INVALID', `${path}.after.param`, 'param must be a non-empty string');
+      if (!isNonEmptyStr(after.value) || after.value.split('{id}').length !== 2) {
+        add('error', 'CATALOG_OPERATION_INVALID', `${path}.after.value`, 'value must have {id} in it once');
+      }
+    }
+    if (raw.done_when !== undefined) validatePaginationCondition(raw.done_when, `${path}.done_when`, add);
+    return;
+  }
   if (raw.style === 'single_page') {
     // No required fields — an assertion that the whole set arrives in one call.
     // Optional page_size (validated above) lets the op request the largest page.
@@ -1763,12 +1780,19 @@ const validateAuthSpec = (rawAuth: unknown, add: AddFn): Set<string> | null => {
   return slotsOk && !anyUnconstrained ? universe : null;
 };
 
-/** A binding path must be relative to base_url — NOT a full URL (`scheme://`)
- *  nor protocol-relative (`//host`), both of which let `new URL` silently swap
- *  the host (Codex review HIGH). The connection adapter enforces same-origin at
- *  runtime; this is the publish-time gate. */
 const isAbsoluteOrProtocolRelativePath = (p: string): boolean =>
   /^[a-z][a-z0-9+.-]*:\/\//i.test(p) || p.startsWith('//');
+
+/** A REST operation can move to another API version while saved connections
+ *  keep the old base path. Require the literal origin and trailing slash here.
+ *  The adapter also checks the origin of the actual connection at dispatch. */
+const onRestOrigin = (path: string, baseUrl: string): boolean => {
+  try {
+    const base = new URL(baseUrl);
+    return base.protocol === 'https:' && !base.port && !/[{}]/.test(base.host)
+      && path.startsWith(base.origin + '/');
+  } catch { return false; }
+};
 
 /** D-192 Gate E′ — a GraphQL `result_data_path` (the fail-when-data-null
  *  envelope walk) must be `''` (root — handled by the caller) or a dot-path of
@@ -1787,7 +1811,7 @@ const isSafeGraphqlDataPath = (path: string): boolean =>
 const validateApiBindingShape = (
   binding: Record<string, unknown>,
   kind: string,
-  baseUrlSet: boolean,
+  baseUrl: string | undefined,
   add: AddFn,
   bPath: string,
   opKey: string,
@@ -1802,11 +1826,10 @@ const validateApiBindingShape = (
       if (!isNonEmptyStr(binding.path_template)) {
         add('error', 'CATALOG_BINDING_INVALID', `${bPath}.path_template`,
           `rest binding for '${opKey}' must declare a non-empty path_template`);
-      } else if (baseUrlSet && isAbsoluteOrProtocolRelativePath(binding.path_template as string)) {
-        // Path templates cannot be full / protocol-relative URLs when
-        // default_base_url is set (spec § API-surface gates; Codex HIGH).
+      } else if (baseUrl && isAbsoluteOrProtocolRelativePath(binding.path_template)
+        && !onRestOrigin(binding.path_template, baseUrl)) {
         add('error', 'CATALOG_BINDING_INVALID', `${bPath}.path_template`,
-          `rest binding for '${opKey}' path_template must be a path, not a full or protocol-relative URL, when default_base_url is set`);
+          `rest binding for '${opKey}' path_template must be a path or an HTTPS URL on the origin of default_base_url`);
       }
       // D-192 CORE #8a — optional per-op OpenAPI-proof path override (proving-
       // only; the runtime calls `path_template`). Must be a non-empty path; the
@@ -1973,12 +1996,11 @@ const validateApiBindingShape = (
           `graphql binding for '${opKey}' must declare a non-empty query document`);
       }
       // D-165 RUNTIME — the gateway POSTs `{ query, variables }` to this path
-      // (relative to base_url). Required + same path-not-full/protocol-relative
-      // gate as REST.
+      // (relative to base_url). GraphQL always requires a relative path.
       if (!isNonEmptyStr(binding.endpoint_path)) {
         add('error', 'CATALOG_BINDING_INVALID', `${bPath}.endpoint_path`,
           `graphql binding for '${opKey}' must declare a non-empty endpoint_path (POST target, e.g. '/graphql')`);
-      } else if (baseUrlSet && isAbsoluteOrProtocolRelativePath(binding.endpoint_path as string)) {
+      } else if (baseUrl && isAbsoluteOrProtocolRelativePath(binding.endpoint_path)) {
         add('error', 'CATALOG_BINDING_INVALID', `${bPath}.endpoint_path`,
           `graphql binding for '${opKey}' endpoint_path must be a path, not a full or protocol-relative URL, when default_base_url is set`);
       }
@@ -2400,7 +2422,7 @@ const validateApiSurface = (
         continue;
       }
       bindingKindByOp[opKey] = rawBinding.kind;
-      validateApiBindingShape(rawBinding, rawBinding.kind, baseUrlSet, add, bPath, opKey, operations[opKey]);
+      validateApiBindingShape(rawBinding, rawBinding.kind, baseUrlSet ? baseUrl : undefined, add, bPath, opKey, operations[opKey]);
       // D-192 Gate E′ — risk-consistency: a raw binding must not under-declare
       // its tier so a graphql mutation / REST write method can't masquerade as
       // an auto-admitted read and bypass the approval gate.
@@ -4693,12 +4715,14 @@ export const crossCheckCatalogOpenApi = (
       // drifts on. The rule was guarding route existence and claiming to guard
       // sync trust.
       //
-      // 🔑 AND THE COST WAS A CAPABILITY THAT COULD NEVER EXIST. Atlassian
-      // documents the Bitbucket issue tracker in its REST reference and publishes
-      // it in NO machine-readable spec — verified across three Atlassian sources,
-      // all 171 paths, zero `issue` paths, operationIds or schemas. Under the
-      // original rule a real, documented, working Source was permanently
-      // unexpressible because of the vendor's publishing practice.
+      // 🔑 AND THE COST WAS A CAPABILITY THAT COULD NEVER EXIST, where a vendor
+      // documents a request and leaves it out of its machine-readable spec.
+      // ⚠ Bitbucket's issues, which this was written for, were not such a case:
+      // they had been removed (2026-08-20), and its reference page lagged. No pack
+      // gives the reason since 2026-12-30. Before the next one does, ask the
+      // address without signing in, and beside it a made-up one of the same shape:
+      // 404 or 410 = gone; 401 or 403 = there ONLY IF the made-up one gets a 404.
+      // 59 of 198 services answer both alike (measured 2026-12-30).
       //
       // ⇒ A Source op MAY be exempted, but only on `undocumented_in_spec`. The
       // structural reasons (`odata_*`) describe a CONVERSION ARTEFACT — a property

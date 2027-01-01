@@ -5,16 +5,17 @@
  *
  *  Since the same day (the owner, asked of the names beside a value and of actions that make a secret: "go ahead") also a value
  *  whose field has an ordinary name. */
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { COVERED, HIDDEN_SECRET_VALUE, opGrantEntry, primitiveGrantEntry, RUN_QUESTION_ASK_KIND } from '@recued/contracts';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { COVERED, HIDDEN_SECRET_VALUE, hidesAValue, opGrantEntry, primitiveGrantEntry, RUN_QUESTION_ASK_KIND } from '@recued/contracts';
 import { createAskCardDetailResolver } from '../ask-card-held-op-details.js';
 import { beginRoundGather, deferToRound, gatherCallKey, raiseRoundGather, takeRoundGather, type DeferredHold } from '../chat-gather.js';
 import { handleInboundTokenIssue } from '../chat-handler.js';
 import { buildResolverDeps } from '../composition/bin/wire-reception-inbox-deps.js';
 import { handleConnectionEnroll } from '../connection-handler.js';
 import { handleExecute } from '../execute-handler.js';
-import { handlePendingAsks } from '../history-handler.js';
+import { handleAskHiddenValues, handlePendingAsks } from '../history-handler.js';
 import { resolveArgEditSchema } from '../preflight-arg-schema-resolver.js';
+import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { closeComposedServers, composedServer, type OpenAsk, type PackByValue } from './helpers/composed-server.js';
 import { CHAT, recipeOf } from './run-question-mail-fixture.js';
 
@@ -103,15 +104,22 @@ beforeAll(async () => {
 }, 90_000);
 afterAll(closeComposedServers);
 
-/** All that an open approval shows of what it covers. */
+/** All that an open approval shows of what it covers; and what its card shows once the owner asks for the hidden values, and after that. */
 const shown = async (ask: OpenAsk) => {
   const { execution, storage } = server, installed = buildResolverDeps(storage.localManifestStore), manifestOf = (slug: string) => execution.executorConfig.manifests.get(slug);
   const resolveAskDetails = createAskCardDetailResolver({ getCheckpoint: (id: string) => execution.executeDeps.checkpointStore!.get(id),
     getAnchor: async (id: string) => await storage.auditLog!.get(id) ?? undefined, getBatch: execution.getBatch, timeZone: 'UTC',
     resolveArgEditSchema: (id: string, args: Record<string, unknown>) => resolveArgEditSchema(id, args, installed), lookupRequestSchema: (id: string) => installed.lookupOperation(id)?.request_schema,
     rawOpOperationId: (slug: string, op: string) => manifestOf(slug)?.operations?.[op]?.operation_id ?? op } as never);
-  const { asks } = await handlePendingAsks({ listOpenAsks: async () => server.asks(), resolveAskDetails } as never);
-  return { 'the text': ask.message.text, 'the message': ask.message.plain!.text, 'the card': JSON.stringify(asks.find((one) => one.ask_id === ask.ask_id)!.details) };
+  const deps = { listOpenAsks: async () => server.asks(), resolveAskDetails } as never;
+  const card = async () => (await handlePendingAsks(deps)).asks.find((one) => one.ask_id === ask.ask_id)!.details!;
+  const covered = await card(), { details: asked } = await handleAskHiddenValues(deps, ask);
+  // Every row in its place, by its name: what was covered, and nothing else, reads differently.
+  expect(asked!.map(({ value: _value, ...row }) => row)).toEqual(covered.map(({ value: _value, ...row }) => row));
+  expect(asked!.filter((row, index) => row.value !== covered[index]!.value)).toHaveLength(covered.filter((row) => hidesAValue(row.value)).length);
+  expect(asked!.filter((row) => hidesAValue(row.value))).toEqual([]);
+  expect(await card()).toEqual(covered);
+  return { 'the text': ask.message.text, 'the message': ask.message.plain!.text, 'the card': JSON.stringify(covered), asked: JSON.stringify(asked) };
 };
 
 const WAYS = {
@@ -147,7 +155,12 @@ it.each(Object.keys(WAYS).flatMap((how) => Object.keys(KINDS).map((what) => [how
   const id = runs += 1, { op, args, call } = KINDS[what]!, calls = (how === 'one call' ? [1] : [1, 2]).map(call), configs = calls.map(({ config }) => config);
   await WAYS[how as keyof typeof WAYS]({ ...recipeOf([{ id: 'write', op, args: args(id) }], { value: { type: 'json', label: 'Value' }, name: { type: 'text', label: 'Name', optional: true } }),
     recipe_id: `keeps-values-${id}`, output: { render: [] }, chat_exposed: true, metadata: { name: 'Set up', description: 'Sets it up.', author: 'test', supported_platforms: [] } }, configs);
-  for (const question of asks().filter(({ handler_kind }) => handler_kind === RUN_QUESTION_ASK_KIND)) await server.answer(question, 'run_each_step');
+  const secrets = [...new Set(JSON.stringify(configs).match(/sesame-\d-\d/gu))];
+  // The question before a run, one for each run of an app's: the same holds for the calls that it lists.
+  const questions = asks().filter(({ handler_kind }) => handler_kind === RUN_QUESTION_ASK_KIND), listed = await Promise.all(questions.map(shown));
+  if (listed.length > 0) for (const secret of secrets) expect(listed.map(({ asked }) => asked).join('\n')).toContain(secret);
+  expect(JSON.stringify(listed.map(({ asked: _asked, ...where }) => where))).not.toContain('sesame-');
+  for (const question of questions) await server.answer(question, 'run_each_step');
 
   // An app's two bodies that say what they change ask one by one. All others share one approval.
   const open = asks(), all = await Promise.all(open.map(shown));
@@ -158,10 +171,28 @@ it.each(Object.keys(WAYS).flatMap((how) => Object.keys(KINDS).map((what) => [how
     expect(text, where).toContain(what.includes('address') ? COVERED : HIDDEN_SECRET_VALUE);
     for (const said of calls.flatMap((one) => one.said)) expect(text, where).toContain(said);
   }
+  for (const secret of secrets) expect(all.map(({ asked }) => asked).join('\n')).toContain(secret);
   // The yes writes what was asked for, the secrets in it.
   sent.length = 0;
   for (const ask of open) await server.answer(ask, 'approve');
   expect(asks()).toEqual([]);
   if (op === 'core.storage.shared.write') for (const { name, value } of configs) expect((await server.app.sharedStoreRef!.read(`t${id}.${name}`))?.value).toEqual(value);
   else expect(sent.map((body) => /sesame-1-\d/u.exec(body)?.[0])).toEqual(calls.map((_one, index) => `sesame-1-${index + 1}`));
+});
+
+it('what an AI does in Recued itself: the hold writes its rows down with their covers on, and the owner still sees what they hide', async () => {
+  const { app, collection, execution, ingress, storage } = server, earlier = new Set(server.asks().map(({ ask_id }) => ask_id));
+  app.workEntityCrudDepsRef.current = { store: storage.workEntityStoreRef!, dispatchers: collection.workEntityDispatchers!, resolver: createWorkEntityResolver(storage.workEntityStoreRef!, {}) };
+  const { contract_id } = execution.contractDefinitionStore!.mint({ minted_by: 'owner', display_name: 'An app', scope: {}, key_authority: 'contract' });
+  for (const entry of [primitiveGrantEntry('work.create'), opGrantEntry('core.work-entity.note.create')]) execution.grantEntryStore!.set(contract_id, entry, true, Date.now());
+  const key = await handleInboundTokenIssue(app.chatDeps!, { label: 'An app', contract_id, grants: {}, concurrency_tier: 5, chat_mode: null });
+  await ingress.mcpHttpDeps!.dispatch({ jsonrpc: '2.0', id: runs += 1, method: 'tools/call',
+    params: { name: 'work.create', arguments: { kind: 'note', title: 'Shop', body: 'At postgres://rome:sesame-1@db.example.invalid/shop' } } }, key.bearer_plaintext);
+  const { asked, ...covered } = await shown(await vi.waitFor(() => {
+    const asks = server.asks().filter(({ ask_id }) => !earlier.has(ask_id));
+    expect(asks).toHaveLength(1);
+    return asks[0]!;
+  }, 5_000));
+  for (const said of Object.values(covered)) { expect(said).not.toContain('sesame-'); expect(said).toContain(`postgres://rome:${COVERED}@db.example.invalid/shop`); }
+  expect(asked).toContain('postgres://rome:sesame-1@db.example.invalid/shop');
 });

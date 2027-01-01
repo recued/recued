@@ -173,6 +173,7 @@ export const mountPromptSchedulesPanel = (options: {
       [data-prompt-schedules] .prompt-schedule-confirm{margin:14px 0 0;padding:12px;border-radius:8px;background:var(--surface-subtle,#f3f4f6);font-size:13px}
       [data-prompt-schedules] .prompt-schedule-confirm button{margin:8px 8px 0 0}
       [data-prompt-schedule-compact]>div{max-height:45vh;overflow:auto;padding:4px 2px}
+      [data-prompt-schedule-compact]>summary>svg{display:none}
       [data-prompt-schedule-compact] article{padding:14px}
       @media(max-width:600px){[data-prompt-schedules] form{grid-template-columns:minmax(0,1fr)}[data-prompt-schedules] article{padding:16px}[data-prompt-schedules] button{min-height:44px}[data-prompt-schedules] summary{min-height:44px;box-sizing:border-box;padding-block:11.5px}[data-prompt-schedules] .prompt-schedule-card-actions>a{flex-basis:100%;justify-content:flex-start;min-height:36px}}
       @media(prefers-reduced-motion:no-preference){[data-prompt-schedules] button{transition:background .15s,color .15s}}
@@ -183,7 +184,10 @@ export const mountPromptSchedulesPanel = (options: {
   if (options.selection) host.dataset.promptDetail = '';
   const shell = doc.createElement(options.compact ? 'details' : 'section');
   if (options.compact) shell.dataset.promptScheduleCompact = '';
-  const heading = doc.createElement(options.compact ? 'summary' : options.selection ? 'span' : 'h2'); heading.textContent = 'Scheduled prompts';
+  const heading = doc.createElement(options.compact ? 'summary' : options.selection ? 'span' : 'h2');
+  // In a chat, a phone shows the clock and the number in place of the words.
+  if (options.compact) heading.innerHTML = renderActionLabel('schedule', '');
+  const words = options.compact ? heading.querySelector('span')! : heading; words.textContent = 'Scheduled prompts';
   const toolbar = doc.createElement('div'); toolbar.className = 'prompt-schedule-toolbar';
   if (options.compact) shell.append(heading); else { toolbar.append(heading); shell.append(toolbar); }
   const content = doc.createElement('div'); content.className = 'prompt-schedule-content'; shell.append(content); host.append(shell);
@@ -293,7 +297,8 @@ export const mountPromptSchedulesPanel = (options: {
     const filtered = filter === null ? rows : rows.filter(row => promptScheduleChip(row) === filter);
     const shown = options.selection ? selectionError || removed || uncertain ? [] : rows.filter(row => row.schedule_id === options.selection!.id)
       : filtered.filter(row => promptMatchesQuery(row, query));
-    heading.textContent = options.selection ? 'Scheduled prompt' : query.trim() ? `Scheduled prompts (${shown.length} of ${filtered.length})`
+    if (options.compact) heading.dataset.count = shown.length ? String(shown.length) : '';
+    words.textContent = options.selection ? 'Scheduled prompt' : query.trim() ? `Scheduled prompts (${shown.length} of ${filtered.length})`
       : shown.length ? `Scheduled prompts (${shown.length})` : 'Scheduled prompts';
     const controls = doc.createElement('div');
     if (!options.hideCreate && !options.selection) button(controls, 'Schedule a prompt', () => edit(), 'schedule').dataset.promptFocus = 'create';

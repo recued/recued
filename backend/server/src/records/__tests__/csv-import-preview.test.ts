@@ -76,14 +76,14 @@ describe('D-292 — the import reports what it saw', () => {
   let db: Database.Database;
   let store: RecordsStore;
 
-  const run = (csv: string, opts: { spec?: unknown; dry_run?: boolean } = {}): RecordsImportResult =>
+  const run = (csv: string, opts: { spec?: unknown; dry_run?: boolean } = {}): Promise<RecordsImportResult> =>
     store.execute({
       binding: importBinding, principal: 'owner',
       args: {
         csv, spec: opts.spec ?? SPEC,
         ...(opts.dry_run === undefined ? {} : { dry_run: opts.dry_run }),
       },
-    }) as RecordsImportResult;
+    }) as Promise<RecordsImportResult>;
 
   const rowCount = (): number =>
     (db.prepare('SELECT count(*) AS n FROM core_records').get() as { n: number }).n;
@@ -100,8 +100,8 @@ describe('D-292 — the import reports what it saw', () => {
   afterEach(() => db.close());
 
   describe('preview_sample — the rows a check would record', () => {
-    it('a dry run returns the first rows with the values the store would receive, and writes nothing', () => {
-      const r = run(THREE, { dry_run: true });
+    it('a dry run returns the first rows with the values the store would receive, and writes nothing', async () => {
+      const r = await run(THREE, { dry_run: true });
       expect(r.dry_run).toBe(true);
       expect(rowCount(), 'a rehearsal must leave the store untouched').toBe(0);
       expect(r.preview_sample).toEqual([
@@ -114,24 +114,24 @@ describe('D-292 — the import reports what it saw', () => {
       ]);
     });
 
-    it('carries FILE-MAPPED fields only, in spec order — never the defaults', () => {
-      const [first] = run(THREE, { dry_run: true }).preview_sample ?? [];
+    it('carries FILE-MAPPED fields only, in spec order — never the defaults', async () => {
+      const [first] = (await run(THREE, { dry_run: true })).preview_sample ?? [];
       // `category` is a default: the same '' on every line. In the preview it would
       // be noise sitting exactly where the owner is looking for their columns.
       expect(Object.keys(first!.values)).toEqual(['posted_on', 'description', 'amount', 'balance']);
     });
 
-    it('a real import returns no preview', () => {
-      const r = run(THREE);
+    it('a real import returns no preview', async () => {
+      const r = await run(THREE);
       expect(r.written).toBe(3);
       expect(r.preview_sample).toBeUndefined();
     });
 
-    it('each row carries its OWN rehearsed outcome — replayed lines and a conflicting one', () => {
-      run(THREE);
+    it('each row carries its OWN rehearsed outcome — replayed lines and a conflicting one', async () => {
+      await run(THREE);
       // Same identity for line 3 (date, detail, amount unchanged), different balance:
       // the store holds a different value under the same id ⇒ records_conflict.
-      const r = run(csvOf(
+      const r = await run(csvOf(
         '01-Jan,coffee,-3.50,996.50',
         '02-Jan,salary,"3,391.02",9999',
         '03-Jan,rent,"-1,200.00","3,187.52"',
@@ -148,15 +148,15 @@ describe('D-292 — the import reports what it saw', () => {
       expect(rowCount(), 'still only the first import').toBe(3);
     });
 
-    it('a cell that will not parse previews as null — never as zero', () => {
-      const r = run(csvOf('05-Jan,refund,£12.00,100'), { dry_run: true });
+    it('a cell that will not parse previews as null — never as zero', async () => {
+      const r = await run(csvOf('05-Jan,refund,£12.00,100'), { dry_run: true });
       expect(r.preview_sample?.[0]?.values.amount).toBeNull();
       expect(r.unparsed).toBe(1);
     });
 
-    it(`stops at RECORDS_IMPORT_PREVIEW_LIMIT (${RECORDS_IMPORT_PREVIEW_LIMIT}) rows, while the counts stay exact`, () => {
+    it(`stops at RECORDS_IMPORT_PREVIEW_LIMIT (${RECORDS_IMPORT_PREVIEW_LIMIT}) rows, while the counts stay exact`, async () => {
       const lines = Array.from({ length: 25 }, (_, i) => `${String(i + 1).padStart(2, '0')}-Feb,item ${i},-1,${i}`);
-      const r = run(csvOf(...lines), { dry_run: true });
+      const r = await run(csvOf(...lines), { dry_run: true });
       expect(r.rows_read).toBe(25);
       expect(r.written).toBe(25);
       expect(r.preview_sample).toHaveLength(RECORDS_IMPORT_PREVIEW_LIMIT);
@@ -164,19 +164,19 @@ describe('D-292 — the import reports what it saw', () => {
         .toEqual(Array.from({ length: RECORDS_IMPORT_PREVIEW_LIMIT }, (_, i) => i + 2));
     });
 
-    it('cuts a long cell for display only — the rehearsal and the real import use all of it', () => {
+    it('cuts a long cell for display only — the rehearsal and the real import use all of it', async () => {
       const long = 'x'.repeat(RECORDS_IMPORT_ECHO_CHARS + 50);
       const csv = csvOf(`06-Jan,${long},-1,1`);
-      const shown = run(csv, { dry_run: true }).preview_sample?.[0]?.values.description;
+      const shown = (await run(csv, { dry_run: true })).preview_sample?.[0]?.values.description;
       expect(shown).toBe(`${'x'.repeat(RECORDS_IMPORT_ECHO_CHARS)}…`);
-      expect(run(csv).written).toBe(1);
+      expect((await run(csv)).written).toBe(1);
       const stored = db.prepare('SELECT s2 FROM core_records').get() as { s2: string };
       expect(stored.s2).toBe(long);
     });
   });
 
   describe('columns_missing — a misspelt column is no longer silent', () => {
-    it('names every mapped column the file does not have, and still imports (reported, not halted)', () => {
+    it('names every mapped column the file does not have, and still imports (reported, not halted)', async () => {
       const spec = {
         ...SPEC,
         columns: [
@@ -187,25 +187,25 @@ describe('D-292 — the import reports what it saw', () => {
           { column: 'Bal ', field: 'balance' },
         ],
       };
-      const r = run(THREE, { spec });
+      const r = await run(THREE, { spec });
       expect(r.columns_missing).toEqual(['Bal ']);
       expect(r.written, 'the rule for import is land what you can and report the rest').toBe(3);
       const balances = db.prepare('SELECT n2 FROM core_records').all() as { n2: number | null }[];
       expect(balances.every((row) => row.n2 === null)).toBe(true);
     });
 
-    it('is empty when every mapped column is present', () => {
-      expect(run(THREE, { dry_run: true }).columns_missing).toEqual([]);
+    it('is empty when every mapped column is present', async () => {
+      expect((await run(THREE, { dry_run: true })).columns_missing).toEqual([]);
     });
 
-    it('a header-only file answers from the header row', () => {
-      const r = run(HEADER, { dry_run: true });
+    it('a header-only file answers from the header row', async () => {
+      const r = await run(HEADER, { dry_run: true });
       expect(r.rows_read).toBe(0);
       expect(r.columns_missing).toEqual([]);
       expect(r.header).toEqual(['Date', 'Detail', 'Amount', 'Bal']);
     });
 
-    it('⛔ a mapped name an Object already has (`constructor`) no longer crashes the whole import', () => {
+    it('⛔ a mapped name an Object already has (`constructor`) no longer crashes the whole import', async () => {
       // Before D-292 the planner read `row['constructor']` off the prototype —
       // the Object function — and `.trim()` threw a TypeError that failed the
       // import and named nothing the owner wrote.
@@ -215,7 +215,7 @@ describe('D-292 — the import reports what it saw', () => {
         numeric_fields: ['amount'],
         defaults: {},
       };
-      const r = run(THREE, { spec, dry_run: true });
+      const r = await run(THREE, { spec, dry_run: true });
       expect(r.columns_missing).toEqual(['constructor']);
       expect(r.written).toBe(3);
       expect(r.preview_sample?.[0]?.values.category).toBe('');
@@ -223,23 +223,23 @@ describe('D-292 — the import reports what it saw', () => {
   });
 
   describe('header — what the columns actually are', () => {
-    it('echoes the header in file order, BOM stripped, on a real import too', () => {
-      const r = run(`﻿${THREE}`);
+    it('echoes the header in file order, BOM stripped, on a real import too', async () => {
+      const r = await run(`﻿${THREE}`);
       expect(r.header).toEqual(['Date', 'Detail', 'Amount', 'Bal']);
     });
 
-    it('reads the header with the SPEC\'s delimiter', () => {
+    it('reads the header with the SPEC\'s delimiter', async () => {
       const semi = THREE.replace(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/g, ';');
-      const r = run(semi, { spec: { ...SPEC, delimiter: ';', thousands_separator: ',' }, dry_run: true });
+      const r = await run(semi, { spec: { ...SPEC, delimiter: ';', thousands_separator: ',' }, dry_run: true });
       expect(r.header).toEqual(['Date', 'Detail', 'Amount', 'Bal']);
       expect(r.columns_missing).toEqual([]);
     });
 
-    it(`caps the echo at ${RECORDS_IMPORT_HEADER_LIMIT} names of ${RECORDS_IMPORT_ECHO_CHARS} characters`, () => {
+    it(`caps the echo at ${RECORDS_IMPORT_HEADER_LIMIT} names of ${RECORDS_IMPORT_ECHO_CHARS} characters`, async () => {
       const extra = Array.from({ length: RECORDS_IMPORT_HEADER_LIMIT + 20 }, (_, i) => `c${i}`);
       const longName = 'L'.repeat(RECORDS_IMPORT_ECHO_CHARS + 1);
       const wide = [[longName, HEADER, ...extra].join(','), `x,01-Jan,coffee,-1,1${',v'.repeat(extra.length)}`].join('\n');
-      const r = run(wide, { dry_run: true });
+      const r = await run(wide, { dry_run: true });
       expect(r.header).toHaveLength(RECORDS_IMPORT_HEADER_LIMIT);
       expect(r.header?.[0]).toBe(`${'L'.repeat(RECORDS_IMPORT_ECHO_CHARS)}…`);
       expect(r.header?.[1]).toBe('Date');

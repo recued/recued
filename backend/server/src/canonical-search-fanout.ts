@@ -44,6 +44,9 @@
  *  chat instead returns the legs that worked (D-255). A digest that silently
  *  leaves one CRM out reads as complete; a run that fails says what to fix.
  *
+ *  ⛔ A search that reads its list in parts (`from`, D-437) is never spread out: a place belongs to one connection's list.
+ *  It takes the one that can serve it, and with several the run asks which, as for a single record.
+ *
  *  ⚠ The connections offered are those the run may use: a contract fans out only
  *  over what it covers. A door is derived from this rewrite, so it covers what the
  *  search reads when it is derived; a connection added later widens it only
@@ -154,6 +157,22 @@ export const fanOutCanonicalSearches = (
     // None: the normal resolve reports why nothing can serve it.
     if (connections.length === 0) {
       steps.push(step);
+      continue;
+    }
+    if ((step as { from?: unknown }).from !== undefined) {
+      const [only, ...others] = connections;
+      const legSetting = fanoutSettingName(setting, only!.connection_name);
+      if (others.length > 0 || (legSetting in variables && !declaredHere.has(legSetting))) {
+        steps.push(step);
+        continue;
+      }
+      declaredHere.add(legSetting);
+      variables[legSetting] = {
+        label: `${only!.connection_name} (read by '${step.id}')`, type: 'connection', connection_kind: 'api', default: only!.connection_name,
+      };
+      settings[legSetting] = only!.connection_name;
+      steps.push({ ...step, connection: `{{config.${legSetting}}}` } as RecipeStep);
+      fanned.push({ step_id: step.id, setting, connections: [only!] });
       continue;
     }
     const legIds: string[] = [];

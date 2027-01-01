@@ -93,6 +93,9 @@ import {
 import { engagementPushTopicQueryFor } from '../data/salesforce/pushtopic-soap.js';
 import { buildSalesforceAssociationFetcher } from '../data/salesforce/association-rescan-fetcher.js';
 import type { RawSalesforceRecord } from '../data/salesforce/_salesforce-search.js';
+import { buildAccountSoql } from '../data/salesforce/account-reconciler.js';
+import { buildContactSoql } from '../data/salesforce/contact-reconciler.js';
+import { buildOpportunitySoql } from '../data/salesforce/opportunity-reconciler.js';
 
 // ────────────────────────────────────────────────────────────────
 // Test harness
@@ -428,45 +431,52 @@ describe('D-139 P1b — probe outcome → capability flags', () => {
 
 describe('D-139 P1b — SOQL composition', () => {
   it('Task SOQL with cursor=0 omits WHERE', () => {
-    const soql = buildTaskEngagementSoql(0, 100);
+    const soql = buildTaskEngagementSoql(0);
     expect(soql).not.toContain('WHERE');
     expect(soql).toContain('FROM Task');
-    expect(soql).toContain('LIMIT 100');
   });
 
   it('Task SOQL with cursor>0 emits WHERE LastModifiedDate >=', () => {
-    const soql = buildTaskEngagementSoql(FIXED_NOW, 100);
+    const soql = buildTaskEngagementSoql(FIXED_NOW);
     expect(soql).toContain('WHERE LastModifiedDate >=');
     expect(soql).toContain('ORDER BY LastModifiedDate ASC');
   });
 
   it('Event SOQL same shape', () => {
-    const soql = buildEventEngagementSoql(0, 50);
+    const soql = buildEventEngagementSoql(0);
     expect(soql).toContain('FROM Event');
   });
 
   it('EmailMessage SOQL same shape', () => {
-    const soql = buildEmailMessageEngagementSoql(0, 50);
+    const soql = buildEmailMessageEngagementSoql(0);
     expect(soql).toContain('FROM EmailMessage');
   });
 
   it('Call SOQL dispatches on entity', () => {
-    expect(buildCallEngagementSoql('voice_call', 0, 10)).toContain('FROM VoiceCall');
-    expect(buildCallEngagementSoql('call_history', 0, 10)).toContain('FROM CallHistory');
+    expect(buildCallEngagementSoql('voice_call', 0)).toContain('FROM VoiceCall');
+    expect(buildCallEngagementSoql('call_history', 0)).toContain('FROM CallHistory');
   });
 
   it('TaskRelation/EventRelation SOQL targets junction objects', () => {
-    expect(buildTaskRelationSoql(0, 10)).toContain('FROM TaskRelation');
-    expect(buildEventRelationSoql(0, 10)).toContain('FROM EventRelation');
-    expect(buildEmailMessageRelationSoql(0, 10)).toContain(
+    expect(buildTaskRelationSoql(0)).toContain('FROM TaskRelation');
+    expect(buildEventRelationSoql(0)).toContain('FROM EventRelation');
+    expect(buildEmailMessageRelationSoql(0)).toContain(
       'FROM EmailMessageRelation',
     );
   });
 
   it('EmailMessageRelation SOQL uses SystemModstamp cursor (not LastModifiedDate)', () => {
-    const soql = buildEmailMessageRelationSoql(FIXED_NOW, 50);
+    const soql = buildEmailMessageRelationSoql(FIXED_NOW);
     expect(soql).toContain('WHERE SystemModstamp >=');
     expect(soql).toContain('ORDER BY SystemModstamp ASC');
+  });
+
+  it('none of the ten lists has a LIMIT: a second with more changes than that would never be passed (D-437)', () => {
+    for (const soql of [
+      buildOpportunitySoql(0), buildContactSoql(0), buildAccountSoql(0), buildTaskEngagementSoql(0), buildEventEngagementSoql(0),
+      buildEmailMessageEngagementSoql(0), buildCallEngagementSoql('voice_call', 0), buildTaskRelationSoql(0),
+      buildEventRelationSoql(0), buildEmailMessageRelationSoql(0),
+    ]) expect(soql).toMatch(/ ORDER BY \w+ ASC$/);
   });
 });
 
@@ -1566,7 +1576,7 @@ describe('D-139 P1b — listUpdatedSince round-trip', () => {
       now: () => FIXED_NOW,
     });
     const slimRecords: Array<{ id: string; modified_at: number }> = [];
-    for await (const slim of reconciler.listUpdatedSince(makeConnection(), 0, 10)) {
+    for await (const slim of reconciler.listUpdatedSince(makeConnection(), 0)) {
       slimRecords.push({ id: slim.id, modified_at: slim.modified_at });
     }
     expect(slimRecords.length).toBe(1);

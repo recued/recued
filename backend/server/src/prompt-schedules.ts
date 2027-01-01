@@ -473,7 +473,7 @@ export const createPromptSchedules = (deps: {
     if (!saved.run_now_available) throw new RpcError('conflict', 'This schedule has a run or action waiting. Review it before starting another run.', 409);
     const at = now(), payload = await encode(saved, saved.session_id, `occurrence:${id}`);
     const receipt = await queue.submit({ family: 'scheduled_prompt', session_id: saved.session_id,
-      message: saved.prompt, input: { occurrence_id: id } }, id, true, turn => {
+      message: saved.prompt, input: { occurrence_id: id, time_zone: saved.time_zone } }, id, true, turn => {
       target({ schedule_id: scheduleId, expected_revision: before.revision });
       if (promptScheduleWorkStamp(db, before) !== workStamp) {
         throw new RpcError('conflict', 'This schedule changed while the run was being queued. Review it and try again.', 409);
@@ -671,7 +671,7 @@ export const createPromptSchedules = (deps: {
           // Store the occurrence and consume the clock in the turn's own
           // admission transaction. A crash or lost receipt cannot queue it twice.
           await queue.submit({ family: 'scheduled_prompt', session_id: saved.session_id,
-            message: saved.prompt, input: { occurrence_id: id } }, id, true, turn => {
+            message: saved.prompt, input: { occurrence_id: id, time_zone: saved.time_zone } }, id, true, turn => {
             const current = row(saved.schedule_id);
             if (closed() || !current || current.revision !== before.revision || current.enabled !== 1
               || current.next_run_at !== at || hasPending(saved.schedule_id, current.revision)) {
@@ -697,7 +697,7 @@ export const createPromptSchedules = (deps: {
         if (!claimed) continue;
         // Stable submission identity closes a crash between admission and clock advance.
         const receipt = await queue.submit({ family: 'scheduled_prompt', session_id: saved.session_id,
-          message: saved.prompt, input: { occurrence_id: id } }, id, true);
+          message: saved.prompt, input: { occurrence_id: id, time_zone: saved.time_zone } }, id, true);
         db.transaction(() => {
           db.prepare('UPDATE chat_prompt_occurrences SET turn_id=? WHERE occurrence_id=?').run(receipt.turn_id, id);
           const current = row(before.schedule_id);

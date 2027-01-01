@@ -5,15 +5,16 @@
  *  text: every value goes through `e()`, and a result, which a model wrote in Markdown, through the reader notes have. */
 
 import {
-  GOAL_TOLD_MAX, goalAutomationKey, type GoalAutomationLink, type GoalAutomationRef, type GoalEntry, type GoalOpens, type GoalPage, type GoalResult,
+  GOAL_TOLD_MAX, goalAmountText, goalAutomationKey, type GoalAutomationLink, type GoalAutomationRef, type GoalEntry, type GoalOpens, type GoalPage, type GoalResult, type GoalUses,
 } from '@recued/contracts';
 import { escapeHtml as e, timeAgo } from '@recued/ui-shared';
 import { renderNoteMarkdown } from '@recued/ui-shared/work-entity-page';
 
 import { isShownAddress, serializeChatSessionAddress, serializeShellRoute } from '../shell/route.js';
 import { renderGoalChart } from './goal-chart.js';
+import { goalMailFactsLink } from './goal-mail-form.js';
 import {
-  goalAlsoServesWords, goalCountsWords, goalDateWords, goalDayWords, goalDaysLeftWords, goalMomentsWords, goalOwnWorkWords, goalPathWords, goalQuotaWords, goalTimeWords, goalTurnsWords,
+  goalAgainWords, goalAlsoServesWords, goalCountsWords, goalDateWords, goalDayWords, goalDaysLeftWords, goalMomentsWords, goalOwnWorkWords, goalPathWords, goalQuotaWords, goalTimeWords, goalTurnsWords,
   goalTurnWords, goalUnreadWords, goalWaitWords, goalWhere, goalWorkWords,
 } from './goal-words.js';
 
@@ -25,6 +26,8 @@ export const GOAL_STEPS_SLOT_ATTR = 'data-goal-steps-slot';
 export const GOAL_AUTOMATION_ATTR = 'data-goal-automation';
 /** On each thing its own work prepared: its id. */
 export const GOAL_RESULT_ATTR = 'data-goal-result';
+/** On the list of what its number counts. */
+export const GOAL_COUNTED_ATTR = 'data-goal-counted';
 
 /** `value`: which one, where there are several. */
 const button = (what: string, label: string, primary = false, busy = false, value?: string): string =>
@@ -59,8 +62,19 @@ export const renderGoalHead = (page: GoalPage, view: GoalHeadView, now: number):
     ${view.error === undefined ? '' : `<p class="goals-problem" role="alert">${e(view.error)}</p>`}`;
 };
 
+/** From when a goal counts that is started again. ⛔ Neither is chosen beforehand: a new year that goes on from the old one is
+ *  "Reached" after a few more, and more time that counts anew has lost what it had. */
+const renderAgain = ({ again, standing }: GoalPage, now: number): string => {
+  if (again === undefined) return '<p>You can start it again, from its number as it is now.</p>';
+  const words = goalAgainWords(again, standing, now);
+  if (words.go_on === undefined) return `<p>You can start it again. ${e(words.anew)}</p><input type="hidden" name="count_from" value="${e(again.anew_from)}">`;
+  const choice = (value: string, text: string): string => `<label class="goal-tick"><input type="radio" name="count_from" value="${e(value)}" required><span>${e(text)}</span></label>`;
+  return `<fieldset class="goal-again"><legend>You can start it again. From when should it count?</legend>${choice('', words.go_on)}${choice(again.anew_from, words.anew)}</fieldset>`;
+};
+
 /** The one thing asked of the owner on the page itself: to start it, or for the number only they know. */
-export const renderGoalAsk = ({ goal, answer_due, standing }: GoalPage, now: number): string => {
+export const renderGoalAsk = (page: GoalPage, now: number): string => {
+  const { goal, answer_due, standing } = page;
   const owner = goal.number.kind === 'owner' ? goal.number : undefined;
   const field = '<label class="goal-field">What is the number today?<input type="number" step="any" inputmode="decimal" name="value" required></label>';
   if (goal.state !== 'running') {
@@ -69,8 +83,8 @@ export const renderGoalAsk = ({ goal, answer_due, standing }: GoalPage, now: num
     if (standing.days_left === 0) {
       return `<div><p>Its last day has passed. Set a later one to start it${again ? ' again' : ''}.</p>${button('edit', 'Set a later day', true)}</div>`;
     }
-    return `<form data-goal-start><p>${again ? 'You can start it again, from its number as it is now.'
-      : 'Nothing is read or counted until you start it. Below, choose which steps of its automations ask you first.'}</p>
+    return `<form data-goal-start>${again ? renderAgain(page, now)
+      : '<p>Nothing is read or counted until you start it. Below, choose which steps of its automations ask you first.</p>'}
       ${owner?.answer === 'number' ? field : ''}
       <button type="submit" class="automation-button automation-button--primary">${again ? 'Start it again' : 'Start'}</button></form>`;
   }
@@ -82,10 +96,26 @@ export const renderGoalAsk = ({ goal, answer_due, standing }: GoalPage, now: num
         <button type="submit" class="automation-button" name="say" value="0">Not yet</button></div>`}</form>`;
 };
 
+/** Where what was read from emails about one thing is shown, each email with it. */
+const thingLink = (thing_id: string, about: string): string =>
+  `<a href="${e(serializeShellRoute('data', 'mail_fact', 'thing', thing_id))}" aria-label="${e(`See what was read, ${about}`)}">See what was read</a>`;
+/** What a number that counts emails counts (D-444 §4.2). ⛔ One whose emails were deleted still counts, and says so. */
+const renderCounted = ({ counted, standing }: GoalPage, now: number): string => {
+  if (counted === undefined || counted.total === 0) return '';
+  const { total, latest } = counted;
+  return `<details ${GOAL_COUNTED_ATTR}><summary>What it counts (${String(total)})</summary><ul class="goal-lines">${latest.map(({ at, amount, thing_id }) => {
+    const time = goalTimeWords(at, now); const said = amount === undefined ? '' : goalAmountText(amount, standing.now?.unit);
+    return `<li><time datetime="${e(new Date(at).toISOString())}">${e(time)}</time><span>${said === '' ? '' : `${e(said)} `}${
+      thing_id === undefined ? 'Its emails were deleted. It still counts.' : thingLink(thing_id, said === '' ? time : `${said}, ${time}`)}</span></li>`; }).join('')}</ul>
+    ${latest.length < total ? `<p class="automation-section-hint">The newest ${String(latest.length)} are listed.</p>` : ''}</details>`;
+};
+
 /** Its number over time against its target (§5.2). */
 export const renderGoalNumber = (page: GoalPage, recipeName: (recipe_id: string) => string | undefined, now: number): string => {
   const { goal, unread } = page; const { number } = goal;
-  const from = number.kind === 'owner' ? '' : `<p class="automation-section-hint">From <a href="${e(serializeShellRoute('recipes', number.recipe_id))}">${e(recipeName(number.recipe_id) ?? 'one of your recipes')}</a>${
+  const from = number.kind === 'owner' ? '' : number.kind === 'mail' ? `<p class="automation-section-hint">Counted from the emails others sent you, from ${e(goalDateWords(number.since, now))}${
+    goal.state === 'running' ? ', and again as each is read' : ''}. ${goalMailFactsLink('Data → Mail facts')} shows how each was read.</p>${renderCounted(page, now)}`
+    : `<p class="automation-section-hint">From <a href="${e(serializeShellRoute('recipes', number.recipe_id))}">${e(recipeName(number.recipe_id) ?? 'one of your recipes')}</a>${
     goal.state === 'running' ? ', read every day, and again when something it counts changes in Recued' : ''}.</p>`;
   return `<h3>${e(number.kind === 'owner' ? 'Your answers' : number.measure)}</h3>
     <p>${e(goalPathWords(page, now))}</p>
@@ -115,12 +145,25 @@ const automationHref = (ref: GoalAutomationRef): string => (ref.kind === 'dish'
 const opensHref = (opens: GoalOpens): string => (opens.kind === 'pack' ? serializeShellRoute('packs', opens.slug)
   : opens.kind === 'connections' ? serializeShellRoute('connections') : automationHref(opens));
 
+/** The most packs the page names of those a goal reads: an open one can start with all there are. Its form names every one. */
+const PACKS_NAMED = 8;
+const readsWords = (reads: readonly string[], { kinds, packs }: GoalUses): string => {
+  const more = packs.length - PACKS_NAMED;
+  return more < 2 ? `It reads by itself: ${reads.join(', ')}.`
+    : `It reads by itself: ${[...reads.slice(0, kinds.length + PACKS_NAMED), `${String(more)} more packs`, ...reads.slice(kinds.length + packs.length)].join(', ')}. Edit names them all.`;
+};
 /** What Recued does on it itself (§5.10): what that is at and waits for, what the owner can do about it, the tasks it gave
  *  them and what it prepared. */
 export const renderGoalWork = (page: GoalPage, view: GoalWorkView, now: number): string => {
   const { goal, work, reads } = page; const may = goal.work; const running = goal.state === 'running';
   const title = '<h3 tabindex="-1" data-goal-work-title>Recued’s own work</h3>';
-  const reading = may === undefined ? '' : reads === undefined || reads.length === 0 ? 'It reads nothing by itself.' : `It reads by itself: ${reads.join(', ')}.`;
+  const starts = goal.automations.flatMap((link) => {
+    const one = link.wakes === true ? page.automations.find((each) => each.key === goalAutomationKey(link.ref)) : undefined;
+    return one?.name === undefined || one.cases !== undefined ? [] : [`“${one.name}”`];
+  });
+  const reading = may === undefined ? '' : [reads === undefined || reads.length === 0 ? 'It reads nothing by itself.' : readsWords(reads, may.uses),
+    ...((page.wakes?.length ?? 0) === 0 ? [] : [`An email can start its work: ${page.wakes!.join('; ')}.`]),
+    ...(starts.length === 0 ? [] : [`What ${starts.length === 1 ? `${starts[0]!} finds` : `${starts.slice(0, -1).join(', ')} and ${starts.at(-1)!} find`} starts its work.`])].join(' ');
   const results = work?.results ?? [];
   const tasks = (work?.acts ?? []).filter((act) => act.kind === 'task' && act.state === 'waiting');
   const said = goal.state === 'draft'
@@ -148,7 +191,7 @@ export const renderGoalWork = (page: GoalPage, view: GoalWorkView, now: number):
 export const renderGoalTell = ({ goal }: GoalPage): string => (goal.state !== 'running' || goal.work === undefined ? ''
   : `<form data-goal-tell><label class="goal-field"><strong>Tell it something</strong>
     <textarea name="tell" rows="2" maxlength="${String(GOAL_TOLD_MAX)}" aria-describedby="goal-tell-hint"></textarea></label>
-    <p class="automation-section-hint" id="goal-tell-hint">What only you know, such as an answer it waits for. Its next turn reads it.</p>
+    <p class="automation-section-hint" id="goal-tell-hint">What only you know, such as an answer it waits for. Its next turn reads it. What it may read, you change with Edit.</p>
     <div class="goal-actions"><button type="submit" class="automation-button">Tell it</button><span role="status"></span></div></form>`);
 
 const dishOf = (link: GoalAutomationLink): string | undefined => (link.ref.kind === 'dish' ? link.ref.dish_id : undefined);
@@ -186,7 +229,7 @@ export const renderGoalAutomations = (page: GoalPage, busy: boolean, now: number
 /** What happened, the newest first. */
 export const renderGoalTrail = (entries: readonly GoalEntry[], more: boolean, busy: boolean, now: number): string => `<h3>What happened</h3>
   <ol class="goal-lines">${entries.map((entry) => { const turn = goalTurnWords(entry);
-    return `<li><time datetime="${e(new Date(entry.at).toISOString())}">${e(goalTimeWords(entry.at, now))}</time><span>${e(entry.text)}${turn === '' ? '' : ` <small>${e(turn)}</small>`}</span></li>`; }).join('')}</ol>
+    return `<li><time datetime="${e(new Date(entry.at).toISOString())}">${e(goalTimeWords(entry.at, now))}</time><span>${e(entry.text)}${entry.email === undefined ? '' : ` ${thingLink(entry.email.thing_id, goalTimeWords(entry.at, now))}`}${turn === '' ? '' : ` <small>${e(turn)}</small>`}</span></li>`; }).join('')}</ol>
   ${more ? button('older', busy ? 'Reading…' : 'Show older', false, busy) : ''}`;
 
 /** What its looks came to (§5.5). */

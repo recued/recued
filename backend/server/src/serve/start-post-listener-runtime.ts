@@ -203,6 +203,8 @@ export interface StartPostListenerRuntimeOptions {
   readonly taskReadyReminders?: TaskReadyReminders;
   /** D-419 — the goals' hourly look. */
   readonly goals?: Pick<import('../goals/goal-service.js').GoalService, 'tick'>;
+  /** D-437 — long imports: one step after another while there is something to do, looked for each second. */
+  readonly imports?: import('../imports/import-service.js').Imports;
   readonly formResponseBatches?: FormResponseBatches;
   readonly recordsRecipeBatches?: RecordsRecipeBatches;
   readonly fileRecipeBatches?: FileRecipeBatches;
@@ -641,6 +643,7 @@ export const startPostListenerRuntime = async (
     ['form-response-batches', options.formResponseBatches],
     ['records-recipe-batches', options.recordsRecipeBatches],
     ['file-recipe-batches', options.fileRecipeBatches],
+    ['imports', options.imports],
   ] as const) {
     if (!batches) continue;
     options.backgroundServices.registerInterval({ name, intervalMs: 1_000, fireImmediate: true, tick: () => batches.tick() });
@@ -900,6 +903,7 @@ export const startPostListenerRuntime = async (
     connectionStore: options.app.connectionStoreRef,
     crmRecordMirror: options.app.crmRecordMirrorStoreRef,
     lookupConnection: vendorRefs?.apiConnectionLookup,
+    registerReconciler: options.app.registerWorkEntitySourceReconcilerRef,
   });
 
   // D-192 S4c2 — the engagement-plane sibling of the CRM wire above: register the

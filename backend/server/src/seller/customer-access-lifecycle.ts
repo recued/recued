@@ -14,9 +14,12 @@ import {
   type ContractDefinition,
   type IssuedMcpInboundToken,
   SELLER_CUSTOMER_CLOSE_REASONS,
+  SELLER_ORDER_LIST_MAX_LIMIT,
   type SellerCustomerCloseReason,
   type SellerCustomer,
   type SellerLifecycleSource,
+  type SellerOrder,
+  type SellerOrderPhase,
   type SellerTier,
 } from '@recued/contracts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -32,7 +35,9 @@ import type {
   SellerClaimStore,
   SellerIssuedClaim,
 } from '../storage/seller-claim-store.js';
+import type { SellerOrderStore } from '../storage/seller-order-store.js';
 import { resolveSellerSourceStatusPolicyAction } from './customer-access-admission.js';
+import { pickCustomerRecord } from './customer-record-pick.js';
 import {
   SellerStoreConflictError,
   type SellerCustomerPeriodSetBy,
@@ -64,6 +69,9 @@ export interface SellerCustomerAccessLifecycleDeps {
     readonly contract: ContractDefinition;
   }) => SellerClaimPayload;
   readonly requireClaimOnTokenIssue?: boolean;
+  /** D-443 — the orders, so access can be given for one of them exactly once.
+   *  Absent ⇒ an issue that names an order is refused. */
+  readonly orderStore?: Pick<SellerOrderStore, 'getOrder' | 'linkOrderCustomer' | 'listOrders'>;
   /** Optional shared transaction wrapper. When every store is backed by the same
    *  better-sqlite3 connection, `ContractStore.transaction` makes the multi-row
    *  lifecycle change atomic across seller rows, contract rows, grant rows, and
@@ -79,7 +87,20 @@ export interface SellerCustomerAccessIssueInput {
   readonly email?: string | null;
   readonly current_period_end?: number | null;
   readonly source_status?: string | null;
+  /** Which purchase this is for, at a provider. Each subscription has an access of
+   *  its own (D-443): one that has none yet gets a new one, with a new key, however
+   *  many the buyer has or had before. */
   readonly external_subscription_id?: string | null;
+  /** The paid order this is for, linked to the customer in the same write (D-443). For a
+   *  one-time pass (`lifecycle_source: 'manual'`) it is the purchase itself: its term is
+   *  added to the end of the buyer's open pass for the same package, or starts a new
+   *  access, and a second run for the same order gives nothing more. A subscription names
+   *  the purchase (`external_subscription_id`), and its first order is only linked. */
+  readonly order_key?: string;
+  /** INTERNAL: the owner is giving access by hand, so a buyer whose earlier access
+   *  is closed gets a new one. Without it (a recipe, chat, MCP) such an issue is
+   *  refused: nothing says that it is a new purchase and not an old one repeated. */
+  readonly former_customer_may_return?: boolean;
 }
 
 export interface SellerCustomerAccessIssueResult {
@@ -89,7 +110,8 @@ export interface SellerCustomerAccessIssueResult {
    *  the refuse-on-identity-change rule this op enforces below. */
   readonly result: ConvergentWriteResult;
   readonly customer: SellerCustomer;
-  /** Present only when `result === 'created'`. */
+  /** Present when `result === 'created'`, and when a pass was paid for again whose
+   *  link was never opened: its key is replaced, so that there is a link to send. */
   readonly issued_token: IssuedMcpInboundToken | null;
   /** Present only when a one-time claim store is wired. */
   readonly issued_claim: SellerIssuedClaim | null;
@@ -100,6 +122,9 @@ export interface SellerCustomerAccessTargetInput {
   readonly lifecycle_source?: SellerLifecycleSource;
   readonly door_id?: string;
   readonly source_customer_id?: string;
+  /** Which of the buyer's accesses is meant; see `pickCustomerRecord` for what
+   *  happens without it. */
+  readonly external_subscription_id?: string | null;
 }
 
 export interface SellerCustomerAccessExtendInput extends SellerCustomerAccessTargetInput {
@@ -122,6 +147,10 @@ export interface SellerCustomerAccessSwapTierInput extends SellerCustomerAccessT
 export interface SellerCustomerAccessCloseInput extends SellerCustomerAccessTargetInput {
   readonly reason: SellerCustomerCloseReason;
   readonly source_status?: string | null;
+  /** Instead of a customer: the paid order of a one-time pass whose money went back. The
+   *  access it gave is closed, unless that may be running on something else, another pass
+   *  or time the owner gave. Then nothing changes, and the customer comes back open. */
+  readonly order_key?: string;
 }
 
 export interface SellerCustomerAccessReissueTokenInput
@@ -182,12 +211,26 @@ export interface SellerCustomerAccessLifecycle {
 
 const HOURS_TO_MS = 60 * 60 * 1000;
 
+/** An order whose money has come in and that nothing has ended since. ⚠ Not
+ *  `complete`: one the owner closed as settled another way is given nothing, unless
+ *  it already was (`requireGivableOrder`). */
+const GIVABLE_ORDER_PHASES: readonly SellerOrderPhase[] =
+  ['paid', 'fulfilling', 'approved', 'delivering', 'needs_owner'];
+
 const clean = (value: string, field: string): string => {
   const out = value.trim();
   if (out.length === 0) {
     throw new SellerCustomerAccessError(`${field} must be a non-empty string`);
   }
   return out;
+};
+
+/** The subscription a request names; a blank one names none. */
+const subscriptionOf = (
+  input: { readonly external_subscription_id?: string | null },
+): string | null => {
+  const id = input.external_subscription_id?.trim() ?? '';
+  return id.length === 0 ? null : id;
 };
 
 const ensurePeriod = (value: number | null | undefined, field: string): number | null | undefined => {
@@ -486,11 +529,17 @@ export const createSellerCustomerAccessLifecycle = (
     } satisfies ContractDefinition);
   };
 
+  /** Who the key's holder is in the audit trail and in a gateway conversation. One
+   *  ACTIVE key per handle is a database rule, so a buyer's second access (D-443)
+   *  has a handle of its own; their first keeps the plain one. */
   const peerHandle = (
-    lifecycle_source: SellerLifecycleSource,
-    source_customer_id: string,
-    door_id: string,
-  ): string => `seller:${lifecycle_source}:${door_id}:${source_customer_id}`;
+    customer: Pick<SellerCustomer, 'customer_id' | 'lifecycle_source' | 'source_customer_id' | 'door_id'>,
+  ): string => {
+    const plain = `seller:${customer.lifecycle_source}:${customer.door_id}:${customer.source_customer_id}`;
+    const others = deps.sellerStore.listCustomersBySource(customer)
+      .some((row) => row.customer_id !== customer.customer_id);
+    return others ? `${plain}:${customer.customer_id}` : plain;
+  };
 
   const graceUntil = (period_end: number | null): number | null => {
     if (period_end === null) return null;
@@ -516,6 +565,18 @@ export const createSellerCustomerAccessLifecycle = (
     }
     return period_end;
   };
+
+  /** D-443 — a pass paid for again: its whole length on top of what is left, or from
+   *  now when nothing is. undefined leaves an access that never ends as it is. */
+  const periodAfterAnotherPass = (
+    existing: SellerCustomer,
+    pass_duration_seconds: number | null,
+  ): number | null | undefined =>
+    existing.current_period_end === null
+      ? undefined
+      : pass_duration_seconds === null
+        ? null
+        : Math.max(now(), existing.current_period_end) + pass_duration_seconds * 1000;
 
   /** `changed` says whether THIS write set the end date (so its origin is the
    *  one to record), rather than keeping the one already there. */
@@ -579,9 +640,18 @@ export const createSellerCustomerAccessLifecycle = (
         `customer_id '${customer.customer_id}' does not match door_id '${input.door_id}'`,
       );
     }
+    const subscription = subscriptionOf(input);
+    if (subscription !== null && subscription !== customer.external_subscription_id) {
+      throw new SellerCustomerAccessError(
+        `customer_id '${customer.customer_id}' does not match external_subscription_id '${subscription}'`,
+      );
+    }
   };
 
-  const findCustomer = (input: SellerCustomerAccessTargetInput): SellerCustomer => {
+  const findCustomer = (
+    input: SellerCustomerAccessTargetInput,
+    opts?: { readonly ending?: boolean },
+  ): SellerCustomer => {
     if (input.customer_id !== undefined) {
       const customer_id = clean(input.customer_id, 'customer_id');
       const customer = deps.sellerStore.getCustomer(customer_id);
@@ -600,17 +670,27 @@ export const createSellerCustomerAccessLifecycle = (
         'customer target requires customer_id or lifecycle_source/source_customer_id/door_id',
       );
     }
-    const customer = deps.sellerStore.findCustomerBySource({
-      lifecycle_source: input.lifecycle_source,
-      source_customer_id: clean(input.source_customer_id, 'source_customer_id'),
-      door_id: clean(input.door_id, 'door_id'),
-    });
-    if (!customer) {
+    const subscription = subscriptionOf(input);
+    const who = `${input.lifecycle_source}/${input.door_id}/${input.source_customer_id}`;
+    const pick = pickCustomerRecord(
+      deps.sellerStore.listCustomersBySource({
+        lifecycle_source: input.lifecycle_source,
+        source_customer_id: clean(input.source_customer_id, 'source_customer_id'),
+        door_id: clean(input.door_id, 'door_id'),
+      }),
+      { external_subscription_id: subscription, ending: opts?.ending === true },
+    );
+    if (pick.found === 'none') {
+      throw new SellerCustomerAccessError(subscription === null
+        ? `customer not found for ${who}`
+        : `customer not found for ${who} with subscription '${subscription}'`);
+    }
+    if (pick.found === 'unclear') {
       throw new SellerCustomerAccessError(
-        `customer not found for ${input.lifecycle_source}/${input.door_id}/${input.source_customer_id}`,
+        `${who} ${pick.reason}, so say which with external_subscription_id or customer_id`,
       );
     }
-    return customer;
+    return pick.customer;
   };
 
   const requireOpenCustomer = (customer: SellerCustomer, operation: string): void => {
@@ -621,8 +701,12 @@ export const createSellerCustomerAccessLifecycle = (
     }
   };
 
-  const extendExistingCustomer = (input: SellerCustomerAccessExtendInput): SellerCustomer => {
-    const existing = findCustomer(input);
+  const extendExistingCustomer = (
+    existing: SellerCustomer,
+    input: Omit<SellerCustomerAccessExtendInput, keyof SellerCustomerAccessTargetInput>,
+    /** Set on an access that named none: it is this subscription's from now on. */
+    external_subscription_id?: string,
+  ): SellerCustomer => {
     requireOpenCustomer(existing, 'extend');
     const period = periodForUpdate(existing, input.current_period_end);
     // D-309 — only a manual customer's end date can be "changed by hand"; a
@@ -639,6 +723,7 @@ export const createSellerCustomerAccessLifecycle = (
         email: input.email,
         tier_id: existing.tier_id,
         contract_id: existing.contract_id,
+        external_subscription_id,
         source_status: input.source_status,
         current_period_end: period.current_period_end,
         grace_until: period.grace_until,
@@ -648,6 +733,255 @@ export const createSellerCustomerAccessLifecycle = (
           : {}),
         now: now(),
       }));
+  };
+
+  /** A new key, and a link to it, for an open access; the old key stops. */
+  const replaceCustomerKey = (existing: SellerCustomer): SellerCustomerAccessReissueTokenResult => {
+    requireOpenCustomer(existing, 'reissueCustomerToken');
+    const agreement = requireCustomerContract(existing.contract_id);
+    const tier = deps.sellerStore.getTier(existing.tier_id);
+    if (!tier) {
+      throw new SellerCustomerAccessError(
+        `tier '${existing.tier_id}' was not found`,
+      );
+    }
+    // ⛔⛔ ROTATION MINTS A FRESH CONTRACT. It used to bind the replacement to
+    // `existing.contract_id`, which made contract:token 1:many and left
+    // per-token `revoked_at` as the only thing that could kill the OLD bearer
+    // without killing the contract the NEW one needs. A fresh contract per
+    // rotation restores 1:1, so revoking a contract revokes exactly one
+    // bearer — which is what lets the token stop carrying its own revocation.
+    //
+    // ⚠ The customer's `contract_id` therefore ROTATES. It was previously
+    // stable identity; the owner ruled it may move. ⛔ D-297 — WHAT THE ID
+    // OPENS DOES NOT MOVE: the new contract carries the old one's agreement
+    // (`carryCustomerContract`). It used to be re-seeded from the TIER
+    // TEMPLATE, which wiped every hand edit and pack share on a routine
+    // "send them a fresh link". The template no longer matters here, so a
+    // retired template no longer blocks a reissue either.
+    const rotated_contract_id = clean(newContractId(), 'generated contract_id');
+    if (
+      contractDefinition(rotated_contract_id)
+      || deps.sellerStore.listCustomers({ contract_id: rotated_contract_id }).length > 0
+    ) {
+      throw new SellerStoreConflictError(
+        `generated contract_id '${rotated_contract_id}' is already in use`,
+      );
+    }
+    const oldTokenIds = new Set(
+      [existing.inbound_token_id, existing.mcp_token_id].filter(
+        (token_id): token_id is string => token_id !== null,
+      ),
+    );
+    const previousToken = [...oldTokenIds]
+      .map((token_id) => deps.inboundTokenStore.getTokenById(token_id))
+      .find((record) => record !== null) ?? null;
+
+    return runAtomic(deps.transaction, () => {
+      const issuedAt = now();
+      // ⛔⛔ THE OLD TOKENS ARE STILL REVOKED PER TOKEN, and that is not
+      // belt-and-braces — it is REQUIRED. The partial unique index
+      // `uq_chat_inbound_tokens_peer_active` is
+      // `(peer_handle) WHERE peer_handle IS NOT NULL AND revoked_at IS NULL`,
+      // so "one ACTIVE token per peer" is enforced by the token row's own
+      // `revoked_at`. Drop this and issuing the replacement under the same
+      // peer_handle throws `peer_handle_conflict`.
+      //
+      // 🔑 This is why `revoked_at` cannot follow `expires_at` onto the
+      // contract: a SQLite partial index cannot consult another table's
+      // liveness. Found by driving the rotation, not by reading.
+      for (const token_id of oldTokenIds) {
+        deps.inboundTokenStore.revokeToken({ token_id, now: issuedAt });
+      }
+      const rotated = carryCustomerContract(agreement, rotated_contract_id);
+      // …and what they have used: usage is keyed by contract, so it moves too,
+      // or the period's limit would refill and the history fall out of view.
+      deps.sellerStore.moveUsageRollups(existing.contract_id, rotated.contract_id);
+      const issued_token = deps.inboundTokenStore.issueToken({
+        value: {
+          label: previousToken?.label ?? `${tier.display_name} customer token`,
+          peer_handle: previousToken?.peer_handle ?? peerHandle(existing),
+          grants: grantMapForContract(rotated.contract_id),
+          concurrency_tier: previousToken?.concurrency_tier ?? 3,
+          chat_mode: previousToken?.chat_mode ?? null,
+          contract_id: rotated.contract_id,
+        },
+        now: issuedAt,
+      });
+      // ⛔ THE OLD CONTRACT DIES AFTER the replacement exists, never before —
+      // the same retire-after-mint ordering the reception door bind uses, so
+      // there is no instant with no live credential. Revoking it is what kills
+      // the old bearers; they are no longer revoked one by one.
+      revokeContract(existing.contract_id, 'rotated by reissueCustomerToken');
+      const customer = deps.sellerStore.upsertCustomer({
+        customer_id: existing.customer_id,
+        lifecycle_source: existing.lifecycle_source,
+        source_customer_id: existing.source_customer_id,
+        door_id: existing.door_id,
+        tier_id: existing.tier_id,
+        contract_id: rotated.contract_id,
+        inbound_token_id: issued_token.record.token_id,
+        mcp_token_id: issued_token.record.token_id,
+        claim_email_sent_at: null,
+        claim_email_marker: null,
+        access_state: existing.access_state,
+        now: issuedAt,
+      });
+      const issued_claim = issueClaim({
+        customer,
+        // ⛔ THE ROTATED contract, not `existing` — which is now revoked, and
+        // `requireCustomerContract` refuses a dead one. The claim describes
+        // what the customer is being handed, and that is the new credential.
+        contract: rotated,
+        issued_token,
+        now: issuedAt,
+      });
+      return { customer, issued_token, issued_claim };
+    });
+  };
+
+  const orderNamed = (raw_order_key: string): SellerOrder => {
+    if (deps.orderStore === undefined) {
+      throw new SellerCustomerAccessError('order_key cannot be used here: there are no orders');
+    }
+    const order_key = clean(raw_order_key, 'order_key');
+    const order = deps.orderStore.getOrder(order_key);
+    if (order === null) throw new SellerCustomerAccessError(`order '${order_key}' does not exist`);
+    return order;
+  };
+
+  /** D-443 — the order an issue names: paid for, and for this package. */
+  const requireGivableOrder = (
+    raw_order_key: string,
+    wanted: {
+      readonly lifecycle_source: SellerLifecycleSource;
+      readonly entitlement_key: string;
+      readonly subscription: string | null;
+    },
+  ): SellerOrder => {
+    const order = orderNamed(raw_order_key);
+    if (wanted.lifecycle_source !== 'manual'
+      && (wanted.subscription === null || order.pricing_kind !== 'recurring' || order.provider !== wanted.lifecycle_source)) {
+      throw new SellerCustomerAccessError(
+        `order ${order.order_handle} can only be given with the subscription it bought, named with external_subscription_id`,
+      );
+    }
+    const given = order.phase === 'complete' && order.customer_id !== null;
+    if (order.paid_at === null || !(given || GIVABLE_ORDER_PHASES.includes(order.phase))) {
+      throw new SellerCustomerAccessError(
+        `order ${order.order_handle} is '${order.phase}', so no access is given for it`,
+      );
+    }
+    if (order.entitlement_key !== wanted.entitlement_key) {
+      throw new SellerCustomerAccessError(
+        `order ${order.order_handle} did not sell '${wanted.entitlement_key}'`,
+      );
+    }
+    return order;
+  };
+
+  const passOf = (order: SellerOrder): SellerCustomer => {
+    const customer = order.customer_id === null ? null : deps.sellerStore.getCustomer(order.customer_id);
+    if (customer === null || customer.lifecycle_source !== 'manual') {
+      throw new SellerCustomerAccessError(`order ${order.order_handle} gave nobody a one-time pass`);
+    }
+    return customer;
+  };
+
+  /** Whether a pass may still be running on something else than `order`. ⛔ In doubt it may:
+   *  closing it would take away what somebody paid for. Each pass adds the package's length
+   *  at the end, so the one before the last is over one length before the end date, the one
+   *  before that two, and what is left before them all is time nobody paid for. */
+  const mayRunWithout = (customer: SellerCustomer, order: SellerOrder): boolean => {
+    const tier = deps.sellerStore.getTier(customer.tier_id);
+    if (tier === null || tier.entitlement_key !== order.entitlement_key) return true;
+    const paid = deps.orderStore!
+      .listOrders({ customer_id: customer.customer_id, limit: SELLER_ORDER_LIST_MAX_LIMIT })
+      .flatMap((row) => (row.paid_at === null ? [] : [{ ...row, paid_at: row.paid_at }]))
+      .sort((a, b) => b.paid_at - a.paid_at);
+    const isAnother = (row: SellerOrder): boolean =>
+      row.order_key !== order.order_key && row.phase !== 'refunded';
+    if (tier.pass_duration_seconds === null) {
+      return paid.some(isAnother) || paid.every((row) => row.paid_at > customer.created_at);
+    }
+    const length = tier.pass_duration_seconds * 1000;
+    const end = customer.current_period_end ?? Infinity;
+    return end - paid.length * length > now() || paid.some((row, later) =>
+      isAnother(row) && Math.max(end - later * length, row.paid_at + length) > now());
+  };
+
+  const linkOrder = (order: SellerOrder, customer: SellerCustomer): void => {
+    deps.orderStore!.linkOrderCustomer({
+      order_key: order.order_key,
+      expected_revision: order.revision,
+      customer_id: customer.customer_id,
+      now: now(),
+    });
+  };
+
+  /** An access that is already the buyer's: nothing new to send, unless nobody ever
+   *  opened its link. Then its key is replaced, for a link that works. */
+  const withLinkToOpen = (customer: SellerCustomer): SellerCustomerAccessIssueResult => {
+    if (deps.sellerClaimStore?.keyNeverOpened(customer.contract_id) !== true) {
+      return { result: 'extended', customer, issued_token: null, issued_claim: null };
+    }
+    return { result: 'extended', ...replaceCustomerKey(customer) };
+  };
+
+  /** A second run for an order whose access was given: no more time, and the link
+   *  again only while the order is still being delivered. */
+  const repeatIssueForOrder = (
+    order: SellerOrder,
+    customer_id: string,
+    wanted: { readonly source_customer_id: string; readonly door_id: string },
+  ): SellerCustomerAccessIssueResult => {
+    const customer = deps.sellerStore.getCustomer(customer_id);
+    if (
+      customer === null
+      || customer.source_customer_id !== wanted.source_customer_id
+      || customer.door_id !== wanted.door_id
+    ) {
+      throw new SellerCustomerAccessError(
+        `order ${order.order_handle} already belongs to another customer`,
+      );
+    }
+    requireOpenCustomer(customer, `order ${order.order_handle}`);
+    return order.phase === 'complete'
+      ? { result: 'extended', customer, issued_token: null, issued_claim: null }
+      : runAtomic(deps.transaction, () => withLinkToOpen(customer));
+  };
+
+  /** The access an issue goes on with; undefined when it is a purchase that gets its
+   *  own. ⛔ A closed access is never reopened (D-196 §6), so one that comes back here
+   *  is refused by `requireOpenCustomer`: that is what keeps an old event, or a
+   *  second run of an old recipe, from giving a refunded buyer their access back. */
+  const accessToContinue = (
+    buyer: Pick<SellerCustomer, 'lifecycle_source' | 'source_customer_id' | 'door_id' | 'tier_id'>,
+    purchase: {
+      readonly subscription: string | null;
+      readonly ordered: boolean;
+      readonly former_customer_may_return: boolean;
+    },
+  ): SellerCustomer | undefined => {
+    if (purchase.subscription !== null || buyer.lifecycle_source !== 'manual') {
+      const pick = pickCustomerRecord(
+        deps.sellerStore.listCustomersBySource(buyer),
+        { external_subscription_id: purchase.subscription, ending: false },
+      );
+      if (pick.found === 'unclear') {
+        throw new SellerCustomerAccessError(
+          `${buyer.lifecycle_source}/${buyer.door_id}/${buyer.source_customer_id} ${pick.reason}, `
+            + 'so say which with external_subscription_id',
+        );
+      }
+      return pick.found === 'one' ? pick.customer : undefined;
+    }
+    const records = deps.sellerStore.listCustomersBySource(buyer);
+    const open = records.filter((row) => row.access_state !== 'closed');
+    const samePackage = open.find((row) => row.tier_id === buyer.tier_id);
+    // A paid order beside another package, or after a closed one, is a new purchase.
+    if (samePackage !== undefined || purchase.ordered) return samePackage;
+    return open[0] ?? (purchase.former_customer_may_return ? undefined : records[0]);
   };
 
   const restampCustomerFromTierTemplate = (
@@ -706,11 +1040,23 @@ export const createSellerCustomerAccessLifecycle = (
       const tier = requireTier(lifecycle_source, door_id, entitlement_key, {
         requireActive: false,
       });
-      const existing = deps.sellerStore.findCustomerBySource({
-        lifecycle_source,
-        source_customer_id,
-        door_id,
-      });
+      const subscription = subscriptionOf(input);
+      const order = input.order_key === undefined
+        ? null
+        : requireGivableOrder(input.order_key, { lifecycle_source, entitlement_key, subscription });
+      // A pass is its order; a subscription's order is only linked to what the subscription got.
+      const passOrder = lifecycle_source === 'manual' ? order : null;
+      if (passOrder !== null && passOrder.customer_id !== null) {
+        return repeatIssueForOrder(passOrder, passOrder.customer_id, { source_customer_id, door_id });
+      }
+      const existing = accessToContinue(
+        { lifecycle_source, source_customer_id, door_id, tier_id: tier.tier_id },
+        {
+          subscription,
+          ordered: passOrder !== null,
+          former_customer_may_return: input.former_customer_may_return === true,
+        },
+      );
 
       if (existing) {
         if (existing.tier_id !== tier.tier_id) {
@@ -718,25 +1064,26 @@ export const createSellerCustomerAccessLifecycle = (
             'issue cannot change an existing customer tier; use swapCustomerTier',
           );
         }
-        const period_end = periodForIssue(
-          lifecycle_source,
-          input.current_period_end,
-          tier.pass_duration_seconds,
-        );
-        return {
-          result: 'extended',
-          customer: extendExistingCustomer({
-            lifecycle_source,
-            source_customer_id,
-            door_id,
-            current_period_end: period_end,
+        const current_period_end = passOrder !== null && input.current_period_end === undefined
+          ? periodAfterAnotherPass(existing, tier.pass_duration_seconds)
+          : periodForIssue(
+              lifecycle_source,
+              input.current_period_end,
+              tier.pass_duration_seconds,
+            );
+        return runAtomic(deps.transaction, () => {
+          const extended = extendExistingCustomer(existing, {
+            ...(current_period_end !== undefined ? { current_period_end } : {}),
             source_status: input.source_status,
             email: input.email,
             period_origin: input.current_period_end !== undefined ? 'hand' : 'package',
-          }),
-          issued_token: null,
-          issued_claim: null,
-        };
+          }, subscription ?? undefined);
+          const issued: SellerCustomerAccessIssueResult = passOrder === null
+            ? { result: 'extended', customer: extended, issued_token: null, issued_claim: null }
+            : withLinkToOpen(extended);
+          if (order !== null) linkOrder(order, issued.customer);
+          return issued;
+        });
       }
 
       if (!tier.active) {
@@ -774,7 +1121,7 @@ export const createSellerCustomerAccessLifecycle = (
         const issued_token = deps.inboundTokenStore.issueToken({
           value: {
             label: `${tier.display_name} customer token`,
-            peer_handle: peerHandle(lifecycle_source, source_customer_id, door_id),
+            peer_handle: peerHandle({ customer_id, lifecycle_source, source_customer_id, door_id }),
             grants: grantMapForContract(contract.contract_id),
             concurrency_tier: 3,
             chat_mode: null,
@@ -792,7 +1139,7 @@ export const createSellerCustomerAccessLifecycle = (
           contract_id: contract.contract_id,
           inbound_token_id: issued_token.record.token_id,
           mcp_token_id: issued_token.record.token_id,
-          external_subscription_id: input.external_subscription_id,
+          external_subscription_id: subscription,
           source_status: input.source_status,
           current_period_end: period_end,
           grace_until: graceUntil(period_end),
@@ -809,12 +1156,13 @@ export const createSellerCustomerAccessLifecycle = (
           issued_token,
           now: now(),
         });
+        if (order !== null) linkOrder(order, customer);
         return { result: 'created', customer, issued_token, issued_claim };
       });
     },
 
     extendCustomer(input) {
-      return extendExistingCustomer(input);
+      return extendExistingCustomer(findCustomer(input), input);
     },
 
     swapCustomerTier(input) {
@@ -883,7 +1231,11 @@ export const createSellerCustomerAccessLifecycle = (
     },
 
     closeCustomer(input) {
-      const existing = findCustomer(input);
+      const order = input.order_key === undefined ? null : orderNamed(input.order_key);
+      const existing = order === null ? findCustomer(input, { ending: true }) : passOf(order);
+      if (order !== null && existing.access_state !== 'closed' && mayRunWithout(existing, order)) {
+        return existing;
+      }
       const reason = cleanCloseReason(input.reason);
       const source_status = input.source_status?.trim() ? input.source_status : reason;
       // A status policy can prevent a not-yet-closed transition from revoking
@@ -966,112 +1318,7 @@ export const createSellerCustomerAccessLifecycle = (
           'reissueCustomerToken is bearer rotation only and must not change source_status',
         );
       }
-      const existing = findCustomer(input);
-      requireOpenCustomer(existing, 'reissueCustomerToken');
-      const agreement = requireCustomerContract(existing.contract_id);
-      const tier = deps.sellerStore.getTier(existing.tier_id);
-      if (!tier) {
-        throw new SellerCustomerAccessError(
-          `tier '${existing.tier_id}' was not found`,
-        );
-      }
-      // ⛔⛔ ROTATION MINTS A FRESH CONTRACT. It used to bind the replacement to
-      // `existing.contract_id`, which made contract:token 1:many and left
-      // per-token `revoked_at` as the only thing that could kill the OLD bearer
-      // without killing the contract the NEW one needs. A fresh contract per
-      // rotation restores 1:1, so revoking a contract revokes exactly one
-      // bearer — which is what lets the token stop carrying its own revocation.
-      //
-      // ⚠ The customer's `contract_id` therefore ROTATES. It was previously
-      // stable identity; the owner ruled it may move. ⛔ D-297 — WHAT THE ID
-      // OPENS DOES NOT MOVE: the new contract carries the old one's agreement
-      // (`carryCustomerContract`). It used to be re-seeded from the TIER
-      // TEMPLATE, which wiped every hand edit and pack share on a routine
-      // "send them a fresh link". The template no longer matters here, so a
-      // retired template no longer blocks a reissue either.
-      const rotated_contract_id = clean(newContractId(), 'generated contract_id');
-      if (
-        contractDefinition(rotated_contract_id)
-        || deps.sellerStore.listCustomers({ contract_id: rotated_contract_id }).length > 0
-      ) {
-        throw new SellerStoreConflictError(
-          `generated contract_id '${rotated_contract_id}' is already in use`,
-        );
-      }
-      const oldTokenIds = new Set(
-        [existing.inbound_token_id, existing.mcp_token_id].filter(
-          (token_id): token_id is string => token_id !== null,
-        ),
-      );
-      const previousToken = [...oldTokenIds]
-        .map((token_id) => deps.inboundTokenStore.getTokenById(token_id))
-        .find((record) => record !== null) ?? null;
-
-      return runAtomic(deps.transaction, () => {
-        const issuedAt = now();
-        // ⛔⛔ THE OLD TOKENS ARE STILL REVOKED PER TOKEN, and that is not
-        // belt-and-braces — it is REQUIRED. The partial unique index
-        // `uq_chat_inbound_tokens_peer_active` is
-        // `(peer_handle) WHERE peer_handle IS NOT NULL AND revoked_at IS NULL`,
-        // so "one ACTIVE token per peer" is enforced by the token row's own
-        // `revoked_at`. Drop this and issuing the replacement under the same
-        // peer_handle throws `peer_handle_conflict`.
-        //
-        // 🔑 This is why `revoked_at` cannot follow `expires_at` onto the
-        // contract: a SQLite partial index cannot consult another table's
-        // liveness. Found by driving the rotation, not by reading.
-        for (const token_id of oldTokenIds) {
-          deps.inboundTokenStore.revokeToken({ token_id, now: issuedAt });
-        }
-        const rotated = carryCustomerContract(agreement, rotated_contract_id);
-        // …and what they have used: usage is keyed by contract, so it moves too,
-        // or the period's limit would refill and the history fall out of view.
-        deps.sellerStore.moveUsageRollups(existing.contract_id, rotated.contract_id);
-        const issued_token = deps.inboundTokenStore.issueToken({
-          value: {
-            label: previousToken?.label ?? `${tier.display_name} customer token`,
-            peer_handle: peerHandle(
-              existing.lifecycle_source,
-              existing.source_customer_id,
-              existing.door_id,
-            ),
-            grants: grantMapForContract(rotated.contract_id),
-            concurrency_tier: previousToken?.concurrency_tier ?? 3,
-            chat_mode: previousToken?.chat_mode ?? null,
-            contract_id: rotated.contract_id,
-          },
-          now: issuedAt,
-        });
-        // ⛔ THE OLD CONTRACT DIES AFTER the replacement exists, never before —
-        // the same retire-after-mint ordering the reception door bind uses, so
-        // there is no instant with no live credential. Revoking it is what kills
-        // the old bearers; they are no longer revoked one by one.
-        revokeContract(existing.contract_id, 'rotated by reissueCustomerToken');
-        const customer = deps.sellerStore.upsertCustomer({
-          customer_id: existing.customer_id,
-          lifecycle_source: existing.lifecycle_source,
-          source_customer_id: existing.source_customer_id,
-          door_id: existing.door_id,
-          tier_id: existing.tier_id,
-          contract_id: rotated.contract_id,
-          inbound_token_id: issued_token.record.token_id,
-          mcp_token_id: issued_token.record.token_id,
-          claim_email_sent_at: null,
-          claim_email_marker: null,
-          access_state: existing.access_state,
-          now: issuedAt,
-        });
-        const issued_claim = issueClaim({
-          customer,
-          // ⛔ THE ROTATED contract, not `existing` — which is now revoked, and
-          // `requireCustomerContract` refuses a dead one. The claim describes
-          // what the customer is being handed, and that is the new credential.
-          contract: rotated,
-          issued_token,
-          now: issuedAt,
-        });
-        return { customer, issued_token, issued_claim };
-      });
+      return replaceCustomerKey(findCustomer(input));
     },
 
     bulkAdjustTierCustomers(input) {

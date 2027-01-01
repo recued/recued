@@ -17,7 +17,6 @@
  *  § A.3.6, § A.3.7, Pass-5 R5.11. */
 
 import {
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_VOICE_CALL_FIELDS,
   SALESFORCE_CALL_HISTORY_FIELDS,
@@ -106,10 +105,8 @@ export class SalesforceCallEngagementReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceCallEngagementSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildCallEngagementSoql(this.entity, cursor, pageLimit);
+    const soql = buildCallEngagementSoql(this.entity, cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -241,7 +238,6 @@ export class SalesforceCallEngagementReconciler {
 export const buildCallEngagementSoql = (
   entity: SalesforceCallEntity,
   cursor: number,
-  limit: number,
 ): string => {
   const fields =
     entity === 'voice_call'
@@ -253,7 +249,6 @@ export const buildCallEngagementSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

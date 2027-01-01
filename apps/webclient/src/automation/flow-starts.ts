@@ -1,9 +1,10 @@
 import {
-  CASE_STEP_LABELS, isCaseMilestone, describeCron, type AutoRunStatusEntry, type ServerSchedule,
+  CASE_STEP_LABELS, isCaseMilestone, isMailFactEventPattern, describeCron, type AutoRunStatusEntry, type ServerSchedule,
 } from '@recued/contracts';
-import { eventTriggerInWords, formatClientDateTime, whatStartsIt } from '@recued/ui-shared';
+import { formatClientDateTime, whatStartsIt } from '@recued/ui-shared';
 import { timerView } from './auto-run-view.js';
-import { settingsLink, when, words, type FlowSource, type FlowStep } from './flow-model.js';
+import { sentence, startInWords } from './flow-email-step.js';
+import { flowHref, settingsLink, when, words, type FlowSource, type FlowStep } from './flow-model.js';
 
 export const belongsToFlow = (source: FlowSource, section: string, id: string, parent: string | null | undefined) =>
   source.target.section === 'dishes' ? source.target.id === parent : section === source.target.section && id === source.target.id;
@@ -19,8 +20,8 @@ export const selectedTimer = (source: FlowSource) => source.target.section === '
 export const selectedSchedule = (source: FlowSource) => source.target.section === 'schedules'
   ? source.schedules.find(s => s.schedule_id === source.target.id) : undefined;
 
-export const flowTimer = ({ dish, recipe, timeZone }: FlowSource, timer: AutoRunStatusEntry) => timerView(timer, {
-  dish, recipe, timeZone, overlay: dish ? { ...dish.inherited_config, ...dish.config_overlay } : timer.config_overlay,
+export const flowTimer = ({ dish, recipe, timeZone, last }: FlowSource, timer: AutoRunStatusEntry) => timerView(timer, {
+  dish, recipe, timeZone, last, overlay: dish ? { ...dish.inherited_config, ...dish.config_overlay } : timer.config_overlay,
   missingDish: !!timer.dish_id && !dish, missingRecipe: !recipe, stale: false,
 });
 
@@ -46,10 +47,17 @@ export const startStep = (source: FlowSource): FlowStep => {
     if (!belongsToFlow(source, 'triggers', id, trigger.dish_id)) continue;
     const inbox = source.dish?.ai_automation?.inbox;
     const event = trigger.pattern.startsWith('case.') ? trigger.pattern.split('.')[2] : undefined;
+    const email = isMailFactEventPattern(trigger.pattern);
     add({
-      title: isCaseMilestone(event) ? CASE_STEP_LABELS[event] : inbox ? `New email in ${inbox.slug}` : 'When an event matches',
-      text: isCaseMilestone(event) ? 'When a linked case reaches this step.' : eventTriggerInWords(trigger),
-      links: [settingsLink('triggers', id)], rule: { kind: 'trigger', id },
+      title: isCaseMilestone(event) ? CASE_STEP_LABELS[event] : email ? 'When an email is read'
+        : inbox ? `New email in ${inbox.slug}` : 'When an event matches',
+      text: isCaseMilestone(event) ? 'When a linked case reaches this step.'
+        : email ? sentence(startInWords(source, trigger)) : startInWords(source, trigger),
+      // The flows that wait for this email: the way back to what asked.
+      links: [settingsLink('triggers', id), ...(trigger.after_dish_ids ?? []).flatMap(dish_id => {
+        const from = source.dishes.find(row => row.dish_id === dish_id);
+        return from ? [{ label: `View “${from.name || words(from.recipe_id)}”`, href: flowHref('dishes', dish_id) }] : [];
+      })], rule: { kind: 'trigger', id },
       facts: [trigger.pattern, ...(trigger.fields?.length ? [`When these fields change · ${trigger.fields.join(', ')}`] : [])],
     }, trigger.enabled, trigger.preapproval);
   }

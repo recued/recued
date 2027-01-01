@@ -3,12 +3,30 @@
  * A paused anchor records which top-level grant justified the original run;
  * it does not make that grant permanent. Owner approvals and peer answers both
  * call this immediately before re-instantiating the saved recipe. */
-import { MCP_INGREDIENT_TOOL_PREFIX, type Checkpoint } from '@recued/contracts';
+import { MCP_INGREDIENT_TOOL_PREFIX, type Checkpoint, type ExecutionSource } from '@recued/contracts';
 import { hashRecipe } from '@recued/recipes';
 import type { AuditEntry } from '@recued/storage';
 
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
+
+/** The names of which one must still be granted when a recipe someone started goes on: the one it came in by, where the
+ *  host noted it, else each that could have let it in. */
+export const runBearerToolNames = (
+  source: Pick<ExecutionSource, 'channel'> | undefined,
+  { granted_by, entry_tool_name, qualified }: {
+    /** The exact grant that let the run in. ⛔ Never replaced by a general one after it was taken back. */
+    readonly granted_by?: string | undefined;
+    readonly entry_tool_name?: string | undefined;
+    /** `<publisher>/<recipe_id>`. */
+    readonly qualified?: string | undefined;
+  },
+): string[] => {
+  if (granted_by) return [granted_by];
+  if (entry_tool_name) return [entry_tool_name];
+  const own = qualified ? [qualified] : [];
+  return source?.channel === 'chat' ? own : ['recued_runRecipe', 'recipe.run', ...own];
+};
 
 export const requiredResumeBearerToolNames = (
   checkpoint: Checkpoint,
@@ -55,9 +73,7 @@ export const requiredResumeBearerToolNames = (
         ? [`${MCP_INGREDIENT_TOOL_PREFIX}${ingredient}`]
         : [];
     }
-    const names = new Set<string>(['recued_runRecipe', 'recipe.run']);
-    if (!inlineRecipe && qualified) names.add(qualified);
-    return [...names];
+    return runBearerToolNames(source, { qualified: inlineRecipe ? undefined : qualified });
   }
   return undefined;
 };

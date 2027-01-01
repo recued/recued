@@ -121,6 +121,14 @@ describe('the conversation queue strip', () => {
     expect(buttons(root).map((button) => button.textContent)).toEqual(['Stop turn']);
   });
 
+  /** D-433 — a line of a card answered while another waits: its turn tells nobody yet, so there is nothing to stop. */
+  it('leaves out a turn that ends without an answer, and offers no second run beside it', async () => {
+    const quiet = turn('t2', 'running', 'Approved: Add a task.', { quiet: true });
+    expect((await strip([turn('t1', 'failed', 'Draft the reply'), quiet])).root).toBeNull();
+    const { root } = await strip([quiet, turn('t3', 'queued', 'And tomorrow?')]);
+    expect(root?.textContent).toBe('Queued: And tomorrow?Cancel queued message');
+  });
+
   it('offers to try again a turn that did not finish', async () => {
     for (const [status, label] of [
       ['failed', 'Failed'],

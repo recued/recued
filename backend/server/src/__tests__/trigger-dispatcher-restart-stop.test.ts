@@ -401,7 +401,7 @@ describe('trigger dispatcher dispose() during a restart drain', () => {
     }
   });
 
-  it('a run the restart killed counts toward no cap and sends no notice; an ordinary kill still does', async () => {
+  it('a run that was stopped, by a restart or by the owner, counts toward no cap and sends no notice', async () => {
     const run = async (drainBegins: boolean) => {
       let isDraining = false;
       const onAutomationFailure = vi.fn();
@@ -416,6 +416,8 @@ describe('trigger dispatcher dispose() during a restart drain', () => {
         await dispatcher.drained();
         return {
           notices: onAutomationFailure.mock.calls.length,
+          enabled: store.get('t-fact')!.enabled,
+          fired: store.get('t-fact')!.last_fired_at !== null,
           last_error: store.get('t-fact')!.last_error,
           parked: parked(store),
         };
@@ -424,12 +426,9 @@ describe('trigger dispatcher dispose() during a restart drain', () => {
       }
     };
 
-    // The run started, so it is never replayed — and it is not the trigger failing.
-    expect(await run(true)).toEqual({ notices: 0, last_error: null, parked: [] });
-    // Mutate only the drain: outside a restart the kill is booked as before.
-    const ordinary = await run(false);
-    expect(ordinary.notices).toBe(1);
-    expect(ordinary.last_error).not.toBeNull();
+    // The run started, so it is never replayed — and it is not the trigger failing. Outside a restart it is the owner's Stop
+    // (D-268 amendment 5).
+    for (const restarts of [true, false]) expect(await run(restarts)).toEqual({ notices: 0, enabled: true, fired: true, last_error: null, parked: [] });
   });
 
   it("a situation revision the server refused is not handled, so its checkpoint stays", async () => {

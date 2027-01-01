@@ -143,6 +143,23 @@ describe('contains_any', () => {
     expect(contains_any({ input: 'Invoice', terms: ['invoice'], case_sensitive: true }, c)).toBe(false);
     expect(contains_any({ input: 'Invoice', terms: ['Inv'], case_sensitive: true }, c)).toBe(true);
   });
+
+  const named = (company: unknown, input: string) => contains_any({ input, terms: [company], company_names: true }, c);
+  it.each([
+    ['Nordwerk GmbH', 'Nordwerk opens a plant'], ['Nordwerk GmbH & Co. KG', 'NORDWERK: new boss'], ['Acme, Inc.', 'Why Acme’s plan failed'], ['zapier', 'Zapier explores extra pay'],
+    ['Rivalo S.A.', 'Rivalo cuts jobs'], ['Ford Motor Company', 'Ford Motor cuts jobs'], ['Coca-Cola', 'A new boss at Coca-Cola'], ['Nestlé SA', 'Nestle cuts jobs'], ['Citroën', 'Citroen cuts jobs'], ['U.S. Steel', 'US Steel is sold'],
+    ['Tiffany & Co.', 'Tiffany and Co. opens in Rome'], ['Target', 'Target closes nine stores'], ['adidas AG', 'adidas raises prices'], ['Halvorsen Marine Supplies', 'Halvorsen Marine Supplies raises $3m'], ['日本工業', '日本工業が新工場'],
+  ])('finds the company %s in "%s"', (company, input) => expect(named(company, input)).toBe(true));
+  it.each([
+    // What a web search found for the third one, which doesn't exist.
+    ['Halvorsen Marine Supplies', 'Watch the stunning Halvorsen boat restoration'], ['Halvorsen Marine Supplies', 'Halvorsen Marine Service, org.nr. 935 504 015'], ['Halvorsen', 'Iconic Halvorsens return to water'],
+    ['Target Corp', 'Fed misses inflation target'], ['The Coffee Company', 'Why the coffee price rises'], ['Coffee Company', 'Coffee gets dearer'], ['Tiffany & Co.', 'Tiffany Trump marries'], ['Acme', 'Acmeology explained'],
+    ['Nordwerk GmbH', 'Nord opens a werk'], ['', 'Company news'], ['GmbH', 'What a GmbH costs'], [null, 'null'], ['...', 'Three dots ...'],
+  ])('does not find the company %s in "%s"', (company, input) => expect(named(company, input)).toBe(false));
+  it('compares names of companies only when asked to', () => {
+    expect(contains_any({ input: 'Nordwerk opens a plant', terms: ['Nordwerk GmbH'] }, c)).toBe(false);
+    expect(contains_any({ input: 'Rivalo and Nordwerk agree', terms: ['Acme Inc.', 'Nordwerk GmbH'], company_names: true }, c)).toBe(true);
+  });
 });
 
 describe('concat', () => {

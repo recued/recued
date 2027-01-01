@@ -22,7 +22,6 @@
 
 import {
   engagementSubjectHash,
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_EMAIL_MESSAGE_FIELDS,
   type ConnectionRecord,
@@ -122,10 +121,8 @@ export class SalesforceEmailMessageEngagementReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceEmailMessageEngagementSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildEmailMessageEngagementSoql(cursor, pageLimit);
+    const soql = buildEmailMessageEngagementSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -273,7 +270,6 @@ export class SalesforceEmailMessageEngagementReconciler {
 
 export const buildEmailMessageEngagementSoql = (
   cursor: number,
-  limit: number,
 ): string => {
   const fields = SALESFORCE_EMAIL_MESSAGE_FIELDS.join(', ');
   const baseClauses = [`SELECT ${fields}`, `FROM EmailMessage`];
@@ -281,7 +277,6 @@ export const buildEmailMessageEngagementSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

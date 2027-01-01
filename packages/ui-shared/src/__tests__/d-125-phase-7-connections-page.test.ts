@@ -14,6 +14,7 @@ import {
   OAUTH_CLOUD_CALLBACK_URL,
   SALESFORCE_OAUTH_TOKEN_URL_SANDBOX,
 } from '@recued/contracts';
+import { connectionViewFromRow } from '@recued/contracts';
 import {
   renderConnectionsPage,
   CONNECTIONS_PAGE_STYLES,
@@ -54,6 +55,17 @@ const baseState = (overrides?: Partial<ConnectionsPageState>): ConnectionsPageSt
 });
 
 describe('D-125 P7.1 — list view', () => {
+  it('names the same accounts with their current service addresses when an old row is restored', () => {
+    const connections = ([['RunPod', 'https://rest.runpod.io'], ['HubSpot', 'https://api.hubapi.com']] as const).map(
+      ([display_name, base_url]) => connectionViewFromRow({
+        pk: 'api:' + display_name, kind: 'api', name: display_name.toLowerCase(), display_name,
+        config_json: JSON.stringify({ base_url }), auth_ciphertext: 'opaque', enrolled_at: 1, updated_at: 1,
+      }));
+    const html = renderConnectionsPage(baseState({ connections }));
+    for (const word of ['RunPod', 'HubSpot', 'https://api.runpod.io', 'https://api.hubapi.com']) expect(html).toContain(word);
+    expect(html).not.toContain('https://rest.runpod.io');
+  });
+
   it('renders three kind groups with their counts', () => {
     const html = renderConnectionsPage(baseState());
     expect(html).toContain('API (2)');

@@ -10,7 +10,9 @@
 // They are HERE rather than in `chat-orchestrator` because the recall backend
 // needs the parser and must not depend on the orchestrator to get it.
 
-import { TIER1_CLASSIFICATIONS, type Tier1ToolName } from '@recued/contracts';
+import {
+  answerWithoutSecrets, callWithoutSecrets, NEW_SECRET_SHOWN_MS, TIER1_CLASSIFICATIONS, type ChatToolCall, type Tier1ToolName,
+} from '@recued/contracts';
 
 /** The searchable body of a `role: 'tool'` row.
  *
@@ -89,6 +91,35 @@ export const toolResultFromRow = (content: string): Record<string, unknown> | un
   } catch {
     return undefined;
   }
+};
+
+/** D-443 (2026-12-31) — a row as everybody reads it, the owner's page, the model and its search: for a day as it is, after that
+ *  without the passwords and keys in what the call took and got back. The conversation keeps the row itself, sealed, until it is
+ *  deleted. Every other character stays, so the row reads back as before (`toolCallArgsFromRow`, `toolResultFromRow`). */
+export const toolRowAsRead = (content: string, ts: number, now: number = Date.now()): string => {
+  const name = now - ts < NEW_SECRET_SHOWN_MS ? undefined : toolNameFromRow(content);
+  if (name === undefined) return content;
+  const hide = (text: string): string => String(answerWithoutSecrets(text, name));
+  const rest = content.slice(name.length);
+  if (rest.startsWith(': ')) return `${name}: ${hide(rest.slice(2))}`;
+  if (!rest.startsWith('(')) return content;
+  if (rest.endsWith(')') && isJson(rest.slice(1, -1))) return `${name}(${hide(rest.slice(1, -1))})`;
+  // A row of before calls had two holds both. ⛔ Its arguments end where they are JSON: a text in them can hold the same signs.
+  for (let end = rest.indexOf('): '), tries = 0; end !== -1 && tries < 50; end = rest.indexOf('): ', end + 1), tries += 1) {
+    if (isJson(rest.slice(1, end))) return `${name}(${hide(rest.slice(1, end))}): ${hide(rest.slice(end + 3))}`;
+  }
+  return `${name}${hide(rest)}`;
+};
+/** …and the calls that an answer lists, each with what it took. */
+export const toolCallsAsRead = (calls: ChatToolCall[], ts: number, now: number = Date.now()): ChatToolCall[] =>
+  now - ts < NEW_SECRET_SHOWN_MS ? calls : calls.map((call) => {
+    // A row is read as it was written: an old one may lack what a call has today.
+    if (typeof call?.args !== 'object' || call.args === null || Array.isArray(call.args)) return call;
+    const args = callWithoutSecrets(call.args as Record<string, unknown>, call.tool_name);
+    return args === call.args ? call : { ...call, args };
+  });
+const isJson = (text: string): boolean => {
+  try { JSON.parse(text); return true; } catch { return false; }
 };
 
 /** Is this row's tool a READ, and therefore its stored result a snapshot?

@@ -141,12 +141,19 @@ function findLanguage(content: string): string | undefined {
 }
 
 /** The caller handles relevance, comment reads and daily AI budgets. This only tests the supplied evidence. */
-export function evaluateCriteria(c: GrowthOpportunity, rules: GrowthCriteria, now: number, preliminary = false) {
+export function evaluateCriteria(c: GrowthOpportunity, rules: GrowthCriteria, now: number, preliminary = false, checks?:string[]) {
   const reasons: string[] = [];
   const reject = { accepted: false, bonus: 0, reasons: [] as string[] };
-  const matches = (mode: GrowthPreference | undefined, fact: boolean | undefined, reason: string) => {
-    if (mode === 'require') return fact === true;
-    if (mode === 'exclude') return fact === false;
+  const matches = (mode: GrowthPreference | undefined, fact: boolean | undefined, reason: string, detail=reason) => {
+    if (mode === 'require' || mode === 'exclude') {
+      const pass=fact===(mode==='require');
+      // Only the owner's discovery report gets the rule trace. Ranking and model input stay unchanged.
+      if (checks) {
+        const label=mode==='require'?'Required':'Excluded';
+        checks.push((pass?'Passed':fact===undefined?'Could not verify':'Filtered')+' · '+label+' · '+detail);
+      }
+      return pass;
+    }
     if (mode === 'prefer' && fact === true) reasons.push(reason);
     return true;
   };
@@ -175,7 +182,9 @@ export function evaluateCriteria(c: GrowthOpportunity, rules: GrowthCriteria, no
       const count = issue?.comments;
       const within=count!==undefined && Number.isSafeInteger(count) && count>=0
         ? count>=(rules.minReplies??0) && (rules.maxReplies===undefined || count<=rules.maxReplies) : undefined;
-      if (!matches(rules.repliesMode??'require',within,'Replies in the range you prefer')) return reject;
+      const range=rules.minReplies===undefined?'at most '+rules.maxReplies
+        : rules.maxReplies===undefined?'at least '+rules.minReplies:rules.minReplies+'–'+rules.maxReplies;
+      if (!matches(rules.repliesMode??'require',within,'Replies in the range you prefer', 'Replies · '+range)) return reject;
     }
     for (const key of facts) {
       const mode = rules[key];

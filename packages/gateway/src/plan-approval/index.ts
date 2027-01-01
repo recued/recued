@@ -88,6 +88,7 @@ import type {
   ChatPlanWithdrawal,
   ToolEntry,
 } from '@recued/contracts';
+import { planGroupField } from '@recued/contracts';
 
 /** § A.11 — stable content hash of dispatch args. SHA-256 over a
  *  canonical-key JSON serialisation; first 16 hex chars (96-bit
@@ -347,6 +348,8 @@ export interface PlanApprovalStore {
   /** D-177 §N.15.9 — the hold was kept for its round's one approval: a still-proposed plan held by
    * `run_id` gets `hold.group`. `undefined` for a plan gone; any other is returned as it is. */
   setHoldGroup?(plan_id: string, run_id: string, group: string): MaybePromise<ChatPlanProposal | undefined>;
+  /** D-433 — the lines of a reply's card (`ChatPlanProposal.hold.card`), answered or not, in the order they were asked. */
+  listCard?(session_id: string, card: string): MaybePromise<ReadonlyArray<ChatPlanProposal>>;
   /** D-329 — the hold expired unanswered: cancel the still-proposed plan and stamp
    * `hold.lapsed_at`. A plan already resolved, or held by another run, is returned as it is. */
   lapseHold?(plan_id: string, run_id: string, lapsed_at: number): MaybePromise<ChatPlanProposal | undefined>;
@@ -430,6 +433,7 @@ export interface SynchronousPlanApprovalStore extends PlanApprovalStore {
   unlinkHold(plan_id: string, run_id: string): ChatPlanProposal | undefined;
   findByHoldRun(run_id: string): ChatPlanProposal | undefined;
   setHoldGroup(plan_id: string, run_id: string, group: string): ChatPlanProposal | undefined;
+  listCard(session_id: string, card: string): ReadonlyArray<ChatPlanProposal>;
   lapseHold(plan_id: string, run_id: string, lapsed_at: number): ChatPlanProposal | undefined;
   replaceHold(plan_id: string, run_id: string, replaced_at: number, withdrawn?: ChatPlanWithdrawal): ChatPlanProposal | undefined;
   goUnstopped(plan_id: string, run_id: string, went_at: number): ChatPlanProposal | undefined;
@@ -608,9 +612,19 @@ export const createPlanApprovalStore = (): SynchronousPlanApprovalStore => {
     const existing = byPlanId.get(plan_id);
     if (!existing) return undefined;
     if (existing.status !== 'proposed' || existing.hold?.run_id !== run_id) return existing;
-    const next: ChatPlanProposal = { ...existing, hold: { ...existing.hold, group } };
+    const next: ChatPlanProposal = { ...existing, hold: { ...existing.hold, ...planGroupField(group) } };
     byPlanId.set(plan_id, next);
     return next;
+  };
+
+  const listCard = (session_id: string, card: string): ReadonlyArray<ChatPlanProposal> =>
+    [...byPlanId.values()].filter((plan) => plan.session_id === session_id && plan.hold?.card === card)
+      .sort((a, b) => a.created_at - b.created_at);
+
+  /** A member of a round's group, or a line of a card, stays in it however it ended. */
+  const groupOf = (hold: NonNullable<ChatPlanProposal['hold']>): { readonly card?: string; readonly group?: string } => {
+    const key = hold.card ?? hold.group;
+    return key === undefined ? {} : planGroupField(key);
   };
 
   const lapseHold = (
@@ -625,8 +639,7 @@ export const createPlanApprovalStore = (): SynchronousPlanApprovalStore => {
       ...existing,
       status: 'cancelled',
       resolved_at: lapsed_at,
-      // A lapsed member of a round's group stays in its group's card.
-      hold: { run_id, lapsed_at, ...(existing.hold.group !== undefined ? { group: existing.hold.group } : {}) },
+      hold: { run_id, lapsed_at, ...groupOf(existing.hold) },
     };
     byPlanId.set(plan_id, next);
     return next;
@@ -644,7 +657,7 @@ export const createPlanApprovalStore = (): SynchronousPlanApprovalStore => {
     const next: ChatPlanProposal = { ...existing, status: 'cancelled', resolved_at: replaced_at,
       hold: {
         run_id, replaced_at, ...(withdrawn !== undefined ? { withdrawn } : {}),
-        ...(existing.hold.group !== undefined ? { group: existing.hold.group } : {}),
+        ...groupOf(existing.hold),
       } };
     byPlanId.set(plan_id, next);
     return next;
@@ -801,6 +814,7 @@ export const createPlanApprovalStore = (): SynchronousPlanApprovalStore => {
     unlinkHold,
     findByHoldRun,
     setHoldGroup,
+    listCard,
     lapseHold,
     replaceHold,
     goUnstopped,

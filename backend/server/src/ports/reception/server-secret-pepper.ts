@@ -42,6 +42,7 @@
 
 import { createHash, createHmac, hkdfSync } from 'node:crypto';
 import { deriveSubDEK } from '@recued/crypto';
+import { visitorAddress } from '@recued/server-tls';
 
 /** Byte length of the pepper. 32 bytes ⇒ 256 bits ⇒ matches the
  *  HMAC-SHA256 key length + matches the HKDF info-derivation output
@@ -135,8 +136,8 @@ export const hashSourceIpEndpointScoped = (
 };
 
 /** § A.16.1 — server-wide HKDF over the visitor source IP. Same visitor
- *  at *any* endpoint produces the *same* hash; only used when
- *  cross-endpoint analytics opt-in (§ A.16.4) is on. */
+ *  at *any* endpoint produces the *same* hash: what the rate limits count
+ *  by. Over IPv6 a visitor has a whole /64 to write from, so that is one. */
 export const hashSourceIpServerWide = (ip: string, pepper: Buffer): string => {
   if (pepper.length !== RECEPTION_PEPPER_BYTE_LENGTH) {
     throw new Error(
@@ -148,7 +149,7 @@ export const hashSourceIpServerWide = (ip: string, pepper: Buffer): string => {
   }
   const hashBytes = hkdfSync(
     'sha256',
-    Buffer.from(ip, 'utf8'),
+    Buffer.from(visitorAddress(ip), 'utf8'),
     pepper,
     Buffer.from(SERVER_WIDE_IP_INFO, 'utf8'),
     RECEPTION_PEPPER_BYTE_LENGTH,

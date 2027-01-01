@@ -155,6 +155,8 @@ describe('OWNER-default-only sensitive surfaces (D-187 slice 3b)', () => {
       'core.work-entity.asset.create',
       'core.work-entity.asset.delete',
       'core.work-entity.asset.update',
+      'core.work-entity.campaign.decide',
+      'core.work-entity.campaign.review',
       // Slice 1 — the Tier-1 `work.create` writes. Same posture as the READ
       // below and `core.memory.write` above: owner-on, door-off. Per KIND, so
       // granting a door "may add notes" never also grants "may commit me".

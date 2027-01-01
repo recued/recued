@@ -240,7 +240,6 @@ export const deliverSellerCustomerClaimEmail = async (input: {
   }
 
   try {
-    const expiresAt = new Date(input.public_claim.expires_at).toISOString();
     const sent = await input.deps.sendClaimMail({
       instance_id: instanceId,
       to: input.email,
@@ -251,7 +250,7 @@ export const deliverSellerCustomerClaimEmail = async (input: {
         'Open this one-time link to claim your access:',
         input.public_claim.claim_url,
         '',
-        `This link expires at ${expiresAt} and can be used once.`,
+        'This link works once, for 24 hours.',
         'The claim page will show your access token and connection settings once.',
       ].join('\n'),
     });

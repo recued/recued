@@ -8,8 +8,9 @@ import { aiPlan } from '../flow-ai-plan.js';
 import { caseStarts, offersCaseSteps } from '../flow-case-options.js';
 import { flowDiagram } from '../flow-diagram.js';
 import { readFlowSource, type FlowCall, type FlowSource } from '../flow-model.js';
-import { recordedOutcome, ruleActivity } from '../flow-run-history.js';
+import { recordedOutcome, ruleActivity, runFlow } from '../flow-run-history.js';
 import { plannedFlow } from '../flow-plan.js';
+import { flowTimer } from '../flow-starts.js';
 
 const dish = (name: string): Dish => ({
   dish_id: `dsh_${name}`, recipe_id: name, publisher_id: 'recued-core', name,
@@ -38,6 +39,32 @@ describe('Automation flow', () => {
     expect(recordedOutcome('succeeded').items).toContain('not recorded');
     expect(recordedOutcome('awaiting_approval', tally).title).toBe('Waiting for approval');
     expect(recordedOutcome('failed', tally).title).toBe('Failed');
+  });
+
+  it('says in words what a run changed and what it did without asking', async () => {
+    const call = (async () => ({ run: {
+      audit: { run_id: 'r1', recipe_id: orders.recipe_id, status: 'succeeded', started_at: 1 },
+      gateway: { per_call_trace: [] }, approvals: { checkpoints: [] },
+      made_or_changed: [{ action: 'changed', operation_id: 'acme/shop-orders.order.void' }],
+      preapproved: [{ op: 'mail-send' }, { op: 'something_else' }],
+    } })) as unknown as FlowCall;
+    const { steps } = await runFlow(call, source, { run_id: 'r1' });
+    expect(steps.at(-1)!.facts).toEqual(expect.arrayContaining([
+      'Changed · Void order · Shop Orders', 'Pre-approved · Send an email', 'Pre-approved · Something else',
+    ]));
+  });
+
+  it('names each call of a run by what it does, an older one by its technical name', async () => {
+    const made = { decision: 'allowed', verdict: 'succeeded', ingredient: 'books' };
+    const call = (async () => ({ run: {
+      audit: { run_id: 'r1', recipe_id: orders.recipe_id, status: 'succeeded', started_at: 1 }, approvals: { checkpoints: [] },
+      gateway: { per_call_trace: [{ ...made, tool: 'books', operation: 'invoice.void', does: 'Void invoice · Books', dispatched_at: 2 },
+        { ...made, tool: 'fetch_old_order', dispatched_at: 3 }] },
+    } })) as unknown as FlowCall;
+    const { steps } = await runFlow(call, source, { run_id: 'r1' });
+    expect(steps.slice(1, 3).map(({ title, facts }) => [title, facts![0]])).toEqual([
+      ['Void invoice · Books', 'books / invoice.void'], ['Fetch old order', 'books'],
+    ]);
   });
 
   it('sends the owner from a rule without a linked run to the runs of its workflow', () => {
@@ -274,5 +301,26 @@ describe('D-432 — another automation in the way, on the step it is about', () 
       expect(warned(older.source!.warnings)).toEqual([]);
     }
     expect(warned((await read(() => { throw new Error('busy'); })).source!.warnings)).toEqual(['Could not check whether another automation works on the same things. Refresh to try again.']);
+  });
+});
+
+describe('a timer that runs once a day', () => {
+  it('ran today: its next run is tomorrow', async () => {
+    const at = (day: string, clock: string): number => Date.parse(`2026-10-${day}T${clock}:00-07:00`);
+    const daily = { recipe_id: orders.recipe_id, metadata: { name: 'Orders' }, auto_run: { interval_ms: 3_600_000 }, steps: [],
+      trigger_steps: [{ id: 'morning', op: 'core.watch.time', args: { start_hour: 8, end_hour: 10, once_a_day: true } }] };
+    const timer = { recipe_id: orders.recipe_id, dish_id: orders.dish_id, recipe_name: 'Orders', enabled: true, auto_disabled: false,
+      interval_ms: 3_600_000, next_run_at: at('05', '09:20'), consecutive_failures: 0 } as unknown as FlowSource['timers'][number];
+    const next = async (last_runs?: object): Promise<number | null> => {
+      const answers: Record<string, unknown> = { 'dishes.list': { dishes: [orders], ...(last_runs && { last_runs }) },
+        'triggers.list': { triggers: [] }, 'schedules.list': { schedules: [] }, 'auto_run.list': { entries: [timer] }, 'recipe.get': { recipe: { recipe: daily } } };
+      const call = (async (method: string) => {
+        if (!(method in answers)) throw new RpcError('unknown_method', method);
+        return answers[method];
+      }) as FlowCall;
+      return flowTimer((await readFlowSource({ section: 'dishes', id: orders.dish_id }, call, 'America/Los_Angeles'))!, timer).at;
+    };
+    expect(await next()).toBe(at('05', '09:20'));
+    expect(await next({ [orders.dish_id]: { run_id: 'r1', started_at: at('05', '08:20'), commit_status: 'succeeded' } })).toBe(at('06', '08:20'));
   });
 });

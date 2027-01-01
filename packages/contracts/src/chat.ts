@@ -3664,8 +3664,8 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
     description:
       'Read the user\'s goals: an outcome by a date that their automations work toward, such as everything customers owe being paid by 31 January. '
       + 'Gives each goal, where it stands and what Recued did on it; the numbers Recued can measure a goal by, the automations that can serve one, and what Recued can be let read for one. '
-      + 'Call it when they ask how a goal is going, and before `goal.start`. '
-      + 'What they want one to know, you pass on with `goal.tell`. Only they change a goal or end it, on its own page: give them its `page`, never a second goal instead.',
+      + 'Call it when they ask how a goal is going, which automations they have, what runs by itself or whether something is looked after, and before `goal.start`. '
+      + 'What they want one to know, or where it may look, you pass on with `goal.tell`. Only they change a goal or end it, on its own page: give them its `page`, never a second goal instead.',
     arg_schema: {
       type: 'object',
       properties: {
@@ -3707,7 +3707,10 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
         way: { type: 'string', enum: ['up', 'down'], description: 'With `target`: `down` when the number has to fall to it (money owed), `up` when it has to rise.' },
         automations: { type: 'array', items: { type: 'string' }, description: 'The `id`s from `goal.read` of the automations whose work already serves it, and no others. Leave it out when none does, and tell them so.' },
         waits_on: { type: 'string', description: 'With `yes_no` and no `automations`: who else has to pay, sign, send or answer something before it is done, and what the user said about them, in their language ("the landlord, Dana Fischer, who stopped answering in December"). Never the user, nobody who only receives what the user sends, and nobody who only gives them something that goes in with it, such as the reference for their application: that is still their own work.' },
-        may_use: { type: 'array', items: { type: 'string' }, description: 'What Recued reads by itself when it works on it: `id`s from `may_use` in `goal.read`, only what this goal needs. Left out, what its number and automations work with already; with neither, name it: `mail` to write to somebody and read what they answer.' },
+        // 2026-12-31 (D-419 §5.13; the owner: "owner can easily specific the scope in the prompt") — what the AI chose by itself was
+        //   the mail alone, or nothing at all: "only what this goal needs" asks it to guess what it cannot see.
+        may_use: { type: 'array', items: { type: 'string' }, description: 'Where the user said to look for it ("look in my mail and my files"): the `id`s of what they named, from `may_use` in `goal.read`, never your own choice. "Look in my files too" is `files` alone: what its number and automations work with, and their mail, Recued adds by itself. `everything` only when they said to look everywhere. Leave it out when they named nothing: where its number and automations show nowhere to look, the goal then reads everything but the web.' },
+        may_not_use: { type: 'array', items: { type: 'string' }, description: 'Where they said it must not look, by the same `id`s. "Only my mail" is `mail` in `may_use` and `everything` here.' },
         turns_a_day: { type: 'integer', description: 'The most AI turns a day Recued works on it, only when they gave a number. 10 when left out.' },
         past_turns: { type: 'string', enum: ['ask', 'keep_going'], description: 'Past those turns: `ask` whether to go on, when left out, or `keep_going`, only when they said not to ask.' },
         works: { type: 'boolean', description: '`false` only when they want it watched and nothing done on it. Leave it out otherwise.' },
@@ -3722,9 +3725,9 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
   'goal.tell': {
     name: 'goal.tell',
     description:
-      'Pass on to one of the user\'s goals what they want it to know: a fact that stands nowhere, an answer it waits for, how they want something done ("Acme only pays after a phone call", "our broker is Dana at Hill & Co"). '
+      'Pass on to one of the user\'s goals what they want it to know: a fact that stands nowhere, an answer it waits for, how they want something done ("Acme only pays after a phone call", "our broker is Dana at Hill & Co"), or where to look ("look in my files too"). '
       + 'A goal reads nothing you save elsewhere, such as in memory. '
-      + 'It does not change the goal: for its number, its date, its automations or what it may use, give them its `page`. '
+      + 'It does not change its number, its date or its automations: for those, give them its `page`. '
       + 'Call `goal.read` first for its `id`, then this. \u26a0 Calling it tells the goal nothing yet: Recued shows them the whole text, every time, and passes it on with their yes. '
       + 'So never ask in words whether to pass it on, and never say it was before that.',
     arg_schema: {
@@ -3733,6 +3736,8 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
       properties: {
         goal: { type: 'string', description: 'The goal\'s `id` in `goal.read`.' },
         text: { type: 'string', description: 'What to tell it, in at most 1,000 characters: what the user said, in their language, clear to somebody who has not read this chat. Nothing they did not say, and nothing the goal was told before.' },
+        may_use: { type: 'array', items: { type: 'string' }, description: 'When they want it to look somewhere it does not read yet: the `id`s of what they named, from `may_use` in `goal.read`. "Look in my files too" is `files` alone: what it reads already stays. `everything` only when they said to look everywhere. The `text` alone opens nothing.' },
+        may_not_use: { type: 'array', items: { type: 'string' }, description: 'When it must not look somewhere any more, by the same `id`s. "Only my mail from now on" is `mail` in `may_use` and `everything` here.' },
       },
       additionalProperties: false,
     },
@@ -4579,6 +4584,9 @@ export interface ChatPlanProposal {
    *  `group` — D-177 §N.15.9 (Q7): the round of the owner's chat whose held writes of one kind
    *  were kept and asked once, by a key the server gives the round. The cards of one group are
    *  one card, and answering it answers each of them. Absent for a write asked on its own.
+   *  `card` — D-433: the one approval of everything a reply asked for, of any kind, by a key the server gives the reply
+   *  (`planGroupField`). Its lines are one card too, and each can be answered alone: a yes or a no to this plan is this
+   *  line's. Never beside `group`, so an app that does not know it shows each change by itself, and answers that one.
    *  `replaced_at` — D-343 (the owner, 2026-11-14): a newer version of the same call was proposed
    *  in the conversation before this one was answered (a day's record changed while the owner
    *  talked it over), so it was withdrawn with nothing run: no one said no.
@@ -4589,7 +4597,7 @@ export interface ChatPlanProposal {
    *  approved it (§3.6): its card, its conversation and its records never say they did. */
   hold?: {
     run_id: string; lapsed_at?: number; replaced_at?: number; withdrawn?: ChatPlanWithdrawal; always_allow?: string;
-    always_allow_note?: string; group?: string; unstopped_at?: number;
+    always_allow_note?: string; group?: string; card?: string; unstopped_at?: number;
   };
   /** D-329 — how the owner knows the records `args` names, by their names as they were when
    *  it was proposed (an approval's `value_labels`). Display only: `args` is what runs. */
@@ -4607,6 +4615,12 @@ export interface ChatPlanProposal {
    *  them; a change of the summary alone keeps them. */
   memory_conflicts?: readonly MemorySaveConflict[];
 }
+
+/** D-433 — how a card's key begins. It is kept where a round's group is, so a store needs no field of its own for it. */
+export const CHAT_CARD_KEY = 'card:';
+/** What a stored group key says of its plan's hold: a reply's card (D-433), or a round's group (D-177 §N.15.9). */
+export const planGroupField = (key: string): { readonly card: string } | { readonly group: string } =>
+  key.startsWith(CHAT_CARD_KEY) ? { card: key } : { group: key };
 
 /** D-336 slice Q — what a completed held write made: the contact `contact.write` added (its
  *  `target_id` and name, as its result gave them), or the note `memory.write` saved. Kept on the

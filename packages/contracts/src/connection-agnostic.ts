@@ -391,10 +391,8 @@ export const crmFieldPackTypeConforms = (
  *  directly (not via `buildConnectionVendorEntity`): the source schemas are already
  *  shape-validated by the composition + entity-schema validators at decompose time,
  *  and only `vendor` / `entity` / `crm_alias` / `engagement` / `meta_fields` are
- *  consumed by the registry readers (the registry vendor-id regex also rejects the
- *  hyphenated vendor ids the decomposer legitimately emits, e.g. `google-contacts`).
- *  The result is an ephemeral per-install registry, never the module-level
- *  boot-validated one. */
+ *  consumed by the registry readers. The result is an ephemeral per-install
+ *  registry, never the module-level boot-validated one. */
 export const vendorEntitiesFromComposition = (
   schemas: ReadonlyArray<EntitySchemaIngredientInput>,
 ): ConnectionVendorEntity[] => {

@@ -11,8 +11,8 @@
  *
  *  Ordering: this MUST run AFTER the bespoke vendor boots (`composeVendorSubstrate`)
  *  so `bespokeScopes` captures every hb/sf `(vendor, entity)` and we never
- *  double-drive one (the bespoke reconcilers carry vendor-specific incremental
- *  filters + webhook acceleration the generic full-walk poll deliberately doesn't).
+ *  double-drive one (the bespoke reconcilers know their vendor's own ways to ask for
+ *  what changed and what was removed, and its webhooks; the generic one reads any CRM).
  *
  *  Spec: internal design notes (MS4). */
 
@@ -48,14 +48,17 @@ export interface WireCanonicalCrmReconciliationInput {
   lookupConnection: ConnectionLookup;
   /** Canonical poll deps — `executorConfig` / `profiles` / `audit` /
    *  `contractScan` / the live vendor registry — injected into every generic
-   *  reconciler so its `listUpdatedSince` runs the gated + audited canonical poll. */
+   *  reconciler, whose every request is a gated + audited canonical poll. */
   pollDeps: CanonicalPollDeps;
-  /** The incremental seam — `mirror.listSnapshotHashes`. Lets each full-walk
-   *  reconciler skip unchanged records (see `buildCanonicalCrmReconciler`). */
+  /** What the copy holds, by target id — `mirror.listSnapshotHashes`. A reading of the
+   *  whole list compares with it (see `buildCanonicalCrmReconciler`). */
   getPriorHashes: (scope: EnrichmentScope) => Map<string, string>;
   /** The LIVE merged vendor registry (built-ins + installed CRM packs), resolved
    *  per scan so a runtime pack install is reflected. */
   resolveRegistry: () => ReadonlyArray<ConnectionVendorEntity>;
+  /** Joins what runs right after a pack is installed or updated (`AppContext.registerWorkEntitySourceReconcilerRef`), so
+   *  that a CRM is read from then on. Absent: from the next save of its connection, or the next start. */
+  registerReconciler?: ((fn: (connection_name: string) => void) => void) | undefined;
   /** Wall-clock threaded into the reconcilers (tests pin it). */
   now?: () => number;
 }
@@ -115,6 +118,7 @@ export const wireCanonicalCrmReconciliation = (
 
   // Boot scan — every already-enrolled api connection.
   for (const row of connectionStore.list({ kind: 'api' })) registerForConnection(row.name);
+  input.registerReconciler?.(registerForConnection);
 
   // Future enrollments — a newly-bound CRM connection gets its generic tasks. The
   // bespoke-vendor filter (`bespokeScopes` + the per-vendor `crm_alias` match) makes

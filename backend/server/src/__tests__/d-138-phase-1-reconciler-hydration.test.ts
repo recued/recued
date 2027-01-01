@@ -28,7 +28,7 @@ describe('D-138 P1 — HubSpot contact reconciler', () => {
       hubspot_owner_id: '1234',
       associatedcompanyid: 'co-9',
       notes_last_contacted: '1700000000000',
-      hs_lastmodifieddate: '1700000000000',
+      lastmodifieddate: '1700000000000',
       phone: '(415) 555-1234',
       address: '123 Main St.',
       city: 'Springfield',

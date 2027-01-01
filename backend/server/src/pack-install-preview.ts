@@ -155,13 +155,17 @@ const isConstraining = (recipe: RecipeDefinition, opCount: number): boolean => {
  *
  *  ⛔ ONE STEP NOBODY CAN PLACE MAKES THE WHOLE RECIPE UNKNOWN. It used to be left out
  *  and the rest answered for it, so "read the mail, then call an action nobody has
- *  heard of" was a reading. */
+ *  heard of" was a reading.
+ *
+ *  D-437 — an import may do what it saves with, which none of its steps says. */
 export const recipeTopRisk = (
   recipe: RecipeDefinition,
   lookups: RecipeRiskLookups,
 ): OperationRiskTier | null => {
   let top: OperationRiskTier = 'read';
-  for (const step of [...(recipe.prefetch_steps ?? []), ...(recipe.steps ?? []), ...(recipe.trigger_steps ?? [])]) {
+  const save = recipe.output?.import?.save;
+  for (const step of [...(recipe.prefetch_steps ?? []), ...(recipe.steps ?? []), ...(recipe.trigger_steps ?? []),
+    ...(save !== undefined ? [{ op: save }] : [])]) {
     const risk = stepRisk(step as unknown as Record<string, unknown>, lookups);
     if (risk === null) return null;
     if (risk !== undefined && RISK_RANK[risk] > RISK_RANK[top]) top = risk;

@@ -854,11 +854,11 @@ describe('seller customers', () => {
     const noEmail = store.upsertCustomer(customerInput());
 
     expect(noEmail.email).toBeNull();
-    expect(store.findCustomerBySource({
+    expect(store.listCustomersBySource({
       lifecycle_source: 'stripe',
       source_customer_id: 'cus_1',
       door_id: 'door_mcp',
-    })?.customer_id).toBe('cust_1');
+    }).map((row) => row.customer_id)).toEqual(['cust_1']);
 
     const withEmail = store.upsertCustomer(customerInput({
       customer_id: 'cust_1',
@@ -932,11 +932,72 @@ describe('seller customers', () => {
 
     expect(store.getCustomer('cust_1')).toEqual(original);
     expect(store.getCustomer('cust_replacement')).toBeNull();
-    expect(store.findCustomerBySource({
+    expect(store.listCustomersBySource({
       lifecycle_source: 'stripe',
       source_customer_id: 'cus_rehomed',
       door_id: 'door_mcp',
-    })).toBeNull();
+    })).toEqual([]);
+  });
+
+  describe('D-443 — what one buyer can hold on one door', () => {
+    const access = (customer_id: string, over: Partial<Parameters<SellerStore['upsertCustomer']>[0]> = {}) =>
+      store.upsertCustomer(customerInput({ customer_id, contract_id: `ct_${customer_id}`, ...over }));
+    const ids = () => store.listCustomersBySource({
+      lifecycle_source: 'stripe', source_customer_id: 'cus_1', door_id: 'door_mcp',
+    }).map((row) => row.customer_id);
+
+    beforeEach(() => {
+      store.upsertTier(tierInput());
+      store.upsertTier(tierInput({ tier_id: 'tier_pro', entitlement_key: 'pro', display_name: 'Pro' }));
+    });
+
+    it('one access per subscription, open or closed, the newest first', () => {
+      access('old', { external_subscription_id: 'sub_1', access_state: 'closed' });
+      access('new', { external_subscription_id: 'sub_2', now: NOW + 1 });
+      // Made in the same moment: the later one still comes first.
+      access('newest', { external_subscription_id: 'sub_3', now: NOW + 1 });
+      expect(ids()).toEqual(['newest', 'new', 'old']);
+      expect(() => access('again', { external_subscription_id: 'sub_1' }))
+        .toThrow("subscription 'sub_1' already has its access, customer_id 'old'");
+      expect(ids()).toHaveLength(3);
+    });
+
+    it('without a subscription, one open access per package', () => {
+      access('week');
+      expect(() => access('twin')).toThrow("stripe/door_mcp/cus_1 already has an open access to 'Basic', customer_id 'week'");
+      access('pro', { tier_id: 'tier_pro' });
+      expect(() => access('pro', { tier_id: 'tier_basic' })).toThrow("already has an open access to 'Basic'");
+      access('week', { access_state: 'closed' });
+      access('second');
+      // …so a closed one can't come back beside it either.
+      expect(() => access('week')).toThrow(SellerStoreConflictError);
+      // A subscription's own access to the same package is another purchase.
+      access('plan', { external_subscription_id: 'sub_1' });
+      expect(ids()).toHaveLength(4);
+    });
+
+    it('an access takes its subscription once and keeps it', () => {
+      access('one');
+      expect(access('one', { external_subscription_id: 'sub_1' }).external_subscription_id).toBe('sub_1');
+      expect(access('one', { source_status: 'active' }).external_subscription_id).toBe('sub_1');
+      for (const external_subscription_id of ['sub_2', null]) {
+        expect(() => access('one', { external_subscription_id }))
+          .toThrow("customer_id 'one' belongs to subscription 'sub_1' and cannot be moved to another");
+      }
+    });
+
+    it('⛔ the database holds the same two rules, for a write that does not go through the store', () => {
+      access('plan', { external_subscription_id: 'sub_1' });
+      access('week');
+      const copy = (customer_id: string, from: string) => db.prepare(`
+        INSERT INTO seller_customers (customer_id, lifecycle_source, source_customer_id, door_id, tier_id, contract_id,
+          external_subscription_id, access_state, created_at, updated_at)
+        SELECT ?, lifecycle_source, source_customer_id, door_id, tier_id, contract_id,
+          external_subscription_id, access_state, created_at, updated_at FROM seller_customers WHERE customer_id = ?
+      `).run(customer_id, from);
+      expect(() => copy('plan_2', 'plan')).toThrow(/UNIQUE constraint failed/);
+      expect(() => copy('week_2', 'week')).toThrow(/UNIQUE constraint failed/);
+    });
   });
 
   it('allows one email to appear on multiple source-qualified customers', () => {

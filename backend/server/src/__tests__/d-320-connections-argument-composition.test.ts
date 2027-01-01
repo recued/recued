@@ -245,7 +245,7 @@ describe('D-320 ruling 20 — the composed chat wire offers a vendor-neutral fam
         },
       })) as never,
       getExecutorConfig: vi.fn(() => ({
-        manifests: new Map([[CATALOG, { ...CATALOG_MANIFEST, operations: { 'deal.search': { risk_tier: 'read' } } }]]),
+        manifests: new Map([[CATALOG, { ...CATALOG_MANIFEST, operations: { 'deal.search': { risk_tier: 'read' } }, surfaces: { api: { search_style: 'hubspot_search' } } }]]),
       })) as never,
     });
     const deps = createChatOrchestratorMock.mock.calls.at(-1)![0] as unknown as {

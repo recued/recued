@@ -1,11 +1,16 @@
-/** D-201 Slice 5B2B2B2B — bounded trusted clock health.
+/** D-201 Slice 5B2B2B2B — the clock that tells a webhook message's age.
  *
- * Timestamp freshness cannot be authorized by Date.now() alone. This authority
- * probes one operator-pinned HTTPS origin with a random cache-busting query,
- * derives a bounded current-time estimate from its authenticated Date header,
- * and keeps that evidence only against a monotonic clock. Callers receive the
- * authority-derived time, not a boolean that would let them fall back to an
- * unverified local wall clock.
+ * It is the server's own unless its operator names another (owner, 2026-12-31).
+ * Stripe's and Paddle's own libraries go by the server's clock too, and a
+ * message that comes twice is dropped by its event number whatever the clock
+ * says. Before, only an outside clock counted; no installer named one, so no
+ * Stripe, Paddle or Slack message could arrive.
+ *
+ * With an outside one, this authority probes that operator-pinned HTTPS origin
+ * with a random cache-busting query, derives a bounded current-time estimate
+ * from its authenticated Date header, and keeps that evidence only against a
+ * monotonic clock. Callers receive the authority-derived time, not a boolean
+ * that would let them fall back to a clock the operator chose not to trust.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -50,7 +55,7 @@ export interface WebhookClockHealthAuthority {
 
 /** Resolve one immediately usable authority-derived epoch. Timestamped
  * profile adapters share this strict evidence check so a new vendor cannot
- * accidentally fall back to the process wall clock or accept stale evidence.
+ * accidentally go past the chosen clock or accept stale evidence.
  */
 export const readTrustedWebhookClockNow = async (
   authority: WebhookClockHealthAuthority,
@@ -168,7 +173,7 @@ const discardResponseBody = (response: Response): void => {
   }
 };
 
-/** Resolve the boot-pinned trust anchor. There is deliberately no default:
+/** Resolve the boot-pinned outside clock. There is deliberately no default:
  * enabling an outbound time dependency is an operator decision. */
 export const resolveWebhookClockAuthorityUrl = (
   raw: string | undefined,
@@ -461,4 +466,28 @@ export const createWebhookClockHealthAuthority = (
       }
     },
   });
+};
+
+/** The server's own clock. Nothing measures its error, so `maximum_error_ms` says 0. */
+export const createOwnWebhookClock = (
+  wallNow: () => number = Date.now,
+): WebhookClockHealthAuthority => Object.freeze({
+  async check(): Promise<WebhookClockHealthCheck> {
+    const now = safeClockRead(wallNow);
+    return now === null
+      ? unhealthy('probe_unavailable')
+      : { healthy: true, trusted_now_ms: now, maximum_error_ms: 0, checked_at: now };
+  },
+});
+
+/** The clock `RECUED_WEBHOOK_CLOCK_AUTHORITY_URL` asks for: the server's own when it names none. Null when it names one
+ * that can't be used: its operator wanted an outside clock, so the own one must not quietly stand in for it. */
+export const webhookClockFor = (
+  raw: string | undefined,
+): WebhookClockHealthAuthority | null => {
+  if (raw === undefined || raw.trim() === '') return createOwnWebhookClock();
+  const authorityUrl = resolveWebhookClockAuthorityUrl(raw);
+  return authorityUrl === null
+    ? null
+    : createWebhookClockHealthAuthority({ authorityUrl });
 };

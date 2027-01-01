@@ -27,6 +27,7 @@ import {
   answerParts, answerWords, displayText, formatCardValue, isPlainRecord, listNotice, listPage, readableTime, withoutTechnicalRows,
 } from '@recued/renderer';
 import { deliveryNote } from '../recipes/delivery-note.js';
+import { hidSecret, holdsSecret } from '../recipes/secret-in-result.js';
 import { callName } from './activity.js';
 
 export interface LateToolResult {
@@ -137,6 +138,8 @@ export interface ReadableToolResult {
   readonly message?: string;
   /** The body, pretty-printed when it parses; as written when it does not. */
   readonly raw: string;
+  /** A password or a key in it: still shown, or hidden, which Recued does once the row is a day old. */
+  readonly secret?: 'shown' | 'hidden';
 }
 
 const summaryFieldsOf = (value: unknown, chatChannels?: unknown): ResultField[] => {
@@ -203,6 +206,7 @@ export const readToolResult = (text: string): ReadableToolResult => {
     summary: summaryFieldsOf(inner, isPlainRecord(parsed) ? parsed.failed_channels : undefined),
     ...(message !== undefined ? { message } : {}),
     raw: JSON.stringify(parsed, null, 2),
+    ...(holdsSecret(parsed) ? { secret: 'shown' as const } : hidSecret(parsed) ? { secret: 'hidden' as const } : {}),
   };
 };
 

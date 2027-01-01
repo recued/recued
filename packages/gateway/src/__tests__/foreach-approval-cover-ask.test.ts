@@ -47,7 +47,7 @@ describe('the ask for a held foreach', () => {
         items: [item('dana@x.example'), item('priya@x.example'), item('omar@x.example')],
       },
     });
-    expect(title).toBe('Approve: mail-send, 3 items');
+    expect(title).toBe('Approve: Send an email, 3 items');
     expect(text).toContain('for 3 items (step send). One approval covers them all.');
     for (const to of ['dana@x.example', 'priya@x.example', 'omar@x.example']) {
       expect(text).toContain(to);
@@ -57,9 +57,20 @@ describe('the ask for a held foreach', () => {
     expect(text.trimEnd().endsWith('Approve all 3?')).toBe(true);
   });
 
+  // 2026-12-29: a call whose values were not recorded is listed by its action's id, which goes in words. A file's name can
+  // look like an id.
+  it('lists a call with nothing to show by its action in words, and leaves a file\'s name alone', () => {
+    const named = 'acme/cloud-drive.file.delete';
+    const { text } = ask({
+      tool_slug: named,
+      gathered: { items: [{ summary: named }, { summary: 'final/minutes.march.pdf' }], members: [{}, {}] },
+    });
+    expect(text).toContain('  1. Delete file · Cloud Drive\n  2. final/minutes.march.pdf\n');
+  });
+
   it('without the list, the count is an upper bound and is worded as one', () => {
     const { title, text } = ask({ foreach_cover: { total: 5 } });
-    expect(title).toBe('Approve: mail-send, up to 5 items');
+    expect(title).toBe('Approve: Send an email, up to 5 items');
     expect(text).toContain('for up to 5 items (step send). One approval covers them all.');
     expect(text.trimEnd().endsWith('Approve all of them?')).toBe(true);
   });
@@ -109,7 +120,7 @@ describe('the ask for a held foreach', () => {
         unit: { kind: 'run', id: 'run-1' },
       },
     });
-    expect(title).toBe('Approve: mail-send, 2 actions');
+    expect(title).toBe('Approve: Send an email, 2 actions');
     expect(text.trimEnd().endsWith('Approve all 2?')).toBe(true);
   });
 });

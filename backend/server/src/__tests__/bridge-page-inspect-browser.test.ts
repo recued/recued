@@ -17,6 +17,8 @@ import {
   BRIDGE_DESCRIBE_OUTPUT_KEYS,
   BRIDGE_INSPECT_MAX_CHARS,
   BRIDGE_INSPECT_OUTPUT_KEYS,
+  BRIDGE_FORM_DATA_OUTPUT_KEYS,
+  BRIDGE_DRAFT_FORM_OUTPUT_KEYS,
   BRIDGE_OPEN_OUTPUT_KEYS,
   BRIDGE_PAGE_CHANGED_MESSAGE,
   BRIDGE_PRESS_OUTPUT_KEYS,
@@ -601,6 +603,33 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(html).toContain('<option disabled>Locked</option>');
     expect(html).not.toContain('private-hidden-choice');
   }, 60_000);
+
+  it('distinguishes an unrelated hidden input from an ambiguous or unreadable draft without exposing it', async () => {
+    const { fixture, send } = await open('ordinary');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<form id="contact"><textarea name="comment" id="note">Hello</textarea>'
+        + '<input type="hidden" name="private-key" value="private-value"></form>';
+    });
+    const page = (await send('inspect', {})).outputs!.page;
+    const args = { page, selector: 'form#contact', data_format: 'form_data' };
+    const draft = () => send('inspect', args, BRIDGE_DRAFT_FORM_OUTPUT_KEYS);
+    const checked = await draft();
+    expect(checked.outputs, JSON.stringify(checked.error)).toMatchObject({ only_hidden_inputs_omitted: true,
+      form_data: { complete: false, entries: [{ name: 'comment', value: 'Hello' }] } });
+    expect(JSON.stringify(checked)).not.toContain('private-');
+    const legacy = await send('inspect', args, BRIDGE_FORM_DATA_OUTPUT_KEYS);
+    expect(legacy.outputs?.form_data).toEqual(checked.outputs?.form_data);
+    expect(legacy.outputs).not.toHaveProperty('only_hidden_inputs_omitted');
+    await fixture.page.locator('input').evaluate(el => el.setAttribute('name', 'comment'));
+    expect((await draft()).outputs).not.toHaveProperty('only_hidden_inputs_omitted');
+    await fixture.page.locator('input').evaluate(el => {
+      el.setAttribute('name', 'private-key');
+      el.insertAdjacentHTML('afterend', '<input hidden name="missing" value="unreadable">');
+    });
+    const partial = await draft();
+    expect(partial.outputs).toMatchObject({ form_data: { complete: false } });
+    expect(partial.outputs).not.toHaveProperty('only_hidden_inputs_omitted');
+  }, 120_000);
 
   it.each(['ordinary', 'reviewed'] as const)('%s: positional collection agrees with native CSS without hidden data', async path => {
     const { fixture, send } = await open(path, '/structure');

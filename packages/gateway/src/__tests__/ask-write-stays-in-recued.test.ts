@@ -116,6 +116,29 @@ describe('the write ask says whether the write stays in Recued', () => {
     expect(message.plain?.text).toContain('This permanently removes data and cannot be undone, so it waits for your yes.');
   });
 
+  // 2026-12-30 — a stop, a pause, a cancel, a payment: on the strictest level too, and each question said that it removes data.
+  it.each([
+    ['recued-core/acme-hosting.pod.stop', 'Stop pod · Acme Hosting'],
+    ['recued-core/acme-mail.campaign_pause', 'Pause campaign · Acme Mail'],
+    ['recued-core/acme-pay.mandate.cancel_mandate', 'Cancel mandate · Acme Pay'],
+    ['recued-core/acme-hosting.deploys.update_auto_delete_branch', 'Update auto delete branch (deploys) · Acme Hosting'],
+    ['dom-click', 'Click on a web page'],
+    ['restart_worker', 'restart_worker'],
+  ])('what is not called a removal says only that it can’t always be undone: %s', (slug, name) => {
+    const { message } = buildPreflightAsk({ checkpoint: checkpoint({ id: 'x' }), context: context(slug, { risk_tier: 'destructive' }) });
+    expect(message.text.split('\n')[1]).toBe('Destructive actions can’t always be undone, so Recued held it for you.');
+    expect(message.title).toBe(`Approve: ${name} — can’t always be undone`);
+    expect(message.plain?.text).toContain('This can’t always be undone, so it waits for your yes.');
+    expect(JSON.stringify(message)).not.toMatch(/cannot be undone|permanently/u);
+  });
+
+  it.each(['recued-core/acme-crm.contact.delete', 'recued-core/acme-hosting.volumes.destroy_volume', 'calendar-delete', 'delete_page'])(
+    'what is called a removal says that data is gone: %s', (slug) => {
+      const { message } = buildPreflightAsk({ checkpoint: checkpoint({ id: 'x' }), context: context(slug, { risk_tier: 'destructive' }) });
+      expect(message.title).toMatch(/^Approve: Delete .+ — cannot be undone$|^Approve: delete_page — cannot be undone$/u);
+      expect(message.plain?.text).toContain('This permanently removes data and cannot be undone, so it waits for your yes.');
+    });
+
   it('a send keeps the outside wording, and other tiers keep theirs', () => {
     expect(secondLine(checkpoint({ to: 'a@b.test' }), context('mail-send'))).toBe(OUTSIDE);
     expect(secondLine(checkpoint({ id: 'x' }), context('booking-delete', { risk_tier: 'destructive' })))

@@ -175,6 +175,9 @@ export const OWNER_DEFAULT_ONLY_GRANT_ENTRIES: ReadonlySet<string> = new Set([
   // owner-default-only. The two compose AND, so the spine stays open and the
   // door still needs the verb.
   'core.work-entity.read',
+  // D-438. Sharing a campaign does not itself give the app either operation.
+  'core.work-entity.campaign.review',
+  'core.work-entity.campaign.decide',
   'core.situation.read',
   'core.situation.prefetch',
   'primitive.situation.query',

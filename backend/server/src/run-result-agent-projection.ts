@@ -25,6 +25,7 @@ import type {
   ContainerPickDetail,
   CreatePlanDetail,
   ExchangeAcknowledgement,
+  ImportPhase,
   NotificationChannelName,
   RunControlTermination,
 } from '@recued/contracts';
@@ -33,6 +34,7 @@ import type { ExecuteResponse } from './types.js';
 import { conversationCarriesOn, HELD_CARRIES_ON_MESSAGE } from './chat-carries-on.js';
 import { amountsForAgent } from './agent-amounts.js';
 import { projectBrowserAgentEvidence } from './browser-agent-evidence.js';
+import { importProgress } from './imports/import-words.js';
 import { signInResultLine } from './mail-sign-in-line.js';
 
 /** The agent-facing guidance for a held-for-approval run. Channel-agnostic —
@@ -525,6 +527,15 @@ export interface AgentCreatePlanRequiredResult {
   message: string;
 }
 
+/** D-437 — running a recipe that imports began its import, or found it under way. `message` says all there is to tell. */
+export interface AgentImportResult {
+  status: 'import';
+  recipe_id: string;
+  import_id: string;
+  phase: ImportPhase;
+  message: string;
+}
+
 /** D-181 § 9 — the clean agent-facing shape for an OWNER-cancelled run. */
 export interface AgentCancelledRunResult {
   status: 'cancelled';
@@ -807,6 +818,11 @@ export const projectRunResultForAgent = (
   if (Object.hasOwn(result, 'run_needs')) {
     const { run_needs: _needs, ...rest } = result as Record<string, unknown>;
     return projectRunResultForAgent(rest, options);
+  }
+  const imported = (result as Partial<ExecuteResponse>).import;
+  if (imported !== undefined) {
+    return { status: 'import', recipe_id: imported.recipe_id, import_id: imported.import_id, phase: imported.phase,
+      message: importProgress(imported, 'ai') } satisfies AgentImportResult;
   }
   const terminated = (result as { run_terminated?: RunControlTermination }).run_terminated;
   if (terminated !== undefined) {

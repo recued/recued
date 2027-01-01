@@ -789,8 +789,8 @@ export const createEnrichmentCascade = (
     // Every platform-reference `data_enrichment` row IS connection-
     // qualified (D-190 — every CRM reconciler / webhook composes the id
     // via `composePlatformRecordTargetId`), so the prefix cut is exact
-    // for every entry that can carry rows. The loop still walks the full
-    // `CONNECTION_VENDOR_ENTITIES` list including ENGAGEMENT entities
+    // for every entry that can carry rows. The loop walks the full live
+    // registry (a pack's CRM included), and so the ENGAGEMENT entities
     // (email / meeting / call / note / task) — harmless: no topic lists
     // an engagement scope in `valid_scopes` (they appear only as an
     // aggregate's `aggregates_from`), so `enrichment.upsert` REJECTS any
@@ -799,7 +799,7 @@ export const createEnrichmentCascade = (
     // torn down by the D-129/130 `tombstoneEngagementRowsForConnection`
     // hook (connection_id-keyed), never here.
     if (connection_kind === 'api' && typeof vendor === 'string' && vendor.length > 0) {
-      for (const entry of CONNECTION_VENDOR_ENTITIES) {
+      for (const entry of resolveVendorRegistry?.() ?? CONNECTION_VENDOR_ENTITIES) {
         if (entry.vendor !== vendor) continue;
         const ids = store.listChainHeadRowIdsByScopeAndTargetPrefix(
           entry.scope,

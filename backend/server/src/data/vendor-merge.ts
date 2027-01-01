@@ -76,8 +76,8 @@ export interface VendorMergeClient {
    *  from the vendor + projects per-field outcomes per the vendor's
    *  documented merge rules. Salesforce returns `winner: 'unknown'`
    *  per field (their per-field merge semantics aren't documented as
-   *  a stable contract). HubSpot uses "most-recent value wins" per
-   *  their docs. */
+   *  a stable contract). HubSpot keeps the survivor's value, and the
+   *  loser's only where the survivor has none. */
   describe(
     connection: ConnectionRecord,
     pair: UpstreamMergeVendorPair,

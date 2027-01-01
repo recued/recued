@@ -24,9 +24,9 @@ describe('D-419 — a goal\'s own work, on its page and in Chat', () => {
       acts: expect.arrayContaining([expect.objectContaining({ kind: 'task', text: 'Call Acme', state: 'waiting', task_id: expect.stringMatching(/^task:/u) }), expect.objectContaining({ kind: 'ask', state: 'waiting' })]) });
     // What it asked stands with what its automations wait for, as its own.
     expect(page.waits).toEqual([{ ask_id: 'ask_run_goal_1', text: 'As its approval says it', since: expect.any(Number) }]);
-    expect(page.reads).toEqual(['Your mail', 'Invoice Book']);
+    expect(page.reads).toEqual(['Your mail', 'Invoice Book', 'What its automations find']);
     expect(facts).toEqual({ now: 'Waiting.', its_note_of_what_comes_next: 'Read what Berg answered', waits_for: 'Berg to answer', looks_again: '3 January',
-      reads_by_itself: ['Your mail', 'Invoice Book'], ai_turns_today: '1 of 10', tasks_it_gave_the_user: ['Call Acme'], prepared_on_its_page: ['Call list'] });
+      reads_by_itself: ['Your mail', 'Invoice Book', 'What its automations find'], ai_turns_today: '1 of 10', tasks_it_gave_the_user: ['Call Acme'], prepared_on_its_page: ['Call list'] });
   });
 
   it('beside its automations\' steps, the oldest first, each under whose it is', async () => {
@@ -55,7 +55,7 @@ describe('D-419 — a goal\'s own work, on its page and in Chat', () => {
     const { page, facts } = await shown(one);
     expect(page.work!.takes_up_by).toBe(at('2027-01-02', '08:00'));
     expect(facts).toEqual({ now: 'Waiting.', comes_next: 'The user has answered something since its last turn. Recued takes that up when it works on this goal again, on 2 January at the latest.',
-      reads_by_itself: ['Your mail', 'Invoice Book'], ai_turns_today: '1 of 10' });
+      reads_by_itself: ['Your mail', 'Invoice Book', 'What its automations find'], ai_turns_today: '1 of 10' });
     // Paused, nothing takes it up on that day.
     await service.pause('goal_00001', goal().revision, true); expect((await shown(one)).facts).not.toHaveProperty('comes_next');
   });

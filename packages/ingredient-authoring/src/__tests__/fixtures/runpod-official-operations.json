@@ -6,15 +6,15 @@
     "docs_commit": "97887252ea4f07dd897c1c17f6ef12858e9a743b",
     "sdk_repository": "https://github.com/runpod/runpod-python",
     "sdk_commit": "f8fa7b11262fb8516c703abe9e498cce4d69f8e8",
-    "retrieved_on": "2026-07-15",
-    "management_origin": "https://rest.runpod.io",
-    "management_prefix": "/v1",
+    "retrieved_on": "2026-12-30",
+    "management_origin": "https://api.runpod.io",
+    "management_prefix": "/v2",
     "serverless_origin": "https://api.runpod.ai",
     "serverless_prefix": "/v2",
-    "official_api_docs": "https://docs.runpod.io/api-reference/overview",
+    "official_api_docs": "https://docs.runpod.io/api-reference-v2/overview",
     "official_job_docs": "https://docs.runpod.io/serverless/endpoints/operation-reference",
-    "official_api_key_docs": "https://docs.runpod.io/get-started/api-keys",
-    "documentary_posture": "The three management leaves pin the immutable official OpenAPI and declare its /v1 server prefix as an explicit wire path alias. The job leaf instead pins exact immutable official documentation and SDK files, omits openapi_source, and never mislabels prose or Python as OpenAPI.",
+    "official_api_key_docs": "https://docs.runpod.io/get-started/credentials",
+    "documentary_posture": "The management packs pin the live v2 schema. The separate queue-job pack keeps its published documentation and SDK evidence.",
     "unauthenticated_route_probe": {
       "observed_on": "2026-07-15",
       "endpoint_id": "recued-contract-probe-do-not-exist",
@@ -32,36 +32,19 @@
     {
       "key": "management",
       "kind": "openapi",
-      "path": "api-reference/openapi.json",
-      "url": "https://raw.githubusercontent.com/runpod/docs/97887252ea4f07dd897c1c17f6ef12858e9a743b/api-reference/openapi.json",
-      "sha256": "a0f9286f0d1893fc62f0888e2e3b2e6859bae8597b066a4ee8134f2beb2991cd",
-      "bytes": 154056,
-      "openapi": "3.0.3",
-      "title": "Runpod API",
-      "version": "0.1.0",
-      "paths": 23,
-      "operations": 37,
-      "server": "https://rest.runpod.io/v1",
-      "repository": "docs"
+      "path": "v2/openapi.json",
+      "url": "https://api.runpod.io/v2/openapi.json",
+      "sha256": "d804bceb517f15d04e1f189f5cb1cebf2c070ecfef784b492953e3d590554377",
+      "bytes": 539915,
+      "openapi": "3.1.0",
+      "title": "Runpod REST API",
+      "version": "2.0.0",
+      "paths": 86,
+      "operations": 135,
+      "server": "https://api.runpod.io"
     }
   ],
   "transport_evidence": [
-    {
-      "key": "api_overview",
-      "repository": "docs",
-      "path": "api-reference/overview.mdx",
-      "url": "https://raw.githubusercontent.com/runpod/docs/97887252ea4f07dd897c1c17f6ef12858e9a743b/api-reference/overview.mdx",
-      "sha256": "1742fa905add016d35d22d7bb1d93ba3164dd5ee0669b1090aa2adb057ebc319",
-      "bytes": 1478
-    },
-    {
-      "key": "api_keys",
-      "repository": "docs",
-      "path": "get-started/api-keys.mdx",
-      "url": "https://raw.githubusercontent.com/runpod/docs/97887252ea4f07dd897c1c17f6ef12858e9a743b/get-started/api-keys.mdx",
-      "sha256": "4cc432f289cdc767ddc6f18754d12fe957174ee36e526dd692e258bd95eb4ecd",
-      "bytes": 2197
-    },
     {
       "key": "serverless_operations",
       "repository": "docs",
@@ -88,83 +71,175 @@
     }
   ],
   "inventory": {
-    "operations": 45,
-    "selected_operations": 42,
-    "excluded_operations": 3,
+    "operations": 38,
+    "selected_operations": 38,
+    "outside_migration": 107,
     "leaf_packs": 4,
     "workflows": 7,
     "connections": 2,
     "by_source": {
-      "management": 37,
+      "management": 30,
       "serverless_jobs": 8
     },
     "by_protocol": {
       "documented_rest": 8,
-      "openapi_rest": 37
+      "openapi_rest": 30
     },
     "by_method": {
       "DELETE": 5,
-      "GET": 18,
+      "GET": 16,
       "PATCH": 4,
-      "POST": 18
+      "POST": 13
     },
     "by_pack": {
-      "runpod-pods-volumes": 15,
-      "runpod-serverless-templates": 12,
+      "runpod-pods-volumes": 13,
+      "runpod-serverless-templates": 10,
       "runpod-registry-billing": 7,
       "runpod-serverless-jobs": 8
     },
     "selected_by_connection": {
-      "runpod": 34,
+      "runpod": 30,
       "runpod_serverless": 8
     },
     "selected_by_risk": {
-      "admin": 17,
+      "admin": 13,
       "destructive": 9,
       "read": 16
     },
     "selected_by_approval": {
-      "always": 26,
+      "always": 22,
       "never": 16
     },
-    "openapi_pinned_operations": 34,
+    "openapi_pinned_operations": 30,
     "documented_job_operations": 8,
-    "raw_json_request_bodies": 15,
+    "raw_json_request_bodies": 11,
     "exact_decimal_parameters": 0,
     "safe_integer_parameters": 1,
     "runtime_required_parameters": 1,
-    "omitted_repeated_query_parameters": 5,
+    "omitted_repeated_query_parameters": 0,
     "omitted_mutating_query_parameters": 1,
-    "json_responses_with_exact_integer_mode": 34,
-    "paginated_operations": 0,
+    "json_responses_with_exact_integer_mode": 33,
+    "paginated_operations": 4,
     "work_entity_sources": 0
   },
-  "exclusion_categories": {
-    "documentation_endpoint": [
-      "management GET /openapi.json",
-      "management GET /docs"
-    ],
-    "missing_success_contract": [
-      "management POST /pods/{podId}/restart"
-    ]
-  },
-  "exclusions": {
-    "management GET /openapi.json": "RunPod publishes this unauthenticated operation only to serve the machine-readable contract itself. Installing a callable copy adds no account capability and would blur documentary evidence with provider resources.",
-    "management GET /docs": "RunPod publishes this unauthenticated HTML documentation shell rather than a finite JSON account operation. The composition transport must not misrepresent HTML documentation as provider data.",
-    "management POST /pods/{podId}/restart": "The immutable official OpenAPI declares only 400 and 401 responses for RestartPod and no 2xx success response. Without a documented successful status or body, the pack cannot claim a finite executable success contract."
-  },
+  "outside_migration": [
+    "GET /v2/organization",
+    "GET /v2/organization/groups",
+    "POST /v2/organization/groups",
+    "PUT /v2/organization/groups/{id}/members/{userId}",
+    "DELETE /v2/organization/groups/{id}/members/{userId}",
+    "GET /v2/organization/groups/{id}/members",
+    "GET /v2/organization/groups/{id}",
+    "PATCH /v2/organization/groups/{id}",
+    "DELETE /v2/organization/groups/{id}",
+    "GET /v2/account",
+    "GET /v2/account/limits",
+    "GET /v2/account/ssh-keys",
+    "PUT /v2/account/ssh-keys",
+    "GET /v2/organization/users",
+    "GET /v2/organization/users/{id}",
+    "PATCH /v2/organization/users/{id}",
+    "DELETE /v2/organization/users/{id}",
+    "GET /v2/organization/invites",
+    "POST /v2/organization/invites",
+    "GET /v2/organization/invites/{id}",
+    "DELETE /v2/organization/invites/{id}",
+    "GET /v2/organization/roles",
+    "POST /v2/organization/roles",
+    "GET /v2/organization/roles/capabilities",
+    "GET /v2/organization/roles/{id}",
+    "PATCH /v2/organization/roles/{id}",
+    "DELETE /v2/organization/roles/{id}",
+    "GET /v2/account/secrets",
+    "POST /v2/account/secrets",
+    "GET /v2/account/secrets/{id}",
+    "PATCH /v2/account/secrets/{id}",
+    "DELETE /v2/account/secrets/{id}",
+    "POST /v2/signup/authentication-attempts",
+    "POST /v2/signup/authentication-attempts/{id}/verify",
+    "POST /v2/signup/authentication-attempts/{id}/resend",
+    "GET /v2/pods/{id}/logs",
+    "POST /v2/pods/{id}/exec",
+    "GET /v2/queued-pods",
+    "GET /v2/queued-pods/{id}",
+    "DELETE /v2/queued-pods/{id}",
+    "GET /v2/clusters",
+    "POST /v2/clusters",
+    "GET /v2/clusters/{id}",
+    "PATCH /v2/clusters/{id}",
+    "DELETE /v2/clusters/{id}",
+    "GET /v2/clusters/{id}/pods",
+    "GET /v2/serverless/{id}/workers",
+    "GET /v2/serverless/{id}/releases",
+    "GET /v2/serverless/{id}/builds",
+    "GET /v2/serverless/{id}/builds/{buildId}",
+    "GET /v2/serverless/{id}/metrics/requests",
+    "GET /v2/serverless/{id}/metrics/cold-starts",
+    "GET /v2/serverless/{id}/metrics/workers",
+    "GET /v2/serverless/{id}/workers/{workerId}/logs",
+    "GET /v2/templates/{id}/readme",
+    "GET /v2/global-volumes",
+    "POST /v2/global-volumes",
+    "GET /v2/global-volumes/{id}",
+    "PATCH /v2/global-volumes/{id}",
+    "DELETE /v2/global-volumes/{id}",
+    "GET /v2/external-volumes",
+    "POST /v2/external-volumes",
+    "GET /v2/external-volumes/{id}",
+    "PATCH /v2/external-volumes/{id}",
+    "DELETE /v2/external-volumes/{id}",
+    "PUT /v2/external-volumes/{id}/authentication",
+    "PATCH /v2/registries/{id}",
+    "GET /v2/registries/delegations",
+    "POST /v2/registries/delegations",
+    "DELETE /v2/registries/delegations/{id}",
+    "GET /v2/catalog/gpus",
+    "GET /v2/catalog/gpus/{id}",
+    "GET /v2/catalog/cpus",
+    "GET /v2/catalog/cpus/{id}",
+    "GET /v2/catalog/datacenters",
+    "GET /v2/catalog/datacenters/{id}",
+    "GET /v2/catalog/templates",
+    "GET /v2/catalog/templates/{id}/readme",
+    "GET /v2/catalog/templates/{id}",
+    "GET /v2/catalog/skills",
+    "GET /v2/catalog/skills/{id}",
+    "GET /v2/catalog/skills/{id}/readme",
+    "GET /v2/catalog/skills/{id}/variants/{variantId}",
+    "GET /v2/catalog/repos",
+    "GET /v2/catalog/repos/{id}",
+    "GET /v2/catalog/repos/{id}/readme",
+    "GET /v2/cost-centers",
+    "POST /v2/cost-centers",
+    "GET /v2/cost-centers/{id}",
+    "PATCH /v2/cost-centers/{id}",
+    "DELETE /v2/cost-centers/{id}",
+    "GET /v2/cost-centers/{id}/resources",
+    "PUT /v2/cost-centers/{id}/{resourceType}/{resourceId}",
+    "DELETE /v2/cost-centers/{id}/{resourceType}/{resourceId}",
+    "GET /v2/tags",
+    "POST /v2/tags",
+    "GET /v2/tags/{id}",
+    "PATCH /v2/tags/{id}",
+    "DELETE /v2/tags/{id}",
+    "GET /v2/tags/{id}/resources",
+    "PUT /v2/tags/{id}/resources/{resourceType}/{resourceId}",
+    "DELETE /v2/tags/{id}/resources/{resourceType}/{resourceId}",
+    "GET /v2/audit-logs",
+    "GET /v2/billing/balance",
+    "GET /v2/billing",
+    "GET /v2/billing/endpoints",
+    "GET /v2/billing/clusters"
+  ],
   "contract_gaps": {
-    "documentation_endpoints": "GET /openapi.json and GET /docs are retained in the total contract inventory but excluded from user capabilities because they only serve the contract and HTML documentation.",
-    "missing_success_contract": "POST /pods/{podId}/restart is present in the official OpenAPI but declares only 400 and 401 responses. It remains excluded until RunPod publishes a 2xx success contract; the pack does not infer one from the route name.",
     "serverless_jobs": "RunPod does not include queue execution under the management OpenAPI. The job leaf therefore omits openapi_source: all eight methods and routes come from the hash-pinned official operation reference, while the official Python SDK independently proves the v2 origin, Bearer header, and seven common job routes. The docs-only retry route remains explicitly documentary. A non-mutating live router probe reached all eight paths, but no successful credentialed smoke was available in the authoring environment.",
     "status_ttl": "The official status documentation says query ttl configures the individual job time-to-live, so it is not a pure read selector despite appearing on GET /status. The pack omits ttl from the read-risk operation instead of allowing a nominal read to alter provider retention state.",
     "runsync_timeout": "RunPod accepts runsync wait values through 300000 ms and defaults to 90000 ms, but the installed catalog permits at most a 90000 ms operation timeout. The pack sets that maximum timeout and requires an explicit wait selector capped at 85000 ms for response overhead; longer work remains available through async run plus status polling.",
     "billing_workflow": "The catalog billing operations retain their official optional time filters, while the bundled Serverless billing workflow requires explicit startTime and endTime inputs so an inventory convenience recipe cannot silently request an unbounded history.",
-    "query_arrays": "Five optional OpenAPI array filters use the OpenAPI 3 form-query default with explode=true, which requires repeated query keys. Although the HTTP adapter can repeat array values, the installed catalog closed request-schema contract currently admits only scalar properties. These optional filters are explicitly omitted rather than incorrectly serialized as CSV or exposed through an unvalidated array input.",
-    "version_prefix": "The management ingredient uses the origin-only https://rest.runpod.io base and emits /v1 in every wire path. openapi_source.path_alias.wire_prefix maps those paths back to the official contract paths without hiding the prefix in the base URL.",
-    "exact_request_integers": "All JSON bodies are literal body_raw values, preserving every integer token without JavaScript Number conversion. RunPod documents runsync wait from 1000 through 300000; the pack enforces the runtime-safe 1000-through-85000 subset as exactly representable numbers. The status ttl selector is omitted because it mutates retention.",
+    "management": "Only v2 counterparts of the existing management calls are included. The gateway follows the four paged inventories. Obsolete selectors are refused locally because RunPod ignores unknown query parameters.",
+    "exact_request_integers": "Caller-supplied JSON uses literal body_raw so numbers never pass through JavaScript Number. The queue wait range is exactly representable numerically.",
     "exact_response_integers": "Every application/json response opts into unsafe_integers=string so identifiers, durations, byte counts, and billing integers beyond the JavaScript safe range remain exact.",
-    "auth": "RunPod management and queue-job calls both use connection-owned Authorization. They remain separate connection records because https://rest.runpod.io and https://api.runpod.ai are distinct credential-routing origins.",
+    "auth": "RunPod management and queue-job calls both use connection-owned Authorization. They remain separate connection records because https://api.runpod.io and https://api.runpod.ai are distinct credential-routing origins.",
     "adjacent_surfaces": "Legacy GraphQL duplicates management capabilities and places its API key in a query parameter; load-balanced endpoints expose user-defined paths; public models are model-specific; and S3-compatible network-volume access uses separate storage credentials. None belongs in this finite account API suite.",
     "sources": "Pods, endpoints, templates, volumes, registry references, billing records, and queue jobs are infrastructure, runtime, or cost records. None establishes an honest task, note, or project list/read/version contract, so no Source is declared."
   },
@@ -188,97 +263,250 @@
       "evidence": "Pods, endpoints, templates, and volumes are executable infrastructure resources rather than project records."
     }
   ],
+  "examples": {
+    "pod-inventory-runpod": {
+      "pods": [
+        {
+          "id": "7h9k2m4n6p",
+          "name": "pytorch-training",
+          "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+          "args": "",
+          "disk": 50,
+          "ports": [
+            "8888/http",
+            "22/tcp"
+          ],
+          "env": {
+            "MODEL_NAME": "llama-3"
+          },
+          "registry": null,
+          "status": "RUNNING",
+          "actions": [
+            "stop",
+            "restart",
+            "terminate"
+          ],
+          "mounts": {
+            "persistent": {
+              "size": 20,
+              "path": "/workspace"
+            }
+          },
+          "gpu": {
+            "id": "NVIDIA GeForce RTX 4090",
+            "count": 1,
+            "vcpuCount": 16,
+            "memory": 64
+          },
+          "cloud": "SECURE",
+          "dataCenterId": "US-KS-2",
+          "cudaVersion": "12.8",
+          "ssh": {
+            "proxy": {
+              "host": "ssh.runpod.io",
+              "port": 22,
+              "username": "7h9k2m4n6p-64411eb2",
+              "command": "ssh 7h9k2m4n6p-64411eb2@ssh.runpod.io"
+            },
+            "direct": null
+          },
+          "template": "9x4m2p7v",
+          "cost": 0.44,
+          "locked": false,
+          "globalNetworking": {
+            "enabled": false
+          },
+          "runtime": null,
+          "createdAt": "2026-06-01T12:00:00Z",
+          "startedAt": "2026-06-01T12:02:00Z",
+          "stopAt": null,
+          "restarts": {
+            "policy": "ALWAYS",
+            "max": null,
+            "terminateOnExit": false,
+            "count": 0,
+            "lastExitCode": null
+          }
+        }
+      ],
+      "pagination": {
+        "nextCursor": null,
+        "hasNextPage": false
+      }
+    },
+    "network-volume-inventory-runpod": {
+      "networkVolumes": [
+        {
+          "id": "2q9m7x4c",
+          "name": "training-dataset",
+          "size": 100,
+          "dataCenter": "US-KS-2",
+          "type": "HIGH_PERFORMANCE"
+        }
+      ],
+      "pagination": {
+        "nextCursor": null,
+        "hasNextPage": false
+      }
+    },
+    "serverless-endpoint-inventory-runpod": {
+      "endpoints": [
+        {
+          "id": "4m7x2k9q",
+          "name": "image-generator",
+          "type": "QUEUE",
+          "requestUrls": {
+            "run": "https://api.runpod.ai/v2/4m7x2k9q/run",
+            "runSync": "https://api.runpod.ai/v2/4m7x2k9q/runsync",
+            "status": "https://api.runpod.ai/v2/4m7x2k9q/status/{job_id}",
+            "stream": "https://api.runpod.ai/v2/4m7x2k9q/stream/{job_id}",
+            "cancel": "https://api.runpod.ai/v2/4m7x2k9q/cancel/{job_id}",
+            "retry": "https://api.runpod.ai/v2/4m7x2k9q/retry/{job_id}",
+            "purgeQueue": "https://api.runpod.ai/v2/4m7x2k9q/purge-queue",
+            "health": "https://api.runpod.ai/v2/4m7x2k9q/health"
+          },
+          "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+          "args": "",
+          "disk": 20,
+          "ports": [
+            "8000/http"
+          ],
+          "env": {
+            "MODEL_NAME": "sdxl"
+          },
+          "registry": null,
+          "gpu": {
+            "pools": [
+              "ADA_24"
+            ],
+            "count": 1,
+            "allowedCudaVersions": [],
+            "minCudaVersion": null
+          },
+          "workers": {
+            "min": 0,
+            "max": 5,
+            "idleTimeout": 5,
+            "initTimeout": null
+          },
+          "scaling": {
+            "type": "QUEUE_DELAY",
+            "queueDelay": 4
+          },
+          "dataCenterIds": [
+            "US-KS-2"
+          ],
+          "networkVolumes": [
+            "2q9m7x4c"
+          ],
+          "mounts": {
+            "network": [
+              {
+                "volumeId": "2q9m7x4c"
+              }
+            ],
+            "global": [],
+            "external": []
+          },
+          "timeout": 300000,
+          "flashboot": "OFF",
+          "createdAt": "2026-06-01T12:00:00Z"
+        }
+      ],
+      "pagination": {
+        "nextCursor": null,
+        "hasNextPage": false
+      }
+    },
+    "template-inventory-runpod": {
+      "templates": [
+        {
+          "id": "9x4m2p7v",
+          "name": "PyTorch GPU Template",
+          "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+          "args": "",
+          "disk": 50,
+          "mounts": {
+            "persistent": {
+              "size": 20,
+              "path": "/workspace"
+            }
+          },
+          "ports": [
+            "8888/http"
+          ],
+          "env": {
+            "JUPYTER_ENABLE_LAB": "yes"
+          },
+          "registry": null,
+          "serverless": false,
+          "public": false,
+          "category": "NVIDIA",
+          "startSsh": true,
+          "startJupyter": false,
+          "allowedCudaVersions": []
+        }
+      ],
+      "pagination": {
+        "nextCursor": null,
+        "hasNextPage": false
+      }
+    },
+    "container-registry-inventory-runpod": {
+      "registries": [
+        {
+          "id": "6n2k8v4d",
+          "name": "dockerhub-private"
+        }
+      ]
+    },
+    "serverless-billing-summary-runpod": {
+      "records": [
+        {
+          "startTime": "2026-06-01T00:00:00Z",
+          "endTime": "2026-06-02T00:00:00Z",
+          "serverlessId": "4m7x2k9q",
+          "totalAmount": 8.9,
+          "gpuAmount": 8.5,
+          "cpuAmount": 0,
+          "diskAmount": 0.4,
+          "feeAmount": 0,
+          "timeBilledMs": 3600000,
+          "diskSpaceBilledGb": 20
+        }
+      ],
+      "metadata": {
+        "query": {
+          "startTime": "2026-06-01T00:00:00Z",
+          "endTime": "2026-06-02T00:00:00Z",
+          "bucketSize": "day",
+          "serverlessId": "4m7x2k9q"
+        },
+        "recordCount": 1,
+        "totals": {
+          "totalAmount": 8.9,
+          "gpuAmount": 8.5,
+          "cpuAmount": 0,
+          "diskAmount": 0.4,
+          "feeAmount": 0
+        },
+        "uniqueServerlessCount": 1
+      }
+    }
+  },
   "operations": [
     {
-      "key": "management GET /openapi.json",
+      "key": "management GET /v2/pods",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/openapi.json",
-      "wire_path": null,
-      "operation_id": "GetOpenAPI",
-      "tag": "docs",
-      "deprecated": false,
-      "security": [],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [],
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "success_status": "200",
-      "response_schema_type": "object",
-      "selected": false,
-      "admission_reason": null,
-      "exclusion_reason": "RunPod publishes this unauthenticated operation only to serve the machine-readable contract itself. Installing a callable copy adds no account capability and would blur documentary evidence with provider resources.",
-      "exclusion_category": "documentation_endpoint",
-      "pack": null,
-      "connection": null,
-      "op": null,
-      "emitted_args": [],
-      "risk": null,
-      "approval": null,
-      "idempotency": null,
-      "static_headers": null,
-      "response_json": null,
-      "request_schema_sha256": null,
-      "response_schema_sha256": null
-    },
-    {
-      "key": "management GET /docs",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "GET",
-      "contract_path": "/docs",
-      "wire_path": null,
-      "operation_id": "GetDocs",
-      "tag": "docs",
-      "deprecated": false,
-      "security": [],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [],
-      "response_media": [
-        "text/html"
-      ],
-      "selected_response_media": "text/html",
-      "success_status": "200",
-      "response_schema_type": "string",
-      "selected": false,
-      "admission_reason": null,
-      "exclusion_reason": "RunPod publishes this unauthenticated HTML documentation shell rather than a finite JSON account operation. The composition transport must not misrepresent HTML documentation as provider data.",
-      "exclusion_category": "documentation_endpoint",
-      "pack": null,
-      "connection": null,
-      "op": null,
-      "emitted_args": [],
-      "risk": null,
-      "approval": null,
-      "idempotency": null,
-      "static_headers": null,
-      "response_json": null,
-      "request_schema_sha256": null,
-      "response_schema_sha256": null
-    },
-    {
-      "key": "management GET /pods",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "GET",
-      "contract_path": "/pods",
-      "wire_path": "/v1/pods",
-      "operation_id": "ListPods",
-      "tag": "pods",
+      "contract_path": "/v2/pods",
+      "wire_path": "/v2/pods",
+      "operation_id": "listPods",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -287,52 +515,37 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "computeType",
+          "name": "includeClusterPods",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "string",
+          "schema_type": "boolean",
           "schema_format": null,
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.computeType"
-        },
-        {
-          "name": "cpuFlavorId",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "array",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "omitted_repeated_query",
+          "serialization": "omitted",
           "emitted_key": null
         },
         {
-          "name": "dataCenterId",
+          "name": "filters",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "array",
+          "schema_type": "object",
           "schema_format": null,
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "omitted_repeated_query",
+          "serialization": "omitted",
           "emitted_key": null
         },
         {
-          "name": "desiredStatus",
+          "name": "cursor",
           "in": "query",
           "required": false,
           "emitted_required": false,
@@ -343,188 +556,23 @@
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.desiredStatus"
-        },
-        {
-          "name": "endpointId",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.endpointId"
-        },
-        {
-          "name": "gpuTypeId",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "array",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "omitted_repeated_query",
+          "serialization": "gateway",
           "emitted_key": null
         },
         {
-          "name": "id",
+          "name": "limit",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "string",
+          "schema_type": "integer",
           "schema_format": null,
           "style": null,
           "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.id"
-        },
-        {
-          "name": "imageName",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.imageName"
-        },
-        {
-          "name": "includeMachine",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeMachine"
-        },
-        {
-          "name": "includeNetworkVolume",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeNetworkVolume"
-        },
-        {
-          "name": "includeSavingsPlans",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeSavingsPlans"
-        },
-        {
-          "name": "includeTemplate",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeTemplate"
-        },
-        {
-          "name": "includeWorkers",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeWorkers"
-        },
-        {
-          "name": "name",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.name"
-        },
-        {
-          "name": "networkVolumeId",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.networkVolumeId"
-        },
-        {
-          "name": "templateId",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.templateId"
+          "documented_minimum": 1,
+          "documented_maximum": 1000,
+          "emitted_maximum": 1000,
+          "serialization": "gateway",
+          "emitted_key": null
         }
       ],
       "response_media": [
@@ -532,81 +580,12 @@
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": "array",
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.list_pods",
-      "emitted_args": [
-        {
-          "key": "query.computeType",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.desiredStatus",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.endpointId",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.id",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.imageName",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.includeMachine",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeNetworkVolume",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeSavingsPlans",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeTemplate",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeWorkers",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.name",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.networkVolumeId",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.templateId",
-          "type": "string",
-          "required": false
-        }
-      ],
+      "emitted_args": [],
       "risk": "read",
       "approval": "never",
       "idempotency": "safe",
@@ -616,22 +595,56 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "d964ed1751d6359d7cad693cc7091fbd770fff6c9b98fb830a35f482a278e0f7",
-      "response_schema_sha256": "742e1dfe0eb7988e73f6ad86017b0dcf6231b68d6db30852562b23762021241c"
+      "request_schema_sha256": "32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e",
+      "response_schema_sha256": "9a31c6a6bba297de4dde83ac5f032d015e4da2331fc874bd8ab3c09ff3bc9f16"
     },
     {
-      "key": "management POST /pods",
+      "key": "management POST /v2/pods",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/pods",
-      "wire_path": "/v1/pods",
-      "operation_id": "CreatePod",
-      "tag": "pods",
+      "contract_path": "/v2/pods",
+      "wire_path": "/v2/pods",
+      "operation_id": "createPod",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "args",
+        "cmd",
+        "entrypoint",
+        "disk",
+        "env",
+        "image",
+        "ports",
+        "registry",
+        "name",
+        "cloud",
+        "cpu",
+        "dataCenterIds",
+        "globalNetworking",
+        "gpu",
+        "mounts",
+        "startJupyter",
+        "startSsh",
+        "templateId",
+        "queue",
+        "stopAt",
+        "restarts"
+      ],
+      "body_example": {
+        "name": "pytorch-training",
+        "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+        "gpu": {
+          "id": "NVIDIA GeForce RTX 4090",
+          "count": 1,
+          "minRamPerGpu": 32,
+          "minVcpuCountPerGpu": 8
+        },
+        "disk": 50
+      },
       "request_media": [
         "application/json"
       ],
@@ -639,7 +652,23 @@
       "request_body_required": true,
       "request_body_schema_type": "object",
       "request_body_mode": "raw_json",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "string",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": null,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "omitted",
+          "emitted_key": null
+        }
+      ],
       "response_media": [
         "application/json"
       ],
@@ -647,9 +676,6 @@
       "success_status": "201",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.create_pod",
@@ -672,20 +698,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "be1eebb4fa18a5ce02ee53a8aa976460d9c7758966f3d8cf60e9d8f6bec523e6"
+      "response_schema_sha256": "0f104004abacdfed7a1953a86267a901967ad93013b5f0ea85b27a589973cc1d"
     },
     {
-      "key": "management GET /pods/{podId}",
+      "key": "management GET /v2/pods/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/pods/{podId}",
-      "wire_path": "/v1/pods/{podId}",
-      "operation_id": "GetPod",
-      "tag": "pods",
+      "contract_path": "/v2/pods/{id}",
+      "wire_path": "/v2/pods/{podId}",
+      "operation_id": "getPod",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -694,82 +720,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "includeMachine",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeMachine"
-        },
-        {
-          "name": "includeNetworkVolume",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeNetworkVolume"
-        },
-        {
-          "name": "includeSavingsPlans",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeSavingsPlans"
-        },
-        {
-          "name": "includeTemplate",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeTemplate"
-        },
-        {
-          "name": "includeWorkers",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeWorkers"
-        },
-        {
-          "name": "podId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -791,38 +742,10 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.get_pod",
       "emitted_args": [
-        {
-          "key": "query.includeMachine",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeNetworkVolume",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeSavingsPlans",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeTemplate",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeWorkers",
-          "type": "boolean",
-          "required": false
-        },
         {
           "key": "podId",
           "type": "string",
@@ -839,22 +762,42 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "cbb27d53dcdfb38aee03eff38f687852e42e57931d7e4f269846db1a433eba7d",
-      "response_schema_sha256": "be1eebb4fa18a5ce02ee53a8aa976460d9c7758966f3d8cf60e9d8f6bec523e6"
+      "request_schema_sha256": "f1727588e47161da03b17382c562fcabca9c6b42b38c3fea5cab0a900c1958ee",
+      "response_schema_sha256": "0f104004abacdfed7a1953a86267a901967ad93013b5f0ea85b27a589973cc1d"
     },
     {
-      "key": "management PATCH /pods/{podId}",
+      "key": "management PATCH /v2/pods/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "PATCH",
-      "contract_path": "/pods/{podId}",
-      "wire_path": "/v1/pods/{podId}",
-      "operation_id": "UpdatePod",
-      "tag": "pods",
+      "contract_path": "/v2/pods/{id}",
+      "wire_path": "/v2/pods/{podId}",
+      "operation_id": "updatePod",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "args",
+        "cmd",
+        "entrypoint",
+        "disk",
+        "env",
+        "image",
+        "ports",
+        "registry",
+        "globalNetworking",
+        "locked",
+        "mounts",
+        "name",
+        "templateId",
+        "stopAt",
+        "restarts"
+      ],
+      "body_example": {
+        "name": "renamed-training-pod"
+      },
       "request_media": [
         "application/json"
       ],
@@ -864,7 +807,7 @@
       "request_body_mode": "raw_json",
       "parameters": [
         {
-          "name": "podId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -886,9 +829,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.update_pod_patch",
@@ -917,20 +857,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "9cb01fed4f539d0c4dc5bfdda059d76e4b2a88b9f46e7f599d5784dd8166f48f",
-      "response_schema_sha256": "be1eebb4fa18a5ce02ee53a8aa976460d9c7758966f3d8cf60e9d8f6bec523e6"
+      "response_schema_sha256": "0f104004abacdfed7a1953a86267a901967ad93013b5f0ea85b27a589973cc1d"
     },
     {
-      "key": "management DELETE /pods/{podId}",
+      "key": "management DELETE /v2/pods/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "DELETE",
-      "contract_path": "/pods/{podId}",
-      "wire_path": "/v1/pods/{podId}",
-      "operation_id": "DeletePod",
-      "tag": "pods",
+      "contract_path": "/v2/pods/{id}",
+      "wire_path": "/v2/pods/{podId}",
+      "operation_id": "deletePod",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -939,7 +879,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "podId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -959,9 +899,6 @@
       "success_status": "204",
       "response_schema_type": null,
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.delete_pod",
@@ -984,17 +921,27 @@
       "response_schema_sha256": null
     },
     {
-      "key": "management POST /pods/{podId}/update",
+      "key": "management POST /v2/pods/{id}/action#start",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/pods/{podId}/update",
-      "wire_path": "/v1/pods/{podId}/update",
-      "operation_id": "UpdatePod",
-      "tag": "pods",
+      "contract_path": "/v2/pods/{id}/action",
+      "wire_path": "/v2/pods/{podId}/action",
+      "operation_id": "podAction",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
+      ],
+      "body_fields": [
+        "action",
+        "stopAt"
+      ],
+      "actions": [
+        "start",
+        "stop",
+        "restart",
+        "terminate"
       ],
       "request_media": [
         "application/json"
@@ -1002,10 +949,10 @@
       "selected_request_media": "application/json",
       "request_body_required": true,
       "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
+      "request_body_mode": "fixed_action",
       "parameters": [
         {
-          "name": "podId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -1027,82 +974,7 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "runpod-pods-volumes",
-      "connection": "runpod",
-      "op": "pods.update_pod_post",
-      "emitted_args": [
-        {
-          "key": "podId",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "9cb01fed4f539d0c4dc5bfdda059d76e4b2a88b9f46e7f599d5784dd8166f48f",
-      "response_schema_sha256": "be1eebb4fa18a5ce02ee53a8aa976460d9c7758966f3d8cf60e9d8f6bec523e6"
-    },
-    {
-      "key": "management POST /pods/{podId}/start",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "POST",
-      "contract_path": "/pods/{podId}/start",
-      "wire_path": "/v1/pods/{podId}/start",
-      "operation_id": "StartPod",
-      "tag": "pods",
-      "deprecated": false,
-      "security": [
-        "ApiKey"
-      ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "podId",
-          "in": "path",
-          "required": true,
-          "emitted_required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "podId"
-        }
-      ],
-      "response_media": [],
-      "selected_response_media": null,
-      "success_status": "200",
-      "response_schema_type": null,
-      "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
+      "action": "start",
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.start_pod",
@@ -1118,33 +990,48 @@
       "approval": "always",
       "idempotency": "non_idempotent",
       "static_headers": {
-        "Accept": "application/json"
+        "Accept": "application/json",
+        "Content-Type": "application/json"
       },
-      "response_json": null,
+      "response_json": {
+        "unsafe_integers": "string"
+      },
       "request_schema_sha256": "f1727588e47161da03b17382c562fcabca9c6b42b38c3fea5cab0a900c1958ee",
-      "response_schema_sha256": null
+      "response_schema_sha256": "0f104004abacdfed7a1953a86267a901967ad93013b5f0ea85b27a589973cc1d"
     },
     {
-      "key": "management POST /pods/{podId}/stop",
+      "key": "management POST /v2/pods/{id}/action#stop",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/pods/{podId}/stop",
-      "wire_path": "/v1/pods/{podId}/stop",
-      "operation_id": "StopPod",
-      "tag": "pods",
+      "contract_path": "/v2/pods/{id}/action",
+      "wire_path": "/v2/pods/{podId}/action",
+      "operation_id": "podAction",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
+      "body_fields": [
+        "action",
+        "stopAt"
+      ],
+      "actions": [
+        "start",
+        "stop",
+        "restart",
+        "terminate"
+      ],
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fixed_action",
       "parameters": [
         {
-          "name": "podId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -1159,14 +1046,14 @@
           "emitted_key": "podId"
         }
       ],
-      "response_media": [],
-      "selected_response_media": null,
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": null,
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
+      "action": "stop",
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "pods.stop_pod",
@@ -1182,33 +1069,48 @@
       "approval": "always",
       "idempotency": "non_idempotent",
       "static_headers": {
-        "Accept": "application/json"
+        "Accept": "application/json",
+        "Content-Type": "application/json"
       },
-      "response_json": null,
+      "response_json": {
+        "unsafe_integers": "string"
+      },
       "request_schema_sha256": "f1727588e47161da03b17382c562fcabca9c6b42b38c3fea5cab0a900c1958ee",
-      "response_schema_sha256": null
+      "response_schema_sha256": "0f104004abacdfed7a1953a86267a901967ad93013b5f0ea85b27a589973cc1d"
     },
     {
-      "key": "management POST /pods/{podId}/reset",
+      "key": "management POST /v2/pods/{id}/action#restart",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/pods/{podId}/reset",
-      "wire_path": "/v1/pods/{podId}/reset",
-      "operation_id": "ResetPod",
-      "tag": "pods",
+      "contract_path": "/v2/pods/{id}/action",
+      "wire_path": "/v2/pods/{podId}/action",
+      "operation_id": "podAction",
+      "tag": "Pods",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
+      "body_fields": [
+        "action",
+        "stopAt"
+      ],
+      "actions": [
+        "start",
+        "stop",
+        "restart",
+        "terminate"
+      ],
+      "request_media": [
+        "application/json"
+      ],
+      "selected_request_media": "application/json",
+      "request_body_required": true,
+      "request_body_schema_type": "object",
+      "request_body_mode": "fixed_action",
       "parameters": [
         {
-          "name": "podId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -1223,17 +1125,17 @@
           "emitted_key": "podId"
         }
       ],
-      "response_media": [],
-      "selected_response_media": null,
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": null,
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
+      "action": "restart",
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
-      "op": "pods.reset_pod",
+      "op": "pods.restart_pod",
       "emitted_args": [
         {
           "key": "podId",
@@ -1246,63 +1148,27 @@
       "approval": "always",
       "idempotency": "non_idempotent",
       "static_headers": {
-        "Accept": "application/json"
+        "Accept": "application/json",
+        "Content-Type": "application/json"
       },
-      "response_json": null,
+      "response_json": {
+        "unsafe_integers": "string"
+      },
       "request_schema_sha256": "f1727588e47161da03b17382c562fcabca9c6b42b38c3fea5cab0a900c1958ee",
-      "response_schema_sha256": null
+      "response_schema_sha256": "0f104004abacdfed7a1953a86267a901967ad93013b5f0ea85b27a589973cc1d"
     },
     {
-      "key": "management POST /pods/{podId}/restart",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "POST",
-      "contract_path": "/pods/{podId}/restart",
-      "wire_path": null,
-      "operation_id": "RestartPod",
-      "tag": "pods",
-      "deprecated": false,
-      "security": [
-        "ApiKey"
-      ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [],
-      "response_media": [],
-      "selected_response_media": null,
-      "success_status": null,
-      "response_schema_type": null,
-      "selected": false,
-      "admission_reason": null,
-      "exclusion_reason": "The immutable official OpenAPI declares only 400 and 401 responses for RestartPod and no 2xx success response. Without a documented successful status or body, the pack cannot claim a finite executable success contract.",
-      "exclusion_category": "missing_success_contract",
-      "pack": null,
-      "connection": null,
-      "op": null,
-      "emitted_args": [],
-      "risk": null,
-      "approval": null,
-      "idempotency": null,
-      "static_headers": null,
-      "response_json": null,
-      "request_schema_sha256": null,
-      "response_schema_sha256": null
-    },
-    {
-      "key": "management GET /endpoints",
+      "key": "management GET /v2/serverless",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/endpoints",
-      "wire_path": "/v1/endpoints",
-      "operation_id": "ListEndpoints",
-      "tag": "endpoints",
+      "contract_path": "/v2/serverless",
+      "wire_path": "/v2/serverless",
+      "operation_id": "listEndpoints",
+      "tag": "Serverless",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -1311,34 +1177,49 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "includeTemplate",
+          "name": "filters",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "boolean",
+          "schema_type": "object",
           "schema_format": null,
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeTemplate"
+          "serialization": "omitted",
+          "emitted_key": null
         },
         {
-          "name": "includeWorkers",
+          "name": "cursor",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "boolean",
+          "schema_type": "string",
           "schema_format": null,
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeWorkers"
+          "serialization": "gateway",
+          "emitted_key": null
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "integer",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": 1,
+          "documented_maximum": 1000,
+          "emitted_maximum": 1000,
+          "serialization": "gateway",
+          "emitted_key": null
         }
       ],
       "response_media": [
@@ -1346,26 +1227,12 @@
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": "array",
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "endpoints.list_endpoints",
-      "emitted_args": [
-        {
-          "key": "query.includeTemplate",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeWorkers",
-          "type": "boolean",
-          "required": false
-        }
-      ],
+      "emitted_args": [],
       "risk": "read",
       "approval": "never",
       "idempotency": "safe",
@@ -1375,22 +1242,68 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "5611bcaa4fdfa0fb14530de0e786c0aff445bb6a3864a9902e89c5282761288d",
-      "response_schema_sha256": "c1fd60a8a7ca2bf94360fd22cb7e39798c3680e9f4431b47b27147032a651f4e"
+      "request_schema_sha256": "32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e",
+      "response_schema_sha256": "d90bc59acc133d7f9144fe130913a5409dcc4e5533cf76fd9512e61676c614d8"
     },
     {
-      "key": "management POST /endpoints",
+      "key": "management POST /v2/serverless",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/endpoints",
-      "wire_path": "/v1/endpoints",
-      "operation_id": "CreateEndpoint",
-      "tag": "endpoints",
+      "contract_path": "/v2/serverless",
+      "wire_path": "/v2/serverless",
+      "operation_id": "createEndpoint",
+      "tag": "Serverless",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "args",
+        "cmd",
+        "entrypoint",
+        "disk",
+        "env",
+        "image",
+        "ports",
+        "registry",
+        "gpu",
+        "name",
+        "scaling",
+        "type",
+        "cpu",
+        "dataCenterIds",
+        "flashboot",
+        "networkVolumes",
+        "mounts",
+        "templateId",
+        "timeout",
+        "workers"
+      ],
+      "body_example": {
+        "name": "image-generator",
+        "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+        "type": "QUEUE",
+        "gpu": {
+          "pools": [
+            "ADA_24"
+          ],
+          "count": 1
+        },
+        "workers": {
+          "min": 0,
+          "max": 5,
+          "idleTimeout": 5
+        },
+        "scaling": {
+          "type": "QUEUE_DELAY",
+          "queueDelay": 4
+        },
+        "dataCenterIds": [
+          "US-KS-2"
+        ],
+        "timeout": 300000
+      },
       "request_media": [
         "application/json"
       ],
@@ -1398,17 +1311,30 @@
       "request_body_required": true,
       "request_body_schema_type": "object",
       "request_body_mode": "raw_json",
-      "parameters": [],
+      "parameters": [
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "string",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": null,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "omitted",
+          "emitted_key": null
+        }
+      ],
       "response_media": [
         "application/json"
       ],
       "selected_response_media": "application/json",
-      "success_status": "200",
+      "success_status": "201",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "endpoints.create_endpoint",
@@ -1431,20 +1357,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "2d42702c4554a2f21c9a16553e9f2cd137e43d7e5dc7c4eb98935fb0045524e0"
+      "response_schema_sha256": "8676ed42a31263d3b16947366e894ed8a6972f5bb0e7c1023d6ed1b2e89519a3"
     },
     {
-      "key": "management GET /endpoints/{endpointId}",
+      "key": "management GET /v2/serverless/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/endpoints/{endpointId}",
-      "wire_path": "/v1/endpoints/{endpointId}",
-      "operation_id": "GetEndpoint",
-      "tag": "endpoints",
+      "contract_path": "/v2/serverless/{id}",
+      "wire_path": "/v2/serverless/{endpointId}",
+      "operation_id": "getEndpoint",
+      "tag": "Serverless",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -1453,7 +1379,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "endpointId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -1466,36 +1392,6 @@
           "emitted_maximum": null,
           "serialization": "scalar",
           "emitted_key": "endpointId"
-        },
-        {
-          "name": "includeTemplate",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeTemplate"
-        },
-        {
-          "name": "includeWorkers",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeWorkers"
         }
       ],
       "response_media": [
@@ -1505,9 +1401,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "endpoints.get_endpoint",
@@ -1517,16 +1410,6 @@
           "type": "string",
           "required": true,
           "affects_target": true
-        },
-        {
-          "key": "query.includeTemplate",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeWorkers",
-          "type": "boolean",
-          "required": false
         }
       ],
       "risk": "read",
@@ -1538,22 +1421,54 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "786cf5faad4698ab5ba44323bc7a9d8e4afef56cb188ee38934e2101f9395631",
-      "response_schema_sha256": "2d42702c4554a2f21c9a16553e9f2cd137e43d7e5dc7c4eb98935fb0045524e0"
+      "request_schema_sha256": "ef07602266dd3da3a4544b8c37af4b82b6ce66069034403acbac844e9481f541",
+      "response_schema_sha256": "8676ed42a31263d3b16947366e894ed8a6972f5bb0e7c1023d6ed1b2e89519a3"
     },
     {
-      "key": "management PATCH /endpoints/{endpointId}",
+      "key": "management PATCH /v2/serverless/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "PATCH",
-      "contract_path": "/endpoints/{endpointId}",
-      "wire_path": "/v1/endpoints/{endpointId}",
-      "operation_id": "UpdateEndpoint",
-      "tag": "endpoints",
+      "contract_path": "/v2/serverless/{id}",
+      "wire_path": "/v2/serverless/{endpointId}",
+      "operation_id": "updateEndpoint",
+      "tag": "Serverless",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "args",
+        "cmd",
+        "entrypoint",
+        "disk",
+        "env",
+        "image",
+        "ports",
+        "registry",
+        "cpu",
+        "dataCenterIds",
+        "flashboot",
+        "gpu",
+        "name",
+        "networkVolumes",
+        "mounts",
+        "scaling",
+        "templateId",
+        "timeout",
+        "workers"
+      ],
+      "body_example": {
+        "workers": {
+          "min": 1,
+          "max": 10,
+          "idleTimeout": 10
+        },
+        "scaling": {
+          "type": "QUEUE_DELAY",
+          "queueDelay": 8
+        }
+      },
       "request_media": [
         "application/json"
       ],
@@ -1563,7 +1478,7 @@
       "request_body_mode": "raw_json",
       "parameters": [
         {
-          "name": "endpointId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -1585,9 +1500,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "endpoints.update_endpoint_patch",
@@ -1616,20 +1528,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "c1e30ce1574d484bfea26db52bd6d1d389411f91df3fc1ee8fce46a13b603be0",
-      "response_schema_sha256": "2d42702c4554a2f21c9a16553e9f2cd137e43d7e5dc7c4eb98935fb0045524e0"
+      "response_schema_sha256": "8676ed42a31263d3b16947366e894ed8a6972f5bb0e7c1023d6ed1b2e89519a3"
     },
     {
-      "key": "management DELETE /endpoints/{endpointId}",
+      "key": "management DELETE /v2/serverless/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "DELETE",
-      "contract_path": "/endpoints/{endpointId}",
-      "wire_path": "/v1/endpoints/{endpointId}",
-      "operation_id": "DeleteEndpoint",
-      "tag": "endpoints",
+      "contract_path": "/v2/serverless/{id}",
+      "wire_path": "/v2/serverless/{endpointId}",
+      "operation_id": "deleteEndpoint",
+      "tag": "Serverless",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -1638,7 +1550,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "endpointId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -1658,9 +1570,6 @@
       "success_status": "204",
       "response_schema_type": null,
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "endpoints.delete_endpoint",
@@ -1683,31 +1592,29 @@
       "response_schema_sha256": null
     },
     {
-      "key": "management POST /endpoints/{endpointId}/update",
+      "key": "management GET /v2/templates",
       "source": "management",
       "protocol": "openapi_rest",
-      "method": "POST",
-      "contract_path": "/endpoints/{endpointId}/update",
-      "wire_path": "/v1/endpoints/{endpointId}/update",
-      "operation_id": "UpdateEndpoint",
-      "tag": "endpoints",
+      "method": "GET",
+      "contract_path": "/v2/templates",
+      "wire_path": "/v2/templates",
+      "operation_id": "listTemplates",
+      "tag": "Templates",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "request_body_required": true,
-      "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
+      "request_media": [],
+      "selected_request_media": null,
+      "request_body_required": false,
+      "request_body_schema_type": null,
+      "request_body_mode": null,
       "parameters": [
         {
-          "name": "endpointId",
-          "in": "path",
-          "required": true,
-          "emitted_required": true,
+          "name": "cursor",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
           "schema_type": "string",
           "schema_format": null,
           "style": null,
@@ -1715,8 +1622,23 @@
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "endpointId"
+          "serialization": "gateway",
+          "emitted_key": null
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "integer",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": 1,
+          "documented_maximum": 1000,
+          "emitted_maximum": 1000,
+          "serialization": "gateway",
+          "emitted_key": null
         }
       ],
       "response_media": [
@@ -1726,134 +1648,10 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "runpod-serverless-templates",
-      "connection": "runpod",
-      "op": "endpoints.update_endpoint_post",
-      "emitted_args": [
-        {
-          "key": "endpointId",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "c1e30ce1574d484bfea26db52bd6d1d389411f91df3fc1ee8fce46a13b603be0",
-      "response_schema_sha256": "2d42702c4554a2f21c9a16553e9f2cd137e43d7e5dc7c4eb98935fb0045524e0"
-    },
-    {
-      "key": "management GET /templates",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "GET",
-      "contract_path": "/templates",
-      "wire_path": "/v1/templates",
-      "operation_id": "ListTemplates",
-      "tag": "templates",
-      "deprecated": false,
-      "security": [
-        "ApiKey"
-      ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "includeEndpointBoundTemplates",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeEndpointBoundTemplates"
-        },
-        {
-          "name": "includePublicTemplates",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includePublicTemplates"
-        },
-        {
-          "name": "includeRunpodTemplates",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeRunpodTemplates"
-        }
-      ],
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "success_status": "200",
-      "response_schema_type": "array",
-      "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "templates.list_templates",
-      "emitted_args": [
-        {
-          "key": "query.includeEndpointBoundTemplates",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includePublicTemplates",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeRunpodTemplates",
-          "type": "boolean",
-          "required": false
-        }
-      ],
+      "emitted_args": [],
       "risk": "read",
       "approval": "never",
       "idempotency": "safe",
@@ -1863,22 +1661,60 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "04c068409bd699eed847e34b4df65aedfd7d782ca61491ca5ed9106b0f989206",
-      "response_schema_sha256": "0bd2cf3f87c1b56d370133f8bafdd168c2e9a4c600b483ced0cd00b4603d5521"
+      "request_schema_sha256": "32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e",
+      "response_schema_sha256": "b279291a4dffa7fb0a83ebad1f52660f676459a9676e75580de87ade3e084905"
     },
     {
-      "key": "management POST /templates",
+      "key": "management POST /v2/templates",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/templates",
-      "wire_path": "/v1/templates",
-      "operation_id": "CreateTemplate",
-      "tag": "templates",
+      "contract_path": "/v2/templates",
+      "wire_path": "/v2/templates",
+      "operation_id": "createTemplate",
+      "tag": "Templates",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "args",
+        "cmd",
+        "entrypoint",
+        "disk",
+        "env",
+        "image",
+        "ports",
+        "registry",
+        "name",
+        "allowedCudaVersions",
+        "category",
+        "mounts",
+        "public",
+        "serverless",
+        "startJupyter",
+        "startSsh"
+      ],
+      "body_example": {
+        "name": "PyTorch GPU Template",
+        "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+        "category": "NVIDIA",
+        "disk": 50,
+        "ports": [
+          "8888/http"
+        ],
+        "env": {
+          "JUPYTER_ENABLE_LAB": "yes"
+        },
+        "mounts": {
+          "persistent": {
+            "size": 20,
+            "path": "/workspace"
+          }
+        },
+        "serverless": false,
+        "public": false
+      },
       "request_media": [
         "application/json"
       ],
@@ -1891,12 +1727,9 @@
         "application/json"
       ],
       "selected_response_media": "application/json",
-      "success_status": "200",
+      "success_status": "201",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "templates.create_template",
@@ -1919,20 +1752,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "eaad42516d86bed558bedfc0bd42fb946378a5405bcdaddec37df6f3beedd1c3"
+      "response_schema_sha256": "a2886a4a2782ad97d6df86d344a9e1864b7ce5e94e7c7cfc4a219437a5972198"
     },
     {
-      "key": "management GET /templates/{templateId}",
+      "key": "management GET /v2/templates/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/templates/{templateId}",
-      "wire_path": "/v1/templates/{templateId}",
-      "operation_id": "GetTemplate",
-      "tag": "templates",
+      "contract_path": "/v2/templates/{id}",
+      "wire_path": "/v2/templates/{templateId}",
+      "operation_id": "getTemplate",
+      "tag": "Templates",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -1941,52 +1774,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "includeEndpointBoundTemplates",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeEndpointBoundTemplates"
-        },
-        {
-          "name": "includePublicTemplates",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includePublicTemplates"
-        },
-        {
-          "name": "includeRunpodTemplates",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "boolean",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.includeRunpodTemplates"
-        },
-        {
-          "name": "templateId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2008,28 +1796,10 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "templates.get_template",
       "emitted_args": [
-        {
-          "key": "query.includeEndpointBoundTemplates",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includePublicTemplates",
-          "type": "boolean",
-          "required": false
-        },
-        {
-          "key": "query.includeRunpodTemplates",
-          "type": "boolean",
-          "required": false
-        },
         {
           "key": "templateId",
           "type": "string",
@@ -2046,22 +1816,43 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "fa6dc71f29821a8e357f898d569db9f7d770f1e557eadce95655a0c692e6e1ea",
-      "response_schema_sha256": "eaad42516d86bed558bedfc0bd42fb946378a5405bcdaddec37df6f3beedd1c3"
+      "request_schema_sha256": "d781099c5832c075d84edf6c918e49e080081c9dd8a09e8928a6e6419feab8f7",
+      "response_schema_sha256": "a2886a4a2782ad97d6df86d344a9e1864b7ce5e94e7c7cfc4a219437a5972198"
     },
     {
-      "key": "management PATCH /templates/{templateId}",
+      "key": "management PATCH /v2/templates/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "PATCH",
-      "contract_path": "/templates/{templateId}",
-      "wire_path": "/v1/templates/{templateId}",
-      "operation_id": "UpdateTemplate",
-      "tag": "templates",
+      "contract_path": "/v2/templates/{id}",
+      "wire_path": "/v2/templates/{templateId}",
+      "operation_id": "updateTemplate",
+      "tag": "Templates",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "args",
+        "cmd",
+        "entrypoint",
+        "disk",
+        "env",
+        "image",
+        "ports",
+        "registry",
+        "allowedCudaVersions",
+        "category",
+        "mounts",
+        "name",
+        "public",
+        "serverless",
+        "startJupyter",
+        "startSsh"
+      ],
+      "body_example": {
+        "name": "Renamed PyTorch Template"
+      },
       "request_media": [
         "application/json"
       ],
@@ -2071,7 +1862,7 @@
       "request_body_mode": "raw_json",
       "parameters": [
         {
-          "name": "templateId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2093,9 +1884,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "templates.update_template_patch",
@@ -2124,20 +1912,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "392f14029cfdd5c5b0ca0155ebf3ec4721e3aa4e7397c8bac66b652e8ef1222e",
-      "response_schema_sha256": "eaad42516d86bed558bedfc0bd42fb946378a5405bcdaddec37df6f3beedd1c3"
+      "response_schema_sha256": "a2886a4a2782ad97d6df86d344a9e1864b7ce5e94e7c7cfc4a219437a5972198"
     },
     {
-      "key": "management DELETE /templates/{templateId}",
+      "key": "management DELETE /v2/templates/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "DELETE",
-      "contract_path": "/templates/{templateId}",
-      "wire_path": "/v1/templates/{templateId}",
-      "operation_id": "DeleteTemplate",
-      "tag": "templates",
+      "contract_path": "/v2/templates/{id}",
+      "wire_path": "/v2/templates/{templateId}",
+      "operation_id": "deleteTemplate",
+      "tag": "Templates",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2146,7 +1934,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "templateId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2166,9 +1954,6 @@
       "success_status": "204",
       "response_schema_type": null,
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
       "op": "templates.delete_template",
@@ -2191,31 +1976,44 @@
       "response_schema_sha256": null
     },
     {
-      "key": "management POST /templates/{templateId}/update",
+      "key": "management GET /v2/network-volumes",
       "source": "management",
       "protocol": "openapi_rest",
-      "method": "POST",
-      "contract_path": "/templates/{templateId}/update",
-      "wire_path": "/v1/templates/{templateId}/update",
-      "operation_id": "UpdateTemplate",
-      "tag": "templates",
+      "method": "GET",
+      "contract_path": "/v2/network-volumes",
+      "wire_path": "/v2/network-volumes",
+      "operation_id": "listNetworkVolumes",
+      "tag": "Network Volumes",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "request_body_required": true,
-      "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
+      "request_media": [],
+      "selected_request_media": null,
+      "request_body_required": false,
+      "request_body_schema_type": null,
+      "request_body_mode": null,
       "parameters": [
         {
-          "name": "templateId",
-          "in": "path",
-          "required": true,
-          "emitted_required": true,
+          "name": "filters",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "object",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": null,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "omitted",
+          "emitted_key": null
+        },
+        {
+          "name": "cursor",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
           "schema_type": "string",
           "schema_format": null,
           "style": null,
@@ -2223,8 +2021,23 @@
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "templateId"
+          "serialization": "gateway",
+          "emitted_key": null
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "integer",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": 1,
+          "documented_maximum": 1000,
+          "emitted_maximum": 1000,
+          "serialization": "gateway",
+          "emitted_key": null
         }
       ],
       "response_media": [
@@ -2234,68 +2047,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "runpod-serverless-templates",
-      "connection": "runpod",
-      "op": "templates.update_template_post",
-      "emitted_args": [
-        {
-          "key": "templateId",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "392f14029cfdd5c5b0ca0155ebf3ec4721e3aa4e7397c8bac66b652e8ef1222e",
-      "response_schema_sha256": "eaad42516d86bed558bedfc0bd42fb946378a5405bcdaddec37df6f3beedd1c3"
-    },
-    {
-      "key": "management GET /networkvolumes",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "GET",
-      "contract_path": "/networkvolumes",
-      "wire_path": "/v1/networkvolumes",
-      "operation_id": "ListNetworkVolumes",
-      "tag": "network volumes",
-      "deprecated": false,
-      "security": [
-        "ApiKey"
-      ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [],
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "success_status": "200",
-      "response_schema_type": "array",
-      "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "network_volumes.list_network_volumes",
@@ -2309,22 +2060,34 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": null,
-      "response_schema_sha256": "5f02c63ba55e6e8afb9f2fb4844a430a2e7f39a5bdbc1704d8104b8813111f2e"
+      "request_schema_sha256": "32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e",
+      "response_schema_sha256": "bb373bb1a4d0dd8c4cb901af3f8f7ba2a15316a4de0b53a5374ae3e7353976f8"
     },
     {
-      "key": "management POST /networkvolumes",
+      "key": "management POST /v2/network-volumes",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/networkvolumes",
-      "wire_path": "/v1/networkvolumes",
-      "operation_id": "CreateNetworkVolume",
-      "tag": "network volumes",
+      "contract_path": "/v2/network-volumes",
+      "wire_path": "/v2/network-volumes",
+      "operation_id": "createNetworkVolume",
+      "tag": "Network Volumes",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "dataCenter",
+        "name",
+        "size",
+        "type"
+      ],
+      "body_example": {
+        "name": "training-dataset",
+        "dataCenter": "US-KS-2",
+        "size": 50,
+        "type": "HIGH_PERFORMANCE"
+      },
       "request_media": [
         "application/json"
       ],
@@ -2337,12 +2100,9 @@
         "application/json"
       ],
       "selected_response_media": "application/json",
-      "success_status": "200",
+      "success_status": "201",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "network_volumes.create_network_volume",
@@ -2365,20 +2125,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "289bfe24e7819627a9e1da2ffd6c6bbcf437ae4f40e327c2f8c486d7e194d951"
+      "response_schema_sha256": "c0685ac3b7f7ec7146ae110c9bfbd103587aa4b3c3f753dd37baaac22554156b"
     },
     {
-      "key": "management GET /networkvolumes/{networkVolumeId}",
+      "key": "management GET /v2/network-volumes/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/networkvolumes/{networkVolumeId}",
-      "wire_path": "/v1/networkvolumes/{networkVolumeId}",
-      "operation_id": "GetNetworkVolume",
-      "tag": "network volumes",
+      "contract_path": "/v2/network-volumes/{id}",
+      "wire_path": "/v2/network-volumes/{networkVolumeId}",
+      "operation_id": "getNetworkVolume",
+      "tag": "Network Volumes",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2387,7 +2147,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "networkVolumeId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2409,9 +2169,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "network_volumes.get_network_volume",
@@ -2433,21 +2190,28 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "d5122d05bf13a0d6874aefd2edcb67a745fc26cda43abf4da37d8d47a324dfa8",
-      "response_schema_sha256": "289bfe24e7819627a9e1da2ffd6c6bbcf437ae4f40e327c2f8c486d7e194d951"
+      "response_schema_sha256": "c0685ac3b7f7ec7146ae110c9bfbd103587aa4b3c3f753dd37baaac22554156b"
     },
     {
-      "key": "management PATCH /networkvolumes/{networkVolumeId}",
+      "key": "management PATCH /v2/network-volumes/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "PATCH",
-      "contract_path": "/networkvolumes/{networkVolumeId}",
-      "wire_path": "/v1/networkvolumes/{networkVolumeId}",
-      "operation_id": "UpdateNetworkVolume",
-      "tag": "network volumes",
+      "contract_path": "/v2/network-volumes/{id}",
+      "wire_path": "/v2/network-volumes/{networkVolumeId}",
+      "operation_id": "updateNetworkVolume",
+      "tag": "Network Volumes",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "name",
+        "size"
+      ],
+      "body_example": {
+        "size": 200
+      },
       "request_media": [
         "application/json"
       ],
@@ -2457,7 +2221,7 @@
       "request_body_mode": "raw_json",
       "parameters": [
         {
-          "name": "networkVolumeId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2479,9 +2243,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "network_volumes.update_network_volume_patch",
@@ -2510,20 +2271,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "c5e0aeb67694d6dd2dd1de28e9a17d27d1dfcbe7380c4a7ce7eda352b0a86fbb",
-      "response_schema_sha256": "289bfe24e7819627a9e1da2ffd6c6bbcf437ae4f40e327c2f8c486d7e194d951"
+      "response_schema_sha256": "c0685ac3b7f7ec7146ae110c9bfbd103587aa4b3c3f753dd37baaac22554156b"
     },
     {
-      "key": "management DELETE /networkvolumes/{networkVolumeId}",
+      "key": "management DELETE /v2/network-volumes/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "DELETE",
-      "contract_path": "/networkvolumes/{networkVolumeId}",
-      "wire_path": "/v1/networkvolumes/{networkVolumeId}",
-      "operation_id": "DeleteNetworkVolume",
-      "tag": "network volumes",
+      "contract_path": "/v2/network-volumes/{id}",
+      "wire_path": "/v2/network-volumes/{networkVolumeId}",
+      "operation_id": "deleteNetworkVolume",
+      "tag": "Network Volumes",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2532,7 +2293,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "networkVolumeId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2552,9 +2313,6 @@
       "success_status": "204",
       "response_schema_type": null,
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
       "op": "network_volumes.delete_network_volume",
@@ -2577,94 +2335,17 @@
       "response_schema_sha256": null
     },
     {
-      "key": "management POST /networkvolumes/{networkVolumeId}/update",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "POST",
-      "contract_path": "/networkvolumes/{networkVolumeId}/update",
-      "wire_path": "/v1/networkvolumes/{networkVolumeId}/update",
-      "operation_id": "UpdateNetworkVolume",
-      "tag": "network volumes",
-      "deprecated": false,
-      "security": [
-        "ApiKey"
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "request_body_required": true,
-      "request_body_schema_type": "object",
-      "request_body_mode": "raw_json",
-      "parameters": [
-        {
-          "name": "networkVolumeId",
-          "in": "path",
-          "required": true,
-          "emitted_required": true,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "networkVolumeId"
-        }
-      ],
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "success_status": "200",
-      "response_schema_type": "object",
-      "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "runpod-pods-volumes",
-      "connection": "runpod",
-      "op": "network_volumes.update_network_volume_post",
-      "emitted_args": [
-        {
-          "key": "networkVolumeId",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        },
-        {
-          "key": "body_raw",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "static_headers": {
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "c5e0aeb67694d6dd2dd1de28e9a17d27d1dfcbe7380c4a7ce7eda352b0a86fbb",
-      "response_schema_sha256": "289bfe24e7819627a9e1da2ffd6c6bbcf437ae4f40e327c2f8c486d7e194d951"
-    },
-    {
-      "key": "management GET /containerregistryauth",
+      "key": "management GET /v2/registries",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/containerregistryauth",
-      "wire_path": "/v1/containerregistryauth",
-      "operation_id": "ListContainerRegistryAuths",
-      "tag": "container registry auths",
+      "contract_path": "/v2/registries",
+      "wire_path": "/v2/registries",
+      "operation_id": "listRegistries",
+      "tag": "Registries",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2677,11 +2358,8 @@
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": "array",
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-registry-billing",
       "connection": "runpod",
       "op": "container_registry_auths.list_container_registry_auths",
@@ -2695,22 +2373,32 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": null,
-      "response_schema_sha256": "61365c008f2679ac2b08b697eda30db81338ae8934749b3af5496bb6e11824bd"
+      "request_schema_sha256": "32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e",
+      "response_schema_sha256": "885ace25728d75ef810da55760b9b7f86cd91ed754f46122ae65bdaa5c4bb29b"
     },
     {
-      "key": "management POST /containerregistryauth",
+      "key": "management POST /v2/registries",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "POST",
-      "contract_path": "/containerregistryauth",
-      "wire_path": "/v1/containerregistryauth",
-      "operation_id": "CreateContainerRegistryAuth",
-      "tag": "container registry auths",
+      "contract_path": "/v2/registries",
+      "wire_path": "/v2/registries",
+      "operation_id": "createRegistry",
+      "tag": "Registries",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
+      "body_fields": [
+        "name",
+        "password",
+        "username"
+      ],
+      "body_example": {
+        "name": "dockerhub-private",
+        "username": "runpod-user",
+        "password": "sesame-registry"
+      },
       "request_media": [
         "application/json"
       ],
@@ -2723,12 +2411,9 @@
         "application/json"
       ],
       "selected_response_media": "application/json",
-      "success_status": "200",
+      "success_status": "201",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-registry-billing",
       "connection": "runpod",
       "op": "container_registry_auths.create_container_registry_auth",
@@ -2751,20 +2436,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "81783f8a70457e2e3e23069840ddbb9c8cb8665b646ead48f7ee816565c5c4eb",
-      "response_schema_sha256": "0e13c4a7efff6d091b148a32a54162ed573ab87c49b4bc2ccb5dc67617e9219e"
+      "response_schema_sha256": "a1933e168e444c0bce0f9a416ab646f28006e0a81201e0ead7e523b3b57231d3"
     },
     {
-      "key": "management GET /containerregistryauth/{containerRegistryAuthId}",
+      "key": "management GET /v2/registries/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/containerregistryauth/{containerRegistryAuthId}",
-      "wire_path": "/v1/containerregistryauth/{containerRegistryAuthId}",
-      "operation_id": "GetContainerRegistryAuth",
-      "tag": "container registry auths",
+      "contract_path": "/v2/registries/{id}",
+      "wire_path": "/v2/registries/{containerRegistryAuthId}",
+      "operation_id": "getRegistry",
+      "tag": "Registries",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2773,7 +2458,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "containerRegistryAuthId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2795,9 +2480,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-registry-billing",
       "connection": "runpod",
       "op": "container_registry_auths.get_container_registry_auth",
@@ -2819,20 +2501,20 @@
         "unsafe_integers": "string"
       },
       "request_schema_sha256": "2c02debe9c3ffa8029ca55f5d26d9ca3e379bf017253806724828e903951f686",
-      "response_schema_sha256": "0e13c4a7efff6d091b148a32a54162ed573ab87c49b4bc2ccb5dc67617e9219e"
+      "response_schema_sha256": "a1933e168e444c0bce0f9a416ab646f28006e0a81201e0ead7e523b3b57231d3"
     },
     {
-      "key": "management DELETE /containerregistryauth/{containerRegistryAuthId}",
+      "key": "management DELETE /v2/registries/{id}",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "DELETE",
-      "contract_path": "/containerregistryauth/{containerRegistryAuthId}",
-      "wire_path": "/v1/containerregistryauth/{containerRegistryAuthId}",
-      "operation_id": "DeleteContainerRegistryAuth",
-      "tag": "container registry auths",
+      "contract_path": "/v2/registries/{id}",
+      "wire_path": "/v2/registries/{containerRegistryAuthId}",
+      "operation_id": "deleteRegistry",
+      "tag": "Registries",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2841,7 +2523,7 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "containerRegistryAuthId",
+          "name": "id",
           "in": "path",
           "required": true,
           "emitted_required": true,
@@ -2861,9 +2543,6 @@
       "success_status": "204",
       "response_schema_type": null,
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-registry-billing",
       "connection": "runpod",
       "op": "container_registry_auths.delete_container_registry_auth",
@@ -2886,17 +2565,17 @@
       "response_schema_sha256": null
     },
     {
-      "key": "management GET /billing/pods",
+      "key": "management GET /v2/billing/pods",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/billing/pods",
-      "wire_path": "/v1/billing/pods",
-      "operation_id": "PodBilling",
-      "tag": "billing",
+      "contract_path": "/v2/billing/pods",
+      "wire_path": "/v2/billing/pods",
+      "operation_id": "listPodBilling",
+      "tag": "Billing",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -2905,19 +2584,19 @@
       "request_body_mode": null,
       "parameters": [
         {
-          "name": "bucketSize",
+          "name": "startTime",
           "in": "query",
           "required": false,
           "emitted_required": false,
           "schema_type": "string",
-          "schema_format": null,
+          "schema_format": "date-time",
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
           "serialization": "scalar",
-          "emitted_key": "query.bucketSize"
+          "emitted_key": "query.startTime"
         },
         {
           "name": "endTime",
@@ -2935,7 +2614,7 @@
           "emitted_key": "query.endTime"
         },
         {
-          "name": "gpuTypeId",
+          "name": "bucketSize",
           "in": "query",
           "required": false,
           "emitted_required": false,
@@ -2947,22 +2626,22 @@
           "documented_maximum": null,
           "emitted_maximum": null,
           "serialization": "scalar",
-          "emitted_key": "query.gpuTypeId"
+          "emitted_key": "query.bucketSize"
         },
         {
-          "name": "grouping",
+          "name": "lastN",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "string",
+          "schema_type": "integer",
           "schema_format": null,
           "style": null,
           "explode": null,
-          "documented_minimum": null,
+          "documented_minimum": 1,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.grouping"
+          "serialization": "omitted",
+          "emitted_key": null
         },
         {
           "name": "podId",
@@ -2980,19 +2659,19 @@
           "emitted_key": "query.podId"
         },
         {
-          "name": "startTime",
+          "name": "gpuTypeId",
           "in": "query",
           "required": false,
           "emitted_required": false,
           "schema_type": "string",
-          "schema_format": "date-time",
+          "schema_format": null,
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
           "serialization": "scalar",
-          "emitted_key": "query.startTime"
+          "emitted_key": "query.gpuTypeId"
         }
       ],
       "response_media": [
@@ -3000,17 +2679,14 @@
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": "array",
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-registry-billing",
       "connection": "runpod",
       "op": "billing.pod_billing",
       "emitted_args": [
         {
-          "key": "query.bucketSize",
+          "key": "query.startTime",
           "type": "string",
           "required": false
         },
@@ -3020,12 +2696,7 @@
           "required": false
         },
         {
-          "key": "query.gpuTypeId",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.grouping",
+          "key": "query.bucketSize",
           "type": "string",
           "required": false
         },
@@ -3035,7 +2706,7 @@
           "required": false
         },
         {
-          "key": "query.startTime",
+          "key": "query.gpuTypeId",
           "type": "string",
           "required": false
         }
@@ -3049,21 +2720,21 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "2a39f6538f6b9b0a47d163f8dc27fc46e0e68e83dbef5a7432c4420dff6265fb",
-      "response_schema_sha256": "0b7b6d9176ac4191e874806b961304f1264789f3072c3c82deac9d0d71287883"
+      "request_schema_sha256": "38f9a11b92fdf3dc245e886ce56f3094a0019ce9e504c98f04839b6c3c963269",
+      "response_schema_sha256": "c6ccd1e4b8335768919699bfe30f529df1961a58e42747fa48cfe0f878c27e1a"
     },
     {
-      "key": "management GET /billing/endpoints",
+      "key": "management GET /v2/billing/serverless",
       "source": "management",
       "protocol": "openapi_rest",
       "method": "GET",
-      "contract_path": "/billing/endpoints",
-      "wire_path": "/v1/billing/endpoints",
-      "operation_id": "EndpointBilling",
-      "tag": "billing",
+      "contract_path": "/v2/billing/serverless",
+      "wire_path": "/v2/billing/serverless",
+      "operation_id": "listServerlessBilling",
+      "tag": "Billing",
       "deprecated": false,
       "security": [
-        "ApiKey"
+        "bearerAuth"
       ],
       "request_media": [],
       "selected_request_media": null,
@@ -3071,6 +2742,36 @@
       "request_body_schema_type": null,
       "request_body_mode": null,
       "parameters": [
+        {
+          "name": "startTime",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "string",
+          "schema_format": "date-time",
+          "style": null,
+          "explode": null,
+          "documented_minimum": null,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "scalar",
+          "emitted_key": "query.startTime"
+        },
+        {
+          "name": "endTime",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "string",
+          "schema_format": "date-time",
+          "style": null,
+          "explode": null,
+          "documented_minimum": null,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "scalar",
+          "emitted_key": "query.endTime"
+        },
         {
           "name": "bucketSize",
           "in": "query",
@@ -3087,22 +2788,22 @@
           "emitted_key": "query.bucketSize"
         },
         {
-          "name": "dataCenterId",
+          "name": "lastN",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "array",
+          "schema_type": "integer",
           "schema_format": null,
           "style": null,
           "explode": null,
-          "documented_minimum": null,
+          "documented_minimum": 1,
           "documented_maximum": null,
           "emitted_maximum": null,
-          "serialization": "omitted_repeated_query",
+          "serialization": "omitted",
           "emitted_key": null
         },
         {
-          "name": "endpointId",
+          "name": "serverlessId",
           "in": "query",
           "required": false,
           "emitted_required": false,
@@ -3114,43 +2815,13 @@
           "documented_maximum": null,
           "emitted_maximum": null,
           "serialization": "scalar",
-          "emitted_key": "query.endpointId"
-        },
-        {
-          "name": "endTime",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": "date-time",
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.endTime"
+          "emitted_key": "query.serverlessId"
         },
         {
           "name": "gpuTypeId",
           "in": "query",
           "required": false,
           "emitted_required": false,
-          "schema_type": "array",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "omitted_repeated_query",
-          "emitted_key": null
-        },
-        {
-          "name": "grouping",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
           "schema_type": "string",
           "schema_format": null,
           "style": null,
@@ -3159,23 +2830,77 @@
           "documented_maximum": null,
           "emitted_maximum": null,
           "serialization": "scalar",
-          "emitted_key": "query.grouping"
+          "emitted_key": "query.gpuTypeId"
+        }
+      ],
+      "response_media": [
+        "application/json"
+      ],
+      "selected_response_media": "application/json",
+      "success_status": "200",
+      "response_schema_type": "object",
+      "selected": true,
+      "pack": "runpod-registry-billing",
+      "connection": "runpod",
+      "op": "billing.endpoint_billing",
+      "emitted_args": [
+        {
+          "key": "query.startTime",
+          "type": "string",
+          "required": false
         },
         {
-          "name": "imageName",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.imageName"
+          "key": "query.endTime",
+          "type": "string",
+          "required": false
         },
+        {
+          "key": "query.bucketSize",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "query.serverlessId",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "query.gpuTypeId",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "risk": "read",
+      "approval": "never",
+      "idempotency": "safe",
+      "static_headers": {
+        "Accept": "application/json"
+      },
+      "response_json": {
+        "unsafe_integers": "string"
+      },
+      "request_schema_sha256": "4d5f0a38eeb66c6df16a5a043354a1e0c6a5875925477d367701801d884fbe63",
+      "response_schema_sha256": "ba304415274197d4b7b2485fa0dc76ae921ed2e09c5db554f26256e2c67131ff"
+    },
+    {
+      "key": "management GET /v2/billing/network-volumes",
+      "source": "management",
+      "protocol": "openapi_rest",
+      "method": "GET",
+      "contract_path": "/v2/billing/network-volumes",
+      "wire_path": "/v2/billing/network-volumes",
+      "operation_id": "listNetworkVolumeBilling",
+      "tag": "Billing",
+      "deprecated": false,
+      "security": [
+        "bearerAuth"
+      ],
+      "request_media": [],
+      "selected_request_media": null,
+      "request_body_required": false,
+      "request_body_schema_type": null,
+      "request_body_mode": null,
+      "parameters": [
         {
           "name": "startTime",
           "in": "query",
@@ -3190,118 +2915,6 @@
           "emitted_maximum": null,
           "serialization": "scalar",
           "emitted_key": "query.startTime"
-        },
-        {
-          "name": "templateId",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.templateId"
-        }
-      ],
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "success_status": "200",
-      "response_schema_type": "array",
-      "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "runpod-registry-billing",
-      "connection": "runpod",
-      "op": "billing.endpoint_billing",
-      "emitted_args": [
-        {
-          "key": "query.bucketSize",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.endpointId",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.endTime",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.grouping",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.imageName",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.startTime",
-          "type": "string",
-          "required": false
-        },
-        {
-          "key": "query.templateId",
-          "type": "string",
-          "required": false
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
-      "request_schema_sha256": "08a1a063f9b9352d78dec8f1252b8c2dbfa2da5c0de463bf5b66e834875440a2",
-      "response_schema_sha256": "0b7b6d9176ac4191e874806b961304f1264789f3072c3c82deac9d0d71287883"
-    },
-    {
-      "key": "management GET /billing/networkvolumes",
-      "source": "management",
-      "protocol": "openapi_rest",
-      "method": "GET",
-      "contract_path": "/billing/networkvolumes",
-      "wire_path": "/v1/billing/networkvolumes",
-      "operation_id": "NetworkVolumeBilling",
-      "tag": "billing",
-      "deprecated": false,
-      "security": [
-        "ApiKey"
-      ],
-      "request_media": [],
-      "selected_request_media": null,
-      "request_body_required": false,
-      "request_body_schema_type": null,
-      "request_body_mode": null,
-      "parameters": [
-        {
-          "name": "bucketSize",
-          "in": "query",
-          "required": false,
-          "emitted_required": false,
-          "schema_type": "string",
-          "schema_format": null,
-          "style": null,
-          "explode": null,
-          "documented_minimum": null,
-          "documented_maximum": null,
-          "emitted_maximum": null,
-          "serialization": "scalar",
-          "emitted_key": "query.bucketSize"
         },
         {
           "name": "endTime",
@@ -3319,19 +2932,49 @@
           "emitted_key": "query.endTime"
         },
         {
-          "name": "startTime",
+          "name": "bucketSize",
           "in": "query",
           "required": false,
           "emitted_required": false,
           "schema_type": "string",
-          "schema_format": "date-time",
+          "schema_format": null,
           "style": null,
           "explode": null,
           "documented_minimum": null,
           "documented_maximum": null,
           "emitted_maximum": null,
           "serialization": "scalar",
-          "emitted_key": "query.startTime"
+          "emitted_key": "query.bucketSize"
+        },
+        {
+          "name": "lastN",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "integer",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": 1,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "omitted",
+          "emitted_key": null
+        },
+        {
+          "name": "networkVolumeId",
+          "in": "query",
+          "required": false,
+          "emitted_required": false,
+          "schema_type": "string",
+          "schema_format": null,
+          "style": null,
+          "explode": null,
+          "documented_minimum": null,
+          "documented_maximum": null,
+          "emitted_maximum": null,
+          "serialization": "omitted",
+          "emitted_key": null
         }
       ],
       "response_media": [
@@ -3339,17 +2982,14 @@
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
-      "response_schema_type": "array",
+      "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod OpenAPI defines a finite authenticated JSON resource operation that the REST composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-registry-billing",
       "connection": "runpod",
       "op": "billing.network_volume_billing",
       "emitted_args": [
         {
-          "key": "query.bucketSize",
+          "key": "query.startTime",
           "type": "string",
           "required": false
         },
@@ -3359,7 +2999,7 @@
           "required": false
         },
         {
-          "key": "query.startTime",
+          "key": "query.bucketSize",
           "type": "string",
           "required": false
         }
@@ -3373,8 +3013,8 @@
       "response_json": {
         "unsafe_integers": "string"
       },
-      "request_schema_sha256": "e2d7693f30f0ecd869a271a2ea11fd6c890297cea19fd012af0639dd38b20c6e",
-      "response_schema_sha256": "a4bfe2a1cb101e928a518d19a0e33daa5aab361ba252eb4b8d3d8c3dd4fcd30d"
+      "request_schema_sha256": "f5ba76f989e755cf1c88bc4b698d1fd8a8aaf1909ad23817046ad99cbdc11d9d",
+      "response_schema_sha256": "5e21fef928d2c2ec1548619666dc7d4f0101b333695614ce6cff0dcc414226c0"
     },
     {
       "key": "serverless_jobs POST /{endpointId}/runsync",
@@ -3435,9 +3075,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.run_sync",
@@ -3518,9 +3155,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.run_async",
@@ -3623,9 +3257,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.get_status",
@@ -3712,9 +3343,6 @@
       "success_status": "200",
       "response_schema_type": "array",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.get_stream",
@@ -3801,9 +3429,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.cancel_job",
@@ -3890,9 +3515,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.retry_job",
@@ -3964,9 +3586,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.purge_queue",
@@ -4032,9 +3651,6 @@
       "success_status": "200",
       "response_schema_type": "object",
       "selected": true,
-      "admission_reason": "The immutable official RunPod operation reference defines this finite authenticated queue-job route and method. The current official Python SDK independently corroborates the v2 origin, bearer authorization, and common JSON job transport without requiring a caller-controlled credential header.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
       "pack": "runpod-serverless-jobs",
       "connection": "runpod_serverless",
       "op": "jobs.get_health",
@@ -4064,9 +3680,9 @@
       "recipe_id": "pod-inventory-runpod",
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
-      "key": "management GET /pods",
+      "key": "management GET /v2/pods",
       "method": "GET",
-      "path": "/v1/pods",
+      "path": "/v2/pods",
       "op": "pods.list_pods",
       "required_args": [],
       "configured_args": [],
@@ -4077,9 +3693,9 @@
       "recipe_id": "network-volume-inventory-runpod",
       "pack": "runpod-pods-volumes",
       "connection": "runpod",
-      "key": "management GET /networkvolumes",
+      "key": "management GET /v2/network-volumes",
       "method": "GET",
-      "path": "/v1/networkvolumes",
+      "path": "/v2/network-volumes",
       "op": "network_volumes.list_network_volumes",
       "required_args": [],
       "configured_args": [],
@@ -4090,9 +3706,9 @@
       "recipe_id": "serverless-endpoint-inventory-runpod",
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
-      "key": "management GET /endpoints",
+      "key": "management GET /v2/serverless",
       "method": "GET",
-      "path": "/v1/endpoints",
+      "path": "/v2/serverless",
       "op": "endpoints.list_endpoints",
       "required_args": [],
       "configured_args": [],
@@ -4103,9 +3719,9 @@
       "recipe_id": "template-inventory-runpod",
       "pack": "runpod-serverless-templates",
       "connection": "runpod",
-      "key": "management GET /templates",
+      "key": "management GET /v2/templates",
       "method": "GET",
-      "path": "/v1/templates",
+      "path": "/v2/templates",
       "op": "templates.list_templates",
       "required_args": [],
       "configured_args": [],
@@ -4116,9 +3732,9 @@
       "recipe_id": "container-registry-inventory-runpod",
       "pack": "runpod-registry-billing",
       "connection": "runpod",
-      "key": "management GET /containerregistryauth",
+      "key": "management GET /v2/registries",
       "method": "GET",
-      "path": "/v1/containerregistryauth",
+      "path": "/v2/registries",
       "op": "container_registry_auths.list_container_registry_auths",
       "required_args": [],
       "configured_args": [],
@@ -4129,9 +3745,9 @@
       "recipe_id": "serverless-billing-summary-runpod",
       "pack": "runpod-registry-billing",
       "connection": "runpod",
-      "key": "management GET /billing/endpoints",
+      "key": "management GET /v2/billing/serverless",
       "method": "GET",
-      "path": "/v1/billing/endpoints",
+      "path": "/v2/billing/serverless",
       "op": "billing.endpoint_billing",
       "required_args": [],
       "configured_args": [
@@ -4139,8 +3755,8 @@
         "query.endTime"
       ],
       "supplied_args": [
-        "query.endTime",
-        "query.startTime"
+        "query.startTime",
+        "query.endTime"
       ],
       "approval": "never"
     },
@@ -4165,18 +3781,18 @@
   "generated": [
     {
       "slug": "runpod-pods-volumes",
-      "operations": 15,
-      "composition_bytes": 27811
+      "operations": 13,
+      "composition_bytes": 38020
     },
     {
       "slug": "runpod-serverless-templates",
-      "operations": 12,
-      "composition_bytes": 28024
+      "operations": 10,
+      "composition_bytes": 23514
     },
     {
       "slug": "runpod-registry-billing",
       "operations": 7,
-      "composition_bytes": 10456
+      "composition_bytes": 11291
     },
     {
       "slug": "runpod-serverless-jobs",

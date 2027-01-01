@@ -22,19 +22,22 @@
 import { createHash } from 'node:crypto';
 
 import {
-  AI_AUTOMATION_PLAYBOOK_WORDS, GOAL_WAITS_ON_MAX, GOAL_WORDS_MAX, PURSUIT_DAYS, PURSUIT_DAY_WORDS, RpcError, assetDateAt, contractUnavailableSentence, goalAmountText,
-  goalAutomationKey, goalHeldBackText, goalStandingLabel, isAssetDate, isYesNoGoal, preapprovalCallerOf,
+  AI_AUTOMATION_PLAYBOOK_WORDS, GOAL_FINDS_WORDS, GOAL_WAITS_ON_MAX, GOAL_WORDS_MAX, PURSUIT_DAYS, PURSUIT_DAY_WORDS, RpcError, assetDateAt, contractUnavailableSentence, goalAmountText,
+  goalAutomationKey, goalHeldBackText, goalStandingLabel, goalUsesEmpty, isAssetDate, isYesNoGoal, preapprovalCallerOf,
   type AiAutomationPlaybookId, type ApprovalValueLabels, type ChatDispatchContext, type ChatDispatchResult, type ExecutionSource, type Goal,
   type GoalAutomationChoice,
   type GoalAutomationDraft, type GoalChoices, type GoalConfigValue, type GoalDraft, type GoalNumber, type GoalNumberOption,
-  type GoalNumberSetting, type GoalPage, type GoalReading, type GoalSummary,
+  type GoalNumberSetting, type GoalPage, type GoalReading, type GoalSummary, type GoalUses,
 } from '@recued/contracts';
 import type { Tier1Handler } from '@recued/middleware/internal-tool-registry/index.js';
 
 import { isOwnScheduledConversationSource } from '../chat-carries-on.js';
-import { GOAL_ONLY_WATCHED, GOAL_OWN_WORK_ARGS, GOAL_TOLD_HOW, goalMayUseFacts, goalOwnWorkFacts, goalOwnWorkFrom, goalOwnWorkLines } from './goal-chat-work.js';
+import {
+  GOAL_ONLY_WATCHED, GOAL_OWN_WORK_ARGS, GOAL_TOLD_HOW, goalMayUseFacts, goalOwnWorkFacts, goalOwnWorkFrom, goalOwnWorkLines, goalReadsChange, goalUsesSaid,
+} from './goal-chat-work.js';
+import { goalChatMailFacts, goalChatMailNumber, goalChatMailNumbers } from './goal-chat-mail.js';
 import type { GoalFacts } from './goal-facts.js';
-import { goalDayText, goalMeasureText } from './goal-look.js';
+import { goalDateText, goalDayText, goalMeasureText } from './goal-look.js';
 import { goalAnswerLink } from './goal-page-link.js';
 import type { GoalService } from './goal-service.js';
 
@@ -176,12 +179,14 @@ const settingValue = (one: GoalNumberSetting, raw: unknown): GoalConfigValue | u
   return one.options.find((option) => option === raw) ?? one.options.find((option) => option.toLowerCase() === raw.trim().toLowerCase());
 };
 
-/** A number of the owner's recipes with its settings filled in: what the AI gave, else what the recipe itself takes. */
-const recipeNumber = (choices: GoalChoices, id: unknown, settings: unknown): { readonly number: Extract<GoalNumber, { kind: 'recipe' }> } | { readonly why: string } => {
-  const one = choices.numbers.find((each) => numberId(each) === id);
+/** One of the numbers with its settings filled in: what the AI gave, else what the number itself takes. */
+const numberFrom = (choices: GoalChoices, today: string, id: unknown, settings: unknown): { readonly number: Exclude<GoalNumber, { kind: 'owner' }> } | { readonly why: string } => {
+  const mails = goalChatMailNumbers(choices.mail, today); const mail = mails.find((each) => each.id === id);
+  const recipe = choices.numbers.find((each) => numberId(each) === id); const one = mail ?? recipe;
   if (one === undefined) {
-    return { why: choices.numbers.length === 0 ? 'none of the user\'s recipes gives a number, so give a `question` the user answers'
-      : `\`number\` is one of the ids goal.read lists: ${ids(choices.numbers.map(numberId))}. When none of them counts what they want, give a \`question\` the user answers` };
+    const all = [...choices.numbers.map(numberId), ...mails.map((each) => each.id)];
+    return { why: all.length === 0 ? 'nothing of the user\'s gives a number, so give a `question` the user answers'
+      : `\`number\` is one of the ids goal.read lists: ${ids(all)}. When none of them counts what they want, give a \`question\` the user answers` };
   }
   const config: Record<string, GoalConfigValue> = Object.fromEntries(one.settings.flatMap((each) => (each.default === undefined ? [] : [[each.key, each.default]])));
   if (given(settings) && !isRecord(settings)) return { why: '`settings` is an object, each value by its `key`' };
@@ -199,7 +204,7 @@ const recipeNumber = (choices: GoalChoices, id: unknown, settings: unknown): { r
   }
   const missing = one.settings.find((each) => each.required === true && config[each.key] === undefined);
   if (missing !== undefined) return { why: `\`settings.${missing.key}\` (${missing.label}) has to be given: ask the user if they did not say` };
-  return { number: { kind: 'recipe', recipe_id: one.recipe_id, measure: one.measure, config } };
+  return mail !== undefined ? goalChatMailNumber(mail, config, today) : { number: { kind: 'recipe', recipe_id: recipe!.recipe_id, measure: recipe!.measure, config } };
 };
 
 /** The owner's own conversations: their chat in the app, a messenger or email, and a prompt they scheduled, which is "just
@@ -221,7 +226,7 @@ export const createGoalReadHandler = (deps: GoalChatDeps): Tier1Handler => async
     if (given(args.number)) {
       const why = isAssetDate(args.by) ? passedDay(args.by, today) : given(args.by) ? `\`by\` is the goal's last day, YYYY-MM-DD, and today is ${today}` : undefined;
       if (why !== undefined) return refused(tool, why);
-      const found = recipeNumber(choices, args.number, args.settings);
+      const found = numberFrom(choices, today, args.number, args.settings);
       if ('why' in found) return refused(tool, found.why);
       const reading = await goals.service.tryNumber({ number: found.number, target_on: isAssetDate(args.by) ? args.by : today });
       return { ok: true, result: { today, number: args.number, ...(reading.state === 'read'
@@ -232,11 +237,11 @@ export const createGoalReadHandler = (deps: GoalChatDeps): Tier1Handler => async
     const running = await Promise.all(list.filter(({ goal }) => goal.state === 'running').slice(0, RUNNING_MAX)
       .map(async ({ goal }) => runningFacts(await goals.service.page(goal.goal_id), ctx, zone)));
     const others = [...list.filter(({ goal }) => goal.state === 'draft'), ...list.filter(({ goal }) => goal.state === 'ended').slice(0, ENDED_MAX)];
-    const { numbers, automations } = choices;
+    const { automations } = choices; const numbers = [...choices.numbers.map(numberFacts(goals)), ...goalChatMailNumbers(choices.mail, today).map(goalChatMailFacts)];
     return { ok: true, result: {
       today, goals: [...running, ...others.map((summary) => goalFacts(summary, ctx))],
       ...(list.some(({ goal }) => goal.state === 'running' && goal.work !== undefined) ? { to_tell_a_goal_something: GOAL_TOLD_HOW } : {}),
-      numbers: numbers.map(numberFacts(goals)),
+      numbers,
       ...(numbers.length === 0 ? { no_numbers: 'None of their recipes gives a number yet, so a goal is measured by a question the user answers.' }
         // Found live (2026-12-22): asked to "cut in half" what is owed, the model asked the user what is owed.
         : { hint: 'What one of these numbers is now, for a target such as half of it: call goal.read again with its id as `number`, and `by`. Never ask the user for a number Recued reads.' }),
@@ -280,12 +285,13 @@ const chosenAutomations = (raw: unknown, choices: GoalChoices): { readonly autom
 };
 
 /** What the AI sent as a goal, with Recued's own work on it, or what it has to put right first. */
-const draftFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices): Drafted | { readonly why: string } => {
-  const drafted = goalFrom(args, choices);
+const draftFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices, today: string): Drafted | { readonly why: string } => {
+  const drafted = goalFrom(args, choices, today);
   if ('why' in drafted) return drafted;
   const { number, automations } = drafted.draft;
   const own = goalOwnWorkFrom(args, choices, [
-    number.kind === 'recipe' ? choices.numbers.find((each) => each.recipe_id === number.recipe_id && each.measure === number.measure)?.uses : undefined,
+    number.kind === 'recipe' ? choices.numbers.find((each) => each.recipe_id === number.recipe_id && each.measure === number.measure)?.uses
+      : number.kind === 'mail' ? { kinds: ['mail'], packs: [] } : undefined,
     ...automations.map(({ ref }) => choices.automations.find((each) => goalAutomationKey(each.ref) === goalAutomationKey(ref))?.uses),
   ]);
   if ('why' in own) return own;
@@ -297,7 +303,7 @@ const draftFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices
   return { ...drafted, draft: { ...drafted.draft, ...own }, waits_on };
 };
 /** The goal itself. ⚠ Its words are as the AI sent them: `parseGoalDraft` has the last word on what a goal may be. */
-const goalFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices): Drafted | { readonly why: string } => {
+const goalFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices, today: string): Drafted | { readonly why: string } => {
   const other = Object.keys(args).filter((key) => !START_ARGS.includes(key) && given(args[key]));
   if (other.length > 0) return { why: `it takes ${ids(START_ARGS)}, not ${ids(other)}` };
   const words = typeof args.goal === 'string' ? args.goal.replace(/\s+/gu, ' ').trim() : '';
@@ -305,7 +311,8 @@ const goalFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices)
   if (!isAssetDate(args.by)) return { why: '`by` is the last day to reach it, YYYY-MM-DD, as the user gave it. If they gave none, ask them' };
   if (given(args.number) && given(args.question)) return { why: 'a goal has one measure: `number` when one of the `numbers` counts it, else `question`' };
   if (!given(args.number) && !given(args.question)) {
-    return { why: `say what measures it: ${choices.numbers.length === 0 ? '' : '`number`, an id from goal.read, or '}\`question\`, which the user answers` };
+    const none = choices.numbers.length === 0 && goalChatMailNumbers(choices.mail, today).length === 0;
+    return { why: `say what measures it: ${none ? '' : '`number`, an id from goal.read, or '}\`question\`, which the user answers` };
   }
   const chosen = chosenAutomations(args.automations, choices);
   if ('why' in chosen) return chosen;
@@ -315,7 +322,7 @@ const goalFrom = (args: Readonly<Record<string, unknown>>, choices: GoalChoices)
   const reach = (): { readonly target: GoalDraft['target'] } | { readonly why: string } => (target === undefined ? { why: '`target` is the number to reach: 0 when nothing may be left. If the user did not say, ask them' }
     : way === undefined ? { why: '`way` says how the number gets to `target`: `down`, as money owed does, or `up`' } : { target: { value: target, way } });
   if (given(args.number)) {
-    const found = recipeNumber(choices, args.number, args.settings);
+    const found = numberFrom(choices, today, args.number, args.settings);
     if ('why' in found) return found;
     const to = reach();
     return 'why' in to ? to : { draft: { ...goal, number: found.number, ...to } };
@@ -394,9 +401,10 @@ export const checkGoalStart = async (deps: GoalChatDeps, raw: unknown, ctx: Chat
   let hint = '';
   try {
     const choices = await goals.service.choices();
-    const drafted = draftFrom(args, choices);
+    const today = assetDateAt((goals.now ?? Date.now)(), goals.timeZone());
+    const drafted = draftFrom(args, choices, today);
     if ('why' in drafted) return refused(START, drafted.why);
-    const passed = passedDay(drafted.draft.target_on, assetDateAt((goals.now ?? Date.now)(), goals.timeZone()));
+    const passed = passedDay(drafted.draft.target_on, today);
     if (passed !== undefined) return refused(START, passed);
     hint = supposed(args, choices);
     keep(goals, goal_id, { ...await goals.service.check(drafted.draft, drafted.value), choices });
@@ -411,8 +419,9 @@ const lines = (list: readonly string[]): Record<string, string> => Object.fromEn
 
 /** Its number as the card names it: "Still owed, from “Still owed by a date” (Currency: GBP)", or the question the owner
  *  answers and when. */
-const measuredBy = (number: GoalNumber, choices: GoalChoices): string => {
+const measuredBy = (number: GoalNumber, choices: GoalChoices, today: string): string => {
   if (number.kind === 'owner') return `Your answer to “${number.question}”, asked on ${number.ask_on.map((day) => PURSUIT_DAY_WORDS[PURSUIT_DAYS[day - 1]!]).join(', ')}`;
+  if (number.kind === 'mail') return `${number.measure}${number.add_up?.currency === undefined ? '' : `, in ${number.add_up.currency}`}, counted from ${goalDateText(number.since, today)} in the emails others send you`;
   const one = choices.numbers.find((each) => each.recipe_id === number.recipe_id && each.measure === number.measure);
   const set = (one?.settings ?? []).flatMap(({ key, label }) => (given(number.config[key]) ? [`${label}: ${String(number.config[key])}`] : []));
   return `${number.measure}, from “${one?.name ?? number.recipe_id}”${set.length === 0 ? '' : ` (${set.join(', ')})`}`;
@@ -435,10 +444,11 @@ export const goalAskLabels = async (deps: GoalChatDeps, raw: unknown, ctx: ChatD
     const steps = await goals.facts.asksFirst(link.ref).catch(() => []);
     return steps.length === 0 ? [] : [`${nameOf(link)?.name ?? 'An automation'} (${steps.join('; ')})`];
   }));
-  const target = targetText(draft, unit); const own = goalOwnWorkLines(draft.work, choices.packs);
+  const target = targetText(draft, unit); const own = goalOwnWorkLines(draft.work, choices);
+  const reads = [...own.reads, ...(draft.work !== undefined && draft.automations.some((link) => nameOf(link)?.cases === undefined) ? [GOAL_FINDS_WORDS] : [])];
   const still = [...asks.flat(), ...(draft.work !== undefined ? ['Recued\'s own work (before it sends or changes anything)'] : [])];
   return {
-    measured_by: lines([measuredBy(draft.number, choices)]),
+    measured_by: lines([measuredBy(draft.number, choices, assetDateAt((goals.now ?? Date.now)(), goals.timeZone()))]),
     ...(reading?.state === 'read' ? { today: lines([`${goalAmountText(reading.value, unit)}${reading.by === 'owner' ? ', as you said' : ''}${reading.not_counted === undefined ? '' : `. ${reading.not_counted}`}`]) } : {}),
     target: lines([`${target.charAt(0).toUpperCase()}${target.slice(1)}`]),
     ...(draft.automations.length > 0 ? { automations: lines(draft.automations.map((link) => {
@@ -447,7 +457,7 @@ export const goalAskLabels = async (deps: GoalChatDeps, raw: unknown, ctx: ChatD
       const said = [...(link.counts.kind === 'cases' ? [`only its ${AI_AUTOMATION_PLAYBOOK_WORDS[link.counts.playbook]} cases`] : []), ...(choice?.on === false ? ['switched off now'] : [])];
       return `${choice?.name ?? 'An automation'}${said.length === 0 ? '' : ` (${said.join(', ')})`}`;
     })) } : {}),
-    work: lines([own.work]), ...(own.reads.length > 0 ? { reads: lines(own.reads) } : {}),
+    work: lines([own.work]), ...(reads.length > 0 ? { reads: lines(reads) } : {}), ...(own.closed.length > 0 ? { closed: lines(own.closed) } : {}),
     ...(still.length > 0 ? { asks: lines(still) } : {}),
   };
 };
@@ -456,6 +466,8 @@ const startedFacts = (page: GoalPage, ctx: ChatDispatchContext): Record<string, 
   started: true, ...goalFacts(page, ctx), automations: page.automations.map(({ name, on }) => ({ name: name ?? 'one that was deleted', on })),
   own_work: page.goal.work === undefined ? GOAL_ONLY_WATCHED
     : (page.work === undefined ? undefined : goalHeldBackText(page.work)) ?? 'Recued starts to work on it now, and tells them what it prepared.',
+  // ⛔ LIVE, 2027-01-01: without it, Chat said "it may look through your mail and files" of a goal that may read everything.
+  ...(page.goal.work === undefined ? {} : { reads_by_itself: page.reads ?? [] }),
   hint: 'Tell them it has started, and give them its `page` exactly as it is.',
 });
 
@@ -463,7 +475,7 @@ const startedFacts = (page: GoalPage, ctx: ChatDispatchContext): Record<string, 
 export const createGoalStartHandler = (deps: GoalChatDeps): Tier1Handler => async (raw, ctx) => {
   const call = admit(deps, raw, ctx);
   if ('refusal' in call) return call.refusal;
-  const { goals: { service }, args, once: goal_id } = call;
+  const { goals, args, once: goal_id } = call; const { service } = goals;
   const there = async (): Promise<GoalPage | undefined> => service.page(goal_id).catch((error: unknown) => {
     if (error instanceof RpcError && error.code === 'not_found') return undefined;
     throw error;
@@ -472,10 +484,11 @@ export const createGoalStartHandler = (deps: GoalChatDeps): Tier1Handler => asyn
   try {
     const before = await there();
     if (before !== undefined && before.goal.state !== 'draft') return { ok: true, result: startedFacts(before, ctx) };
-    const drafted = draftFrom(args, await service.choices());
+    const drafted = draftFrom(args, await service.choices(), assetDateAt((goals.now ?? Date.now)(), goals.timeZone()));
     if ('why' in drafted) return refused(START, drafted.why);
     kept = before?.goal ?? await service.save({ goal_id, revision: null, draft: drafted.draft, ...(drafted.value !== undefined ? { value: drafted.value } : {}) });
-    await service.start(goal_id, kept.revision, drafted.value, drafted.waits_on === undefined ? undefined : `It waits on: ${drafted.waits_on}`);
+    await service.start(goal_id, kept.revision, {
+      ...(drafted.value !== undefined ? { value: drafted.value } : {}), ...(drafted.waits_on !== undefined ? { told: `It waits on: ${drafted.waits_on}` } : {}) });
     return { ok: true, result: startedFacts(await service.page(goal_id), ctx) };
   } catch (error) {
     const refusal = refusalOf(START, error);
@@ -485,20 +498,38 @@ export const createGoalStartHandler = (deps: GoalChatDeps): Tier1Handler => asyn
 };
 
 const TELL = 'goal.tell';
-/** What the owner wants a goal to know, and which goal: by its id, or by its words when one goal alone has them. */
-const toldTo = async (deps: GoalChatDeps, raw: unknown, ctx: ChatDispatchContext): Promise<{ readonly goals: GoalsForChat; readonly goal: Goal; readonly text: string; readonly once: string } | { readonly refusal: ChatDispatchResult }> => {
+const TELL_ARGS = ['goal', 'text', 'may_use', 'may_not_use'];
+interface ToldTo {
+  readonly goals: GoalsForChat; readonly goal: Goal; readonly text: string; readonly once: string;
+  /** What it may read from now on, where their words say so: worked out from what it may read as that is kept. */
+  readonly uses?: (has: GoalUses) => GoalUses;
+  /** What of it that changes, for the card. */
+  readonly change?: { readonly opens: readonly string[]; readonly closes: readonly string[] };
+}
+/** What the owner wants a goal to know, and which goal: by its id, or by its words when one goal alone has them.
+ *  🔑 Where they want it to look, or not to look, is ticked with the same yes. ⛔ LIVE, 2026-12-31: "look in my files too" was
+ *  passed on as words, 7 of 7, and the files stayed closed to it. */
+const toldTo = async (deps: GoalChatDeps, raw: unknown, ctx: ChatDispatchContext): Promise<ToldTo | { readonly refusal: ChatDispatchResult }> => {
   const call = admitted({ tool: TELL, doing: 'Telling a goal something', nothing: 'nothing was passed on', what: 'told' }, deps, raw, ctx);
   if ('refusal' in call) return call;
   const { goals, args, once } = call;
-  const other = Object.keys(args).filter((key) => key !== 'goal' && key !== 'text' && given(args[key]));
-  if (other.length > 0) return { refusal: refused(TELL, `it takes ${ids(['goal', 'text'])}, not ${ids(other)}`) };
+  const other = Object.keys(args).filter((key) => !TELL_ARGS.includes(key) && given(args[key]));
+  if (other.length > 0) return { refusal: refused(TELL, `it takes ${ids(TELL_ARGS)}, not ${ids(other)}`) };
   if (typeof args.text !== 'string') return { refusal: refused(TELL, '`text` is what to tell it, as the user said it') };
   try {
     const list = (await goals.service.list()).map(({ goal }) => goal).filter((goal) => goal.state === 'running');
     const words = String(args.goal ?? '').trim().toLowerCase(); const named = list.filter((goal) => goal.words.toLowerCase() === words);
     const goal = list.find((one) => one.goal_id === args.goal) ?? (named.length === 1 ? named[0] : undefined);
     if (goal === undefined) return { refusal: refused(TELL, list.length === 0 ? 'the user has no goal that runs' : '`goal` is the `id` goal.read gives the goal: read it again') };
-    return { goals, goal, text: goals.service.toTell(goal.goal_id, args.text), once };
+    const told = { goals, goal, text: goals.service.toTell(goal.goal_id, args.text), once };
+    if (!given(args.may_use) && !given(args.may_not_use)) return told;
+    const choices = await goals.service.choices(); const work = goal.work!;
+    const said = goalUsesSaid(args, choices, work.uses);
+    if ('why' in said) return { refusal: refused(TELL, said.why) };
+    if (goalUsesEmpty(said.uses)) return { refusal: refused(TELL, 'that leaves it nothing to read. To stop its work, they choose Pause its work on its `page`') };
+    return { ...told, change: goalReadsChange(work, said.uses, choices),
+      // Checked just now, and worked out again where it is kept: its owner may have changed it meanwhile.
+      uses: (has) => { const now = goalUsesSaid(args, choices, has); return 'why' in now ? has : now.uses; } };
   } catch (error) { return { refusal: refusalOf(TELL, error) }; }
 };
 
@@ -507,21 +538,25 @@ export const checkGoalTell = async (deps: GoalChatDeps, raw: unknown, ctx: ChatD
   const call = await toldTo(deps, raw, ctx);
   return 'refusal' in call ? call.refusal : null;
 };
-/** The goal by its words on the card, over the whole text. */
+/** The goal by its words on the card, over the whole text, and what it may read from then on that it does not now. */
 export const goalTellLabels = async (deps: GoalChatDeps, raw: unknown, ctx: ChatDispatchContext): Promise<ApprovalValueLabels | undefined> => {
   const call = await toldTo(deps, raw, ctx);
-  return 'refusal' in call ? undefined : { goal: { [String((raw as { readonly goal: unknown }).goal)]: call.goal.words } };
+  if ('refusal' in call) return undefined;
+  const { opens = [], closes = [] } = call.change ?? {};
+  return { goal: { [String((raw as { readonly goal: unknown }).goal)]: call.goal.words },
+    ...(opens.length > 0 ? { opens: lines(opens) } : {}), ...(closes.length > 0 ? { closes: lines(closes) } : {}) };
 };
-/** The owner's yes: it is kept in the goal's record as their word, and a turn starts for it. The same yes twice tells it once. */
+/** The owner's yes: it is kept in the goal's record as their word, what they named is ticked or taken out, and a turn starts for
+ *  it. The same yes twice does it once. */
 export const createGoalTellHandler = (deps: GoalChatDeps): Tier1Handler => async (raw, ctx) => {
   const call = await toldTo(deps, raw, ctx);
   if ('refusal' in call) return call.refusal;
-  const { goals: { service }, goal, text, once } = call;
+  const { goals: { service }, goal, text, once, uses } = call;
   try {
-    await service.tell(goal.goal_id, text, once);
-    const { work } = await service.page(goal.goal_id);
+    await service.tell(goal.goal_id, text, once, uses);
+    const { work, reads } = await service.page(goal.goal_id);
     return { ok: true, result: {
-      told: true, goal: goal.words, now: (work === undefined ? undefined : goalHeldBackText(work)) ?? 'Recued starts to work on it now, with this.', page: placeOf(goal.goal_id, ctx),
+      told: true, goal: goal.words, now: (work === undefined ? undefined : goalHeldBackText(work)) ?? 'Recued starts to work on it now, with this.', reads_by_itself: reads ?? [], page: placeOf(goal.goal_id, ctx),
       hint: 'Tell them it was passed on, and give them its `page` exactly as it is: what comes of it is shown there.',
     } };
   } catch (error) { return refusalOf(TELL, error); }

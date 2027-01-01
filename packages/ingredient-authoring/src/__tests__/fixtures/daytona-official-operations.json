@@ -84,8 +84,8 @@
   ],
   "inventory": {
     "operations": 279,
-    "selected_operations": 267,
-    "excluded_operations": 12,
+    "selected_operations": 266,
+    "excluded_operations": 13,
     "leaf_packs": 5,
     "workflows": 5,
     "connections": 4,
@@ -96,13 +96,13 @@
     },
     "by_pack": {
       "daytona-sandboxes-storage": 62,
-      "daytona-runtime-services": 39,
+      "daytona-runtime-services": 38,
       "daytona-organizations-access": 62,
       "daytona-toolbox": 96,
       "daytona-analytics": 8
     },
     "selected_by_connection": {
-      "daytona": 101,
+      "daytona": 100,
       "daytona_account": 62,
       "daytona_analytics": 8,
       "daytona_toolbox": 96
@@ -110,12 +110,12 @@
     "selected_by_risk": {
       "admin": 58,
       "destructive": 41,
-      "read": 132,
+      "read": 131,
       "write": 36
     },
     "selected_by_approval": {
       "always": 135,
-      "never": 132
+      "never": 131
     },
     "raw_json_request_bodies": 78,
     "exact_decimal_parameters": 36,
@@ -125,7 +125,7 @@
     "omitted_api_key_scope_headers": 79,
     "omitted_optional_complex_parameters": 10,
     "file_captures": 2,
-    "json_responses_with_exact_integer_mode": 226,
+    "json_responses_with_exact_integer_mode": 225,
     "paginated_operations": 8,
     "work_entity_sources": 0
   },
@@ -153,12 +153,16 @@
     ],
     "unsupported_request_media": [
       "toolbox POST /env"
+    ],
+    "withdrawn": [
+      "platform GET /runners/{id}/full"
     ]
   },
   "exclusions": {
     "platform POST /users/linked-accounts": "The official contract marks this operation deprecated and publishes a current nondeprecated surface; retaining it would widen grants with a stale duplicate capability.",
     "platform POST /sandbox/{sandboxIdOrName}/backup": "The official contract marks this operation deprecated and publishes a current nondeprecated surface; retaining it would widen grants with a stale duplicate capability.",
     "platform GET /sandbox/{sandboxIdOrName}/build-logs": "The official contract marks this operation deprecated and publishes a current nondeprecated surface; retaining it would widen grants with a stale duplicate capability.",
+    "platform GET /runners/{id}/full": "Daytona removed GET /runners/{id}/full from its platform OpenAPI. The separate GET /runners/{id} remains documented.",
     "platform GET /snapshots/{id}/build-logs": "The official contract marks this operation deprecated and publishes a current nondeprecated surface; retaining it would widen grants with a stale duplicate capability.",
     "platform GET /secret": "The official contract marks this operation deprecated and publishes a current nondeprecated surface; retaining it would widen grants with a stale duplicate capability.",
     "toolbox POST /env": "The official contract declares a required environment-update body without any request media type, so the closed request-schema gate cannot express that body honestly and the composition transport refuses to guess a content type.",
@@ -9007,8 +9011,8 @@
           "explode": false,
           "collection_format": null,
           "synthetic": false,
-          "serialization": "scalar",
-          "emitted_key": "id"
+          "serialization": "excluded",
+          "emitted_key": null
         }
       ],
       "response_media": [
@@ -9016,30 +9020,19 @@
       ],
       "selected_response_media": "application/json",
       "success_status": "200",
-      "selected": true,
-      "admission_reason": "The hash-pinned official contract defines a finite HTTP request and response that the composition transport can preserve without inventing fields or weakening authorization.",
-      "exclusion_reason": null,
-      "exclusion_category": null,
-      "pack": "daytona-runtime-services",
-      "connection": "daytona",
-      "op": "runners.get_runner_full_by_id",
-      "emitted_args": [
-        {
-          "key": "id",
-          "type": "string",
-          "required": true,
-          "affects_target": true
-        }
-      ],
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "static_headers": {
-        "Accept": "application/json"
-      },
-      "response_json": {
-        "unsafe_integers": "string"
-      },
+      "selected": false,
+      "admission_reason": null,
+      "exclusion_reason": "Daytona removed GET /runners/{id}/full from its platform OpenAPI. The separate GET /runners/{id} remains documented.",
+      "exclusion_category": "withdrawn",
+      "pack": null,
+      "connection": null,
+      "op": null,
+      "emitted_args": [],
+      "risk": null,
+      "approval": null,
+      "idempotency": null,
+      "static_headers": null,
+      "response_json": null,
       "response_capture": null,
       "result_path": null,
       "pagination": null
@@ -23444,8 +23437,8 @@
     },
     {
       "slug": "daytona-runtime-services",
-      "operations": 39,
-      "composition_bytes": 48057
+      "operations": 38,
+      "composition_bytes": 46631
     },
     {
       "slug": "daytona-organizations-access",

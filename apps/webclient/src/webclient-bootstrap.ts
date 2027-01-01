@@ -609,10 +609,11 @@ import {
 // D-250 § D7 — the owner's own metrics surface.
 import { mountAutomationFlow } from './automation/automation-flow.js';
 import { flowTarget } from './automation/flow-model.js';
-import { emailSetupHref, emailSetupTarget } from './automation/email-automation-entry.js';
+import { emailSetupHref, emailSetupTarget, oneWordTarget } from './automation/email-automation-entry.js';
 import { mountTemplateEditor } from './automation/playbook-template-editor.js';
 import { templatesTarget } from './automation/playbook-template-model.js';
 import { mountEmailAutomationSetup, type EmailSetupOptions } from './automation/email-automation-setup.js';
+import { mountOneWordAnswers } from './automation/one-word-answers-page.js';
 import { bootstrapStatsRoute } from './stats/bootstrap-stats-route.js';
 import { bootstrapSetupRoute } from './setup/bootstrap-setup-route.js';
 import { FOCUS_BLOCK_RECIPE_ID } from '@recued/contracts';
@@ -3833,6 +3834,11 @@ export const bootstrapWebclient = async (
       document: doc,
       subscribe: subscriber.on,
       answerReminder: (ask_id, option_id) => rpcConn.call('notification.submitAnswer', { ask_id, option_id }),
+      openedHere: (href) => {
+        if (href !== hashSource?.getHash()) return false;
+        mountedRouteHandle.openedAgain?.();
+        return true;
+      },
     });
     let actionReceiptDeliveryStorage: ActionReceiptDeliveryStorage | undefined;
     if (options.actionReceiptDeliveryStorage !== null) {
@@ -12808,6 +12814,11 @@ export const bootstrapWebclient = async (
                 stopAllowing: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing),
               revokeTrigger: switchWorkTracker.track(callerPreapprovalCallers.revokeTrigger) } }
             : {}),
+          // D-437 §4.9 — a recipe's imports, on its page.
+          recipeImports: {
+            list: (args) => rpcConn.call('imports.list', args),
+            act: switchWorkTracker.track((args) => rpcConn.call('imports.act', args)),
+          },
           // D-319 — "Running as": switching a recipe on, a dish's switch and
           // Settings, Make this the main one, Remove, and what a new dish
           // starts from. Also the guided import's "remember these columns"
@@ -13697,6 +13708,11 @@ export const bootstrapWebclient = async (
         scope: JSON.stringify([bootProfileId ?? pair.serverUrl, pair.serverPublicKey, searchPair?.instance_id ?? null, searchPair?.paired_at ?? null]),
         beginWork: () => switchWorkTracker.begin({ label: 'Updating automation flow', returnHref: activeHash }),
       }));
+      const oneWord = oneWordTarget(segments);
+      if (oneWord) return withTrackedServerSwitchWork(mountOneWordAnswers({
+        ...oneWord, root: appShell.contentRoot, call: rpcConn.call,
+        beginWork: () => switchWorkTracker.begin({ label: 'Setting up an answer by email', returnHref: activeHash }),
+      }));
       const guide = emailSetupTarget(segments);
       const templates = templatesTarget(segments);
       const setup: EmailSetupOptions = {
@@ -13916,6 +13932,9 @@ export const bootstrapWebclient = async (
           createAutomationSchedule,
         ),
         triggersCreateCaller: switchWorkTracker.track(createAutomationTrigger),
+        // D-427 §3.5 — a folder on the server's own disk: a recipe can open its files by the id its event brings.
+        fileFoldersCaller: () => rpcConn.call('collection.listInstances', { type: 'file' })
+          .then(({ instances }) => instances.filter((row) => row.adapter_type === 'fs').map((row) => row.slug)),
         // D-315 §5.1 — the "A mail fact" form's "Read by" picker.
         mailFactTemplatesCaller: () => rpcConn.call('mail_fact.template.list', undefined),
         mailFactTypesCaller: () => rpcConn.call('mail_fact.type.list', undefined),
@@ -15413,6 +15432,10 @@ export const bootstrapWebclient = async (
                 );
               },
               ...(updateModeGetCaller !== undefined ? { updateModeGetCaller } : {}),
+              ...(updatesEnabled ? { afterUpdate: {
+                list: () => rpcConn.call('update.points', undefined),
+                setDone: (args: { id: string; done: boolean }) => rpcConn.call('update.point_done', args),
+              } } : {}),
               ...(serverLifecycleGetCaller !== undefined ? { serverLifecycleGetCaller } : {}),
               ...(updateOperationStatusCaller !== undefined ? { updateOperationStatusCaller } : {}),
               ...(updateModeSetCaller !== undefined
@@ -15821,6 +15844,8 @@ export const bootstrapWebclient = async (
         root: appShell.contentRoot,
         historyOwner: rpcConn,
         onDecision: refreshReviews,
+        subscribe: subscriber.on,
+        reconnect,
         call: trackSelectedRpcMethods<Conn<ServerRpcRegistry>>(new Set([
           'preapproval.select', 'preapproval.decide', 'preapproval.revoke', 'preapproval.reconcile',
           'preapproval.continue', 'local_changes.prepare', 'local_undo.decide',
@@ -15868,6 +15893,7 @@ export const bootstrapWebclient = async (
         runList: notificationAsksListCaller,
         runSubmitAnswer: notificationAsksSubmitAnswerCaller,
         ...(notificationGiveSecretCaller !== undefined ? { runGiveSecret: notificationGiveSecretCaller } : {}),
+        runAskHiddenValues: (args) => rpcConn.call('notification.askHiddenValues', args),
         ...(aiAutomationTakeOverCaller !== undefined ? { runTakeOverCase: aiAutomationTakeOverCaller } : {}),
         ...(aiAutomationApproveKindCaller !== undefined ? { runApproveAsksOfKind: aiAutomationApproveKindCaller } : {}),
         ...(personWaitsCallers !== undefined ? { personWaits: personWaitsCallers } : {}),
@@ -16531,6 +16557,8 @@ export const bootstrapWebclient = async (
     hasRouteInFlightWork?: () => boolean;
     navigateDeepLink?: (hash: string) => boolean;
     navigateDeepLinkAfterLeave?: (hash: string) => boolean;
+    /** "Open" of a message leads to the page that is shown already. */
+    openedAgain?: () => void;
     getRecoveryDraft?: () => ChatRouteRecoveryDraft | null;
   } = mountRoute(activeRoute);
   let cancelRunReviewReturnFocus = (): void => {};

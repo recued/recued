@@ -153,8 +153,8 @@ describe('provider handoffs use the effective run budget', () => {
       await reached(entered.promise, execution); await vi.advanceTimersByTimeAsync(1_000);
       expect(settled).toBe(false); expect(f.fetch.mock.calls[0]![1]?.signal?.aborted).not.toBe(true);
       held.release(); expect((await execution).success).toBe(false);
-      expect(f.fetch).toHaveBeenCalledOnce(); expect(await f.commits()).toMatchObject([{ status: 'cancelled' }]);
-      expect((await f.commits())[0]).not.toHaveProperty('output');
+      // The run gets nothing of the answer; its record says that the request went through (D-181 § 7c).
+      expect(f.fetch).toHaveBeenCalledOnce(); expect(await f.commits()).toMatchObject([{ status: 'succeeded', output: expect.anything() }]);
       if (mode === 'ai') expect(f.usage).toHaveBeenCalledWith(3);
     } finally { held.release(); await execution; }
   });

@@ -66,6 +66,7 @@ import {
   type ConnectionRow,
   type IngredientManifest,
   type RecipeDefinition,
+  type RecipeErrorCode,
 } from '@recued/contracts';
 
 import {
@@ -89,6 +90,7 @@ import { getByDotPath, type RunGatedCatalogOperationFn } from './source-mirror/f
 import {
   prepareWorkEntitySourceTargetedRead,
   runWorkEntitySourceTargetedRead,
+  type WorkEntityTargetedReadOutcome,
   type WorkEntityTargetedReadPrepared,
 } from './work-entity-write-executor.js';
 import {
@@ -108,6 +110,7 @@ import {
   type SourceMirrorFetchRequest,
 } from './source-mirror/fetch.js';
 import { computeCompleteWalkDeletes } from './source-mirror/diff.js';
+import { vendorWaits } from './vendor-waits.js';
 import type {
   WorkEntitySourceMirrorStore,
   WorkEntitySourceSyncStateStore,
@@ -123,6 +126,16 @@ import {
 // ────────────────────────────────────────────────────────────────
 // Runner
 // ────────────────────────────────────────────────────────────────
+
+/** At most so many tasks that left their app's list are asked for by ID in one cycle, each of them once an hour, and one
+ *  that could not be read once a day. */
+const LEFT_LIST_READS_PER_CYCLE = 25;
+const LEFT_LIST_PAUSE_MS = 60 * 60_000, UNREADABLE_PAUSE_MS = 24 * LEFT_LIST_PAUSE_MS;
+
+/** The app asked to be left alone, for as long as it said. */
+type VendorLimit = { wait_ms: number | undefined };
+const limitOf = (failed: { recipe_code?: RecipeErrorCode; wait_ms?: number }): VendorLimit | undefined =>
+  failed.recipe_code === 'API_RATE_LIMITED' ? { wait_ms: failed.wait_ms } : undefined;
 
 /** Minimal, fully-typed recipe identity for the scoped gateway ctx —
  *  audit rows attribute sync fetches to `work-entity-source-sync`.
@@ -190,6 +203,9 @@ export interface WorkEntitySourceSyncDeps {
   /** Test seam — substitute the gated fetch (like the CRM
    *  reconciler's `runPoll`). Production omits it. */
   runFetch?: RunSourceMirrorFetchFn;
+  /** The tasks of this Source that could not be read by their ID, and when. The housekeeping task keeps it from one cycle
+   *  to the next, so that they don't hold up the others. */
+  unreadable?: Map<string, number>;
 }
 
 export interface WorkEntitySourceSyncInput {
@@ -229,8 +245,10 @@ export type WorkEntitySourceSyncResult =
       edge_failures: number;
       /** The walk's positive completeness proof (delete-diff gate). */
       complete: boolean;
+      /** The app's limit ended the look at the tasks that left its list. */
+      limited?: VendorLimit;
     }
-  | { ok: false; kind: 'config' | 'policy' | 'error' | 'unavailable'; reason: string };
+  | { ok: false; kind: 'config' | 'policy' | 'error' | 'unavailable'; reason: string; limited?: VendorLimit };
 
 /** Run one sync cycle for a declared work-entity Source. Records the
  *  outcome on the sync-state row; never throws. */
@@ -294,6 +312,7 @@ export const runWorkEntitySourceSync = async (
     kind: 'config' | 'policy' | 'error' | 'unavailable',
     error_code: string,
     reason: string,
+    limited?: VendorLimit,
   ): WorkEntitySourceSyncResult => {
     syncState.markCompleted(source_id, {
       ok: false,
@@ -302,7 +321,7 @@ export const runWorkEntitySourceSync = async (
       degraded: true,
       now: now(),
     });
-    return { ok: false, kind, reason };
+    return { ok: false, kind, reason, ...(limited !== undefined ? { limited } : {}) };
   };
 
   syncState.markStarted(source_id, now());
@@ -419,16 +438,44 @@ export const runWorkEntitySourceSync = async (
     connection_name,
     ...(connectionConfig !== undefined ? { connection_config: connectionConfig } : {}),
   });
-  let hydrationRead: WorkEntityTargetedReadPrepared | null = null;
-  if (declaration.sync.list_rows === 'reference') {
-    const preparedRead = prepareWorkEntitySourceTargetedRead(
+  const prepareRead = () => prepareWorkEntitySourceTargetedRead(
+    {
+      fetchDeps,
+      resolveDeclaration: resolveDeclarationForHydration,
+      ...(deps.dependencyStore !== undefined ? { dependencyStore: deps.dependencyStore } : {}),
+    },
+    { source_id },
+  );
+  /** One record by its ID. Identity-drift guard — it must BE the one asked for (`remote.id` reads the same path on both
+   *  shapes): folding a mismatched record under this key would corrupt the mirror, so drift is a failure (the write path's
+   *  verify holds the same line against catalog read-op drift). */
+  const readRecord = async (
+    prepared: WorkEntityTargetedReadPrepared,
+    source_record_id: string,
+    stepId: string,
+  ): Promise<WorkEntityTargetedReadOutcome> => {
+    const read = await runWorkEntitySourceTargetedRead(
       {
         fetchDeps,
         resolveDeclaration: resolveDeclarationForHydration,
-        ...(deps.dependencyStore !== undefined ? { dependencyStore: deps.dependencyStore } : {}),
+        ...(deps.runHydrationOperation !== undefined ? { runOperation: deps.runHydrationOperation } : {}),
       },
-      { source_id },
+      { prepared, source_record_id, stepId, auditRecipe: SOURCE_SYNC_RECIPE },
     );
+    if (!read.ok) return read;
+    const id = getByDotPath(read.record, declaration.remote.id);
+    const key = typeof id === 'string' ? id : typeof id === 'number' ? String(id) : '';
+    return key === source_record_id ? read : {
+      ok: false,
+      kind: 'error',
+      stuck: true,
+      reason: `hydrated record carries '${declaration.remote.id}' = '${key}'`
+        + ' — identity drift (does the catalog read op resolve a different record?)',
+    };
+  };
+  let hydrationRead: WorkEntityTargetedReadPrepared | null = null;
+  if (declaration.sync.list_rows === 'reference') {
+    const preparedRead = prepareRead();
     if (!preparedRead.ok) {
       return failCycle('config', 'hydration_config', `source '${source_id}': ${preparedRead.reason}`);
     }
@@ -451,7 +498,38 @@ export const runWorkEntitySourceSync = async (
   const fetchSuperseded = supersededReason();
   if (fetchSuperseded !== null) return superseded(fetchSuperseded);
   if (!outcome.ok) {
-    return failCycle(outcome.kind, `fetch_${outcome.kind}`, outcome.reason);
+    return failCycle(outcome.kind, `fetch_${outcome.kind}`, outcome.reason, limitOf(outcome));
+  }
+
+  // ── tasks that left the list ──────────────────────────────────
+  // A list of open tasks, or of the owner's, drops one that is finished, and there absence alone proves nothing. So each
+  // open task that it no longer shows is asked for by its ID. Finished, it is folded below like a listed one; gone, it
+  // goes here too; still open (handed to somebody else, say), it stays, as the app has it now.
+  // ⛔ Until 2026-12-29 nobody asked: a task finished in Todoist, Jira or Salesforce stayed open here for good.
+  // ⛔ What fails here says nothing of the Source, whose list has been read: it degrades nothing.
+  const leftList = new Map<string, Record<string, unknown>>();
+  const notFound: string[] = [];
+  let limited: VendorLimit | undefined;
+  const byId = kind === 'task' && declaration.sync.tombstones !== 'missing_means_deleted' ? prepareRead() : undefined;
+  if (byId?.ok) {
+    const unreadable = deps.unreadable ?? new Map<string, number>();
+    const missing = mirror.listOpenTasksNotSeenSince(source_id, now() - LEFT_LIST_PAUSE_MS)
+      .filter((id) => !outcome.records.has(id) && (unreadable.get(id) ?? 0) <= now() - UNREADABLE_PAUSE_MS)
+      .slice(0, LEFT_LIST_READS_PER_CYCLE);
+    for (const id of missing) {
+      const read = await readRecord(byId.prepared, id, 'source_sync_left_list');
+      const leftSuperseded = supersededReason();
+      if (leftSuperseded !== null) return superseded(leftSuperseded);
+      if (read.ok) {
+        mirror.markSeen(kind, source_id, id, now());
+        leftList.set(id, read.record);
+      } else if (read.error_code === 'API_NOT_FOUND') notFound.push(id);
+      else if (read.stuck) unreadable.set(id, now());
+      else {
+        limited = limitOf(read);
+        break;
+      }
+    }
   }
 
   // ── per-row: tombstone / hash-skip / dirty-guard / project + upsert
@@ -483,7 +561,7 @@ export const runWorkEntitySourceSync = async (
   let failed_rows = 0;
   let failed_hydration = 0;
   let hydratedCount = 0;
-  let hydrationAbort: { kind: 'config' | 'policy'; reason: string } | null = null;
+  let hydrationAbort: { kind: 'config' | 'policy' | 'error'; reason: string; limited?: VendorLimit | undefined } | null = null;
   let edge_failures = 0;
   let firstFailure: string | undefined;
   let firstHydrationFailure: string | undefined;
@@ -522,17 +600,17 @@ export const runWorkEntitySourceSync = async (
     }
   };
 
-  for (const [source_record_id, listRow] of outcome.records) {
+  for (const [source_record_id, listRow] of [...outcome.records, ...leftList]) {
     // ── hydration (D-192 CORE #8b) ── a reference row carries identity
     // only; the record truth comes from the read op. Failure taxonomy:
-    // policy/config abort the CYCLE (the same verdict would deny every
+    // policy/config and the app's own limit abort the CYCLE (the same verdict would deny every
     // remaining row — never N denied gated calls), error/unavailable
     // fail the ROW (a single record read can 404 independently; the
     // others still land), rows beyond the per-cycle cap fail closed.
     // Hydration-failed rows still count as LIVE for the delete diff
     // (listed = present remotely).
     let raw = listRow;
-    if (hydrationRead !== null) {
+    if (hydrationRead !== null && !leftList.has(source_record_id)) {
       if (hydratedCount >= WORK_ENTITY_LIST_HYDRATION_MAX_ROWS_PER_CYCLE) {
         polledKeys.add(source_record_id);
         failed_hydration += 1;
@@ -542,48 +620,21 @@ export const runWorkEntitySourceSync = async (
         continue;
       }
       hydratedCount += 1;
-      const read = await runWorkEntitySourceTargetedRead(
-        {
-          fetchDeps,
-          resolveDeclaration: resolveDeclarationForHydration,
-          ...(deps.runHydrationOperation !== undefined
-            ? { runOperation: deps.runHydrationOperation }
-            : {}),
-        },
-        {
-          prepared: hydrationRead,
-          source_record_id,
-          stepId: 'source_sync_hydrate',
-          auditRecipe: SOURCE_SYNC_RECIPE,
-        },
-      );
+      const read = await readRecord(hydrationRead, source_record_id, 'source_sync_hydrate');
       const hydrationSuperseded = supersededReason();
       if (hydrationSuperseded !== null) return superseded(hydrationSuperseded);
       if (!read.ok) {
-        if (read.kind === 'policy' || read.kind === 'config') {
-          hydrationAbort = { kind: read.kind, reason: `${source_record_id}: ${read.reason}` };
+        if (read.kind === 'policy' || read.kind === 'config' || limitOf(read) !== undefined) {
+          hydrationAbort = {
+            kind: read.kind === 'unavailable' ? 'error' : read.kind,
+            reason: `${source_record_id}: ${read.reason}`,
+            limited: limitOf(read),
+          };
           break;
         }
         polledKeys.add(source_record_id);
         failed_hydration += 1;
         firstHydrationFailure ??= `${source_record_id}: ${read.reason}`;
-        continue;
-      }
-      // Identity-drift guard — the hydrated record must BE the listed one
-      // (`remote.id` reads the same path on both shapes). Folding a
-      // mismatched record under the listed key would corrupt the mirror,
-      // so drift fails the row (the write path's verify holds the same
-      // line against catalog read-op drift).
-      const hydratedId = getByDotPath(read.record, declaration.remote.id);
-      const hydratedKey = typeof hydratedId === 'string'
-        ? hydratedId
-        : typeof hydratedId === 'number' ? String(hydratedId) : '';
-      if (hydratedKey !== source_record_id) {
-        polledKeys.add(source_record_id);
-        failed_hydration += 1;
-        firstHydrationFailure ??=
-          `${source_record_id}: hydrated record carries '${declaration.remote.id}' = '${hydratedKey}'`
-          + ' — identity drift (does the catalog read op resolve a different record?)';
         continue;
       }
       raw = read.record;
@@ -628,6 +679,7 @@ export const runWorkEntitySourceSync = async (
       raw,
     });
     if (!projected.ok) {
+      if (leftList.has(source_record_id)) continue;
       failed_rows += 1;
       firstFailure ??= `${source_record_id}: ${projected.reason}`;
       continue;
@@ -700,6 +752,7 @@ export const runWorkEntitySourceSync = async (
       hydrationAbort.kind,
       `hydration_${hydrationAbort.kind}`,
       `source '${source_id}' hydration read failed: ${hydrationAbort.reason}`,
+      hydrationAbort.limited,
     );
   }
 
@@ -708,31 +761,26 @@ export const runWorkEntitySourceSync = async (
   // complete-authoritative list scope, a POSITIVE completeness proof
   // from the gateway walk (`complete`, never `!truncated`), and zero
   // unkeyable rows (a row we could not key is a row we cannot prove
-  // absent). Anything less ⇒ zero deletes this cycle.
+  // absent). Anything less ⇒ only what the app itself said is gone.
   let deleted = 0;
-  if (
-    declaration.sync.tombstones === 'missing_means_deleted'
+  const allGone = declaration.sync.tombstones === 'missing_means_deleted'
     && declaration.sync.list_scope === 'complete_authoritative'
     && outcome.complete
     && outcome.skipped_no_id === 0
-  ) {
-    for (const gone of computeCompleteWalkDeletes({
-      complete: outcome.complete,
-      priorKeys: priorHashes.keys(),
-      polledKeys,
-    })) {
-      if (mirror.tombstoneBySourceIdentity(kind, source_id, gone, now())) {
-        deleted += 1;
-        // Edge cascade failure degrades the cycle, never rejects the
-        // runner (codex MEDIUM). Note the residue: a row absent from
-        // every later walk can't be retried by the repair sweep — its
-        // stranded edges are only reachable via listByTarget, and the
-        // owner row is tombstoned (invisible to reads).
-        try {
-          edges?.tombstoneForRecord(source_id, gone, now());
-        } catch (e) {
-          recordEdgeFailure(gone, e);
-        }
+    ? computeCompleteWalkDeletes({ complete: outcome.complete, priorKeys: priorHashes.keys(), polledKeys })
+    : notFound;
+  for (const gone of allGone) {
+    if (mirror.tombstoneBySourceIdentity(kind, source_id, gone, now())) {
+      deleted += 1;
+      // Edge cascade failure degrades the cycle, never rejects the
+      // runner (codex MEDIUM). Note the residue: a row absent from
+      // every later walk can't be retried by the repair sweep — its
+      // stranded edges are only reachable via listByTarget, and the
+      // owner row is tombstoned (invisible to reads).
+      try {
+        edges?.tombstoneForRecord(source_id, gone, now());
+      } catch (e) {
+        recordEdgeFailure(gone, e);
       }
     }
   }
@@ -812,6 +860,7 @@ export const runWorkEntitySourceSync = async (
     skipped_dirty,
     edge_failures,
     complete: outcome.complete,
+    ...(limited !== undefined ? { limited } : {}),
   };
 };
 
@@ -823,8 +872,9 @@ export const workEntitySourceSyncTaskId = (source_id: string): string =>
   `work-entity-source-sync.${source_id}`;
 
 const buildWorkEntitySourceSyncTask = (
-  deps: WorkEntitySourceSyncDeps,
+  wired: WorkEntitySourceSyncDeps,
   input: WorkEntitySourceSyncInput,
+  deps: WorkEntitySourceSyncDeps = { ...wired, unreadable: new Map() },
 ): HousekeepingTaskInstance => ({
   meta: {
     id: workEntitySourceSyncTaskId(input.source_id),
@@ -836,11 +886,16 @@ const buildWorkEntitySourceSyncTask = (
     kind: 'core',
     idle_eligible: true,
   },
-  async step(ctx, _cursor, _budget_ms) {
+  async step(ctx, cursor, _budget_ms) {
+    // D-437 §4.7 — told to wait, by this reading or another of the same account, nothing here is read until then.
+    const waits = vendorWaits(ctx.db, ctx.now), account = [input.connection_name];
+    if (waits.until(account) !== undefined) return { status: 'yield', reason: 'vendor_budget_suspended', cursor };
     // Health lives on the sync-state row (the read resolver's
     // freshness input) — a failed cycle is a recorded outcome, not a
     // task error (CRM reconciler precedent: retry next idle window).
-    await runWorkEntitySourceSync({ ...deps, now: deps.now ?? ctx.now }, input);
+    const result = await runWorkEntitySourceSync({ ...deps, now: deps.now ?? ctx.now }, input);
+    if (result.limited !== undefined) waits.put(account, result.limited.wait_ms);
+    else if (result.ok) waits.answered(account);
     return { status: 'complete', cursor: { kind: 'complete' } };
   },
 });

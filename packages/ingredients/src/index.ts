@@ -9,6 +9,7 @@ export { composeApiUrl } from './url-template.js';
 export { connectionAuthSecrets } from './connection-auth-secrets.js';
 export { createHiddenTail, hideValues } from './hide-values.js';
 export { graphqlRefusal, graphqlRefusalLine } from './graphql-refusal.js';
+export { callsLeft, vendorLimit, type CallsLeft, type VendorLimit } from './vendor-limit.js';
 export {
   fetchOriginPinned,
   CrossOriginRedirectError,

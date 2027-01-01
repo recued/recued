@@ -141,17 +141,24 @@ describe('D-343 — an approval in plain words for Telegram, Slack and email', (
     expect(ask.message.text).toContain('Technical: recipe send-composed-mail, step send, action mail-send.');
   });
 
-  it('an agent\'s call names a built-in operation as the Grant switches page does, any other by its short name', () => {
+  it('an agent\'s call names a built-in operation as the Grant switches page does, a pack\'s in the words of its id', () => {
     const agent = (op: string, operation: string) => buildPreflightAsk({
       checkpoint: { checkpoint_id: 'cr', run_id: 'rr', step_state: {}, created_at: 1, raw_op: { op_id: op, catalog_slug: 'x', operation,
         connection_name: '', op_args: {}, execution_source: { channel: 'mcp', actor: 'contracted_user', agent_id: 'a', tool_call_id: 'c',
           mcp_token_id: 't', contract_id: 'k' }, risk_tier: 'write', arg_shape_hash: 'h', canonical_payload_hash: 'p', correlation_id: 'c' } } as unknown as Checkpoint,
       context: { raw_op: { op_id: op }, tool_slug: op, risk_tier: 'write' } }).message;
     const mail = agent('core.mail.send', 'core.mail.send');
-    expect(mail.text.split('\n')[0]).toBe('An AI agent wants to run core.mail.send.');
+    // The card's text: the name in words too, and the exact id on its technical line.
+    expect(mail.text.split('\n').slice(0, 3)).toEqual(['An AI agent wants to run “Send an email”.',
+      'Write actions change data outside Recued, so Recued held it for you.', 'Technical: action core.mail.send.']);
     expect(mail.plain).toMatchObject({ title: 'Approve: Send an email' });
     expect(mail.plain!.text.split('\n')[0]).toBe('An AI agent wants to send an email.');
-    expect(agent('recued-core.crm-pack.deal.create', 'deal.create').plain!.text.split('\n')[0]).toBe('An AI agent wants to use “deal.create”.');
+    const deal = agent('acme.crm-pack.deal.create', 'deal.create');
+    expect(deal.title).toBe('Approve: Create deal · CRM');
+    expect(deal.text.split('\n')[2]).toBe('Technical: action acme.crm-pack.deal.create.');
+    expect(deal.plain!.title).toBe('Approve: Create deal · CRM');
+    expect(deal.plain!.text.split('\n')[0]).toBe('An AI agent wants to use “Create deal · CRM”.');
+    expect(JSON.stringify(deal.plain)).not.toContain('deal.create');
   });
 
   it("D-418 — an MCP server's tool goes by its own name and its connection, never by the code in its id", async () => {

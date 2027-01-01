@@ -422,7 +422,7 @@ describe('D-192 S4c3 — end-to-end: Dynamics leaf + generic reconciler', () => 
     // Drive one cold cycle the way the harness does.
     r.delta!.loadStartRef('acme-dynamics', '');
     const slims: GenericEngagementSlimRecord[] = [];
-    for await (const s of r.listUpdatedSince(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
+    for await (const s of r.listUpdatedSince!(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
     for (const s of slims) r.selfIngest!(conn(), 'acme-dynamics', s);
     const watermark = r.delta!.takeWatermark('acme-dynamics');
 
@@ -454,7 +454,7 @@ describe('D-192 S4c3 — end-to-end: Dynamics leaf + generic reconciler', () => 
 
     r.delta!.loadStartRef('acme-dynamics', deltaLink); // warm
     const slims: GenericEngagementSlimRecord[] = [];
-    for await (const s of r.listUpdatedSince(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
+    for await (const s of r.listUpdatedSince!(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
     for (const s of slims) r.selfIngest!(conn(), 'acme-dynamics', s);
 
     expect(fetch.urls[0]).toBe(deltaLink); // drained the stored deltaLink verbatim
@@ -477,7 +477,7 @@ describe('D-192 S4c3 — end-to-end: Dynamics leaf + generic reconciler', () => 
 
     r.delta!.loadStartRef('acme-dynamics', stale); // warm but expired
     const slims: GenericEngagementSlimRecord[] = [];
-    for await (const s of r.listUpdatedSince(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
+    for await (const s of r.listUpdatedSince!(conn(), 0, 100)) slims.push(s as GenericEngagementSlimRecord);
     for (const s of slims) r.selfIngest!(conn(), 'acme-dynamics', s);
 
     expect(fetch.urls).toEqual([stale, coldUrl]); // 410 on the stale token → recover from cold

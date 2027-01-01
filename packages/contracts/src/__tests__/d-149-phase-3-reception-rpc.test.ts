@@ -347,7 +347,10 @@ describe('D-149 P3 § Contract Tightening — RECEPTION_RATE_LIMIT_DEFAULTS', ()
     ).toEqual({ window_ms: 3_600_000, max_requests: 60 });
     expect(
       RECEPTION_RATE_LIMIT_DEFAULTS.per_endpoint_kind.drop_link,
-    ).toEqual({ window_ms: 3_600_000, max_requests: 5 });
+    ).toEqual({ window_ms: 3_600_000, max_requests: 60 });
+    expect(
+      RECEPTION_RATE_LIMIT_DEFAULTS.per_endpoint_kind.approval_link,
+    ).toEqual({ window_ms: 3_600_000, max_requests: 60 });
     expect(
       RECEPTION_RATE_LIMIT_DEFAULTS.per_endpoint_kind.status_link,
     ).toEqual({ window_ms: 60_000, max_requests: 60 });

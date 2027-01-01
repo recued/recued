@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { savedConnectionConfig } from './connection-service-address.js';
 import { canonicalJSONStringify, CONNECTION_NAME_REGEX, RpcError, type ConnectionRow } from '@recued/contracts';
 
 /** Account identity excludes display names, health and routine use timestamps. */
 export const connectionIdentity = (row: ConnectionRow | null | undefined, authSourceId?: string): unknown => row?.kind === 'api'
-  ? { enrolled_at: row.enrolled_at, auth: authSourceId ?? row.auth_ciphertext, config: row.config_json,
+  ? { enrolled_at: row.enrolled_at, auth: authSourceId ?? row.auth_ciphertext, config: savedConnectionConfig(row),
     subtype: row.subtype ?? null, scope: row.subresource_path ?? null,
     granted_scopes: row.granted_scopes_json ?? null }
   : undefined;

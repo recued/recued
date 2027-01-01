@@ -56,6 +56,11 @@ describe('D-419 — a goal as the owner sets it', () => {
     // What the server keeps beside a link is no part of what its owner sets.
     const link = { ref: { kind: 'dish', dish_id: 'dsh_1' }, counts: { kind: 'all' }, why: 'It reminds them.' } as const;
     expect(goalAutomationDraftOf({ ...link, since: 1, switched_on_by_goal: true })).toEqual(link); expect(errorOf({ automations: [{ ...link, switched_on_by_goal: true }] })).not.toBe('');
+    // What starts its work is its owner's to set, and only for a goal that works (§5.13).
+    const work = { uses: { kinds: ['mail'], packs: [] }, quota: { turns: 10, past: 'ask' } }; const wakes = { ...link, wakes: true } as const;
+    expect(parseGoalDraft(draft({ automations: [wakes], work }))).toMatchObject({ value: { automations: [wakes], work } }); expect(goalAutomationDraftOf({ ...wakes, since: 1 })).toEqual(wakes);
+    expect(errorOf({ automations: [wakes] })).toBe('Let Recued work on it too, or what an automation finds starts nothing.');
+    for (const not of [false, 1, 'yes', null]) expect(errorOf({ automations: [{ ...link, wakes: not }], work })).toBe('Choose its automations from the list.');
     expect(errorOf({ automations: Array.from({ length: 41 }, (_, i) => ({ ref: { kind: 'dish', dish_id: `dsh_${String(i)}` } })) }))
       .toBe('A goal follows at most 40 automations.');
   });

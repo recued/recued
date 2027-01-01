@@ -23,6 +23,7 @@
 
 import {
   AUTHORIZE_PARAM_RESERVED_KEYS,
+  GENERIC_OAUTH_VENDOR,
   MICROSOFT_GRAPH_API_BASE,
   getVendorProvider,
 } from './connection-vendor-providers.js';
@@ -42,6 +43,8 @@ import {
   type HeaderAuthIssue,
 } from './connection.js';
 import { MICROSOFT_AUTHORIZE_URL, MICROSOFT_TOKEN_URL } from './foundational-oauth.js';
+import { addressMoves, currentConnectionAddress } from './connection-addresses.js';
+import { accountHandsOutKeys } from './connection-account-keys.js';
 
 // ────────────────────────────────────────────────────────────────
 // Auth descriptor — the credential METHOD, no secrets
@@ -462,7 +465,7 @@ export const validateConnectionRequirementShape = (entry: unknown, report?: Conn
 export const endpointHost = (url: unknown): string | null => {
   if (typeof url !== 'string' || url.length === 0) return null;
   try {
-    const u = new URL(url);
+    const u = new URL(currentConnectionAddress('service', url));
     const hostname = u.hostname.replace(/\.+$/, '').toLowerCase();
     if (hostname.length === 0) return null;
     return u.port ? `${hostname}:${u.port}` : hostname;
@@ -497,6 +500,8 @@ const requirementAcceptsAuthType = (
     // D-322 — authentication transport changes; the pack's native API does not.
     || (authType === 'managed_oauth' && ['oauth2_refresh', 'bearer'].includes(requirement.auth.type))
     || (getVendorProvider(requirement.vendor)?.also_accepts_auth ?? []).includes(authType)
+    // D-443 — a key the account hands out itself is the key the pack asks for, renewed.
+    || (authType === 'oauth2_client_credentials' && accountHandsOutKeys(requirement.vendor))
   );
 
 /** The hosts a requirement may be served from: that of its `api_base`, and for a vendor that keeps its test companies at a host of their own
@@ -506,6 +511,68 @@ const endpointHostsOf = (requirement: ConnectionRequirement): ReadonlySet<string
   const own = endpointHost(requirement.api_base), base = getVendorProvider(requirement.vendor)?.realm_base;
   const both = base === undefined ? [] : [endpointHost(base.production), endpointHost(base.sandbox)];
   return new Set((both.includes(own) ? both : [own]).filter((host): host is string => host !== null));
+};
+
+const graphVendors = new Set(['excel', 'microsoft', 'onedrive', 'sharepoint']);
+
+// Recognise untagged connections before and after a move to account-specific hosts.
+// Only these hosts qualify. A pack's example address may serve several kinds of keys.
+// Both of dbt's domains: `getdbt.com` also has the instances of single customers (`acme.getdbt.com`).
+const perOrgAccountHosts = new Map([['dbt_cloud', /^(?:[a-z0-9-]+\.)+(?:get)?dbt\.com$/]]);
+const matchesPerOrg = (vendor: string, tag: unknown, base: unknown): boolean => {
+  if (tag !== undefined) return tag === vendor;
+  const hosts = perOrgAccountHosts.get(vendor);
+  if (!hosts || typeof base !== 'string') return false;
+  try {
+    const url = new URL(base);
+    return url.protocol === 'https:' && !url.username && !url.password && hosts.test(endpointHost(base) ?? '');
+  } catch { return false; }
+};
+
+/** D-320. A saved name may have been enrolled again for another service.
+ *  A fixed address identifies older rows without a vendor. Two different
+ *  keys at one host (OpenAI project and admin) are not interchangeable. */
+export const matchesPackService = (
+  requirement: ConnectionRequirement, account: Pick<ConnectionView, 'kind' | 'auth_type'> & { vendor?: unknown; base_url?: unknown },
+): boolean => {
+  if (account.kind !== 'api' || typeof account.base_url !== 'string') return false;
+  try {
+    const url = new URL(currentConnectionAddress('service', account.base_url));
+    if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) return false;
+    const expected = new URL(currentConnectionAddress('service', requirement.api_base));
+    // D-192: an organization's address replaces the example in its pack.
+    // RunPod's packs also say per_org, but its move names one fixed service.
+    if (requirement.per_org && expected.origin !== addressMoves.runpod.to) {
+      return matchesPerOrg(requirement.vendor, account.vendor, account.base_url);
+    }
+    const host = endpointHost(url.href);
+    if (!host || url.protocol !== expected.protocol || !endpointHostsOf(requirement).has(host)) return false;
+    if (account.vendor === undefined || account.vendor === requirement.vendor) return true;
+    // D-194: these four vendor tags share the same Graph sign-in.
+    return host === 'graph.microsoft.com' && requirement.auth.type === 'oauth2_refresh'
+      && (account.auth_type === undefined || requirementAcceptsAuthType(requirement, account.auth_type))
+      && graphVendors.has(requirement.vendor) && typeof account.vendor === 'string' && graphVendors.has(account.vendor);
+  } catch { return false; }
+};
+
+/** The domain an address belongs to: `acme.zendesk.com` and `your-name.zendesk.com` are one. ⚠ Two words, so everything under
+ *  `co.uk` counts as one too, and nothing is refused there. */
+const domainOf = (url: unknown): string | undefined => endpointHost(url)?.split(':')[0]!.split('.').slice(-2).join('.');
+
+/** Whether a connection is certainly another service's: a name the pack still holds, given to a new account since.
+ *  ⛔ Not the opposite of `matchesPackService`. That one offers an account, so it must be sure that it fits; this one stops
+ *  runs, so it must be sure that it does not, and the service it was set up for and its address both have to say so. An
+ *  address alone is no proof (the owner's own proxy, a test server), nor is the service alone (Jira's account reads
+ *  Confluence at the same address). Where the pack knows no address but an example, nothing is certain: the request goes
+ *  out, and the other service refuses it. */
+export const isAnotherServices = (
+  requirement: Pick<ConnectionRequirement, 'vendor' | 'api_base'>,
+  account: Pick<ConnectionView, 'kind'> & { vendor?: unknown; base_url?: unknown },
+): boolean => {
+  if (account.kind !== 'api' || typeof account.vendor !== 'string') return false;
+  if (['', GENERIC_OAUTH_VENDOR, requirement.vendor].includes(account.vendor)) return false;
+  const packs = domainOf(requirement.api_base), own = domainOf(account.base_url);
+  return packs !== undefined && own !== undefined && packs !== 'example.com' && packs !== own;
 };
 
 /** Find the existing `api` connections a pack's requirement could adopt: those
@@ -523,7 +590,7 @@ export const findEndpointCandidates = (
   // §3 default: match on the endpoint HOST. A per_org vendor (Dataverse
   // `<tenant>.crm.dynamics.com`) has no fixed host, so its `api_base` can't be
   // the key — match on the plaintext `config.vendor` tag (`c.vendor`, flattened
-  // onto the view) instead. Endpoint path unchanged: a non-per_org requirement
+  // onto the view) or a known account host. A non-per_org requirement
   // whose api_base is unparseable matches nothing (fail-safe to per-pack).
   const targets = endpointHostsOf(requirement);
   if (!requirement.per_org && targets.size === 0) return [];
@@ -537,7 +604,7 @@ export const findEndpointCandidates = (
     // Service Key, a `bearer` sent exactly like an OAuth access token.
     if (!requirementAcceptsAuthType(requirement, c.auth_type)) continue;
     const isMatch = requirement.per_org
-      ? c.vendor === requirement.vendor
+      ? matchesPerOrg(requirement.vendor, c.vendor, c.base_url)
       : targets.has(endpointHost(c.base_url) ?? '');
     if (!isMatch) continue;
     out.push({

@@ -11,6 +11,7 @@ import {
   htmlEscape,
   renderReceptionPageHtml,
   renderReceptionPagePlaceholderHtml,
+  renderReceptionTryLaterHtml,
   type ReceptionPageRenderInput,
 } from '../ports/reception/handlers/reception-page-render.js';
 import {
@@ -36,6 +37,27 @@ describe('D-149 P4 § A.5.1 — htmlEscape', () => {
 
   it('passes through plain text unchanged', () => {
     expect(htmlEscape('hello world')).toBe('hello world');
+  });
+});
+
+describe('renderReceptionTryLaterHtml', () => {
+  const said = (seconds: number, sent = false, day = false) => {
+    const page = renderReceptionTryLaterHtml({ seconds, sent, day });
+    return [/<h1[^>]*>([^<]+)</.exec(page)![1]!, /<p class="rcp-tagline">([^<]+)</.exec(page)![1]!] as const;
+  };
+
+  it('never names a shorter wait than it is', () => {
+    const waits = [[1, 'a minute'], [60, 'a minute'], [61, '2 minutes'], [3_540, '59 minutes'], [3_541, 'an hour'], [3_600, 'an hour'],
+      [3_601, '2 hours'], [7_200, '2 hours'], [7_201, '3 hours'], [86_400, '24 hours']] as const;
+    for (const [seconds, wait] of waits) expect(said(seconds)[0], String(seconds)).toBe(`Please try again in ${wait}`);
+  });
+
+  it('tells them to reload only while a form is still good, else to open the page again', () => {
+    expect(said(600, true)[1]).toMatch(/^What you sent just now did not arrive\. .* Reload this page in 10 minutes, and your browser sends it again\.$/);
+    expect(said(601, true)[1]).toMatch(/^What you sent just now did not arrive\. .* Open the page again in 11 minutes, and send it once more\.$/);
+    expect(said(600)[1]).toBe('There were too many visits from your internet connection.');
+    expect(said(5 * 3_600, true, true)[1]).toBe('What you sent just now did not arrive. This link has had too many visits today. '
+      + 'Open the page again in 5 hours, and send it once more. If it can’t wait, get in touch another way.');
   });
 });
 

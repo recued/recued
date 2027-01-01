@@ -7,7 +7,7 @@
  *  server.
  */
 
-import { DONE_PAGE_SPAN_MS, executionSourceContractId, WORKFLOW_QUIET_DEFAULT_HOURS } from '@recued/contracts';
+import { DONE_PAGE_SPAN_MS, executionSourceContractId, isTerminalCommitStatus, WORKFLOW_QUIET_DEFAULT_HOURS } from '@recued/contracts';
 import { listDoneChains } from './done-chains.js';
 import { preapprovalCallerName } from './caller-preapproval-rpc.js';
 import type Database from 'better-sqlite3';
@@ -47,6 +47,7 @@ import {
   type PolicyResult,
   type RunGatewayCallDecision,
   type RunGatewayCallTraceEntry,
+  type RunGatewaySummary,
   type RunApprovalCheckpoint,
   type RunApprovalOutcome,
   type RunAuditSummary,
@@ -119,6 +120,10 @@ export interface ExecutionFeedRpcDeps {
   checkpointStore: CheckpointStore;
   commitStore: CommitStore;
   recordsUpdateOf?: OrdinaryLocalMutations['recordsUpdateOf'];
+  /** What a call does, in words; undefined where nothing names it (`describeCommitCall`). */
+  callOf?: (commit: Commit) => string | undefined;
+  /** What a call changed, by its name; null for one that only read (`describeCommitChange`). */
+  changeOf?: (commit: Commit) => string | null;
   serverInstanceId: string;
   recipeNameOf?: (recipeId: string) => string | null | undefined;
   retryRecipeOf?: RetryRecipeReader;
@@ -379,7 +384,7 @@ const policyResultFromCommits = (
 
 const projectGatewayTrace = (
   commits: readonly Commit[],
-  recordsUpdateOf?: ExecutionFeedRpcDeps['recordsUpdateOf'],
+  { recordsUpdateOf, callOf }: Pick<ExecutionFeedRpcDeps, 'recordsUpdateOf' | 'callOf'>,
 ): RunGatewayCallTraceEntry[] =>
   commits.map((commit) => {
     const row: RunGatewayCallTraceEntry = {
@@ -391,6 +396,9 @@ const projectGatewayTrace = (
       verdict: commit.status,
       dispatched_at: commit.dispatched_at,
     };
+    if (commit.sent_by?.operation !== undefined) row.operation = commit.sent_by.operation;
+    const does = callOf?.(commit);
+    if (does !== undefined) row.does = does;
     if (commit.completed_at !== undefined) row.completed_at = commit.completed_at;
     if (commit.duration_ms !== undefined) row.duration_ms = commit.duration_ms;
     if (commit.cached === true) row.cached = true;
@@ -404,6 +412,22 @@ const projectGatewayTrace = (
     if (commit.trigger_preapproval !== undefined) row.trigger_preapproval = { id: commit.trigger_preapproval.id };
     return row;
   });
+
+/** What a run that was stopped or ran out of time did last (`RunGatewaySummary.last_change`), or what is still open of it.
+ *  `commits`: newest first. */
+const lastChangeOf = (
+  entry: AuditEntry, commits: readonly Commit[], changeOf: ExecutionFeedRpcDeps['changeOf'],
+): Pick<RunGatewaySummary, 'last_change'> => {
+  if (changeOf === undefined || (entry.commit_status !== 'killed' && entry.errors?.[0]?.code !== 'RECIPE_BUDGET_EXCEEDED')) return {};
+  const changes = commits.flatMap((commit) => {
+    const does = changeOf(commit);
+    return does === null ? [] : [{ does, status: commit.status, at: commit.dispatched_at, ended: commit.completed_at ?? 0 }];
+  });
+  // The last to end; within one millisecond the last to start, then the last saved.
+  const last = changes.find(({ status }) => status === 'in_doubt' || !isTerminalCommitStatus(status))
+    ?? changes.reverse().sort((a, b) => b.ended - a.ended || b.at - a.at)[0];
+  return last === undefined ? {} : { last_change: { does: last.does, status: last.status } };
+};
 
 /** What the owner answered to the steps a run held for them, once it waits no more: from their answers, kept by run
  *  (`run_decisions`), and for a No also from the run's own record (`details.denied_by`, `preflight-resumer.ts`), which is
@@ -783,7 +807,8 @@ export const handleExecutionGet = async (
     links: projectLinks(linkRows),
     gateway: {
       policy_result: policyResultFromCommits(entry, commits),
-      per_call_trace: projectGatewayTrace(commits, deps.recordsUpdateOf),
+      per_call_trace: projectGatewayTrace(commits, deps),
+      ...lastChangeOf(entry, commits, deps.changeOf),
     },
   };
   // D-410 slice 2 — which records it made or changed, when nobody watched it (§8, §17): what the record's page names

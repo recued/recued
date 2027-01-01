@@ -280,6 +280,7 @@ import {
   type SellerProviderImportCaller,
 } from './seller-page.js';
 import type { SellerAddress } from './seller-navigation.js';
+import { AFTER_UPDATE_STYLES, mountAfterUpdate, type MountAfterUpdateOptions } from './after-update.js';
 import {
   mountUpdatesPage,
   UPDATES_PAGE_STYLES,
@@ -840,6 +841,8 @@ export interface BootstrapSettingsRouteOptions {
   /** D-178 — Settings → Updates. The five `update.*` rpc callers; the section
    *  mounts when at least `updateCheckCaller` is present. */
   updateCheckCaller?: UpdateCheckCaller;
+  /** D-446 — what the last updates ask of this owner, above the page. */
+  afterUpdate?: Pick<MountAfterUpdateOptions, 'list' | 'setDone'>;
   updateModeGetCaller?: UpdateModeGetCaller;
   updateModeSetCaller?: UpdateModeSetCaller;
   updateApplyCaller?: UpdateApplyCaller;
@@ -1611,6 +1614,7 @@ export const bootstrapSettingsRoute = (
       LLM_RESULT_CACHE_CARD_STYLES,
       AI_MODELS_PAGE_STYLES,
       SELLER_PAGE_STYLES,
+      AFTER_UPDATE_STYLES,
       UPDATES_PAGE_STYLES,
       ACCOUNT_BINDING_PANEL_STYLES,
       // R26.4 M1 — the consolidated Backup & Recovery surface's styles join the
@@ -2283,13 +2287,24 @@ export const bootstrapSettingsRoute = (
     const updatesHeading = doc.createElement('h2');
     updatesHeading.textContent = 'Updates';
     updatesSection.appendChild(updatesHeading);
+    let newVersion = false, toLookAt = 0;
+    const badge = (): void => setSubviewBadge('updates', newVersion || toLookAt > 0);
+    const afterUpdate = opts.afterUpdate === undefined ? undefined : mountAfterUpdate({
+      host: updatesSection, document: doc, ...opts.afterUpdate, onOpen: (open) => { toLookAt = open; badge(); },
+    });
+    void afterUpdate?.refresh();
     const updatesHost = doc.createElement('div');
     updatesSection.appendChild(updatesHost);
     updatesPage = mountUpdatesPage({
       host: updatesHost,
       document: doc,
       runCheck: opts.updateCheckCaller,
-      onAvailabilityChanged: (available) => setSubviewBadge('updates', available),
+      onAvailabilityChanged: (available) => {
+        newVersion = available;
+        badge();
+        // It goes away with an update, which may have brought something to look at.
+        void afterUpdate?.refresh();
+      },
       ...(opts.updateModeGetCaller !== undefined
         ? { runGetMode: opts.updateModeGetCaller }
         : {}),
@@ -2357,7 +2372,7 @@ export const bootstrapSettingsRoute = (
           }
         : {}),
     });
-    registerSubview('updates', 'Updates', updatesSection, { badgeable: true });
+    registerSubview('updates', 'Updates', updatesSection, { badgeable: true, onActivate: () => void afterUpdate?.refresh() });
   }
 
   // ── Transparency panel (folded into Privacy — R29) ───────────────

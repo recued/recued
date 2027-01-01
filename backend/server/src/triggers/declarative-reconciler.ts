@@ -488,6 +488,8 @@ export const reconcileDeclarativeTriggers = (
       ...(prior?.watch_interval_ms !== undefined && prior.watch_interval_ms !== null
         ? { watch_interval_ms: prior.watch_interval_ms }
         : {}),
+      // D-444 — and its place in the flow of the automation it follows.
+      ...(prior?.after_dish_ids !== undefined ? { after_dish_ids: prior.after_dish_ids } : {}),
       created_at: now(),
       origin: 'recipe',
       ...(decl.filter !== undefined ? { filter: decl.filter } : {}),

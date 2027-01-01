@@ -246,7 +246,7 @@ const TIME_AFTER = /^\s?(?:am|pm|a\.m\.|p\.m\.)(?![a-z])/u;
 const FIGURES = /\d+(?:[.,]\d+)*/gu;
 
 /** One amount a reply writes in figures: as it writes it, a sum or a share, and the sign, code or word it is in. */
-interface WrittenAmount {
+export interface WrittenAmount {
   readonly written: string;
   readonly figure: string;
   readonly unit: 'sum' | 'share';
@@ -285,6 +285,13 @@ const amountsIn = (text: string, currency: string): WrittenAmount[] => {
   }
   return found;
 };
+
+/** The same rule for a text that no price stands behind, such as a goal's email (D-419 §5.8): what it writes with a currency or as a share. Two
+ *  decimals alone are no amount there, since nothing says that it is about money: "at 10.30". */
+export const amountsWrittenIn = (text: string): readonly WrittenAmount[] =>
+  amountsIn(words(text), '').filter((amount) => amount.unit === 'share' || amount.mark !== undefined);
+/** Whether a text writes such an amount too, money as money and a share as a share ({@link holdsAmount}). */
+export const writesAmount = (text: string, written: string): boolean => holdsAmount(words(text), written);
 
 /** A figure as money, in hundredths: "1020", "1020.50", a decimal comma ("12,50"), thousands written with a point
  *  ("1.020,50"). Undefined for one that reads as no amount ("1.2.3", "20.12.26"). */

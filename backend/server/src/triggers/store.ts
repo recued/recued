@@ -11,7 +11,7 @@
 import type Database from 'better-sqlite3';
 import type { WarehouseEvent } from '@recued/warehouse-events';
 import { applyDatabaseMigrationStatements, DATABASE_MIGRATIONS } from '../database-schema.js';
-import type { EventTrigger, EventTriggerOrigin } from '@recued/contracts';
+import { isMailFactEventPattern, type EventTrigger, type EventTriggerOrigin } from '@recued/contracts';
 import {
   assertPreapprovalLegacyEnable, initializePreapprovalLifecycle, mutatePreapprovalResource,
   notePreapprovalOwnerMutation, preapprovalLogicalEnabled,
@@ -26,6 +26,17 @@ export const triggerPreapprovalMaterial = (row: EventTrigger): Record<string, un
 
 const TABLE = 'event_triggers';
 const PARKED_TABLE = 'event_trigger_parked_events';
+/** D-444 — in whose flow a start on a mail fact is drawn (`EventTrigger.after_dish_ids`). Beside the row and not on it:
+ *  nothing it starts changes with it, so no approval of the row has to be given again, and a server from before it (an
+ *  update rolled back) goes on without it. */
+const FOLLOWS_TABLE = 'event_trigger_follows';
+
+/** D-427 §3.5 — a start that fills in the arrived file keeps the setting behind its pattern, in the pattern's own column:
+ *  `data.file.bank.file.created#file`. A server from before such starts (an update rolled back) then finds no event the
+ *  row matches; told of the setting anywhere else, it would run the recipe with whatever file its dish has saved. */
+const storedPattern = ({ pattern, fills }: Pick<EventTrigger, 'pattern' | 'fills'>): string =>
+  (fills === undefined ? pattern : `${pattern}#${fills}`);
+const FILLING_PATTERN = /^(data\.file\.[^.]+\.file\.created)#(.+)$/;
 
 /** An event a trigger was owed when the dispatcher stopped, kept for the next
  *  start. `seq` is its place in line; a replayed event that is set aside again
@@ -70,6 +81,10 @@ export interface EventTriggersStore {
      *  from the same sugar (D-315 §5.1). */
     filter?: Record<string, unknown> | null;
     fields?: string[] | null;
+    /** D-427 §3.5 — the setting the arriving file fills in, for as long as the row lives. */
+    fills?: string;
+    /** D-444 — the automations in whose flow it is drawn. */
+    after_dish_ids?: readonly string[];
   }): EventTrigger;
   /** Update an existing trigger by id. Returns the updated row, or
    *  null when no matching row exists. */
@@ -88,6 +103,8 @@ export interface EventTriggersStore {
        *  `pattern` by `triggers.update`. Null clears. */
       filter?: Record<string, unknown> | null;
       fields?: string[] | null;
+      /** D-444 — every automation in whose flow it is drawn; an empty list for none. */
+      after_dish_ids?: readonly string[];
     },
   ): EventTrigger | null;
   /** Hard-delete by id. Returns true when a row was removed. */
@@ -179,11 +196,12 @@ interface Row {
 const rowToTrigger = (row: Row): EventTrigger => {
   const filter = parseFilter(row.filter);
   const fields = parseFields(row.fields);
+  const [, pattern = row.pattern, fills] = FILLING_PATTERN.exec(row.pattern) ?? [];
   return {
     trigger_id: row.trigger_id,
     recipe_id: row.recipe_id,
     publisher_id: row.publisher_id,
-    pattern: row.pattern,
+    pattern,
     enabled: row.enabled === 1,
     created_at: row.created_at,
     last_fired_at: row.last_fired_at,
@@ -194,6 +212,7 @@ const rowToTrigger = (row: Row): EventTrigger => {
     origin: row.origin === 'recipe' ? 'recipe' : 'user',
     ...(filter !== undefined ? { filter } : {}),
     ...(fields !== undefined ? { fields } : {}),
+    ...(fills !== undefined ? { fills } : {}),
   };
 };
 
@@ -215,6 +234,26 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
       parked_at  INTEGER NOT NULL
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${FOLLOWS_TABLE} (
+      trigger_id TEXT NOT NULL,
+      dish_id    TEXT NOT NULL,
+      PRIMARY KEY (trigger_id, dish_id)
+    );
+  `);
+  const followsAll = db.prepare(`SELECT trigger_id, dish_id FROM ${FOLLOWS_TABLE} ORDER BY rowid ASC`);
+  const followsOne = db.prepare<[string]>(`SELECT dish_id FROM ${FOLLOWS_TABLE} WHERE trigger_id = ? ORDER BY rowid ASC`);
+  const followsClear = db.prepare<[string]>(`DELETE FROM ${FOLLOWS_TABLE} WHERE trigger_id = ?`);
+  const followsAdd = db.prepare<[string, string]>(`INSERT OR IGNORE INTO ${FOLLOWS_TABLE} (trigger_id, dish_id) VALUES (?, ?)`);
+  const setFollows = (trigger_id: string, dish_ids: readonly string[]): void => {
+    followsClear.run(trigger_id);
+    for (const dish_id of dish_ids) followsAdd.run(trigger_id, dish_id);
+  };
+  /** A rule that was pointed at something else than an email since then is drawn nowhere. */
+  const drawnAfter = (trigger: EventTrigger, dish_ids: readonly string[]): EventTrigger =>
+    (dish_ids.length > 0 && isMailFactEventPattern(trigger.pattern) ? { ...trigger, after_dish_ids: [...dish_ids] } : trigger);
+  const withFollows = (trigger: EventTrigger): EventTrigger =>
+    drawnAfter(trigger, (followsOne.all(trigger.trigger_id) as { dish_id: string }[]).map((row) => row.dish_id));
   const parkNew = db.prepare<[string, string, number]>(
     `INSERT INTO ${PARKED_TABLE} (trigger_id, event_json, parked_at) VALUES (?, ?, ?)`,
   );
@@ -264,7 +303,7 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
           row.trigger_id,
           row.recipe_id,
           row.publisher_id,
-          row.pattern,
+          storedPattern(row),
           row.enabled ? 1 : 0,
           row.created_at,
           row.dish_id ?? null,
@@ -273,6 +312,7 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
           filterJson,
           fieldsJson,
         );
+        if (row.after_dish_ids !== undefined) setFollows(row.trigger_id, row.after_dish_ids);
         const result: EventTrigger = {
           trigger_id: row.trigger_id,
           recipe_id: row.recipe_id,
@@ -287,8 +327,9 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
           origin: row.origin ?? 'user',
           ...(filterJson !== null ? { filter: row.filter as Record<string, unknown> } : {}),
           ...(fieldsJson !== null ? { fields: row.fields as string[] } : {}),
+          ...(row.fills !== undefined ? { fills: row.fills } : {}),
         };
-        return result;
+        return withFollows(result);
       });
     },
 
@@ -303,7 +344,7 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
         if (!existing) return null;
         const next: Row = { ...existing };
         if (patch.enabled !== undefined) next.enabled = patch.enabled ? 1 : 0;
-        if (patch.pattern !== undefined) next.pattern = patch.pattern;
+        if (patch.pattern !== undefined) next.pattern = storedPattern({ ...rowToTrigger(existing), pattern: patch.pattern });
         if (patch.dish_id !== undefined) next.dish_id = patch.dish_id;
         if (patch.read_contract_id !== undefined) next.read_contract_id = patch.read_contract_id;
         if (patch.watch_interval_ms !== undefined) {
@@ -338,7 +379,8 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
           next.read_contract_id ?? null,
           trigger_id,
         );
-        return rowToTrigger(next);
+        if (patch.after_dish_ids !== undefined) setFollows(trigger_id, patch.after_dish_ids);
+        return withFollows(rowToTrigger(next));
       });
     },
 
@@ -346,18 +388,23 @@ export const createEventTriggersStore = (db: Database.Database): EventTriggersSt
       return mutatePreapprovalResource(db, 'next_trigger', trigger_id, () => material(trigger_id), () => {
         notePreapprovalOwnerMutation(db, 'next_trigger', trigger_id);
         const res = deleteOne.run(trigger_id);
+        followsClear.run(trigger_id);
         return res.changes > 0;
       });
     },
 
     get(trigger_id) {
       const row = selectOne.get(trigger_id) as Row | undefined;
-      return row ? rowToTrigger(row) : null;
+      return row ? withFollows(rowToTrigger(row)) : null;
     },
 
     list() {
       const rows = selectAll.all() as Row[];
-      return rows.map(rowToTrigger);
+      const after = new Map<string, string[]>();
+      for (const { trigger_id, dish_id } of followsAll.all() as { trigger_id: string; dish_id: string }[]) {
+        after.set(trigger_id, [...after.get(trigger_id) ?? [], dish_id]);
+      }
+      return rows.map((row) => drawnAfter(rowToTrigger(row), after.get(row.trigger_id) ?? []));
     },
 
     ownerEnabled(trigger_id) {

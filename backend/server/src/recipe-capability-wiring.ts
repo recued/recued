@@ -36,6 +36,7 @@ import { markRecordFollowers, recordRoutedConnection, settingsFromRecordIds } fr
 import type { OpResolver } from './derive-recipe-capability.js';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import { bundledPackManifestOf, catalogSlotsFrom } from './pack-connection-slots.js';
+import { carriersOf } from './pack-connection-choices.js';
 import { effectiveSlotDefault } from './pack-connection-outcomes.js';
 import { buildPackOpResolution } from './pack-inventory.js';
 import {
@@ -361,9 +362,8 @@ export const settleDoorConnections = (
         if (!catalogs.includes(catalog)) catalogs.push(catalog);
         empty.set(variable, catalogs);
       }
-      const setUp = empty.size > 0 ? enrolled() : new Set<string>();
       for (const [variable, catalogs] of empty) {
-        const connection = effectiveSlotDefault(scan, catalogs, bindingsForCatalogs(scan, catalogs), setUp);
+        const connection = effectiveSlotDefault(scan, catalogs, bindingsForCatalogs(scan, catalogs), carriersOf(profiles.list(), ...catalogs));
         if (connection !== undefined) out = { ...out, [variable]: connection };
       }
     }

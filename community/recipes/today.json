@@ -1,7 +1,7 @@
 {
   "recipe_id": "today",
   "chat_exposed": true,
-  "version": 4,
+  "version": 5,
   "ttl": 60,
   "metadata": {
     "name": "Today",
@@ -54,7 +54,8 @@
       "args": {
         "weekdays": "{{config.weekdays}}",
         "start_hour": "{{config.start_hour}}",
-        "end_hour": "{{config.end_hour}}"
+        "end_hour": "{{config.end_hour}}",
+        "once_a_day": true
       }
     }
   ],

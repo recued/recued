@@ -406,6 +406,22 @@ describe('D-129 P2 — searchHubSpotObjects 429 backoff', () => {
     }).rejects.toBeInstanceOf(HubSpotRateLimitedError);
   });
 
+  it.each([
+    ['a window that passes in seconds is waited out in place', { policyName: 'TEN_SECONDLY_ROLLING' }, {}, [10_000, 10_000, 10_000], 10_000],
+    ['its day is used up: it does not say how long', { policyName: 'DAILY' }, {}, [1_000, 1_000, 1_000], undefined],
+    ['a longer wait is left to whoever reads', {}, { 'Retry-After': '90' }, [], 90_000],
+  ])('%s', async (_name, body, headers, slept, wait_ms) => {
+    const waits: number[] = [];
+    const reading = searchHubSpotObjects(sampleHubSpotConnection(), { objectType: 'deals', properties: ['dealname'], modifiedSince: 0, limit: 100 }, {
+      fetcher: (async () => new Response(JSON.stringify(body), { status: 429, headers })) as unknown as typeof fetch,
+      refreshAuth: async () => sampleAuth(), sleep: async (ms) => { waits.push(ms); },
+    });
+    const error = await reading.next().then(() => undefined, (e: unknown) => e);
+    expect(error).toMatchObject({ code: 'HUBSPOT_RATE_LIMITED' });
+    expect((error as HubSpotRateLimitedError).wait_ms).toBe(wait_ms);
+    expect(waits).toEqual(slept);
+  });
+
   it('surfaces non-401/429 errors as HubSpotSearchError carrying the status', async () => {
     const fetcher = async () => new Response('boom', { status: 500 });
     const deps: HubSpotSearchDeps = {

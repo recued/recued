@@ -14,6 +14,9 @@ export interface ChatQueuedTurn {
   failure_reason?: 'attachment_deleted';
   /** A restorable composer message. Absent on older servers and structured/native turns. */
   withdraw_to_edit_available?: boolean;
+  /** D-433 §6 — it carries what became of one line of a card of which another line still waits, so it ends without an
+   *  answer: nothing to wait for, stop or cancel. Absent on older servers, and once the card's last line is answered. */
+  quiet?: true;
 }
 
 /** Returned only after the original is durably withdrawn from execution.

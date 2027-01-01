@@ -21,6 +21,7 @@ describe('durable preapproval of concrete Calendar and Records mutations', () =>
     expect(review.members.map(member => member.resource_review?.resources[0]?.kind)).toEqual(['records', 'calendar', 'records']);
     // 2026-12-25 — a change to a pack's record is headed by what it does and whose record it is. It was "Records 6e792047b1dd… Catalog".
     expect(review.members[0]!.label).toMatch(/^Update [a-z]+ · [A-Z][A-Za-z ]+$/u);
+    expect(review.members[1]!.label).toBe('Change a calendar event');
     const { rows, folded } = preapprovalShown(review, review.members[0]!);
     expect(rows.map(([name]) => name)).not.toContain('Expected revision');
     expect(Object.keys(folded).sort()).toEqual(['expected_revision', 'expected_version']);
@@ -190,6 +191,7 @@ describe('durable preapproval of concrete Calendar and Records mutations', () =>
       expect(f.db.prepare('SELECT updated_by FROM core_records WHERE pk=?').pluck().get('a')).toContain(contract.contract_id);
       const commits = f.db.prepare('SELECT data FROM commits').pluck().all() as string[];
       expect(commits.map(data => JSON.parse(data).source)).toEqual([origin.source]);
+      expect(commits.map(data => JSON.parse(data).sent_by)).toEqual([{ step_id: 'a', operation: 'update' }]);
     }
   });
 

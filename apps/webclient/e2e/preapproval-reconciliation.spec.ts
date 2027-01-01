@@ -73,3 +73,9 @@ for (const width of [280, 1280]) {
     await expect(page.locator('#outside')).toBeFocused();
   });
 }
+test('says that the automation this was a run of is off, and leads to it', async ({ page }) => {
+  await open(page, 390, 'left-off');
+  await expect(page.getByText('Recued turned its automation off. Turn it on again when you have checked.')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open the automation' })).toHaveAttribute('href', '#automation/schedules/sch_weekly');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

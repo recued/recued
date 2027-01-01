@@ -314,7 +314,7 @@ export const recipeStepWrites = (
     seen.add(op);
     const label = opLabel(op, spec !== undefined ? spec.description : manifest?.description);
     writes.push(withRecipients(risk === 'destructive'
-      ? { op, label, offerable: false, reason: 'It deletes or can\'t be undone.' }
+      ? { op, label, offerable: false, reason: 'It deletes or can\'t always be undone.' }
       : opAlwaysReviewed(op) || everyTime
         ? { op, label, offerable: false, reason: 'Each one needs your review.' }
         : approval === 'always'

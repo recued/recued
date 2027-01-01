@@ -63,9 +63,11 @@ export const withQueuedChatTurns = (
     isPaused?: () => boolean;
     /** D-342 §70 — told who waits on the owner's running model calls: the owner's messages queued behind a
      *  session's running turn, and whether a turn waits for a slot; and the owner's cancel of a running turn. */
-    modelCallWatch?: ChatModelCallWatch },
+    modelCallWatch?: ChatModelCallWatch;
+    /** D-433 — is a line of this card still open? The list of turns names one that says nothing yet (`quiet`). */
+    cardIsOpen?: (session_id: string, card: string) => Promise<boolean> },
 ): ChatOrchestrator => {
-  const journal = createChatTurnQueueStore(options.db, options.getKey);
+  const journal = createChatTurnQueueStore(options.db, options.getKey, options.cardIsOpen);
   const worker = { id: randomUUID(), pid: process.pid, started_at: processStartedAt };
   const handlers = new Map<string, Parameters<ChatTurnQueue['register']>[1]>();
   const active = new Set<string>();

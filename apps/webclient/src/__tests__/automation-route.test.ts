@@ -6,6 +6,7 @@
  *  route-root listeners with synthetic closest() targets.
  */
 
+import { formatClientDateTime } from '@recued/ui-shared';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   AutoRunStatusEntry,
@@ -1116,6 +1117,27 @@ describe('Automation route — D-319: one auto-run timer per dish', () => {
     rig.route.dispose();
   });
 
+  it('D-427 §3.5 — Add trigger opens the window with the folders a file can arrive in', async () => {
+    const fileFoldersCaller = vi.fn(async () => ['bank']);
+    const asksForFile = recipeEntry('ticker', 'Ticker recipe');
+    asksForFile.recipe.variables = { sheet: { label: 'Sheet', type: 'file_ref' } } as unknown as typeof asksForFile.recipe.variables;
+    const rig = mountRoute({
+      recipeEntriesCaller: async () => ({ recipes: [asksForFile] }), triggersCreateCaller: vi.fn() as never, fileFoldersCaller,
+    });
+    Object.assign(rig.doc, { addEventListener: () => undefined, removeEventListener: () => undefined });
+    await rig.route.whenLoaded();
+    clickAdd(rig.host, 'triggers');
+    await flush();
+    await flush();
+    addPicker.picks.at(-1)!({ id: 'ticker' });
+    await vi.waitFor(() => expect(fileFoldersCaller).toHaveBeenCalledOnce());
+    await flush();
+    const form = rig.doc.body.children.at(-1)!.innerHTML;
+    expect(form).toContain('A file that arrives');
+    expect(form).toContain('In the folder “bank”');
+    rig.route.dispose();
+  });
+
   it('D-320 — a dish’s Settings show a Connection line from the recipe’s slots, not the setting', async () => {
     const withConnection = recipeEntry('ticker', 'Ticker recipe');
     withConnection.recipe.variables = {
@@ -1930,6 +1952,39 @@ describe('Automation route — D-319 §5.4: one list, by recipe then dish', () =
     expect(html.slice(html.indexOf('data-recued-automation-coming-up'))).not.toContain('#recipes/urgent-mail');
   });
 
+  it('a recipe that runs once a day and ran today comes up tomorrow, in every list', async () => {
+    const daily = recipeEntry('daily-digest', 'Daily digest');
+    Object.assign(daily.recipe, {
+      auto_run: { interval_ms: 3_600_000 },
+      trigger_steps: [{ id: 'morning', op: 'core.watch.time', args: { start_hour: 8, end_hour: 10, once_a_day: true } }],
+    });
+    const at = (day: string, clock: string): number => Date.parse(`2026-10-${day}T${clock}:00-07:00`);
+    // What comes up is written as an instant, the other lists as a day and a time in words.
+    const said = (section: string, ms: number): string => section === 'coming-up' ? `datetime="${new Date(ms).toISOString()}"`
+      : `next ${section === 'dishes' ? '' : 'run '}${formatClientDateTime(ms, { includeSeconds: false, includeWeekday: section !== 'all' })}`;
+    for (const section of ['all', 'dishes', 'coming-up', 'auto-run'] as const) {
+      const rig = mountRoute({
+        initialSection: section,
+        serverTimeZone: () => 'America/Los_Angeles',
+        dishesListCaller: async () => ({
+          dishes: [dishOf({ dish_id: 'dsh_daily', recipe_id: 'daily-digest' })],
+          last_runs: { dsh_daily: { run_id: 'r1', started_at: at('05', '08:20'), commit_status: 'succeeded' } },
+        }),
+        schedulesListCaller: async () => ({ schedules: [] }),
+        autoRunListCaller: async () => ({ entries: [autoRunEntry({ recipe_id: 'daily-digest', dish_id: 'dsh_daily',
+          recipe_name: 'Daily digest', interval_ms: 3_600_000, next_run_at: at('05', '09:20') })] }),
+        recipeEntriesCaller: async () => ({ recipes: [daily] }),
+        recipeNamesCaller,
+      });
+      await rig.route.whenLoaded();
+      await flush();
+      const html = rig.host.innerHTML.toLowerCase();
+      if (section !== 'dishes') expect(html, section).toContain('once between 8:00 and 10:00 am');
+      expect(html, section).toContain(said(section, at('06', '08:20')).toLowerCase());
+      expect(html, section).not.toContain(said(section, at('05', '09:20')).toLowerCase());
+    }
+  });
+
   it('a re-read keeps the list on screen; it does not blank to Loading…', async () => {
     const second = deferred<{ dishes: Dish[] }>();
     const dishesListCaller = vi.fn()
@@ -2735,6 +2790,19 @@ describe('Automation route — activation-kind capability gate', () => {
     expect(rig.host.innerHTML).toContain('Look at the next run');
   });
 
+  it('D-427 §3.5 — not for a trigger that takes the file that arrives: which one is not known ahead', async () => {
+    const rows = [{ ...trigger({ trigger_id: 't_file', fills: 'sheet' }), lifecycle_revision: 3 }, { ...trigger({ trigger_id: 't_plain' }), lifecycle_revision: 3 }];
+    const rig = armable({ initialSection: 'triggers', triggersListCaller: async () => ({ triggers: rows }) as never });
+    await rig.route.whenLoaded();
+    clickAction(rig.host, 'detail:event_trigger', 't_file');
+    expect(rig.host.innerHTML).toContain('toggle:event_trigger');
+    expect(rig.host.innerHTML).not.toContain('Look at the next run');
+    expect(rig.host.innerHTML).toMatch(/The file goes into[\s\S]{0,60}<code>sheet<\/code>/);
+    clickAction(rig.host, 'detail:event_trigger', 't_plain');
+    expect(rig.host.innerHTML).toContain('Look at the next run');
+    expect(rig.host.innerHTML).not.toContain('The file goes into');
+  });
+
   it('keeps the prior behaviour when the host wires no capability caller', async () => {
     const rig = armable();
     await rig.route.whenLoaded();
@@ -2908,7 +2976,7 @@ describe('Automation route — a trigger on facts read from mail (D-315)', () =>
     await rig.route.whenLoaded();
     await vi.waitFor(() => expect(rig.host.innerHTML).toContain('read by “UPS notices”'));
     const html = rig.host.innerHTML;
-    expect(html).toContain('on a fact read from mail, when state changes, only when state is delivered, read by “UPS notices”');
+    expect(html).toContain('on a fact read from mail, when state becomes delivered, read by “UPS notices”');
     expect(html).toContain('on a wine club box read from mail, on every change');
     // Not the pattern and the compiled filter it was said as before.
     expect(html).not.toContain('<code>data.mail_fact');
@@ -2917,7 +2985,7 @@ describe('Automation route — a trigger on facts read from mail (D-315)', () =>
 
     clickAction(rig.host, 'detail:event_trigger', 't-1');
     const detail = rig.host.innerHTML;
-    expect(detail).toContain('a fact read from mail, when state changes, only when state is delivered, read by “UPS notices”');
+    expect(detail).toContain('a fact read from mail, when state becomes delivered, read by “UPS notices”');
     expect(detail).not.toContain('<dt>Pattern</dt>');
     expect(detail).not.toContain('<dt>Fields</dt>');
   });
@@ -2966,7 +3034,7 @@ describe('Automation route — a trigger on facts read from mail (D-315)', () =>
     });
     await rig.route.whenLoaded();
     await flush();
-    expect(rig.host.innerHTML).toContain('only when state is delivered, read by one template');
+    expect(rig.host.innerHTML).toContain('when state becomes delivered, read by one template');
     expect(rig.host.innerHTML).not.toContain('deleted');
   });
 });

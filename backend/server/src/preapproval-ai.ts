@@ -5,7 +5,7 @@ import { buildLLMCompletionRequest, createQuotaTracker, describeInitialLLMProvid
   isEmbeddingsManifest, matchLLM, prepareLLMInput } from '@recued/llm';
 import { resolveDispatchSlot } from '@recued/ingredients';
 import { piiShieldFor } from './auto-pii-apply.js';
-import type { PreapprovalCall, PreapprovalRuntimeIdentity } from './preapproval-dispatch-description.js';
+import { preapprovalCallWords, type PreapprovalCall, type PreapprovalRuntimeIdentity } from './preapproval-dispatch-description.js';
 import type { createPreapprovalMail, PreapprovalDomainContext } from './preapproval-mail.js';
 import { extractFileRecordId, extractTempFileRef, fileToContentPart, type ServerExecutorConfig } from './server-executor.js';
 import { describeAiProviderRequest, llmSourceMaterial, readReviewedAiSnapshot, reviewedAiMediaMarker } from './preapproval-ai-description.js';
@@ -66,6 +66,6 @@ export const createPreapprovalAi = (deps: { db: Database.Database; executor: Ser
       // the same pure builders and keeps the original engine arguments private.
       normalized_input: { ...call.input, reviewed_request: request },
       resources: [pin], dependencies: [pin], children, child_inventory: { complete: true }, nested_recipe: null,
-      label: `${call.manifest.name}: ${match.slot.model}`, detail: `${match.slot.provider} · ${slotKey} · ${match.slot.base_url ?? 'Provider default endpoint'}` };
+      label: `${preapprovalCallWords(call).label}: ${match.slot.model}`, detail: `${match.slot.provider} · ${slotKey} · ${match.slot.base_url ?? 'Provider default endpoint'}` };
   };
 };

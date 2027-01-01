@@ -2502,6 +2502,26 @@ describe('D-174 P2 chat route — route-side scaffold handling', () => {
     } finally { h.route.dispose(); }
   });
 
+  it('waits for no answer of a turn that says nothing yet, and does once it will tell (D-433)', async () => {
+    let snapshot: ChatTurnQueueSnapshot = { generation: 'g', revision: 0, turns: [] };
+    const h = mountChatRouteWithStreamingBroadcasts(undefined, () => snapshot);
+    const queue = async (turn: ChatQueuedTurn) => {
+      snapshot = { generation: 'g', revision: snapshot.revision + 1, turns: [turn] };
+      h.publish({ kind: 'chat.session_changed', session_id: 'chat_1', field: 'queue', value: true });
+      await tick();
+    };
+    try {
+      await tick();
+      await h.route.openSession('chat_1');
+      const line: ChatQueuedTurn = { turn_id: 'line_1', session_id: 'chat_1', position: 1, status: 'running',
+        message: 'Approved: Add a task.', created_at: 1, duplicate_count: 0 };
+      await queue({ ...line, quiet: true });
+      expect(assistantRows(h.root)).toHaveLength(0);
+      await queue(line);
+      expect(assistantRows(h.root)).toHaveLength(1);
+    } finally { h.route.dispose(); }
+  });
+
   it('paints live streaming content under production broadcast-before-ack ordering', async () => {
     const h = mountChatRouteWithStreamingBroadcasts();
     await tick();

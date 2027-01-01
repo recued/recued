@@ -126,3 +126,21 @@ describe('the injection is slug-scoped, not blanket', () => {
     expect(seenArgs()?.recipe_id).toBe('authored');
   });
 });
+
+describe('time-watcher: whose day `once_a_day` asks about (2027-01-01)', () => {
+  const tick = { channel: 'reactive', actor: 'system', event_kind: 'auto_run_tick', source_recipe: 'digest' } as const;
+  const asked = async (execution_source?: object) => {
+    const { adapter, seenArgs } = harness();
+    await adapter(mkCall('time-watcher', { once_a_day: true, dish_id: 'dsh_authored' },
+      { step_id: 'gate', recipe_id: 'digest', ...(execution_source ? { execution_source: execution_source as never } : {}) }));
+    return seenArgs();
+  };
+
+  it('the dish whose timer is checking, and never one the recipe names', async () => {
+    expect(await asked({ ...tick, dish_id: 'dsh_mine' })).toEqual({ once_a_day: true, dish_id: 'dsh_mine' });
+    // By hand, or started by something else: nobody's day, so the window alone decides.
+    for (const source of [undefined, tick, { channel: 'webclient_manual', actor: 'owner' }]) {
+      expect(await asked(source)).toEqual({ once_a_day: true });
+    }
+  });
+});

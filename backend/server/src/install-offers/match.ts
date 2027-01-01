@@ -266,6 +266,28 @@ export interface InstalledState {
   readonly hasRecipe: (recipe_id: string) => boolean;
 }
 
+/** Each pack's recipes, from the rows that name it. */
+const membersOf = (catalogue: MarketplaceCatalogueSnapshot): ReadonlyMap<string, readonly CatalogueRecipeRow[]> => {
+  const members = new Map<string, CatalogueRecipeRow[]>();
+  for (const recipe of catalogue.recipes) {
+    const slug = bundlePackSlug(recipe);
+    if (slug === null) continue;
+    const list = members.get(slug);
+    if (list === undefined) members.set(slug, [recipe]);
+    else list.push(recipe);
+  }
+  return members;
+};
+
+/** The offer of one pack by its slug, for whoever found it another way (`pack-list.ts`), with the first of its recipes.
+ *  Undefined when it is installed, or not in the marketplace from a certified publisher. */
+export const offerOfPack = (catalogue: MarketplaceCatalogueSnapshot, slug: string, installed: InstalledState): InstallOffer | undefined => {
+  const pack = catalogue.packs.find((one) => one.slug === slug && one.publisher_certified);
+  if (pack === undefined || installed.packSlugs.has(slug)) return undefined;
+  return { kind: 'pack', slug, name: pack.name, publisher: pack.publisher_id,
+    recipes: (membersOf(catalogue).get(slug) ?? []).filter((recipe) => !installed.hasRecipe(recipe.recipe_id)).slice(0, INSTALL_OFFER_RECIPE_NAMES_LIMIT).map((recipe) => recipe.name) };
+};
+
 interface Candidate {
   readonly offer: Omit<InstallOffer, 'recipes'>;
   readonly weight: number;
@@ -283,16 +305,7 @@ export const matchInstallOffers = (
   const need = needOf(catalogue, query);
   if (need === null) return [];
 
-  // Each pack's recipes, from the rows that name it.
-  const members = new Map<string, CatalogueRecipeRow[]>();
-  for (const recipe of catalogue.recipes) {
-    const slug = bundlePackSlug(recipe);
-    if (slug === null) continue;
-    const list = members.get(slug);
-    if (list === undefined) members.set(slug, [recipe]);
-    else list.push(recipe);
-  }
-
+  const members = membersOf(catalogue);
   const candidates: Candidate[] = [];
 
   for (const pack of catalogue.packs) {

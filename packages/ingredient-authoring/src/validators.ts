@@ -52,6 +52,8 @@ import {
   closedRequestSchemaDefinitionFindings,
   closedRequestSchemaDefinitionIssues,
   HTTP_UPLOAD_MAX_BYTES_CEILING,
+  TUS_METADATA_MAX,
+  TUS_METADATA_NAME,
   chunkedUploadBoundViolations,
   API_EXECUTION_BINDING_KINDS,
   REST_METHODS,
@@ -911,6 +913,7 @@ const validateHttpUpload = (
   if (upload.kind === 'binary' && upload.field !== undefined) {
     add('error', 'composition_http_upload_field', `${uPath}.field`, "upload.kind 'binary' must not declare a field — the file IS the body");
   }
+  if (upload.tus !== undefined) validateTusUpload(upload, row, uPath, add);
   if (!isNonEmptyString(upload.arg)) {
     add('error', 'composition_http_upload_arg', `${uPath}.arg`, 'upload.arg must name the op arg carrying the file_ref');
   } else {
@@ -936,6 +939,28 @@ const validateHttpUpload = (
       add('error', 'composition_http_upload_max_bytes', `${uPath}.max_bytes`, 'upload.max_bytes must be a positive number of bytes when present');
     } else if (upload.max_bytes > HTTP_UPLOAD_MAX_BYTES_CEILING) {
       add('error', 'composition_http_upload_max_bytes', `${uPath}.max_bytes`, `upload.max_bytes may only LOWER the ${HTTP_UPLOAD_MAX_BYTES_CEILING}-byte handler default, never raise it`);
+    }
+  }
+};
+
+/** `upload.tus` (`HttpOneShotUploadSpec`): which names the target wants, and the declared text args that hold their values. */
+const validateTusUpload = (upload: Record<string, unknown>, row: Record<string, unknown>, uPath: string, add: AddIssue): void => {
+  const refuse = (where: string, message: string): void => { add('error', 'composition_http_upload_tus', `${uPath}.tus${where}`, message); };
+  if (upload.kind !== 'binary') refuse('', "upload.tus goes with upload.kind 'binary': the file is the whole body");
+  if (!isPlainObject(upload.tus)) { refuse('', 'upload.tus must be an object, {} when the target wants nothing but the file'); return; }
+  for (const key of Object.keys(upload.tus)) if (key !== 'metadata') refuse(`.${key}`, `upload.tus takes 'metadata' only, not '${key}'`);
+  const { metadata } = upload.tus;
+  if (metadata === undefined) return;
+  if (!isPlainObject(metadata)) { refuse('.metadata', 'upload.tus.metadata must map the target\'s names to declared args'); return; }
+  const entries = Object.entries(metadata);
+  if (entries.length > TUS_METADATA_MAX) refuse('.metadata', `upload.tus.metadata may have at most ${TUS_METADATA_MAX} entries`);
+  const args = Array.isArray(row.args) ? row.args : [];
+  for (const [name, arg] of entries) {
+    if (!TUS_METADATA_NAME.test(name)) refuse(`.metadata.${name}`, `'${name}' can't be a metadata name: letters, digits, dots, hyphens and underscores only`);
+    if (name === 'filename') refuse(`.metadata.${name}`, 'the stored name of the file is always sent as filename');
+    const declared = args.find((one) => one === arg || (isPlainObject(one) && one.key === arg));
+    if (declared === undefined || (isPlainObject(declared) && declared.type !== 'string')) {
+      refuse(`.metadata.${name}`, `upload.tus.metadata '${name}' must name a declared arg of type 'string' (got '${String(arg)}')`);
     }
   }
 };
@@ -1280,6 +1305,26 @@ const validateOperationPagination = (
     if (raw.end_cursor_field !== undefined && !isNonEmptyString(raw.end_cursor_field)) {
       add('error', 'composition_operation_pagination_end_cursor_field', `${path}.end_cursor_field`, 'end_cursor_field must be a non-empty string when present');
     }
+    return;
+  }
+  if (raw.style === 'last_id') {
+    if (!isNonEmptyString(raw.id_from)) {
+      add('error', 'composition_operation_pagination_id_from', `${path}.id_from`, 'id_from must be a non-empty string');
+    }
+    const after = raw.after;
+    if (!isPlainObject(after)) {
+      add('error', 'composition_operation_pagination_after_shape', `${path}.after`, 'after must be an object');
+    } else {
+      // A GraphQL variable is the third place, for this style alone.
+      if (after.placement !== 'variable') validatePaginationPlacementParam(after, `${path}.after`, add);
+      else if (!isNonEmptyString(after.param)) {
+        add('error', 'composition_operation_pagination_param_required', `${path}.after.param`, 'param must be a non-empty string');
+      }
+      if (!isNonEmptyString(after.value) || after.value.split('{id}').length !== 2) {
+        add('error', 'composition_operation_pagination_after_value', `${path}.after.value`, 'value must have {id} in it once');
+      }
+    }
+    if (raw.done_when !== undefined) validatePaginationCondition(raw.done_when, `${path}.done_when`, add);
     return;
   }
   if (raw.style === 'single_page') {

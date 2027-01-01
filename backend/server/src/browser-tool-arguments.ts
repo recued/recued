@@ -1,6 +1,10 @@
-import { BROWSER_DATA_REF, BROWSER_OBSERVED_NUMBER_FORMAT, BROWSER_TOOLKIT_RECIPE_SLUGS, browserActUploadRefs, browserDataAlias, browserDataOutputName, browserDisplayedNumberFields, browserLiteralFilter, isBrowserDataName, isBrowserEnrichmentInputsStep, isBrowserJsonRowGroups, isBrowserReadState, namespacedDataAlias, parseBrowserActSteps, parseBrowserDataStep, readBrowserFailure, type BrowserActStep, type BrowserDataOperation, type ToolEntry, type ChatDispatchResult, type ChatPriorToolCall, type BrowserDataStep, type BrowserDocumentBindingMismatch } from '@recued/contracts';
+import { BROWSER_DATA_REF, BROWSER_OBSERVED_NUMBER_FORMAT, BROWSER_TOOLKIT_RECIPE_SLUGS, browserActReadsOnly, browserActUploadRefs, browserDataAlias, browserDataOutputName, browserDisplayedNumberFields, browserLiteralFilter, isBrowserDataName, isBrowserEnrichmentInputsStep, isBrowserJsonRowGroups, isBrowserReadState, namespacedDataAlias, parseBrowserActSteps, parseBrowserDataStep, readBrowserFailure, type BrowserActStep, type BrowserDataOperation, type ToolEntry, type ChatDispatchResult, type ChatPriorToolCall, type BrowserDataStep, type BrowserDocumentBindingMismatch } from '@recued/contracts';
 import { planBrowserBatchData, unreturnedBrowserFieldMessage } from './bridges/browser-data-batch.js';
 import { missingBrowserPageHint } from './browser-native-pages.js';
+import { browserDraft, draftReason } from './bridges/browser-draft.js';
+import { numericStop, routeStop, rowsStop, searchStop } from './bridges/browser-search.js';
+import { recordStop } from './bridges/browser-submission.js';
+import { rangeStop } from './bridges/browser-top.js';
 import { browserPageOwner } from './bridges/browser-routing.js';
 import { validateBrowserDataStep, browserDataParameterRepair, browserDataParameterSchema, browserDataSyntaxRepair, describeBrowserData } from './bridges/browser-data-pipeline.js';
 import { BROWSER_TABLE_COMBINATION } from './browser-table-inputs.js';
@@ -15,11 +19,14 @@ import { activeBrowserRecovery, browserEnrichedNumericPreparation, browserNumeri
   completedBrowserRowsColumn, observedBrowserDataInputField, observedBrowserDerivedColumn, observedBrowserNumericColumn, observedBrowserTableColumn, retainedBrowserRowsColumn } from './browser-agent-guidance.js';
 import type { ChatMainTurnTool } from './chat-orchestrator.js';
 
-const browserInput = (tool: ToolEntry | null | undefined, args: unknown): Record<string, unknown> | undefined => {
-  if (tool?.tier !== 2 || !/^(recued-core|kitchen)\/act-on-web-page$/.test(tool.name)
-    || args === null || typeof args !== 'object' || Array.isArray(args)) return;
+export function directBrowserAction(tool: ToolEntry | null | undefined): boolean {
+  if (tool?.tier !== 2 || !/^(recued-core|kitchen)\/act-on-web-page$/.test(tool.name)) return false;
   const schema = tool.arg_schema as { properties?: { steps?: { 'x-recued-browser-act-direct'?: unknown } } } | undefined;
-  return schema?.properties?.steps?.['x-recued-browser-act-direct'] === true ? args as Record<string, unknown> : undefined;
+  return schema?.properties?.steps?.['x-recued-browser-act-direct'] === true;
+}
+
+const browserInput = (tool: ToolEntry | null | undefined, args: unknown): Record<string, unknown> | undefined => {
+  if (directBrowserAction(tool) && args !== null && typeof args === 'object' && !Array.isArray(args)) return args as Record<string, unknown>;
 };
 
 /** A selected table can be captured separately after a table-and-data
@@ -528,17 +535,20 @@ export function browserSubmissionActions(tool: ToolEntry | null | undefined, arg
   const parsed = parseBrowserActSteps(input.steps, { page: input.page });
   if (!parsed.ok) return [];
   let page = input.page;
+  const first = parsed.steps[0];
+  const captureBefore = first?.do === 'read' && !!first.capture_before;
   return parsed.steps.flatMap((step, index) => {
     page = step.page ?? step.url ?? page;
     if (step.do !== 'submit' && step.do !== 'click' && step.do !== 'press' && !(step.do === 'type' && step.submit)) return [];
     const { page: _page, url: _url, success_when, fail_when, then_read, then_read_form, ...action } = step;
-    return [{ step: index + 1, page, action }];
+    const next = parsed.steps[index + 1];
+    return [{ step: index + 1, page, action, captureBefore, verifySaved: next?.do === 'read' && !!next.verify_saved }];
   });
 }
 
-/** Only the host's validated result for the submitting step can close a retry.
+/** Only validated evidence for the failed step can end a turn or close a retry.
  * Untrusted page text and unrelated failed checks cannot create a guard. */
-export function stoppedBrowserSubmission(result: ChatDispatchResult) {
+export function stoppedBrowserAction(result: ChatDispatchResult) {
   if (!result.ok || !result.run_failed || !result.result || typeof result.result !== 'object') return;
   const run = result.result as Record<string, unknown>;
   if (run.recipe_id !== 'act-on-web-page' || run.success !== false || !Array.isArray(run.errors)) return;
@@ -546,9 +556,92 @@ export function stoppedBrowserSubmission(result: ChatDispatchResult) {
     if (error?.source?.ingredient_slug !== 'dom-act') continue;
     const details = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details;
     const post = details?.post_action;
-    if (post?.submission && post.after_step === details?.batch_progress?.failed_step
-      && post.action_status === 'acknowledged' && post.submission.status !== 'confirmed') return post;
+    if (details?.before_change) return { beforeChange: details.before_change };
+    if (!post || !details) continue;
+    // The failure contract binds a saved-state stop to the completed
+    // submission immediately before the final, failed read.
+    if (post.submission?.reason === 'saved_state_unverified') return { post };
+    if (post.after_step !== details.batch_progress?.failed_step) continue;
+    if (details.target_mismatch && post.action_status === 'refused') return { post, mismatch: details.target_mismatch };
+    if (post.submission && post.action_status === 'acknowledged' && post.submission.status !== 'confirmed') return { post };
   }
+}
+
+/** Only a direct draft batch can hand control back to the owner here.
+ * A page's words or a field named "draft" cannot complete an ordinary act. */
+export function browserDraftOutcome(tool: ToolEntry | null | undefined, args: unknown, result: ChatDispatchResult) {
+  const input = browserInput(tool, args);
+  if (!input || !Array.isArray(input.steps) || input.steps.at(-1)?.verify_draft !== true || !result.ok) return;
+  const parsed = parseBrowserActSteps(input.steps, { page: input.page });
+  const plan = parsed.ok && browserDraft(parsed.steps);
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  const run = result.result;
+  if (!parsed.ok || !plan || !object(run) || run.recipe_id !== 'act-on-web-page') return;
+  const count = parsed.steps.length;
+  if (result.run_failed && run.success === false && Array.isArray(run.errors) && run.errors.length === 1) {
+    const [error] = run.errors;
+    if (error?.source?.ingredient_slug !== 'dom-act') return;
+    const details = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details;
+    if (details?.batch_progress?.total_steps !== count) return;
+    const reason = details.draft_failure ? draftReason[details.draft_failure] : 'I could not verify the draft';
+    return { stopped: reason + '. I stopped for review without requesting submission.' };
+  }
+  if (run.success !== true || result.run_failed || !object(run.output) || !Array.isArray(run.output.render)) return;
+  const data = run.output.render[0]?.data;
+  if (run.output.render[0]?.type !== 'json' || !object(data) || data.done !== count || data.of !== count
+    || data.url !== plan.url || typeof data.page !== 'string' || !data.page || data.post_action || !object(data.draft)) return;
+  const receipt = data.draft;
+  if (Object.entries(plan.receipt).every(([key, value]) => receipt[key] === value)) {
+    return { ready: 'The draft is ready for your review. I checked the fields and left the form open without requesting submission.' };
+  }
+}
+
+/** A failed record or population check leaves no verified input.
+ * Never stop on text from the page or another batch. */
+export function browserCalculationStop(tool: ToolEntry | null | undefined, args: unknown, result: ChatDispatchResult) {
+  if (!result.ok || !result.run_failed || !result.result || typeof result.result !== 'object') return;
+  const input = browserInput(tool, args);
+  const run = result.result as Record<string, unknown>;
+  if (!input || run.recipe_id !== 'act-on-web-page' || run.success !== false || !Array.isArray(run.errors) || run.errors.length !== 1) return;
+  const [error] = run.errors;
+  if (error?.source?.ingredient_slug !== 'dom-act') return;
+  const details = readBrowserFailure({ code: error.code, browser_failure: { slug: 'dom-act', details: error.details } })?.details;
+  const progress = details?.batch_progress;
+  if (!details || !progress || !details.record_failure && !details.search_failure && !details.data_failure?.date_issue) return;
+  const parsed = parseBrowserActSteps(input.steps, { page: input.page });
+  if (!parsed.ok || parsed.steps.length !== progress.total_steps || parsed.steps.slice(1).some(s => s.do !== 'data')) return;
+  const [first, second] = parsed.steps;
+  if (details.record_failure && first?.do === 'read' && first.check_record) return recordStop(details.record_failure);
+  const failed = details.search_failure;
+  // Opening a source tab and following Next count as effects. A completed
+  // read can have a navigation receipt without any write to the site.
+  const post = details.post_action;
+  if (post && (post.after_step !== 1 || post.action_status !== 'acknowledged' || post.submission || post.target)) return;
+  if (failed?.step === 1 && !details.completed_data && !details.completed_data_truncated && first?.do === 'collect'
+    && progress.effects.every(e => e.step === 1 && e.attempted === e.acknowledged)) {
+    if (first.verify_top?.range) return rangeStop(failed);
+    if (first.verify_rows) return rowsStop(failed);
+    if (first.verify_empty?.fresh) return searchStop(failed);
+    if (first.verify_routes) return routeStop(failed);
+    if (first.verify_numbers && !post) return numericStop(first.verify_numbers, failed);
+  }
+  const data = details.data_failure;
+  const issue = data?.date_issue;
+  if (!data || !issue || details.completed_data_truncated || !browserActReadsOnly(parsed.steps)
+    || progress.failed_step !== progress.total_steps || data.repair_step
+    || progress.effects.some(e => e.step >= progress.failed_step || e.attempted !== e.acknowledged)) return;
+  const capture = details.completed_data?.[0];
+  const operation = progress.total_steps === 1 && first?.do === 'data' && first.source === data.source_ref && !capture
+    ? first.pipeline?.[0]
+    : progress.total_steps === 2 && (first?.do === 'table' || first?.do === 'collect')
+      && second?.do === 'data' && second.source === undefined && capture?.step === 1 && capture.data_ref === data.source_ref
+      && capture.from === (first.do === 'table' ? 'table' : 'collection') ? second.pipeline?.[0] : undefined;
+  if (operation?.transform !== 'date_range' || issue.reason === 'outside_interval' && !operation.require_all
+    || issue.reason !== 'incomplete_source' && capture && issue.row > (capture.row_count ?? 0)) return;
+  const reason = issue.reason === 'incomplete_source' ? 'I need the original complete table or collection with every row.'
+    : issue.reason === 'outside_interval' ? `Row ${issue.row} is outside the required date range.`
+    : `Row ${issue.row} lacks a valid date in the specified ${operation.format} format.`;
+  return reason + ' I stopped before calculating a result.';
 }
 
 /** Only close projection attempts whose prefix can recompute the same rows

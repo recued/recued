@@ -58,6 +58,7 @@ import {
   type AsksGiveSecretCaller,
   type AsksSubmitAnswerCaller,
 } from './asks-panel.js';
+import { createHiddenValues, type AskHiddenValuesCaller } from './hidden-values.js';
 import {
   aiAutomationAskLinks,
   askEmailLinks,
@@ -206,6 +207,8 @@ export interface BootstrapApprovalsRouteOptions {
   runSubmitAnswer: AsksSubmitAnswerCaller;
   /** D-335 slice Z — `notification.giveSecret` caller seam, for a secret ask's card. */
   runGiveSecret?: AsksGiveSecretCaller;
+  /** `notification.askHiddenValues` caller seam. Absent ⇒ no "Show hidden values" on a card. */
+  runAskHiddenValues?: AskHiddenValuesCaller;
   /** D-410 slice 4a, part 2 — `ai_automation.case.take_over` caller seam: Take over on an AI automation's ask card.
    *  Absent ⇒ its card offers none. */
   runTakeOverCase?: (args: { case_id: string }) => Promise<AiAutomationTakeOverResult>;
@@ -378,6 +381,7 @@ export const bootstrapApprovalsRoute = (
   const askResolveErrors = new Map<string, string>();
   const resolvingSecrets = new Map<string, boolean>();
   const secretErrors = new Map<string, { context: string; message: string }>();
+  const hiddenValues = createHiddenValues(opts.runAskHiddenValues, () => { if (!disposed) renderDecisions(); });
   // R20 — host-owned armed flag for the confirm step of a gate that asks for one
   // (`riskConfirmWords`). Lives
   // here (not in the card closure) so a confirm-in-progress survives the route's
@@ -1022,10 +1026,12 @@ export const bootstrapApprovalsRoute = (
     const previousCard = askNoteDrafts.cardFor(ask.ask_id);
     const context = ask.secret_prompt ? canonicalJSONStringify(ask) : null;
     const secretError = secretErrors.get(ask.ask_id);
+    const hidden = hiddenValues.of(ask);
     const card = renderAskCard(
       doc,
       ask,
       {
+        ...hidden.handlers,
         // D-234 § 234.4e — the note travels the same path the option does; a
         // route that forwards one and drops the other submits a decision whose
         // reason was typed and thrown away, with nothing reporting it.
@@ -1068,6 +1074,7 @@ export const bootstrapApprovalsRoute = (
         } } : {}),
       },
       {
+        ...hidden.options,
         ...(previousCard !== undefined ? { previousCard } : {}),
         busy: resolvingAsks.has(ask.ask_id),
         busyOptionId: resolvingAsks.get(ask.ask_id),
@@ -2120,7 +2127,7 @@ export const bootstrapApprovalsRoute = (
       lifetime.abort();
       personWaits?.dispose();
       planRevision.dispose();
-      resolvingSecrets.clear(); secretErrors.clear();
+      resolvingSecrets.clear(); secretErrors.clear(); hiddenValues.forget();
       askNoteDrafts.dispose();
       approvalsShown('approvals', undefined);
       arrivalSuggestionAsks?.dispose();

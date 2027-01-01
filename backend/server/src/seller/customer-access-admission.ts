@@ -102,6 +102,10 @@ const cleanStatus = (value: string | null): string | null => {
   return trimmed.length === 0 ? null : trimmed;
 };
 
+// Lemon Squeezy stops renewal at cancellation. Access runs to ends_at, with no renewal grace.
+const endsWithPaidPeriod = (source: SellerCustomer['lifecycle_source'], status: string | null) =>
+  source === 'lemonsqueezy' && status === 'cancelled';
+
 const statusPolicyAction = (
   value: unknown,
 ): SourceStatusPolicyAction | undefined => {
@@ -140,6 +144,7 @@ export const resolveSellerSourceStatusPolicyAction = (
   if (customer.lifecycle_source === 'manual' && customer.current_period_end === null) {
     return undefined;
   }
+  if (endsWithPaidPeriod(customer.lifecycle_source, status)) return undefined;
   if (CLOSE_NOW_STATUSES.has(status)) return 'close_now';
   if (GRACE_STATUSES.has(status)) return 'grace';
   return undefined;
@@ -282,7 +287,8 @@ export const evaluateSellerCustomerAccessAdmission = (
       tier,
     };
   }
-  if (customer.access_state === 'grace' || statusAction === 'grace') {
+  const allowGrace = !endsWithPaidPeriod(customer.lifecycle_source, cleanStatus(customer.source_status));
+  if (statusAction === 'grace' || (allowGrace && customer.access_state === 'grace')) {
     return admitGrace(customer, tier, input.now);
   }
 
@@ -295,7 +301,7 @@ export const evaluateSellerCustomerAccessAdmission = (
       tier,
     };
   }
-  if (future(customer.grace_until, input.now)) {
+  if (allowGrace && future(customer.grace_until, input.now)) {
     return {
       applies: true,
       admitted: true,

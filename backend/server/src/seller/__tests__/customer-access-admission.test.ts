@@ -197,6 +197,33 @@ describe('seller customer access admission', () => {
     }));
   });
 
+  it('honours a cancelled Lemon Squeezy subscription up to its paid end, without renewal grace', () => {
+    upsertTier({ lifecycle_source: 'lemonsqueezy' });
+    const end = NOW + HOUR_MS;
+    upsertCustomer({ lifecycle_source: 'lemonsqueezy', source_status: 'cancelled', current_period_end: end });
+    expect(admit({}, end - 1)).toMatchObject({ admitted: true, effective_state: 'active' });
+    expect(admit({}, end)).toMatchObject({ admitted: false, reason: 'period_expired' });
+
+    sellerStore.upsertSettings({
+      status_policy_json: { 'lemonsqueezy:cancelled': 'close_now' }, now: NOW,
+    });
+    expect(admit()).toMatchObject({ admitted: false, reason: 'source_status_closed' });
+    sellerStore.upsertSettings({ status_policy_json: { cancelled: 'keep_active' }, now: NOW + 1 });
+    expect(admit({}, end)).toMatchObject({ admitted: true, effective_state: 'active' });
+    sellerStore.upsertSettings({ status_policy_json: { cancelled: 'grace' }, now: NOW + 2 });
+    expect(admit({}, end)).toMatchObject({ admitted: true, effective_state: 'grace' });
+  });
+
+  it.each([
+    ['lemonsqueezy', 'expired'],
+    ['stripe', 'cancelled'],
+    ['paddle', 'cancelled'],
+  ] as const)('denies %s %s immediately even with time left', (lifecycle_source, source_status) => {
+    upsertTier({ lifecycle_source });
+    upsertCustomer({ lifecycle_source, source_status });
+    expect(admit()).toMatchObject({ admitted: false, reason: 'source_status_closed' });
+  });
+
   it('applies default and seller-overridden source status policy', () => {
     upsertTier();
     upsertCustomer({ source_status: 'refunded' });

@@ -1,11 +1,12 @@
 import { counted } from '@recued/ui-shared';
 import {
-  CASE_STEP_LABELS, type CaseMilestone, type AutomationHistoryPage, type Dish, type DishReview, type DishAiAutomation, type PromptScheduleUpdate, type RecipeDefinition,
+  CASE_STEP_LABELS, REMINDER_TEXT_MAX, type CaseMilestone, type AutomationHistoryPage, type Dish, type DishReview, type DishAiAutomation, type PromptScheduleUpdate, type RecipeDefinition,
 } from '@recued/contracts';
 import { caseLinkPattern, runLinkIssue, runLinkPattern, type RunLinkOutcome } from '@recued/warehouse-events';
 import { dishChangeComplete } from './dish-starts.js';
 import { flowTimer, parentStop, selectedSchedule, selectedTimer, startStep, startLabel } from './flow-starts.js';
 import { readFlowSource, type FlowCall, type FlowSource } from './flow-model.js';
+import type { EmailStart } from './flow-email-step.js';
 
 export interface FlowChange {
   starts?: DishReview;
@@ -17,8 +18,8 @@ export interface FlowChange {
   apply(): Promise<string>;
 }
 
-const changed = () => new Error('This flow changed. Close this window, refresh and review it again.');
-const requireCurrent = async (call: FlowCall, source: FlowSource) => {
+export const changed = () => new Error('This flow changed. Close this window, refresh and review it again.');
+export const requireCurrent = async (call: FlowCall, source: FlowSource) => {
   const fresh = await readFlowSource(source.target, call, source.timeZone);
   if (!fresh || source.recipeId !== fresh.recipeId || source.dish?.dish_id !== fresh.dish?.dish_id
     || fresh.name !== source.name || fresh.enabled !== source.enabled) throw changed();
@@ -226,35 +227,49 @@ export const branchChange = (call: FlowCall, source: FlowSource, target: Dish, o
   };
 };
 
+/** Which email started the notice, by its subject and with the way to it. It can be gone by then. */
+const EMAIL = 'context.event.payload.record.fact.email';
+const emailSteps: RecipeDefinition['steps'] = [
+  { id: 'email', op: 'core.mail.get', args: { slug: `{{${EMAIL}.slug}}`, record_id: `{{${EMAIL}.record_id}}` } },
+  { id: 'subject', transform: 'default', value: '{{step.email.record.hot_fields.subject}}', fallback: '(no subject)' },
+  { id: 'text', transform: 'truncate', input: '{{config.message}}\nEmail: {{step.subject}}', max_length: REMINDER_TEXT_MAX },
+  { id: 'mailbox', transform: 'url_encode', input: `{{${EMAIL}.slug}}` },
+  { id: 'address', transform: 'url_encode', input: `{{${EMAIL}.record_id}}` },
+];
+
 /** A private, inert local recipe. The text stays in a setting, never in the template or in the run event.
  * Nothing is subscribed until the final, guarded create. */
-export const noticeRecipe = (id: string, minutes: number): RecipeDefinition => ({
+export const noticeRecipe = (id: string, minutes: number, email = false): RecipeDefinition => ({
   recipe_id: id, version: 1, ttl: 60,
-  metadata: { name: minutes ? 'Follow-up reminder' : 'Run notification',
+  metadata: { name: minutes ? 'Follow-up reminder' : email ? 'Email notification' : 'Run notification',
     description: 'A personal follow-up created in Automation.', author: 'kitchen', supported_platforms: [] },
   variables: { message: { type: 'text', label: 'Message' } }, requires: ['notification_send'], prefetch_steps: [],
   steps: [
+    ...(email ? emailSteps : []),
     ...(minutes ? [
       { id: 'due', transform: 'date_add', date: 'now', amount: minutes, unit: 'minutes' },
       { id: 'at', transform: 'date_parse', input: '{{step.due}}', require_offset: true, fail_on: '{{step.at}} is_null',
         fail_reason: 'The reminder time could not be calculated.' },
-      { id: 'remind', op: 'core.reminder.create', args: { text: '{{config.message}}', at: '{{step.at}}' } },
+      { id: 'remind', op: 'core.reminder.create', args: { text: email ? '{{step.text}}' : '{{config.message}}', at: '{{step.at}}' } },
     ] : [
       { id: 'notify', op: 'core.notification.send',
-        args: { channels: ['in_app'], title: 'Automation', text: '{{config.message}}', link_url: null } },
+        args: { channels: ['in_app'], title: 'Automation', text: email ? '{{step.text}}' : '{{config.message}}',
+          link_url: email ? '#data/mail/record/{{step.mailbox}}/{{step.address}}' : null } },
     ]),
-    { id: 'card', transform: 'to_summary', fields: [{ label: 'Message', value: '{{config.message}}' }] },
+    { id: 'card', transform: 'to_summary', fields: [{ label: 'Message', value: '{{config.message}}' },
+      ...(email ? [{ label: 'Email', value: '{{step.subject}}' }] : [])] },
   ],
   output: { render: [{ type: 'summary', source: 'step.card' }] },
 });
 
-export const noticeChange = (call: FlowCall, source: FlowSource, outcome: RunLinkOutcome,
+export const noticeChange = (call: FlowCall, source: FlowSource, after: RunLinkOutcome | EmailStart,
   text: string, minutes: number): FlowChange => {
   const from = source.dish;
   if (!from || source.warnings.length) throw changed();
   if (!text.trim() || text.length > 500) throw new Error('Write a message of up to 500 characters.');
   if (!Number.isInteger(minutes) || minutes < 0 || minutes > 43_200) throw new Error('Choose a delay of up to 30 days.');
-  const name = `${minutes ? 'Reminder' : 'Notification'} · ${source.name.slice(0, 52)} · ${outcome === 'completed' ? 'Success' : 'Failure'}`;
+  const email = typeof after === 'object' ? after : undefined;
+  const name = `${minutes ? 'Reminder' : 'Notification'} · ${source.name.slice(0, 52)} · ${email ? email.kind.slice(0, 40) : after === 'completed' ? 'Success' : 'Failure'}`;
   const description = minutes ? `Create a reminder due ${minutes} minutes after the follow-up starts. It uses your configured reminder channels.`
     : 'Send an in-app notification in Recued.';
   const review = (current: FlowSource) => {
@@ -266,11 +281,15 @@ export const noticeChange = (call: FlowCall, source: FlowSource, outcome: RunLin
   review(source);
   return {
     title: minutes ? 'Add a reminder?' : 'Add a notification?', confirm: 'Add this step',
-    lines: [`After every future run of “${source.name}” that ${outcome === 'completed' ? 'succeeds' : 'fails or is refused'}.`,
+    lines: email ? [`It comes with ${email.words}.`,
+      `Any such email starts it, whether or not “${source.name}” ran before.`,
+      description, text, `The subject of the email is added${minutes ? '' : ', with a link to the email'}.`,
+      'This saves a local recipe and connects it as a separate automation. Normal approval checks apply.',
+    ] : [`After every future run of “${source.name}” that ${after === 'completed' ? 'succeeds' : 'fails or is refused'}.`,
       description, text, 'This saves a local recipe and connects it as a separate automation. Normal approval checks apply. The case may still be open.'],
     async apply() {
       review(await requireCurrent(call, source));
-      const recipe = noticeRecipe('flow-' + crypto.randomUUID(), minutes);
+      const recipe = noticeRecipe('flow-' + crypto.randomUUID(), minutes, !!email);
       const saved = await call('recipe.save', { recipe });
       if (!saved.saved || saved.recipe_id !== recipe.recipe_id) throw changed();
       try {
@@ -278,7 +297,8 @@ export const noticeChange = (call: FlowCall, source: FlowSource, outcome: RunLin
           name, config_overlay: { message: text }, enabled: true });
         if (dish.recipe_id !== saved.recipe_id || dish.publisher_id !== 'kitchen') throw changed();
         await call('triggers.create', { recipe_id: dish.recipe_id, publisher_id: dish.publisher_id,
-          dish_id: dish.dish_id, after_dish_id: from.dish_id, pattern: runLinkPattern(from, outcome), enabled: true });
+          dish_id: dish.dish_id, after_dish_id: from.dish_id, enabled: true,
+          ...(typeof after === 'object' ? after.args : { pattern: runLinkPattern(from, after) }) });
       } catch (err) {
         throw new Error(`The local recipe “${saved.name}” was saved. The link could not be confirmed. Refresh and check Automation before retrying. ${err instanceof Error ? err.message : ''}`);
       }

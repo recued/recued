@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createOwnWebhookClock,
   createWebhookClockHealthAuthority,
+  readTrustedWebhookClockNow,
   resolveWebhookClockAuthorityUrl,
+  webhookClockFor,
 } from '../webhook-clock-health.js';
 
 const REMOTE_SECOND = Date.UTC(2026, 6, 11, 12, 0, 0);
@@ -36,6 +39,19 @@ describe('D-201 Slice 5B2B2B2B trusted clock health', () => {
     expect(resolveWebhookClockAuthorityUrl(
       '  https://clock.example/probe  ',
     )).toBe('https://clock.example/probe');
+  });
+
+  it("goes by the server's own clock when none is named, and by nothing when the named one can't be used", async () => {
+    for (const unset of [undefined, '', '  ']) {
+      const before = Date.now();
+      const now = await readTrustedWebhookClockNow(webhookClockFor(unset)!);
+      expect(now).toBeGreaterThanOrEqual(before);
+      expect(now).toBeLessThanOrEqual(Date.now());
+    }
+    expect(webhookClockFor('http://clock.example/probe')).toBeNull();
+    expect(webhookClockFor('https://clock.example/probe')).not.toBeNull();
+    expect(await readTrustedWebhookClockNow(createOwnWebhookClock(() => REMOTE_SECOND))).toBe(REMOTE_SECOND);
+    expect(await readTrustedWebhookClockNow(createOwnWebhookClock(() => Number.NaN))).toBeNull();
   });
 
   it('derives bounded trusted time from a strict fresh HTTPS Date response', async () => {

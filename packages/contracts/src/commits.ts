@@ -65,7 +65,8 @@ export const isCommitKind = (value: unknown): value is CommitKind =>
  *  - `'failed'`      — terminal: tool returned a confirmed failure.
  *  - `'cancelled'`   — terminal: cancelled within grace window, or
  *                      via compensating commit (predecessor_commit_id
- *                      points at the row being undone).
+ *                      points at the row being undone). Not a call that
+ *                      did its work after its run was stopped (D-181 §7c).
  *  - `'killed'`      — terminal: the owner killed a running heavy op
  *                      via the D-181 live active-list (SIGKILL of a
  *                      `service` subprocess, or an abandoned external-io
@@ -1036,10 +1037,10 @@ export const nextDispatchDepth = (parent: number): number => parent + 1;
  *  a crash is swept to `'in_doubt'` on the next boot — no auto-resume.
  *
  *  Unlike the redacted recipe-run audit row, a commit retains `args` +
- *  `output` un-redacted: save-as-Recipe (D-153 P8) parameterises `args`
- *  into a reusable template, and in_doubt-reconciliation UX needs the
- *  `output`. Any write-time redaction policy is a Gateway concern
- *  (slice 3b); the substrate shape carries the full values.
+ *  `output`, without the passwords and keys in them: the Gateway hides
+ *  those as it writes, by the rule approvals have (D-443, 2026-12-31).
+ *  What reads a commit again needs none: an undo takes the call's address
+ *  and the new record's id, a retry the run's own checkpoint.
  *
  *  Spec: D-153 § Commit substrate (atomic). */
 export interface Commit {
@@ -1071,6 +1072,9 @@ export interface Commit {
    *  dispatched* (which needs a redaction pass for the resolved
    *  secrets) is a Gateway-substrate follow-on. */
   args: Record<string, unknown>;
+  /** D-181 § 7c — what sent it: the step of its run and, for a pack's call, which of the pack's actions it was. On every row
+   *  since 2026-12-29; an older one's `cancelled` does not tell whether the call went through. */
+  sent_by?: { step_id?: string; operation?: string };
   /** D-261 provenance and encrypted-payload reference, never an approval
    * marker. Its member transaction owns pending/outcome writes together with
    * the linked receipt. Private normalized args/results stay in that snapshot. */

@@ -85,8 +85,9 @@ describe('each run fences commits with its own budget', () => {
         expect(await f.commits()).toMatchObject([{ status: 'pending' }]);
         held.release();
         expect(await execution).toMatchObject({ success: false, errors: [{ code: 'RECIPE_BUDGET_EXCEEDED' }] });
-        expect(await f.commits()).toMatchObject([{ status: 'cancelled' }]);
-        expect((await f.commits())[0]).not.toHaveProperty('output');
+        // D-181 § 7c — the commit says what the call did; the run got nothing of it.
+        expect(await f.commits()).toMatchObject([{ status: outcome === 'resolve' ? 'succeeded' : 'cancelled' }]);
+        expect('output' in (await f.commits())[0]!).toBe(outcome === 'resolve');
         expect(f.lanes.gatedEntries()).toEqual([]);
         expect(f.registry.activeRunCount()).toBe(0);
       } finally { held.release(); await execution; }
@@ -103,7 +104,7 @@ describe('each run fences commits with its own budget', () => {
       await secondEntered.promise; await vi.advanceTimersByTimeAsync(1_000);
       first.release(); expect((await expiring).success).toBe(false);
       second.release(); expect((await independent).success).toBe(true);
-      expect(await f.commits()).toMatchObject([{ status: 'cancelled' }]);
+      expect(await f.commits()).toMatchObject([{ status: 'succeeded' }]);
       expect(await f.commits('independent')).toMatchObject([{ status: 'succeeded' }]);
     } finally { first.release(); second.release(); await Promise.all([expiring, independent]); }
   });

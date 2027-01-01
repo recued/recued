@@ -19,7 +19,6 @@
  *  § A.3.6, § A.3.7. */
 
 import {
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_TASK_FIELDS,
   type ConnectionRecord,
@@ -107,10 +106,8 @@ export class SalesforceTaskEngagementReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceTaskEngagementSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildTaskEngagementSoql(cursor, pageLimit);
+    const soql = buildTaskEngagementSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -250,7 +247,6 @@ export class SalesforceTaskEngagementReconciler {
 
 export const buildTaskEngagementSoql = (
   cursor: number,
-  limit: number,
 ): string => {
   const fields = SALESFORCE_TASK_FIELDS.join(', ');
   const baseClauses = [`SELECT ${fields}`, `FROM Task`];
@@ -258,7 +254,6 @@ export const buildTaskEngagementSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

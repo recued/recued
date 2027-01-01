@@ -16,8 +16,10 @@
  *  - a setting a guard or `fail_on` refuses the run without
  *    ({@link guardRequiredVariables}, which leaves out a check on a step skipped
  *    whenever the setting is empty).
- *  Not a connection setting: D-320 settles connections, and refuses an
- *  unattended run it cannot (`connection_target_unpinned`).
+ *  Not the setting for an app's connection: D-320 settles those, and refuses an
+ *  unattended run it cannot (`connection_target_unpinned`). The mailbox a recipe
+ *  sends from (`connection_kind: 'notification'`) is not one of them: nothing
+ *  picks it for such a run, so it counts like any other setting.
  *
  *  "Empty" is what a recipe's own `is_empty` says (`@recued/transforms`
  *  `evaluateOp`): absent, null, `''`, an empty list. */
@@ -58,16 +60,18 @@ const readWhereEmptyWorks = (recipe: RecipeDefinition): ReadonlySet<string> => {
   return read;
 };
 
-/** Every setting a run that starts on its own needs, in declaration order. */
-export const settingsNeededUnattended = (recipe: RecipeDefinition): NeededSetting[] => {
+/** Every setting a run that starts on its own needs, in declaration order. `asForm`: and each the settings form asks for,
+ *  though the recipe declares it empty (D-427 §3.5, a recipe that is handed a file). */
+export const settingsNeededUnattended = (recipe: RecipeDefinition, asForm = false): NeededSetting[] => {
   const variables = (recipe.variables ?? {}) as Record<string, unknown>;
   const guarded = guardRequiredVariables(recipe);
   const optionalWhenEmpty = readWhereEmptyWorks(recipe);
   const needed: NeededSetting[] = [];
   for (const [key, spec] of Object.entries(variables)) {
     const hint = hintOf(spec);
-    if (hint?.type === 'connection') continue;
-    const declared = spec === null || (hint !== undefined && hint.optional !== true && hint.default === undefined);
+    if (hint?.type === 'connection' && hint.connection_kind !== 'notification') continue;
+    const declared = spec === null || (hint !== undefined && hint.optional !== true
+      && (hint.default === undefined || (asForm && isEmpty(hint.default))));
     if (!guarded.has(key) && !(declared && !optionalWhenEmpty.has(key))) continue;
     const label = typeof hint?.label === 'string' && hint.label.trim() !== '' ? hint.label.trim() : key;
     needed.push({ key, label });
@@ -80,9 +84,10 @@ export const settingsNeededUnattended = (recipe: RecipeDefinition): NeededSettin
 export const missingUnattendedSettings = (
   recipe: RecipeDefinition,
   config: Readonly<Record<string, unknown>>,
+  asForm = false,
 ): NeededSetting[] => {
   const variables = (recipe.variables ?? {}) as Record<string, unknown>;
-  return settingsNeededUnattended(recipe).filter(({ key }) => {
+  return settingsNeededUnattended(recipe, asForm).filter(({ key }) => {
     if (!isEmpty(config[key])) return false;
     const spec = variables[key];
     const hint = hintOf(spec);

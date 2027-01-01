@@ -74,7 +74,11 @@ export const MAIL_TEMPLATE_DRAFT_SYSTEM_PROMPT = [
   '       | {"kind":"pattern","pattern":"<a regular expression with exactly one capture group>"}',
   '       | {"kind":"whole"}',
   '       | {"kind":"keyword_map","cases":[{"contains":"<words>","value":"<a value the variable allows>"}]}}',
-  'An enum variable is read with keyword_map. A data path is one the kind\'s data_fields name, when one fits.',
+  'An enum variable is read with keyword_map. Take each case from one line, with the label in front of the words when there',
+  'is one: "Status: Approved", because "Status: Not approved" contains "Approved" too. Add the other values\' words where the',
+  'email or common use gives them. In a reply (Re: ...) the words are looked for only in what its sender wrote, never in the',
+  'email quoted below, so write them without the line break or the text that follows.',
+  'A data path is one the kind\'s data_fields name, when one fits.',
   'Read only what this email really shows.',
   'A privacy alias (see pii_notice) stands for a real person or address: never put one in a rule or condition.',
   'The owner may add a wish in user_message.',
@@ -231,7 +235,11 @@ export const draftFromAnswer = (
       dropped.push(`${describeRule(rule)}: it held a privacy alias, not a real value`);
       continue;
     }
-    rules.push(rule as unknown as MailTemplateRule);
+    // Words with a line break behind them are not found in a reply that ends with them.
+    const { find } = rule as unknown as MailTemplateRule;
+    rules.push((find.kind === 'keyword_map' && Array.isArray(find.cases)
+      ? { ...rule, find: { ...find, cases: find.cases.map((c) => (typeof c?.contains === 'string' ? { ...c, contains: c.contains.trim() } : c)) } }
+      : rule) as unknown as MailTemplateRule);
   }
   const variableNames = new Set(mailFactTypeVariables(spec).map((variable) => variable.name));
   let variables: string[] = [];

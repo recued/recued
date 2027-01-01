@@ -1009,7 +1009,7 @@ describe('D-145 PA10 follow-on — install dialog', () => {
     expect(copy).toContain('Archive deal (acme.deal.archive) — removed. Your rule (approval Always) is kept but does nothing, unless it comes back.');
     expect(copy).toContain('Create deal (acme.deal.create) — changed (Write · Ask → Destructive · Always). Your rule (risk Admin) still applies.');
     expect(copy).toContain('Added (1)');
-    expect(copy).toContain('Get account providers users (acme.users.get_account_providers) — Read · Never');
+    expect(copy).toContain('Get account providers (users) (acme.users.get_account_providers) — Read · Never');
     expect(copy).toContain('Read note (acme.note.read) — definition changed, same risk and approval');
     expect(copy).toContain('Removed (1)');
     expect(copy).toContain('7 unchanged.');

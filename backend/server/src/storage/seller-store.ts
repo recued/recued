@@ -371,11 +371,25 @@ const sellerCustomersCreateDdl = (table: string): string => `
       period_set_by            TEXT,
       permissions_stamp        TEXT,
       created_at               INTEGER NOT NULL,
-      updated_at               INTEGER NOT NULL,
-      UNIQUE (lifecycle_source, source_customer_id, door_id)
+      updated_at               INTEGER NOT NULL
     )`;
 
+/** D-443 — one buyer can hold several accesses on one door, one per purchase: a
+ *  former customer who subscribes again, a second package beside the first. Two
+ *  partial keys say what may exist once:
+ *  - one access per SUBSCRIPTION, open or closed. A closed one stays the record
+ *    of that subscription, so nothing that still reports it can open it again;
+ *  - without a subscription (a one-time pass, access given by hand), one OPEN
+ *    access per package. */
 const sellerCustomersIndexDdl = (): string => `
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_seller_customers_subscription
+      ON ${SELLER_CUSTOMERS_TABLE}
+         (lifecycle_source, source_customer_id, door_id, external_subscription_id)
+      WHERE external_subscription_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_seller_customers_open_package
+      ON ${SELLER_CUSTOMERS_TABLE}
+         (lifecycle_source, source_customer_id, door_id, tier_id)
+      WHERE external_subscription_id IS NULL AND access_state != 'closed';
     CREATE INDEX IF NOT EXISTS idx_seller_customers_email
       ON ${SELLER_CUSTOMERS_TABLE} (email);
     CREATE INDEX IF NOT EXISTS idx_seller_customers_contract
@@ -417,13 +431,17 @@ const convergeLifecycleSourceTable = (
   createDdl: (name: string) => string,
   indexDdl: () => string,
   declared: readonly string[],
+  /** A constraint the table once had and must lose. Like a CHECK, an inline
+   *  UNIQUE is frozen at CREATE and SQLite cannot drop it: only a rebuild does. */
+  retiredConstraint?: string,
 ): void => {
   const existing = db
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`)
     .get(table) as { sql: string } | undefined;
   // Absent: the CREATE just emitted it from the current consts. Nothing to do.
   if (existing === undefined) return;
-  const missing = declared.some((member) => !existing.sql.includes(`'${member}'`));
+  const missing = declared.some((member) => !existing.sql.includes(`'${member}'`))
+    || (retiredConstraint !== undefined && existing.sql.includes(retiredConstraint));
   // A CHECK compiled under an older list may still ADMIT a member the
   // vocabulary has since retired; narrow it too, so the store refuses what the
   // code no longer names. ⛔ Only after proving no live row still carries it —
@@ -623,6 +641,8 @@ export const ensureSellerSchema = (db: Database.Database): void => {
     sellerCustomersCreateDdl,
     sellerCustomersIndexDdl,
     [...SELLER_LIFECYCLE_SOURCES, ...SELLER_ACCESS_STATES],
+    // D-443 — until then a buyer had ONE access per door, so one who came back was refused.
+    'UNIQUE (lifecycle_source, source_customer_id, door_id)',
   );
 };
 
@@ -864,11 +884,14 @@ export interface SellerStore {
    *  when there is no such customer. */
   customerStamps(customer_id: string): SellerCustomerStamps | null;
   getCustomer(customer_id: string): SellerCustomer | null;
-  findCustomerBySource(input: {
+  /** D-443 — every access one buyer holds on a door, the newest first: one per
+   *  purchase, closed ones included. Which of them a request means is
+   *  `pickCustomerRecord`'s to say, never the first row's. */
+  listCustomersBySource(input: {
     lifecycle_source: SellerLifecycleSource;
     source_customer_id: string;
     door_id: string;
-  }): SellerCustomer | null;
+  }): SellerCustomer[];
   listCustomers(query?: SellerCustomerListQuery): SellerCustomer[];
   /** D-196 §6.3 — the customers whose access is driven by a live provider
    *  subscription: subscription-backed, still open, on ONE lifecycle source.
@@ -1430,10 +1453,10 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
   const getCustomerStmt = db.prepare(
     `SELECT * FROM ${SELLER_CUSTOMERS_TABLE} WHERE customer_id = ?`,
   );
-  const findCustomerStmt = db.prepare(`
+  const listCustomersBySourceStmt = db.prepare(`
     SELECT * FROM ${SELLER_CUSTOMERS_TABLE}
      WHERE lifecycle_source = ? AND source_customer_id = ? AND door_id = ?
-     LIMIT 1
+     ORDER BY created_at DESC, rowid DESC
   `);
   const listCustomersStmt = db.prepare(
     `SELECT * FROM ${SELLER_CUSTOMERS_TABLE} ORDER BY updated_at DESC, customer_id ASC`,
@@ -1586,14 +1609,14 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
   const readCustomer = (customer_id: string): CustomerRow | undefined =>
     getCustomerStmt.get(customer_id) as CustomerRow | undefined;
 
-  const readCustomerBySource = (
+  const readCustomersBySource = (
     lifecycle_source: SellerLifecycleSource,
     source_customer_id: string,
     door_id: string,
-  ): CustomerRow | undefined =>
-    findCustomerStmt.get(lifecycle_source, source_customer_id, door_id) as
-      | CustomerRow
-      | undefined;
+  ): CustomerRow[] =>
+    listCustomersBySourceStmt.all(
+      lifecycle_source, source_customer_id, door_id,
+    ) as CustomerRow[];
 
   return {
     getSettings() {
@@ -1750,7 +1773,8 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
           && existing.fulfillment_config === fulfillment_config;
         if (!sameDefinition) {
           throw new SellerStoreConflictError(
-            `offer_id '${offer_id}' already exists with a different definition`,
+            `There is an offer with the ID '${offer_id}' already, and it is not the same. An offer cannot be changed: `
+              + 'use another ID, and archive the old offer if you no longer sell it',
           );
         }
         return { result: 'existing', offer: offerFromRow(existing) };
@@ -2140,11 +2164,6 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
           'tier_id must match customer lifecycle_source and door_id',
         );
       }
-      const bySource = readCustomerBySource(
-        input.lifecycle_source,
-        source_customer_id,
-        door_id,
-      );
       const customer_id = cleanString(input.customer_id, 'customer_id');
       const byId = readCustomer(customer_id);
       if (
@@ -2160,13 +2179,40 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
             + `${byId.lifecycle_source}/${byId.door_id}/${byId.source_customer_id}`,
         );
       }
-      if (bySource && bySource.customer_id !== customer_id) {
+      const existing = byId;
+      const external_subscription_id = input.external_subscription_id === undefined
+        ? existing?.external_subscription_id ?? null
+        : cleanNullableString(input.external_subscription_id);
+      if (
+        existing?.external_subscription_id != null
+        && external_subscription_id !== existing.external_subscription_id
+      ) {
         throw new SellerStoreConflictError(
-          `${input.lifecycle_source}/${door_id}/${source_customer_id} is already bound to `
-            + `customer_id '${bySource.customer_id}'`,
+          `customer_id '${customer_id}' belongs to subscription `
+            + `'${existing.external_subscription_id}' and cannot be moved to another`,
         );
       }
-      const existing = byId ?? bySource;
+      // What the table's two partial keys say, in words a run can show.
+      const twin = readCustomersBySource(
+        input.lifecycle_source,
+        source_customer_id,
+        door_id,
+      ).find((row) => row.customer_id !== customer_id && (
+        external_subscription_id !== null
+          ? row.external_subscription_id === external_subscription_id
+          : row.external_subscription_id === null
+            && row.tier_id === tier_id
+            && row.access_state !== 'closed'
+            && input.access_state !== 'closed'));
+      if (twin) {
+        throw new SellerStoreConflictError(
+          external_subscription_id !== null
+            ? `subscription '${external_subscription_id}' already has its access, `
+              + `customer_id '${twin.customer_id}'`
+            : `${input.lifecycle_source}/${door_id}/${source_customer_id} already has an open `
+              + `access to '${tier.display_name}', customer_id '${twin.customer_id}'`,
+        );
+      }
       const cleanedEmail = cleanEmail(input.email);
       const created_at = existing?.created_at ?? input.now;
       upsertCustomerStmt.run({
@@ -2185,10 +2231,7 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
           input.mcp_token_id === undefined
             ? existing?.mcp_token_id ?? null
             : cleanNullableString(input.mcp_token_id),
-        external_subscription_id:
-          input.external_subscription_id === undefined
-            ? existing?.external_subscription_id ?? null
-            : cleanNullableString(input.external_subscription_id),
+        external_subscription_id,
         source_status:
           input.source_status === undefined
             ? existing?.source_status ?? null
@@ -2244,14 +2287,13 @@ export const createSellerStore = (db: Database.Database): SellerStore => {
       const row = readCustomer(cleanString(customer_id, 'customer_id'));
       return row ? customerFromRow(row) : null;
     },
-    findCustomerBySource(input) {
+    listCustomersBySource(input) {
       assertLifecycleSource(input.lifecycle_source);
-      const row = readCustomerBySource(
+      return readCustomersBySource(
         input.lifecycle_source,
         cleanString(input.source_customer_id, 'source_customer_id'),
         cleanString(input.door_id, 'door_id'),
-      );
-      return row ? customerFromRow(row) : null;
+      ).map(customerFromRow);
     },
     listCustomers(query) {
       let rows = (query?.contract_id !== undefined

@@ -29,7 +29,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   SALESFORCE_API_VERSION,
@@ -221,8 +221,10 @@ describe('D-130 P2 — searchSalesforceObjects pagination', () => {
       },
     ];
     const seenUrls: string[] = [];
-    const fetcher = async (url: string | URL): Promise<Response> => {
+    const sizes: Array<string | null> = [];
+    const fetcher = async (url: string | URL, init?: RequestInit): Promise<Response> => {
       seenUrls.push(String(url));
+      sizes.push(new Headers(init?.headers).get('Sforce-Query-Options'));
       const page = pages.shift();
       return new Response(JSON.stringify(page ?? { records: [], done: true }), {
         status: 200,
@@ -240,6 +242,8 @@ describe('D-130 P2 — searchSalesforceObjects pagination', () => {
     }
 
     expect(ids).toEqual(['a', 'b', 'c']);
+    // Without it an answer has up to 2,000 records, too many emails for one (PROVIDER_API_RESPONSE_MAX_BYTES).
+    expect(sizes).toEqual(['batchSize=200', 'batchSize=200', 'batchSize=200']);
     expect(seenUrls).toHaveLength(3);
     expect(seenUrls[1]).toBe(`${PROD_INSTANCE_URL}/services/data/${SALESFORCE_API_VERSION}/query/01g000000000001`);
     expect(seenUrls[2]).toBe(`${PROD_INSTANCE_URL}/services/data/${SALESFORCE_API_VERSION}/query/01g000000000002`);
@@ -413,6 +417,22 @@ describe('D-130 P2 — searchSalesforceObjects 503 / 429 backoff', () => {
     expect(ids).toEqual(['y']);
   });
 
+  it('knows the limit that Salesforce reports with 403, and asks no second time', async () => {
+    const answered = async (errorCode: string, status = 403, headers = {}) => {
+      const sleep = vi.fn(async () => undefined);
+      const fetcher = vi.fn(async () => new Response(JSON.stringify([{ message: 'No.', errorCode }]), { status, headers }));
+      const deps: SalesforceSearchDeps = { fetcher: fetcher as unknown as typeof fetch, refreshAuth: async () => sampleAuth(), sleep };
+      const error: unknown = await searchSalesforceObjects(sampleSalesforceConnection(), { soql: 'SELECT Id FROM Opportunity' }, deps)
+        .next().then(() => undefined, (e: unknown) => e);
+      return { error, calls: fetcher.mock.calls.length, waits: sleep.mock.calls.length };
+    };
+    const limit = await answered('REQUEST_LIMIT_EXCEEDED');
+    expect(limit).toMatchObject({ error: { code: 'SALESFORCE_RATE_LIMITED', wait_ms: undefined }, calls: 1, waits: 0 });
+    // Nor when it asks for more than a few seconds: that is left to whoever reads (D-437 §4.7).
+    expect(await answered('SERVER_UNAVAILABLE', 503, { 'Retry-After': '90' })).toMatchObject({ error: { code: 'SALESFORCE_RATE_LIMITED', wait_ms: 90_000 }, calls: 1, waits: 0 });
+    expect(await answered('API_DISABLED_FOR_ORG')).toMatchObject({ error: { code: 'SALESFORCE_SEARCH_ERROR' }, calls: 1 });
+  });
+
   it('throws SalesforceRateLimitedError after exhausting retries', async () => {
     const fetcher = async (): Promise<Response> =>
       new Response('Service Unavailable', { status: 503, headers: { 'Retry-After': '1' } });
@@ -489,28 +509,24 @@ describe('D-130 P2 — sandbox-vs-production runtime base', () => {
 
 describe('D-130 P2 — buildOpportunitySoql', () => {
   it('emits a SELECT projecting every canonical SALESFORCE_OPPORTUNITY_FIELDS entry', () => {
-    const soql = buildOpportunitySoql(0, 200);
+    const soql = buildOpportunitySoql(0);
     expect(soql).toContain(`SELECT ${SALESFORCE_OPPORTUNITY_FIELDS.join(', ')}`);
     expect(soql).toContain('FROM Opportunity');
   });
 
   it('omits the WHERE clause on first run (cursor=0) so the harness walks every record', () => {
-    const soql = buildOpportunitySoql(0, 200);
+    const soql = buildOpportunitySoql(0);
     expect(soql).not.toContain('WHERE');
   });
 
   it('emits a WHERE LastModifiedDate >= <iso> filter on subsequent runs', () => {
     const cursor = Date.parse('2026-04-01T00:00:00.000Z');
-    const soql = buildOpportunitySoql(cursor, 200);
+    const soql = buildOpportunitySoql(cursor);
     expect(soql).toContain('WHERE LastModifiedDate >= 2026-04-01T00:00:00.000Z');
   });
 
   it('orders ASC by LastModifiedDate so the harness can advance the cursor monotonically', () => {
-    expect(buildOpportunitySoql(0, 200)).toContain('ORDER BY LastModifiedDate ASC');
-  });
-
-  it('caps to LIMIT <pageLimit> for budget-bounded paging', () => {
-    expect(buildOpportunitySoql(0, 50)).toContain('LIMIT 50');
+    expect(buildOpportunitySoql(0)).toContain('ORDER BY LastModifiedDate ASC');
   });
 });
 
@@ -648,7 +664,7 @@ describe('D-130 P2 — SalesforceOpportunityReconciler.listUpdatedSince', () => 
     };
     const reconciler = new SalesforceOpportunityReconciler({ search: { fetcher: fetcher as typeof fetch, refreshAuth: async () => sampleAuth() } });
     const out = [];
-    for await (const row of reconciler.listUpdatedSince(sampleSalesforceConnection(), 1, 50)) out.push(reconciler.toMeta(row));
+    for await (const row of reconciler.listUpdatedSince(sampleSalesforceConnection(), 1)) out.push(reconciler.toMeta(row));
     expect(selects[0]).toContain('CurrencyIsoCode');
     expect(out).toHaveLength(1);
     expect(out[0]?.currency).toBe(available ? 'EUR' : undefined);
@@ -675,7 +691,7 @@ describe('D-130 P2 — SalesforceOpportunityReconciler.listUpdatedSince', () => 
     });
 
     const out: Array<{ id: string; modified_at: number }> = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
       out.push({ id: slim.id, modified_at: slim.modified_at });
     }
 
@@ -705,7 +721,7 @@ describe('D-130 P2 — SalesforceOpportunityReconciler.listUpdatedSince', () => 
     });
 
     const ids: string[] = [];
-    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0, 200)) {
+    for await (const slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), 0)) {
       ids.push(slim.id);
     }
     expect(ids).toEqual(['salesforce_opportunity_acme-salesforce_good']);
@@ -724,7 +740,7 @@ describe('D-130 P2 — SalesforceOpportunityReconciler.listUpdatedSince', () => 
       },
     });
     const cursor = Date.parse('2026-04-15T12:00:00.000Z');
-    for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), cursor, 200)) {
+    for await (const _slim of reconciler.listUpdatedSince(sampleSalesforceConnection(), cursor)) {
       // exhaust
     }
     expect(seenUrls[0]).toContain(encodeURIComponent('WHERE LastModifiedDate >= 2026-04-15T12:00:00.000Z'));

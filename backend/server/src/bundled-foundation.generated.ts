@@ -36,7 +36,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     ],
     "name": "Home Assistant",
     "description": "Use Home Assistant in Recued to check on your home and control it: device health, a house check before you leave, weekly energy use, lights, climate, locks and more. It includes 29 built-in actions and 6 ready-to-run workflows. Connect with your Home Assistant address and a long-lived access token. Changes use Recued's approval controls; unlocking a door, disarming an alarm, opening any cover (a garage door, gate or blind) and running any other Home Assistant service always ask first.",
-    "version": 6,
+    "version": 7,
     "bundled": true,
     "recipes": [],
     "requires": [
@@ -93,7 +93,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "check-camera-home-assistant",
-        "version": 3,
+        "version": 4,
         "visible": true
       },
       {
@@ -2477,7 +2477,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
     "publisher": "recued-core",
     "name": "Personal Organizer Foundation",
     "description": "Use Personal Organizer Foundation in Recued for tasks, commitments, projects, notes, reminders, and saving files into folders. It includes 16 ready-to-run workflows.",
-    "version": 13,
+    "version": 14,
     "min_recued_version": "26.12.26",
     "bundled": true,
     "recipes": [],
@@ -2485,7 +2485,7 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "today",
-        "version": 4,
+        "version": 5,
         "visible": true
       },
       {
@@ -2497,13 +2497,13 @@ export const BUNDLED_FOUNDATION_PACKS: readonly BulkPackManifest[] =
       {
         "type": "recipe",
         "slug": "stalled-projects",
-        "version": 2,
+        "version": 3,
         "visible": true
       },
       {
         "type": "recipe",
         "slug": "recent-notes-by-topic",
-        "version": 1,
+        "version": 2,
         "visible": true
       },
       {
@@ -3370,7 +3370,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   },
   "check-camera-home-assistant": {
     "recipe_id": "check-camera-home-assistant",
-    "version": 3,
+    "version": 4,
     "chat_exposed": true,
     "ttl": 0,
     "metadata": {
@@ -3744,7 +3744,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "id": "sensor_changed_before",
         "transform": "coalesce",
         "values": [
-          "{{context.recipe.sensor_changed}}",
+          "{{context.recipe.movement_seen}}",
           "{{step.sensor_changed}}"
         ]
       },
@@ -4040,6 +4040,30 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
             "value": "{{step.alert_text}}"
           }
         ]
+      },
+      {
+        "id": "look_missed",
+        "transform": "all",
+        "conditions": [
+          "{{step.ready}} equal false",
+          "{{step.idle}} equal false",
+          "{{step.alert_tried}} equal false"
+        ]
+      },
+      {
+        "id": "movement_open",
+        "transform": "any",
+        "conditions": [
+          "{{step.look_missed}} equal true",
+          "{{step.alert_tried}} not_equal {{step.alert_reached}}"
+        ]
+      },
+      {
+        "id": "movement_seen",
+        "transform": "ternary",
+        "if": "{{step.movement_open}}",
+        "then": "{{step.sensor_changed_before}}",
+        "else": "{{step.sensor_changed}}"
       }
     ]
   },
@@ -9538,7 +9562,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "recent-notes-by-topic": {
     "recipe_id": "recent-notes-by-topic",
     "chat_exposed": true,
-    "version": 1,
+    "version": 2,
     "ttl": 60,
     "metadata": {
       "name": "Recent notes by topic",
@@ -9580,7 +9604,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
             5
           ],
           "start_hour": 8,
-          "end_hour": 9
+          "end_hour": 9,
+          "once_a_day": true
         }
       }
     ],
@@ -12240,7 +12265,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "stalled-projects": {
     "recipe_id": "stalled-projects",
     "chat_exposed": true,
-    "version": 2,
+    "version": 3,
     "ttl": 60,
     "metadata": {
       "name": "Stalled projects",
@@ -12282,7 +12307,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
             5
           ],
           "start_hour": 8,
-          "end_hour": 18
+          "end_hour": 18,
+          "once_a_day": true
         }
       }
     ],
@@ -14100,7 +14126,7 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
   "today": {
     "recipe_id": "today",
     "chat_exposed": true,
-    "version": 4,
+    "version": 5,
     "ttl": 60,
     "metadata": {
       "name": "Today",
@@ -14168,7 +14194,8 @@ export const BUNDLED_FOUNDATION_RECIPES: Readonly<Record<string, RecipeDefinitio
         "args": {
           "weekdays": "{{config.weekdays}}",
           "start_hour": "{{config.start_hour}}",
-          "end_hour": "{{config.end_hour}}"
+          "end_hour": "{{config.end_hour}}",
+          "once_a_day": true
         }
       }
     ],

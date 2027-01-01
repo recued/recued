@@ -793,8 +793,8 @@ describe('Each AI card says how its last call ended', () => {
     const at = NOW - 30_000;
     const text = (result: ServerLlmSourceLastCall['result']) => lastCallText({ at, result }, NOW);
     expect(text('answered')).toBe('Last call just now: answered.');
-    expect(text('output_limit')).toBe('Last call just now: the model used its whole output allowance before it answered, '
-      + 'most likely on thinking. If this keeps happening, turn its thinking off here.');
+    expect(text('output_limit')).toBe('Last call just now: the model reached its output limit before it could answer. '
+      + 'If this keeps happening, try another model here.');
     expect(text('auth')).toBe('Last call just now: the key was refused.');
     expect(text('rate_limited')).toBe('Last call just now: they asked Recued to slow down.');
     expect(text('provider_error')).toBe('Last call just now: they had trouble at their end.');
@@ -820,7 +820,7 @@ describe('Set up Chat — focused first-run journey', () => {
 
     expect(findByAttr(host, AI_MODELS_CHAT_SETUP_ATTR)).not.toBeNull();
     expect(findByAttr(host, AI_MODELS_CHAT_SETUP_PROVIDER_ATTR)?.value).toBe('openai');
-    expect(findByAttr(host, AI_MODELS_CHAT_SETUP_MODEL_ATTR)?.value).toBe('gpt-4.1-mini');
+    expect(findByAttr(host, AI_MODELS_CHAT_SETUP_MODEL_ATTR)?.value).toBe('gpt-6-luna');
     expect(findByAttr(host, AI_MODELS_TAB_ATTR)).toBeNull();
     expect(opts.runGetLlmPrompts).not.toHaveBeenCalled();
     expect(opts.runGetConfigSchema).not.toHaveBeenCalled();
@@ -839,7 +839,7 @@ describe('Set up Chat — focused first-run journey', () => {
       slot_key: 'slot_1',
       slot: expect.objectContaining({
         provider: 'openai',
-        model: 'gpt-4.1-mini',
+        model: 'gpt-6-luna',
         api_key: 'sk-setup',
         speed: 'fast',
       }),

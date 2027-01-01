@@ -156,6 +156,9 @@ const alwaysKernelKeys = [
   'customerInvoiceCredit',
   // D-410 slice 3 — the AI automation service, as the payment services are.
   'aiAutomationHand',
+  // D-438 resolves the live campaign service and grants on every call, including after approval.
+  'campaignReview',
+  'campaignDecide',
   'preapprovalRequest',
   'mailDraft',
   // 2026-12-26 — what a changed draft keeps where a box was left blank. Always wired, as `mailDraft` is.
@@ -1096,6 +1099,17 @@ describe('composeExecutorConfig kernel dispatcher shape', () => {
       ...customerAccessKernelKeys,
       'taskCreate',
     ]);
+  });
+
+  it('refuses both campaign calls on a server without the contract store or campaign service', async () => {
+    const kernel = kernelOf((await composeWith()).config);
+    const contract_id = 'reviewer';
+    await expect(kernel.campaignReview!(
+      { campaign: 'list' }, { contract_id, recipe_id: 'read-audience-review' },
+    )).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(kernel.campaignDecide!(
+      { campaign: 'default', revision: 1, id: 'find', decision: 'keep' }, { contract_id, recipe_id: 'decide-audience-find' },
+    )).rejects.toMatchObject({ code: 'forbidden' });
   });
 
   it('spreads file and calendar stack dispatchers ahead of the built-in kernel group', async () => {

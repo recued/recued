@@ -1165,11 +1165,11 @@ describe('seller customer access lifecycle', () => {
         source_customer_id: 'cus_1',
       }),
     ).toThrow(/cannot modify closed customer/);
-    expect(sellerStore.findCustomerBySource({
+    expect(sellerStore.listCustomersBySource({
       lifecycle_source: 'stripe',
       door_id: 'door_mcp',
       source_customer_id: 'cus_1',
-    })?.access_state).toBe('closed');
+    }).map((row) => row.access_state)).toEqual(['closed']);
   });
 
   it('applies grace and keep_active policy before any token or contract deactivation', () => {
@@ -1202,6 +1202,16 @@ describe('seller customer access lifecycle', () => {
     expect(kept.grace_until).toBeNull();
     expect(inboundTokenStore.getTokenById(tokenId)?.revoked_at).toBeNull();
     expect(customerDefinition(issued.customer.contract_id).revoked_at).toBeUndefined();
+  });
+
+  it('an explicit close still revokes a cancelled Lemon Squeezy subscription with paid time left', () => {
+    putTemplate();
+    upsertTier({ lifecycle_source: 'lemonsqueezy' });
+    const issued = issueBasic({ lifecycle_source: 'lemonsqueezy', source_status: 'cancelled' });
+    const closed = lifecycle.closeCustomer({ customer_id: issued.customer.customer_id, reason: 'cancelled' });
+    expect(closed.access_state).toBe('closed');
+    expect(inboundTokenStore.verifyBearer({ bearer: issued.issued_token!.bearer_plaintext, now })).toBeNull();
+    expect(customerDefinition(closed.contract_id).revoked_at).toBe(NOW);
   });
 
   it('lets an explicit close_now override deactivate a normally graceful status', () => {

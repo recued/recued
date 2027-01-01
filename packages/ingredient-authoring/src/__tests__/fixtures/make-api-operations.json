@@ -1,6 +1,6 @@
 {
   "_extract": {
-    "note": "Complete reverse-audit extract for the Make six-pack suite. It admits every official method/path route except the one binary request body that the current REST binding cannot represent without corruption.",
+    "note": "Reverse audit of the six Make packs. The binary icon upload is unsupported, Make withdrew the General ping and only its web app can create or delete API tokens.",
     "generated_at": "2026-07-14",
     "source": {
       "kind": "gitbook_openapi_fragments",
@@ -520,9 +520,9 @@
       ]
     },
     "official_operation_count": 399,
-    "admitted_operation_count": 398,
-    "excluded_operation_count": 1,
-    "unique_admitted_method_path_count": 398,
+    "admitted_operation_count": 395,
+    "excluded_operation_count": 4,
+    "unique_admitted_method_path_count": 395,
     "method_counts": {
       "DELETE": 43,
       "GET": 181,
@@ -532,15 +532,15 @@
     },
     "pack_operation_counts": {
       "make": 92,
-      "make-automation": 67,
+      "make-automation": 66,
       "make-intelligence": 18,
       "make-organization-admin": 67,
-      "make-identity-admin": 76,
+      "make-identity-admin": 74,
       "make-developer-platform": 78
     },
     "pagination_counts": {
       "offset": 25,
-      "none": 373
+      "none": 370
     },
     "unpaged_collection_count": 69,
     "unpaged_collections": [
@@ -1158,6 +1158,27 @@
         "source_page": "sdk-apps",
         "code": "binary_request_body_unsupported",
         "reason": "The official route requires an image/png request body. connection.api only accepts UTF-8 string body_raw or JSON/form fields; using it for arbitrary PNG bytes would corrupt the request. The route stays excluded until the REST binding supports file_ref request bodies."
+      },
+      {
+        "method": "GET",
+        "path": "/ping",
+        "source_page": "general",
+        "code": "withdrawn",
+        "reason": "Make no longer lists General in its API index. EU1 returned 404 for GET /ping beside 401 for GET /pings and GET /users/me."
+      },
+      {
+        "method": "POST",
+        "path": "/users/me/api-tokens",
+        "source_page": "users/api-tokens",
+        "code": "withdrawn",
+        "reason": "Only the Make web app can create or delete API tokens. The API still lists them."
+      },
+      {
+        "method": "DELETE",
+        "path": "/users/me/api-tokens/{timestamp}",
+        "source_page": "users/api-tokens",
+        "code": "withdrawn",
+        "reason": "Only the Make web app can create or delete API tokens. The API still lists them."
       }
     ]
   },
@@ -11772,37 +11793,6 @@
       "risk": "write",
       "approval": "ask",
       "idempotency": "non_idempotent"
-    },
-    "make-automation.general.get_ping": {
-      "source_page": "general",
-      "source_url": "https://developers.make.com/api-documentation/api-reference/general",
-      "pack": "make-automation",
-      "op": "general.get_ping",
-      "method": "GET",
-      "path": "/ping",
-      "summary": "Ping",
-      "deprecated": false,
-      "scopes": [
-        "organizations:read"
-      ],
-      "parameters": [],
-      "request": null,
-      "response_media": [
-        "text/plain"
-      ],
-      "response_schema": {
-        "type": "string",
-        "format": null,
-        "required": [],
-        "properties": {}
-      },
-      "result_path": null,
-      "pagination": null,
-      "response_capture": null,
-      "response_json": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe"
     },
     "make-automation.private_spaces.get_private_spaces": {
       "source_page": "private-spaces",
@@ -25840,7 +25830,7 @@
       "summary": "List users API tokens",
       "deprecated": false,
       "scopes": [
-        "user:read"
+        "api-tokens:read"
       ],
       "parameters": [],
       "request": null,
@@ -25866,130 +25856,6 @@
       "risk": "read",
       "approval": "never",
       "idempotency": "safe"
-    },
-    "make-identity-admin.users_api_tokens.post_users_me_api_tokens": {
-      "source_page": "users/api-tokens",
-      "source_url": "https://developers.make.com/api-documentation/api-reference/users/api-tokens",
-      "pack": "make-identity-admin",
-      "op": "users_api_tokens.post_users_me_api_tokens",
-      "method": "POST",
-      "path": "/users/me/api-tokens",
-      "summary": "Create new API token",
-      "deprecated": false,
-      "scopes": [
-        "user:write"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema": {
-          "type": "object",
-          "format": null,
-          "required": [
-            "label",
-            "scope"
-          ],
-          "properties": {
-            "label": {
-              "type": "string",
-              "format": null,
-              "item_type": null
-            },
-            "scope": {
-              "type": "array",
-              "format": null,
-              "item_type": "string"
-            }
-          }
-        },
-        "raw_body": false,
-        "fields": [
-          {
-            "name": "label",
-            "type": "string",
-            "required": true,
-            "exposed": true
-          },
-          {
-            "name": "scope",
-            "type": "array",
-            "required": true,
-            "exposed": true
-          }
-        ]
-      },
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [],
-        "properties": {
-          "apiToken": {
-            "type": "object",
-            "format": null,
-            "item_type": null
-          }
-        }
-      },
-      "result_path": "apiToken",
-      "pagination": null,
-      "response_capture": null,
-      "response_json": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent"
-    },
-    "make-identity-admin.users_api_tokens.delete_users_me_api_tokens_by_timestamp": {
-      "source_page": "users/api-tokens",
-      "source_url": "https://developers.make.com/api-documentation/api-reference/users/api-tokens",
-      "pack": "make-identity-admin",
-      "op": "users_api_tokens.delete_users_me_api_tokens_by_timestamp",
-      "method": "DELETE",
-      "path": "/users/me/api-tokens/{timestamp}",
-      "summary": "Delete API token",
-      "deprecated": false,
-      "scopes": [
-        "user:write"
-      ],
-      "parameters": [
-        {
-          "name": "timestamp",
-          "in": "path",
-          "type": "string",
-          "required": true,
-          "declared_required": true,
-          "exposed": true,
-          "pagination_owned": false
-        }
-      ],
-      "request": null,
-      "response_media": [
-        "application/json"
-      ],
-      "response_schema": {
-        "type": "object",
-        "format": null,
-        "required": [],
-        "properties": {
-          "apiToken": {
-            "type": "string",
-            "format": "date-time",
-            "item_type": null
-          }
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "response_capture": null,
-      "response_json": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent"
     },
     "make-identity-admin.users_me.get_users_me_current_authorization": {
       "source_page": "users/me",

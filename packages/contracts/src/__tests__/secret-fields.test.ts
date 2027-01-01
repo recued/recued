@@ -2,7 +2,9 @@
  *  showed their passwords, in the message too: "go ahead"). Every secret here is made up. */
 import { describe, expect, it } from 'vitest';
 import {
-  batchItemsPlainLister, HIDDEN_SECRET_VALUE, heldArgsPreview, isSecretShapedKey, readArgPath, renderBatchItemsBlock, summarizeArgsPreview, withoutSecrets, withoutSecretsOf,
+  answerWithoutSecrets, callWithoutSecrets, holdsHiddenNote,
+  approvalHides, batchItemsPlainLister, HIDDEN_SECRET_VALUE, heldArgsPreview, hidesAValue, isSecretShapedKey, readArgPath, renderBatchItemsBlock, summarizeArgsPreview, withHiddenValuesShown,
+  withoutSecrets, withoutSecretsOf,
 } from '../index.js';
 
 const HIDDEN = JSON.stringify(HIDDEN_SECRET_VALUE);
@@ -461,5 +463,78 @@ describe('several calls in one approval', () => {
       { people: { 'mia@example.org': 'Mia' } });
     none(said);
     for (const words of ['Mia', 'Rome', 'Hello']) expect(said).toContain(words);
+  });
+});
+
+/** The owner, 2026-12-28: "it is actually a must because we cannot hide anything for user unless we are permitted to". */
+describe('what the owner asked to see', () => {
+  const args = { password: 'sesame-1', address: 'postgres://mia:sesame-2@db.example.org/shop', city: 'Rome' };
+  const rows = (show = withoutSecretsOf(args)): unknown[] => Object.entries(args).map(([name, value]) => show(name, value));
+  const covered = [HIDDEN_SECRET_VALUE, 'postgres://mia:•••@db.example.org/shop', 'Rome'];
+
+  it('is there while it is read, and covered again right after', () => {
+    expect(rows()).toEqual(covered);
+    expect(withHiddenValuesShown(rows)).toEqual(Object.values(args));
+    expect(rows()).toEqual(covered);
+  });
+
+  it('⛔ is covered again after a reading that fails, and whatever a reading leaves for later is covered', async () => {
+    expect(() => withHiddenValuesShown(() => { throw new Error('unreadable'); })).toThrow('unreadable');
+    expect(rows()).toEqual(covered);
+    expect(rows(withHiddenValuesShown(() => withoutSecretsOf(args)))).toEqual(covered);
+    expect(await withHiddenValuesShown(async () => { await null; return rows(); })).toEqual(covered);
+  });
+
+  it('a row says whether it covers something, and so does an approval that has rows', () => {
+    expect(covered.map(hidesAValue)).toEqual([true, true, false]);
+    const [hidden, plain] = [HIDDEN_SECRET_VALUE, 'Rome'].map((value) => [{ value }]);
+    // The question about a sign-in code covers it in its text and has no rows: its card has the code itself.
+    const text = 'The email says: “Your code is •••”';
+    expect([{ text, details: plain }, { text: 'Add it?', details: hidden }, { text: 'Add it?', details: plain }, { text, details: [] }, { text }]
+      .map((ask) => approvalHides(ask))).toEqual([true, true, false, false, false]);
+  });
+});
+
+// D-443 (2026-12-31, the owner: "yes to all") — 217 actions give back a password or a key, and it stayed in what Recued keeps.
+describe('what Recued keeps of a call', () => {
+  it('has the new key hidden and all else as it came: its id, what an undo needs', () => {
+    expect(answerWithoutSecrets({ result: { id: 'key_7', name: 'Shop', token: 'made-up-1', scopes: ['read'] } }, 'recued-core.shop.api_key.create'))
+      .toEqual({ result: { id: 'key_7', name: 'Shop', token: HIDDEN_SECRET_VALUE, scopes: ['read'] } });
+    expect(answerWithoutSecrets({ data: [{ id: 'we_1', signing_secret: 'made-up-2', url: 'https://example.org/in' }] }))
+      .toEqual({ data: [{ id: 'we_1', signing_secret: HIDDEN_SECRET_VALUE, url: 'https://example.org/in' }] });
+  });
+
+  it('by what the action makes, where the name beside it says nothing', () => {
+    const answer = { name: 'STRIPE', value: 'made-up-3' };
+    expect(answerWithoutSecrets(answer, 'recued-core.shop.secret.create')).toEqual({ name: 'STRIPE', value: HIDDEN_SECRET_VALUE });
+    // ⛔ Never all of it: an undo reads the new record's id.
+    expect(answerWithoutSecrets({ result: { data: { id: 'sec_1', secret: 'made-up' } } }, 'recued-core.shop.secret.create')).toEqual({ result: { data: { id: 'sec_1', secret: HIDDEN_SECRET_VALUE } } });
+    expect(answerWithoutSecrets(answer, 'recued-core.shop.label.create')).toBe(answer);
+  });
+
+  it('⛔ is the very same where there is nothing to hide, so nothing is written anew', () => {
+    const answer = { data: [{ id: 1, tokens_used: 812, secret_name: 'Shop key' }] }, args = { method: 'POST', 'body.name': 'Shop' };
+    expect(answerWithoutSecrets(answer)).toBe(answer);
+    expect(callWithoutSecrets(args)).toBe(args);
+    expect(answerWithoutSecrets(undefined)).toBeUndefined();
+    // Nor are bytes read one by one: 3 MB of them took two seconds.
+    const bytes = Object.assign(new Uint8Array(9), { token: 'made-up' });
+    expect((answerWithoutSecrets({ file: bytes }) as { file: unknown }).file).toBe(bytes);
+  });
+
+  it('of what was sent, the address and the account stay: an undo finds its action by them', () => {
+    const sent = { connection_kind: 'api', connection: 'Shop', method: 'PUT', path: '/v1/users/7', 'body.password': 'made-up-4',
+      'body.env': [{ key: 'STRIPE_SECRET_KEY', value: 'made-up-5' }] };
+    expect(callWithoutSecrets(sent, 'recued-core.shop.user.update')).toEqual({ ...sent, 'body.password': HIDDEN_SECRET_VALUE,
+      'body.env': [{ key: 'STRIPE_SECRET_KEY', value: HIDDEN_SECRET_VALUE }] });
+  });
+
+  it('⛔ and the note itself is no value to send: an AI copies what stands in an old answer', () => {
+    for (const value of [HIDDEN_SECRET_VALUE, { 'body.value': HIDDEN_SECRET_VALUE }, { headers: { Authorization: `Bearer ${HIDDEN_SECRET_VALUE}` } },
+      { list: [{ a: 1 }, { b: [HIDDEN_SECRET_VALUE] }] }]) expect(holdsHiddenNote(value)).toBe(true);
+    const loop: Record<string, unknown> = { name: 'Shop' }; loop.self = [loop, loop];
+    for (const value of [undefined, null, 7, 'Shop', loop, new Uint8Array(9), {},
+      `Hello Ana, where the page says "${HIDDEN_SECRET_VALUE}", press "Show hidden values" and copy what is there into the field. ${'It takes a minute. '.repeat(9)}`,
+    ]) expect(holdsHiddenNote(value)).toBe(false);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   ActiveExecutionEntry,
   CliFailureReason,
+  CommitStatus,
   ExecutionListQuery,
   HeavyOpErrorCategory,
   LaneStatus,
@@ -1088,6 +1089,19 @@ describe('D-174 P5 - Runs route', () => {
       expect(summary.title, errorCategory).toBe(title);
     }
 
+    // D-181 § 7c — neither calls back what was on its way: what became of that is said, as far as Recued knows.
+    const stopped = (status: CommitStatus) => {
+      const run = runDetail('killed', 'allowed', { errors: [] });
+      return projectRunOutcomeSummary({ ...run, gateway: { ...run.gateway, last_change: { does: 'Send mail', status } } }).detail;
+    };
+    const before = 'Earlier steps may already have changed things. ';
+    expect(stopped('succeeded')).toMatch(new RegExp(`${before}The last action on record, “Send mail”, went through\\.$`, 'u'));
+    expect(stopped('in_doubt')).toMatch(new RegExp(`${before}Recued cannot tell whether “Send mail” went through\\.$`, 'u'));
+    expect(stopped('pending')).toMatch(new RegExp(`${before}Whether “Send mail” went through is not known yet\\.$`, 'u'));
+    for (const status of ['failed', 'cancelled'] as const) {
+      expect(stopped(status)).toMatch(new RegExp(`${before}The last action on record, “Send mail”, did not go through\\.$`, 'u'));
+    }
+
     // D-346 follow-up (2026-11-08) — refused by its contract, which no one said no to: an
     // app's run reads that its contract does not allow the step (it read "The step you said
     // no to was not sent").
@@ -1448,6 +1462,29 @@ describe('D-174 P5 - Runs route', () => {
     rig.route.dispose();
   });
 
+  it('says what each call does, with its technical name below, and an older one by that alone', async () => {
+    const call = (commit_id: string, extra: Partial<RunDetail['gateway']['per_call_trace'][number]>) => ({
+      commit_id, kind: 'action' as const, ingredient: 'books', tool: 'books',
+      decision: 'allowed' as const, verdict: 'succeeded' as const, dispatched_at: NOW - 700, ...extra,
+    });
+    const rig = mountRoute({ getCaller: vi.fn<RunsGetCaller>(async () => ({
+      run: runDetail('succeeded', 'allowed', {
+        trace: [call('commit-new', { operation: 'invoice.void', does: 'Void <invoice> · Books' }), call('commit-old', {})],
+      }),
+    })) });
+    await rig.route.whenLoaded();
+    await rig.route.openRun('run-1');
+
+    const html = rig.root.children[0]?.innerHTML ?? '';
+    const rows = html.split(LOGS_ROUTE_GATEWAY_TRACE_ATTR)[1]!.split('</ul>')[0]!.split('<li').slice(1);
+    expect(rows[0]).toContain('<strong>Void &lt;invoice&gt; · Books</strong>');
+    expect(rows[0]).toMatch(/<span>books \/ invoice\.void<\/span>\s*<span>ref commit-new<\/span>/u);
+    expect(rows[1]).toContain('<strong>books</strong>');
+    expect(rows[1]!.match(/books/gu)).toHaveLength(1);
+
+    rig.route.dispose();
+  });
+
   it('D-341 slice B1 — marks the write a trigger\'s pre-approval let through, and only that one', async () => {
     const call = (commit_id: string, extra: Partial<RunDetail['gateway']['per_call_trace'][number]> = {}) => ({
       commit_id, kind: 'action' as const, ingredient: 'recued-core.body-signals', tool: 'daily_metric.batch',
@@ -1507,7 +1544,8 @@ describe('D-174 P5 - Runs route', () => {
     const html = rig.root.children[0]?.innerHTML ?? '';
     expect(html).toContain('Ran without asking, as you allowed for its webhook:');
     const items = html.split('data-trigger-preapproved-write="tpa_1">').slice(1).map((item) => item.split('</li>')[0]);
-    expect(items).toEqual(['recued-core.body-signals.daily_metric.batch · once', 'recued-core.body-signals.daily_metric.update · 3 times']);
+    expect(items).toEqual(['Daily metric batch · Body Signals · once', 'Update daily metric · Body Signals · 3 times']);
+    expect(html).toContain('title="recued-core.body-signals.daily_metric.update"');
     // D-341 ruling 10 — it has no end date, so it says where to end it.
     expect(html).toContain('It stays on until you end it:');
     expect(html).toMatch(/<a class="logs-inline-link" data-trigger-preapproved-end href="#contracts">End it under Contracts<\/a>/u);

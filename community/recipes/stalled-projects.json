@@ -1,7 +1,7 @@
 {
   "recipe_id": "stalled-projects",
   "chat_exposed": true,
-  "version": 2,
+  "version": 3,
   "ttl": 60,
   "metadata": {
     "name": "Stalled projects",
@@ -29,7 +29,8 @@
       "args": {
         "weekdays": [1, 2, 3, 4, 5],
         "start_hour": 8,
-        "end_hour": 18
+        "end_hour": 18,
+        "once_a_day": true
       }
     }
   ],

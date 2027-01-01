@@ -406,6 +406,7 @@ import {
   connectCandidates,
   connectRequirementOf,
   resolveChosenConnection,
+  updateConnectionChoice,
 } from './install-connect-picker.js';
 // R2 — the install/consent dialog RENDER + its attrs / copy / failure-copy /
 // Access-tier clamp live in `packs-install-dialog.ts`; the dialog STATE
@@ -1337,6 +1338,8 @@ const COPY = {
   detail_resolving_label: 'Loading pack…',
   detail_resolve_error_retry_label: 'Try again',
   detail_unavailable_label: 'This server does not have that Pack.',
+  detail_withdrawn_label: 'This pack is no longer on the marketplace. What you installed stays until you delete it.',
+  detail_withdrawn_deleted_label: 'This pack is no longer on the marketplace.',
   detail_recipes_loading_label: 'Loading what this Pack can do…',
   // D-289 — pack-shipped saved Data views.
   saved_view_label: 'saved view',
@@ -1876,7 +1879,10 @@ export const mountPacksPanel = (
   let kitchenEditOpening: string | null = null;
   /** A resolve failure for a specific slug — surfaced in the detail, and gates
    *  re-resolve so a failed slug doesn't loop on every render. */
-  let detailResolveError: { slug: string; message: string } | null = null;
+  let detailResolveError: { slug: string; message: string; withdrawn?: boolean } | null = null;
+  /** Once the owner has deleted a withdrawn pack, nothing of it “stays” any more. */
+  const detailResolveMessage = (error: NonNullable<typeof detailResolveError>): string =>
+    error.withdrawn && !rosterInstalledSet.has(error.slug) ? COPY.detail_withdrawn_deleted_label : error.message;
 
   /** Resolve a slug to its pack, consulting the transient pending entry FIRST so
    *  the pack the user is consenting to (Add-a-pack, or a detail-only resolved
@@ -1923,7 +1929,7 @@ export const mountPacksPanel = (
     operationDiff?: PackListEntry['operation_diff'],
     currentAccess?: PackListEntry['current_access'],
     currentAudience?: PackListEntry['current_audience'],
-    currentConnection?: PackListEntry['current_connection'],
+    accounts?: Pick<PacksResolveResult, 'current_connection' | 'current_connections'>,
     toolVersionReview?: PackListEntry['tool_version_review'],
   ): PackListEntry => ({
     slug: manifest.slug,
@@ -1954,7 +1960,12 @@ export const mountPacksPanel = (
     ...(operationDiff !== undefined ? { operation_diff: operationDiff } : {}),
     ...(currentAccess !== undefined ? { current_access: currentAccess } : {}),
     ...(currentAudience !== undefined ? { current_audience: currentAudience } : {}),
-    ...(currentConnection !== undefined ? { current_connection: currentConnection } : {}),
+    ...(accounts?.current_connection !== undefined ? { current_connection: accounts.current_connection } : {}),
+    ...(accounts?.current_connections !== undefined ? {
+      current_connections: accounts.current_connections,
+      installed_any_version: true,
+      ...(manifest.connection_requirements ? { connection_requirements: manifest.connection_requirements } : {}),
+    } : {}),
   });
 
   /** Detail-only — resolve a marketplace pack whose manifest isn't bundled (so
@@ -1989,9 +2000,12 @@ export const mountPacksPanel = (
         if (selectedSlug !== slug) return; // navigated away mid-resolve
         if (result.manifest === null) {
           pendingAddManifestHash = null;
+          // Installed, and gone from the marketplace: `appendUnavailableHistory` offers Delete below.
+          const withdrawn = result.failure?.code === 'unresolved' && rosterInstalledSet.has(slug);
           detailResolveError = {
             slug,
-            message: result.failure?.message ?? COPY.add_generic_error,
+            withdrawn,
+            message: withdrawn ? COPY.detail_withdrawn_label : result.failure?.message ?? COPY.add_generic_error,
           };
         } else if (packs.some((p) => p.slug === slug)) {
           // ⛔ A LISTED pack backfills its own row — it must NOT become a
@@ -2025,7 +2039,7 @@ export const mountPacksPanel = (
             result.operation_diff,
             result.current_access,
             result.current_audience,
-            result.current_connection,
+            result,
             result.tool_version_review,
           );
           pendingAddManifestHash = result.manifest_review_hash ?? null;
@@ -3051,15 +3065,7 @@ export const mountPacksPanel = (
       updateStartConnection(slug),
     );
 
-  /** ⛔ D-294 — AN UPDATE STARTS AT THE ACCOUNT THE PACK USES NOW
-   *  (`current_connection`), not the first matching one by name: an update
-   *  re-binds, so an owner with two accounts of one vendor was silently moved. */
-  const updateStartConnection = (slug: string): string | undefined => {
-    const pack = findPackBySlug(slug);
-    if (pack === undefined) return undefined;
-    if (pack.installed_any_version !== true || pack.installed) return undefined;
-    return pack.current_connection;
-  };
+  const updateStartConnection = (slug: string) => updateConnectionChoice(findPackBySlug(slug));
 
   /** D-320 slice 2j — tick or untick one shared connection for the open dialog. */
   const toggleAlsoInternal = (connection_name: string): void => {
@@ -3239,10 +3245,8 @@ export const mountPacksPanel = (
           }
         : undefined;
     // D-194 2b-2 — the owner's Connect pick (explicit, else the pre-selected
-    // default). Undefined ⇒ the pack declares no connection OR the owner chose not
-    // to connect → omit `chosen_connection` so the install keeps the authored
-    // literal (connect is optional). Same resolver the render uses, so the rpc
-    // binds exactly the connection the dialog showed.
+    // default). Omit `chosen_connection` to keep an update's list or install
+    // without connecting. The render and submit use the same resolver.
     const chosenConnection = effectiveChosenConnection(
       submittingSlug,
       dialogConnectionCandidates(dialogConnectionRequirement(submittingSlug)),
@@ -3465,6 +3469,7 @@ export const mountPacksPanel = (
         changed: render,
         confirm: () => { void submitUninstall(); },
         cancel: () => cancelDeleteConfirm(slug),
+        withdrawn: detailResolveError?.slug === slug && detailResolveError.withdrawn === true,
       });
       removalReviews.set(slug,review);
     }
@@ -5178,7 +5183,7 @@ export const mountPacksPanel = (
       // resolve fails", which is harder to find, not easier.
       if (detailPack.manifest === undefined) {
         if (detailResolveError?.slug === selectedSlug) {
-          renderDetailResolveError(selectedSlug, detailResolveError.message);
+          renderDetailResolveError(selectedSlug, detailResolveMessage(detailResolveError));
           appendUnavailableHistory(selectedSlug);
           return;
         }
@@ -5188,7 +5193,7 @@ export const mountPacksPanel = (
       return;
     }
     if (detailResolveError?.slug === selectedSlug) {
-      renderDetailResolveError(selectedSlug, detailResolveError.message);
+      renderDetailResolveError(selectedSlug, detailResolveMessage(detailResolveError));
       appendUnavailableHistory(selectedSlug);
       return;
     }

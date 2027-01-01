@@ -861,6 +861,7 @@ export const tracePiiFlow = (
         case 'the value': return selectPath(row, text.path);
         case 'number': case 'date_ms': return asNumber(selectPath(row, text.path));
         case 'local_part': return collapse(selectPath(row, text.path));
+        case 'close_state': return empty(); // one of three words, never the text it was read from
         // A sum of the element's own fields. One that names a step's result too is a sum only if that is a number: as text,
         // it leaves every name in it to be read.
         case 'a sum': if (namesIn(v).every(isOfItem)) return asNumber(valueTaint(v, row));

@@ -13,9 +13,11 @@ import { chainTier1Signature } from '../../chain-signature.js';
 import { tier1KindGrantOffer } from '../../kind-grants.js';
 import { createPreapprovalCodec } from '../../storage/preapproval-codec.js';
 import { checkGoalStart, checkGoalTell, createGoalReadHandler, createGoalStartHandler, createGoalTellHandler, goalAskLabels, goalTellLabels, type GoalsForChat } from '../goal-chat-tools.js';
+import { createGoalMailNumbers } from '../goal-mail-number.js';
 import type { GoalNumberRead } from '../goal-number.js';
 import { createGoalService, type GoalServiceDeps } from '../goal-service.js';
 import { createGoalStore } from '../goal-store.js';
+import { eur, inbox, QUOTES } from './goal-inbox.js';
 
 const TZ = 'Europe/Madrid';
 const at = (day: string, time = '09:00'): number => Date.parse(`${day}T${time}:00+01:00`);
@@ -34,10 +36,10 @@ const PACKS: readonly GoalPackChoice[] = [
   { pack: 'recued-core.hubspot', name: 'HubSpot', kind: 'app', pick_account: true },
 ];
 const PAID = { goal: 'Everything clients owe us, paid', by: '2027-01-31', number: 'total-owed-by-date/Still owed', target: 0, way: 'down', automations: ['dish:dsh_remind'] };
-/** Nothing says what to read for it, so the AI does. */
 /** Done or not, and somebody else has to act: Recued keeps after them. */
 const DEPOSIT = { goal: 'My deposit back from the landlord', by: '2027-01-31', question: 'Has the deposit come back?', answer: 'yes_no',
   waits_on: 'the landlord, Dana Fischer, who stopped answering in December', may_use: ['mail'] };
+/** Open: neither its number nor an automation says where to look, and here its owner did. */
 const SIGNED = { goal: '20 clientes nuevos', by: '2027-03-31', question: '¿Cuántos clientes nuevos han firmado?', answer: 'number', today: 4, target: 20, way: 'up', may_use: ['mail', 'contacts'] };
 
 /** ⚠ As the server builds them, with no cast: a made-up scheduled prompt hid that a real one, which runs as the system's,
@@ -61,10 +63,10 @@ const ctxOf = (execution_source: ExecutionSource | undefined = CHAT, turn_id = '
 let db: Database.Database | undefined;
 afterEach(() => { db?.close(); db = undefined; });
 
-const world = (over: { readonly numbers?: readonly GoalNumberOption[]; readonly automations?: readonly GoalAutomationChoice[]; readonly models?: PromptModelOptions; readonly web?: true } = {}) => {
+const world = (over: { readonly mail?: GoalServiceDeps['mail']; readonly numbers?: readonly GoalNumberOption[]; readonly automations?: readonly GoalAutomationChoice[]; readonly models?: PromptModelOptions; readonly web?: true; readonly packs?: readonly GoalPackChoice[] } = {}) => {
   db = new Database(':memory:');
   const store = createGoalStore(db, createPreapprovalCodec(() => new Uint8Array(32).fill(3), 'Unlock Recued to see your goals.'));
-  const numbers = over.numbers ?? [OWED]; const automations = over.automations ?? [REMIND, INBOX, DIGEST];
+  const numbers = over.numbers ?? [OWED]; const automations = over.automations ?? [REMIND, INBOX, DIGEST]; const packs = over.packs ?? PACKS;
   const state = {
     now: at('2027-01-01', '08:00'), read: { state: 'read', value: 3_000, unit: 'GBP', by: 'recipe' } as GoalNumberRead, reads: [] as string[],
     waiting: [] as { readonly id: string; readonly ask_id: string; readonly text: string; readonly since: number }[], runs: true,
@@ -72,6 +74,7 @@ const world = (over: { readonly numbers?: readonly GoalNumberOption[]; readonly 
   };
   const deps: GoalServiceDeps = {
     store,
+    promptAnswers: async () => ({ last: [], more: false }),
     facts: {
       choices: async () => [...automations],
       now: async () => ({ of: async (link) => {
@@ -82,15 +85,16 @@ const world = (over: { readonly numbers?: readonly GoalNumberOption[]; readonly 
       outcomes: async () => ({}),
     },
     numbers: {
-      list: async () => [...numbers], problem: async () => undefined,
+      list: async () => [...numbers], problem: async () => undefined, firstDay: () => undefined,
       read: async (input) => { state.reads.push(`${input.target_on} ${JSON.stringify(input.config)}`); return state.read; }, records: () => ({}),
     },
+    mail: over.mail ?? createGoalMailNumbers({ facts: () => undefined, mailboxes: () => [], timeZone: () => TZ, now: () => state.now }),
     timeZone: () => TZ, unlocked: () => true, mayRun: () => state.runs, quiet: () => false,
     tell: async () => undefined, question: { ask: async () => undefined, close: async () => undefined }, changed: () => undefined,
     // No turn of its own runs here: `goal-work.test.ts` has those.
     work: { reads: async () => [], web: async () => (over.web === true ? { packs: ['recued-core.tavily'], reads: [] } : undefined), silentSince: () => undefined, runTurn: async () => ({ kind: 'refused' }), stopTurn: async () => undefined, modelIssue: () => undefined, aiPaused: () => false,
       question: { ask: async () => undefined, close: async () => undefined }, withdraw: async () => 'withdrawn', takeTask: async () => 'withdrawn' },
-    tasks: () => new Map(), packs: async () => [...PACKS], packNames: async (packs) => packs.map((pack) => PACKS.find((one) => one.pack === pack)!.name), models: () => over.models, forgetChat: async () => undefined,
+    tasks: () => new Map(), packHere: () => false, packs: async () => [...packs], packNames: async (names) => names.map((pack) => packs.find((one) => one.pack === pack)!.name), models: () => over.models, forgetChat: async () => undefined,
     switchOff: async () => undefined, cameBack: () => undefined, answers: () => false, now: () => state.now, soonMs: 1,
   };
   const service = createGoalService(deps);
@@ -136,20 +140,24 @@ describe('goal.read — what there is to say of goals, and to make one of', () =
         { id: 'prompt:sch_digest', name: 'Monday digest', on: false },
       ],
       may_use: [
+        { id: 'everything', name: 'all of these but the web' },
         { id: 'mail', name: 'their email' }, { id: 'calendar', name: 'their calendar' }, { id: 'files', name: 'their files and documents' }, { id: 'contacts', name: 'their contacts' },
+        { id: 'web', name: expect.stringContaining('the web'), not_yet: expect.stringContaining('the user adds a web search pack in Packs first') },
         { id: 'recued-core.invoice-book', name: 'Invoice Book' }, { id: 'recued-core.airtable', name: 'Airtable' },
         { id: 'recued-core.hubspot', name: 'HubSpot', not_yet: expect.stringContaining('the user picks one in Packs first') },
       ],
     });
   });
-  it('⛔ names the web only where something here can search it, and says how it is asked', async () => {
+  it('⛔ says how the web is asked, and where nothing here can search it, what it needs first', async () => {
     const asked = async (one: ReturnType<typeof world>) => (result(await one.read()).may_use as { id: string; name: string }[]).filter(({ id }) => id === 'web');
-    expect(await asked(world())).toEqual([]);
-    expect(await asked(world({ web: true }))).toEqual([{ id: 'web', name: 'the web, one question at a time, looked up by an AI that is given only the question' }]);
+    const name = 'the web, one question at a time, looked up by an AI that is given only the question';
+    // Left out, a model asked for the web named everything else instead.
+    expect(await asked(world())).toEqual([{ id: 'web', name, not_yet: 'Nothing here can search the web yet: the user adds a web search pack in Packs first.' }]);
+    expect(await asked(world({ web: true }))).toEqual([{ id: 'web', name }]);
     const with_web = { ...PAID, may_use: ['mail', 'web'] };
-    expect(await world().check(with_web)).toMatch(/nothing here can search the web yet: the user adds a web search pack in Packs first/u);
+    expect(await world().check(with_web)).toMatch(/it cannot use the web yet\. Nothing here can search the web yet: the user adds a web search pack in Packs first/u);
     const { check, card, start, store } = world({ web: true });
-    expect(await check(with_web)).toBe('asks the owner'); expect(await card(with_web)).toMatchObject({ 'Reads by itself': ['Your mail', 'The web'] });
+    expect(await check(with_web)).toBe('asks the owner'); expect(await card(with_web)).toMatchObject({ 'Reads by itself': ['Your mail', 'The web', 'Invoice Book', 'What its automations find'] });
     expect((await start(with_web)).ok).toBe(true); expect(store.get(store.states()[0]!.goal_id)!.work?.uses.kinds).toEqual(['mail', 'web']);
   });
   it('says so when no recipe gives a number: the user answers a question then', async () => {
@@ -176,7 +184,7 @@ describe('goal.read — what there is to say of goals, and to make one of', () =
       by: '2027-01-31', days_left: 31, page: expect.stringMatching(/^\[Open the goal\]\(#automation\/goals\/[0-9a-f]{64}\)$/u),
       automations: [{ name: 'Remind clients', on: true, failing: 'The mailbox needs you to sign in again.' }],
       waits_for_the_users_yes: ['Send a reminder to Acme'], lately: expect.arrayContaining(['1 January: You set this goal.']),
-      own_work: { now: 'About to work on it.', reads_by_itself: ['Your mail', 'Invoice Book'], ai_turns_today: '0 of 10' },
+      own_work: { now: 'About to work on it.', reads_by_itself: ['Your mail', 'Invoice Book', 'What its automations find'], ai_turns_today: '0 of 10' },
     }]);
   });
   it('⛔ says how a goal is told something, which no memory does, and that one it only watches reads nothing', async () => {
@@ -285,8 +293,8 @@ describe('goal.start — what goes back to the AI before the owner is asked', ()
     expect(await check({ ...DEPOSIT, may_use: undefined, works: false })).toMatch(/nothing would work on it: `works` is false.*Leave out `works`.*or.*a pursuit with `work\.create`/u);
     expect(await check({ ...DEPOSIT, waits_on: undefined, may_use: undefined, works: false, automations: ['dish:dsh_remind'] })).toBe('asks the owner');
     expect(await check({ ...PAID, works: false, waits_on: 'Acme' })).toMatch(/only watches the goal, so leave out `waits_on`/u);
-    // What it reads to write to them is still the AI's to name, and who they are fits in a line the owner reads whole.
-    expect(await check({ ...DEPOSIT, may_use: undefined })).toMatch(/nothing to keep after them with\. Name in `may_use` .*: `mail` to write to them and read what they answer$/u);
+    // Who they are fits in a line the owner reads whole.
+    expect(await check({ ...DEPOSIT, may_use: undefined })).toBe('asks the owner');
     for (const waits_on of ['  ', ['the landlord'], 'x'.repeat(501)]) expect(await check({ ...DEPOSIT, waits_on })).toMatch(/`waits_on` is who else has to act for it.*in at most 500 characters/u);
   });
   it('⛔ only the owner\'s own conversations ask to start one: no AI app, automation or other contract', async () => {
@@ -306,7 +314,8 @@ describe('goal.start — the card, and the owner\'s yes', () => {
     expect(await check(PAID)).toBe('asks the owner');
     expect(await card(PAID)).toEqual({
       Goal: PAID.goal, 'Measured by': 'Still owed, from “Still owed by a date” (Currency: GBP)', Today: '3,000 GBP', Target: 'Down to 0 GBP', By: 'Sun 31 Jan 2027',
-      Automations: 'Remind clients', 'Recued\'s own work': 'Up to 10 AI turns a day, then it asks you whether to go on', 'Reads by itself': ['Your mail', 'Invoice Book'],
+      Automations: 'Remind clients', 'Recued\'s own work': 'Up to 10 AI turns a day, then it asks you whether to go on', 'Reads by itself': ['Your mail', 'Invoice Book', 'What its automations find'],
+      'Does not read': ['Your calendar', 'Your files', 'Your contacts', 'Airtable', 'HubSpot (choose its default account in Packs first)'],
       'Still asks you first': ['Remind clients (Send an email; Change an invoice)', 'Recued\'s own work (before it sends or changes anything)'],
     });
     expect(state.reads).toHaveLength(1);
@@ -336,16 +345,17 @@ describe('goal.start — the card, and the owner\'s yes', () => {
     expect(await card(SIGNED)).toEqual({
       Goal: SIGNED.goal, 'Measured by': `Your answer to “${SIGNED.question}”, asked on Mon`, Today: '4, as you said', Target: 'Up to 20', By: 'Wed 31 Mar 2027',
       Automations: 'None yet', 'Recued\'s own work': 'Up to 10 AI turns a day, then it asks you whether to go on', 'Reads by itself': ['Your mail', 'Your contacts'],
+      'Does not read': ['Your calendar', 'Your files', 'Invoice Book', 'Airtable', 'HubSpot (choose its default account in Packs first)'],
       'Still asks you first': 'Recued\'s own work (before it sends or changes anything)',
     });
     expect(await card({ ...SIGNED, works: false, may_use: undefined })).toMatchObject({ Automations: 'None yet, so nothing works on it until you add one', 'Recued\'s own work': 'None: it only watches' });
     expect(await card({ ...PAID, works: false, automations: ['dish:dsh_inbox#getting_paid', 'prompt:sch_digest'] })).toMatchObject({
       Automations: ['Client mail (only its invoice cases)', 'Monday digest (switched off now)'], 'Still asks you first': 'Monday digest (before it changes anything)' });
   });
-  it('reads by itself what its number and automations work with, or what the AI names; the quota as they said it', async () => {
+  it('reads by itself what its number and automations work with, and what the owner named; the quota as they said it', async () => {
     const { card, start, goals, check } = world({ models: { default_source: 'automatic', free_pool: [{ model: 'free-1', provider: 'Free', status: 'cooldown' }], account_pool: [] } });
     expect(await card({ ...PAID, may_use: ['Airtable', 'calendar'], turns_a_day: 3, past_turns: 'keep_going' })).toMatchObject({
-      'Recued\'s own work': '3 AI turns a day, and it goes on past them without asking', 'Reads by itself': ['Your calendar', 'Airtable'] });
+      'Recued\'s own work': '3 AI turns a day, and it goes on past them without asking', 'Reads by itself': ['Your mail', 'Your calendar', 'Airtable', 'Invoice Book', 'What its automations find'] });
     await start(PAID); await start({ ...SIGNED, turns_a_day: 1 });
     const kept = (await goals.service.list()).map(({ goal }) => goal.work);
     // The model Chat starts with is not set up here, and the free one is.
@@ -353,15 +363,84 @@ describe('goal.start — the card, and the owner\'s yes', () => {
       { uses: { kinds: ['mail'], packs: ['recued-core.invoice-book'] }, quota: { turns: 10, past: 'ask' }, model: 'free_pool' },
       { uses: { kinds: ['mail', 'contacts'], packs: [] }, quota: { turns: 1, past: 'ask' }, model: 'free_pool' },
     ]));
-    // Nothing says what it needs: the AI does, or it only watches.
-    expect(await check({ ...SIGNED, may_use: undefined })).toMatch(/nothing to read to work on it\. Name in `may_use`.*set `works` to false/u);
     expect(await check({ ...SIGNED, may_use: undefined, works: false })).toBe('asks the owner');
+  });
+  it('⛔ where nobody says where to look, it reads everything but the web, and never only watches', async () => {
+    const { check, card, start, store } = world({ web: true });
+    for (const open of [{ ...SIGNED, may_use: undefined }, { ...SIGNED, may_use: [] }]) {
+      expect(await check(open)).toBe('asks the owner');
+      expect(await card(open)).toMatchObject({ 'Recued\'s own work': 'Up to 10 AI turns a day, then it asks you whether to go on',
+        'Reads by itself': 'Everything but the web (your mail, your calendar, your files, your contacts, Airtable and Invoice Book)', 'Does not read': ['The web', 'HubSpot (choose its default account in Packs first)'] });
+    }
+    await start({ ...SIGNED, may_use: undefined });
+    expect(store.get(store.states()[0]!.goal_id)!.work!.uses).toEqual({ kinds: ['mail', 'calendar', 'files', 'contacts'], packs: ['recued-core.airtable', 'recued-core.invoice-book'] });
+  });
+  const ALL = ['Your mail', 'Your calendar', 'Your files', 'Your contacts', 'Airtable', 'Invoice Book'];
+  // ⛔ Said as that: an AI that asks for more than its user named is seen before the yes (live, 2027-01-01: 2 of 14).
+  const everything = (web: 'but' | 'and'): string => `Everything ${web} the web (your mail, your calendar, your files, your contacts, Airtable and Invoice Book)`;
+  it.each([
+    ['"look in my files": those alone, where nothing else says what it is about', SIGNED, { may_use: ['files'] }, ['Your files']],
+    ['"look in my files too", for a goal whose number says what it is about', PAID, { may_use: ['files'] }, ['Your mail', 'Your files', 'Invoice Book']],
+    ['"look through everything you can read"', SIGNED, { may_use: ['everything'] }, [everything('but')]],
+    ['the same, for a goal whose number says what it is about', PAID, { may_use: ['everything'] }, [everything('but')]],
+    ['"everything, and the web"', SIGNED, { may_use: ['everything', 'web'] }, [everything('and')]],
+    ['all there is but one, and the web', SIGNED, { may_use: ['everything', 'web'], may_not_use: ['files'] }, ['Your mail', 'Your calendar', 'Your contacts', 'The web', 'Airtable', 'Invoice Book']],
+    ['"not my contacts"', SIGNED, { may_use: undefined, may_not_use: ['contacts'] }, ALL.filter((one) => one !== 'Your contacts')],
+    ['"everything but my contacts and Airtable"', SIGNED, { may_use: ['everything'], may_not_use: ['contacts', 'Airtable'] }, ['Your mail', 'Your calendar', 'Your files', 'Invoice Book']],
+    ['"only my mail"', SIGNED, { may_use: ['mail'], may_not_use: ['everything'] }, ['Your mail']],
+    ['"only the Invoice Book", for a goal that would have the mail as well', PAID, { may_use: ['recued-core.invoice-book'], may_not_use: ['everything'] }, ['Invoice Book']],
+    ['"not my mail", for the same', PAID, { may_not_use: ['mail'] }, ['Invoice Book']],
+  ] as const)('reads what its owner named: %s', async (_said, goal, over, reads) => {
+    const { check, card } = world({ web: true }); const args = { ...goal, automations: undefined, ...over };
+    expect(await check(args)).toBe('asks the owner');
+    const row = (await card(args))['Reads by itself']; expect(typeof row === 'string' ? [row] : row).toEqual(reads);
+  });
+  const packs = (count: number): GoalPackChoice[] => Array.from({ length: count }, (_, index) => ({ pack: `recued-core.p${String(index)}`, name: `Pack ${String(index)}`, kind: 'app' }));
+  const FOUR = ['Your mail', 'Your calendar', 'Your files', 'Your contacts'];
+  it('⛔ says what it does not read, and that without the mail it writes no emails', async () => {
+    const { card } = world(); const closed = async (one: ReturnType<typeof world>, over: object): Promise<unknown> => (await one.card({ ...SIGNED, ...over }))['Does not read'];
+    expect(await closed(world(), { may_use: ['files'] })).toEqual(['Your mail (so it writes no emails)', 'Your calendar', 'Your contacts', 'Invoice Book', 'Airtable', 'HubSpot (choose its default account in Packs first)']);
+    // One that reads all there is has nothing to say here, and one that only watches reads nothing either way.
+    expect(await closed(world({ packs: packs(40) }), { may_use: ['everything'] })).toBeUndefined();
+    expect(await card({ ...SIGNED, may_use: undefined, works: false })).not.toHaveProperty('Does not read');
+  });
+  it.each([
+    ['all of them', { may_use: ['everything'] }, 'Everything but the web (your mail, your calendar, your files, your contacts and all your packs)', undefined],
+    ['all of them, and not the mail', { may_use: ['everything'], may_not_use: ['mail'] }, [...FOUR.slice(1), 'All your packs'], 'Your mail (so it writes no emails)'],
+    ['all but two', { may_not_use: ['Pack 3', 'recued-core.p7'], may_use: undefined }, [...FOUR, 'All your packs (except Pack 3 and Pack 7)'], ['Pack 3', 'Pack 7']],
+    ['none', { may_use: ['mail', 'calendar', 'files', 'contacts'] }, FOUR, 'All your packs'],
+    ['two alone', { may_use: ['files', 'Pack 1', 'Pack 2'] }, ['Your files', 'Pack 1', 'Pack 2'], ['Your mail (so it writes no emails)', 'Your calendar', 'Your contacts', 'All your packs (except Pack 1 and Pack 2)']],
+    // Neither are few: what it reads is what they say yes to, so each has its name.
+    ['half of them', { may_use: ['mail', 'calendar', 'files', 'contacts', ...packs(20).map(({ pack }) => pack)] }, [...FOUR, ...packs(20).map(({ name }) => name)].sort(), 'Your other 20 packs'],
+  ] as const)('⛔ an owner of many packs reads how it is with them, and no list of 40: %s', async (_, over, reads, closed) => {
+    const row = await world({ packs: packs(40) }).card({ ...SIGNED, ...over }); const said = row['Reads by itself'] as string | string[];
+    expect(Array.isArray(said) && said.length > 10 ? [...said].sort() : said).toEqual(reads); expect(row['Does not read']).toEqual(closed);
+  });
+  it('names an app that waits for its account beside all the others', async () => {
+    const waits = { ...packs(1)[0]!, pack: 'recued-core.hubspot', name: 'HubSpot', pick_account: true as const };
+    expect(await world({ packs: [...packs(20), waits] }).card({ ...SIGNED, may_use: undefined }))
+      .toMatchObject({ 'Reads by itself': 'Everything but the web (your mail, your calendar, your files, your contacts and all your packs except HubSpot)', 'Does not read': 'HubSpot (choose its default account in Packs first)' });
+  });
+  it.each([
+    ['the same in both lists', { may_use: ['mail', 'files'], may_not_use: ['files'] }, /`files` cannot be in both `may_use` and `may_not_use`/u],
+    ['everything in both', { may_use: ['everything'], may_not_use: ['everything'] }, /`everything` cannot be in both/u],
+    ['nothing left to read', { may_use: undefined, may_not_use: ['everything'] }, /leaves Recued nothing to read.*Ask the user where it may look/u],
+    ['a name that is not there', { may_not_use: ['the cellar'] }, /`may_not_use` takes ids from goal\.read, and these are not there: `the cellar`/u],
+    ['no list', { may_not_use: 'mail' }, /`may_not_use` lists ids from goal\.read/u],
+    ['an app that waits for its account', { may_use: ['HubSpot'] }, /it cannot use HubSpot yet\. Several accounts are connected/u],
+    ['a list for a goal it only watches', { may_use: undefined, works: false, may_not_use: ['mail'] }, /only watches the goal, so leave out `may_not_use`/u],
+  ])('⛔ sends back %s before the owner is asked, and never offers to only watch it', async (_, over, says) => {
+    const why = await world().check({ ...SIGNED, ...over }); expect(why).toMatch(says); expect(why).not.toMatch(/`works` to false/u);
+  });
+  it('takes what cannot be read anyway out of a goal without a word', async () => {
+    expect(await world().check({ ...SIGNED, may_use: undefined, may_not_use: ['web', 'HubSpot'] })).toBe('asks the owner');
   });
   it('says on the card who it waits on, and has that in the goal\'s record as their word, once, before its first turn', async () => {
     const { card, start, store, goals } = world();
     expect(await card(DEPOSIT)).toEqual({
       Goal: DEPOSIT.goal, 'Waits on': DEPOSIT.waits_on, 'Measured by': `Your answer to “${DEPOSIT.question}”, asked on Mon`, Target: 'A yes', By: 'Sun 31 Jan 2027',
       Automations: 'None yet', 'Recued\'s own work': 'Up to 10 AI turns a day, then it asks you whether to go on', 'Reads by itself': 'Your mail',
+      'Does not read': ['Your calendar', 'Your files', 'Your contacts', 'Invoice Book', 'Airtable', 'HubSpot (choose its default account in Packs first)'],
       'Still asks you first': 'Recued\'s own work (before it sends or changes anything)',
     });
     expect(store.states()).toEqual([]);
@@ -381,7 +460,9 @@ describe('goal.start — the card, and the owner\'s yes', () => {
     await check(PAID); expect(count()).toBe(0);
     state.read = { state: 'read', value: 2_400, unit: 'GBP', by: 'recipe' };
     const first = result(await start(PAID));
-    expect(first).toMatchObject({ started: true, goal: PAID.goal, now: '2,400 GBP', target: 'down to 0 GBP', by: PAID.by, days_left: 31, automations: [{ name: 'Remind clients', on: true }] });
+    expect(first).toMatchObject({ started: true, goal: PAID.goal, now: '2,400 GBP', target: 'down to 0 GBP', by: PAID.by, days_left: 31, automations: [{ name: 'Remind clients', on: true }],
+      // ⛔ What Chat may say of it: without this it told its user of two of the things the goal reads, and not of the rest.
+      reads_by_itself: expect.arrayContaining(['Your mail', 'Invoice Book']) as string[] });
     expect(result(await start(PAID))).toEqual(first);
     expect(store.states()).toEqual([expect.objectContaining({ state: 'running' })]);
     // Said again in another message, it is another goal.
@@ -409,15 +490,15 @@ describe('goal.start — the card, and the owner\'s yes', () => {
   });
   it('names in its schema every argument the check takes', () => {
     const { properties } = TIER1_TOOL_DESCRIPTORS['goal.start'].arg_schema as { properties: Record<string, unknown> };
-    expect(Object.keys(properties).sort()).toEqual(['answer', 'ask_on', 'automations', 'by', 'goal', 'may_use', 'number', 'past_turns', 'question', 'settings', 'target',
+    expect(Object.keys(properties).sort()).toEqual(['answer', 'ask_on', 'automations', 'by', 'goal', 'may_not_use', 'may_use', 'number', 'past_turns', 'question', 'settings', 'target',
       'today', 'turns_a_day', 'waits_on', 'way', 'works']);
   });
 });
 
 describe('goal.tell — what the owner says in Chat reaches their goal, with their yes', () => {
   const CALL = 'Acme only pays after a phone call.';
-  const running = async (over: Record<string, unknown> = {}) => {
-    const it = world(); await it.start({ ...PAID, ...over });
+  const running = async (over: Record<string, unknown> = {}, of: Parameters<typeof world>[0] = {}, goal_: Record<string, unknown> = PAID) => {
+    const it = world(of); await it.start({ ...goal_, ...over });
     const [goal] = await it.goals.service.list();
     return { ...it, id: goal!.goal.goal_id };
   };
@@ -444,13 +525,81 @@ describe('goal.tell — what the owner says in Chat reaches their goal, with the
     expect(await asks({ goal: id, text: '   ' })).toMatch(/in up to 1,000 characters/u);
     expect(await asks({ goal: id, text: 'x'.repeat(1_001) })).toMatch(/in up to 1,000 characters/u);
     expect(await asks({ goal: id })).toMatch(/`text` is what to tell it/u);
-    expect(await asks({ goal: id, text: CALL, target: 5 })).toMatch(/it takes `goal`, `text`, not `target`/u);
+    expect(await asks({ goal: id, text: CALL, target: 5 })).toMatch(/it takes `goal`, `text`, `may_use`, `may_not_use`, not `target`/u);
     await service.end(id, (await service.page(id)).goal.revision);
     expect(await asks({ goal: id, text: CALL })).toMatch(/no goal that runs/u);
   });
   it('⛔ a goal Recued only watches is told nothing: nothing would read it', async () => {
     const { asks, id } = await running({ works: false });
     expect(await asks({ goal: id, text: CALL })).toMatch(/nothing would read this\. With Edit you can let it/u);
+    expect(await asks({ goal: id, text: CALL, may_use: ['files'] })).toMatch(/nothing would read this/u);
+  });
+  const LOOK = 'Look in my files too. The contracts are there.';
+  const usesOf = (it: Awaited<ReturnType<typeof running>>) => it.store.get(it.id)!.work!.uses;
+  it('🔑 where they want it to look is open to it with the same yes, before the turn that starts for it, and never without one', async () => {
+    const it = await running(); const args = { goal: it.id, text: LOOK, may_use: ['files', 'Airtable', 'mail'] }; const { revision } = it.store.get(it.id)!;
+    // It reads the mail already, so the card says nothing of that.
+    expect(await it.asks(args)).toEqual({ Goal: PAID.goal, 'You tell it': LOOK, 'It may read from now on': ['Your files', 'Airtable'] });
+    expect(usesOf(it)).toEqual({ kinds: ['mail'], packs: ['recued-core.invoice-book'] });
+    const said = result(await it.tell(args));
+    expect(said).toMatchObject({ told: true, reads_by_itself: ['Your mail', 'Your files', 'Airtable', 'Invoice Book', 'What its automations find'] });
+    expect(usesOf(it)).toEqual({ kinds: ['mail', 'files'], packs: ['recued-core.airtable', 'recued-core.invoice-book'] }); expect(it.store.get(it.id)!.revision).toBe(revision + 1);
+    expect((await it.goals.service.page(it.id)).trail.slice(0, 2).map((entry) => entry.text)).toEqual([`You told it in Chat: “${LOOK}”`, 'You let it read your files and Airtable.']);
+    // The rest of what its owner set is as it was.
+    expect(it.store.get(it.id)!.work).toMatchObject({ quota: { turns: 10, past: 'ask' } });
+  });
+  it('takes away what they no longer want it to read, and "only" is said with both lists', async () => {
+    const it = await running({ may_use: ['files', 'contacts'] });
+    expect(await it.asks({ goal: it.id, text: 'Not my contacts.', may_not_use: ['contacts'] })).toMatchObject({ 'It may not read any more': 'Your contacts' });
+    expect(result(await it.tell({ goal: it.id, text: 'Not my contacts.', may_not_use: ['contacts'] }))).toMatchObject({ told: true });
+    expect(usesOf(it)).toEqual({ kinds: ['mail', 'files'], packs: ['recued-core.invoice-book'] });
+    const only = { goal: it.id, text: 'Only the Invoice Book from now on.', may_use: ['Invoice Book'], may_not_use: ['everything'] };
+    expect(await it.asks(only, ctxOf(CHAT, 'turn-2'))).toMatchObject({ 'It may not read any more': ['Your mail (so it writes no emails)', 'Your files'] });
+    await it.tell(only, ctxOf(CHAT, 'turn-2')); expect(usesOf(it)).toEqual({ kinds: [], packs: ['recued-core.invoice-book'] });
+    expect((await it.goals.service.page(it.id)).trail.map((entry) => entry.text)).toEqual(expect.arrayContaining(['It may not read your contacts any more.', 'It may not read your mail and your files any more.']));
+  });
+  it('⛔ of many packs at once it says how they stand then, and the trail names a few', async () => {
+    const packs = Array.from({ length: 30 }, (_, index): GoalPackChoice => ({ pack: `recued-core.p${String(index)}`, name: `Pack ${String(index)}`, kind: 'app' }));
+    const it = await running({ may_use: ['mail', 'contacts', 'Pack 4'] }, { packs }, SIGNED);
+    const all = { goal: it.id, text: 'You may read everything but my contacts.', may_use: ['everything'], may_not_use: ['contacts'] };
+    // It reads one of them already, so "all" is how it is after their yes.
+    expect(await it.asks(all)).toMatchObject({ 'It may read from now on': ['Your calendar', 'Your files', 'All your packs'], 'It may not read any more': 'Your contacts' });
+    await it.tell(all); expect(usesOf(it).packs).toHaveLength(30);
+    expect((await it.goals.service.page(it.id)).trail.find(({ text }) => text.startsWith('You let'))!.text).toMatch(/^You let it read your calendar, your files, Pack 0, Pack 1, Pack 10 and 26 others\.$/u);
+    // ⛔ All there is, said as that; one more by its name.
+    const back = { goal: it.id, text: 'My contacts too.', may_use: ['contacts'] }; expect(await it.asks(back, ctxOf(CHAT, 'turn-3'))).toMatchObject({ 'It may read from now on': 'Your contacts' });
+    const least = await running({ may_use: ['mail'] }, { packs }, SIGNED); expect(await least.asks({ goal: least.id, text: 'Read all you can.', may_use: ['everything'] }))
+      .toMatchObject({ 'It may read from now on': 'Everything but the web (your mail, your calendar, your files, your contacts and all your packs)' });
+    const only = { goal: it.id, text: 'Only my files and Pack 2.', may_use: ['files', 'Pack 2'], may_not_use: ['everything'] };
+    expect(await it.asks(only, ctxOf(CHAT, 'turn-2'))).toMatchObject({ 'It may not read any more': ['Your mail (so it writes no emails)', 'Your calendar', 'All your packs (except Pack 2)'] });
+  });
+  it('says nothing of a source that changes nothing, and changes nothing then', async () => {
+    const it = await running(); const { revision } = it.store.get(it.id)!; const args = { goal: it.id, text: CALL, may_use: ['mail'], may_not_use: ['files'] };
+    expect(await it.asks(args)).toEqual({ Goal: PAID.goal, 'You tell it': CALL }); await it.tell(args);
+    expect(it.store.get(it.id)!.revision).toBe(revision); expect(it.store.workOf(it.id).told).toHaveLength(1);
+  });
+  it('⛔ the same yes twice opens it once: what its owner closed again since stays closed', async () => {
+    const it = await running(); const args = { goal: it.id, text: LOOK, may_use: ['files'] }; await it.tell(args);
+    const { goal } = await it.goals.service.page(it.id);
+    await it.service.save({ goal_id: it.id, revision: goal.revision, draft: { words: goal.words, number: goal.number, target: goal.target, target_on: goal.target_on,
+      automations: goal.automations.map(({ ref, counts }) => ({ ref, counts })), work: { ...goal.work!, uses: { kinds: ['mail'], packs: [] } } } });
+    await it.tell(args); expect(usesOf(it)).toEqual({ kinds: ['mail'], packs: [] }); expect(it.store.workOf(it.id).told).toHaveLength(1);
+    // Asked before that change and answered after it, a yes adds what it names to what is there now.
+    await it.tell(args, ctxOf(CHAT, 'turn-2')); expect(usesOf(it)).toEqual({ kinds: ['mail', 'files'], packs: [] });
+  });
+  it('⛔ goes back before the owner is asked: what is not there, the web with nothing to search it, and nothing left to read', async () => {
+    const { asks, id, store } = await running();
+    expect(await asks({ goal: id, text: LOOK, may_use: ['the cellar'] })).toMatch(/^invalid_args: goal\.tell: `may_use` takes ids from goal\.read/u);
+    expect(await asks({ goal: id, text: LOOK, may_use: ['web'] })).toMatch(/it cannot use the web yet.*adds a web search pack in Packs first/u);
+    expect(await asks({ goal: id, text: LOOK, may_not_use: ['everything'] })).toMatch(/leaves it nothing to read\. To stop its work, they choose Pause its work on its `page`/u);
+    expect(store.workOf(id).told).toBeUndefined();
+  });
+  it('the card says what the call names where the goal could not be read', () => {
+    expect(tier1CallDetails('goal.tell', { goal: 'goal_1', text: LOOK, may_use: ['files'], may_not_use: ['mail', 'contacts'] }).args)
+      .toEqual({ Goal: 'goal_1', 'You tell it': LOOK, 'It may read from now on': 'files', 'It may not read any more': ['mail', 'contacts'] });
+  });
+  it('names in its schema every argument the check takes', () => {
+    expect(Object.keys((TIER1_TOOL_DESCRIPTORS['goal.tell'].arg_schema as { properties: Record<string, unknown> }).properties)).toEqual(['goal', 'text', 'may_use', 'may_not_use']);
   });
   it('⛔ is the owner\'s own, asked every time: no AI app, automation or other contract, and no standing yes', async () => {
     const { asks, tell, id, store } = await running(); const args = { goal: id, text: CALL };
@@ -462,5 +611,52 @@ describe('goal.tell — what the owner says in Chat reaches their goal, with the
     expect(store.workOf(id).told).toBeUndefined();
     expect([isWriteRuleTool('goal.tell'), tier1KindGrantOffer(CHAT, 'goal.tell', args), triggerPreapprovalTier1Op('goal.tell', args), chainTier1Signature('goal.tell', args)])
       .toEqual([false, undefined, undefined, undefined]);
+  });
+});
+
+/** D-444 §4.2 — the kinds of email a goal can count, beside the numbers of recipes. */
+describe('a goal in Chat that counts emails', () => {
+  const mailed = (kinds: readonly [type: string, active: boolean][] = [['custom_quotes', true]]) => {
+    const mail = inbox([QUOTES], { now: at('2027-01-01', '08:00') });
+    for (const [type, active] of kinds) mail.template(type, active);
+    return { ...world({ mail: mail.numbers }), mail };
+  };
+  const TEN = { goal: 'Ten clients say yes', by: '2027-03-31', number: 'emails/custom_quotes', settings: { only_when: 'Answer: Yes' }, target: 10, way: 'up' };
+  it('lists the kinds a template reads, with what can be chosen of each', async () => {
+    const { read } = mailed([['custom_quotes', true], ['purchase', false]]);
+    const { numbers } = result(await read()) as { numbers: { id: string }[] };
+    expect(numbers.map(({ id }) => id)).toEqual(['total-owed-by-date/Still owed', 'emails/custom_quotes']);
+    expect(numbers[1]).toEqual({ id: 'emails/custom_quotes', name: 'Quote answers',
+      counts: 'Emails of this kind that others sent the user: how many, or one value of theirs added up. What clients say of our quotes.', up_to: 'the goal\'s last day',
+      settings: [{ key: 'only_when', label: 'Only when', type: 'text', options: ['answer: yes', 'answer: no', 'every required value read'] },
+        { key: 'add_up', label: 'Add up, instead of how many', type: 'text', options: ['total', 'seats'] }, { key: 'currency', label: 'Currency of what is added up, such as EUR', type: 'text' },
+        { key: 'count_from', label: 'First day that counts', type: 'date', default: '2027-01-01' }] });
+    // With no recipe that gives a number, these are the numbers there are.
+    const only = mailed(); only.service.choices = async () => ({ numbers: [], automations: [], packs: [], mail: only.mail.numbers.choices()! });
+    expect(result(await only.read())).not.toHaveProperty('no_numbers');
+    expect(await only.check({ goal: 'Ten', by: '2027-03-31', target: 10, way: 'up' })).toMatch(/say what measures it: `number`, an id from goal\.read, or `question`/u);
+  });
+  it('says what one is today, before a goal is made of it', async () => {
+    const { read, mail } = mailed(); mail.came('a', '2027-01-01', { answer: 'yes', total: eur('120.50') });
+    expect(result(await read({ number: TEN.number, settings: TEN.settings, by: TEN.by }))).toEqual({ today: '2027-01-01', number: TEN.number, is: '1', value: 1 });
+    expect(result(await read({ number: TEN.number, settings: { ...TEN.settings, add_up: 'total', currency: 'eur' }, by: TEN.by }))).toMatchObject({ is: '120.50 EUR' });
+  });
+  it('is put to the owner in their words, reads their mail, and starts from what is there', async () => {
+    const { card, check, start, store, mail } = mailed(); mail.came('a', '2027-01-01T07:00', { answer: 'yes' });
+    expect(await check(TEN)).toBe('asks the owner');
+    expect(await card(TEN)).toMatchObject({ 'Measured by': 'Quote answers (answer: yes), counted from 1 January in the emails others send you', Today: '1', 'Reads by itself': 'Your mail' });
+    expect(await card({ ...TEN, settings: { ...TEN.settings, add_up: 'total', currency: 'EUR', count_from: '2026-12-01' } }))
+      .toMatchObject({ 'Measured by': 'Quote answers, total (answer: yes), in EUR, counted from 1 December 2026 in the emails others send you' });
+    expect((await start(TEN)).ok).toBe(true);
+    expect(store.get(store.states()[0]!.goal_id)).toMatchObject({ number: { kind: 'mail', type: 'custom_quotes', where: { answer: 'yes' }, measure: 'Quote answers (answer: yes)', since: '2027-01-01' }, work: { uses: { kinds: ['mail'] } } });
+  });
+  it('goes back to the AI with what each setting takes', async () => {
+    const { check } = mailed(); const with_ = (settings: object) => check({ ...TEN, settings });
+    expect(await with_({ only_when: 'answer: maybe' })).toMatch(/`settings\.only_when` \(Only when\) is one of `answer: yes`, `answer: no`, `every required value read`/u);
+    expect(await with_({ add_up: 'total' })).toMatch(/`settings\.currency` is the currency to add up, three letters such as EUR: ask the user if they did not say/u);
+    expect(await with_({ add_up: 'seats' })).toBe('asks the owner');
+    expect(await with_({ count_from: 'January' })).toMatch(/`settings\.count_from` \(First day that counts\) is a day, YYYY-MM-DD/u);
+    expect(await with_({ count_from: '2027-06-01' })).toMatch(/The first day that counts comes after the day to reach it by/u);
+    expect(await check({ ...TEN, number: 'emails/purchase' })).toMatch(/`total-owed-by-date\/Still owed`, `emails\/custom_quotes`/u);
   });
 });

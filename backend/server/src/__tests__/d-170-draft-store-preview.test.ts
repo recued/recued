@@ -312,6 +312,27 @@ describe('D-170 preview — safety model', () => {
     expect(r.target.request).toContain('q=acme');
   });
 
+  it.each([
+    ['args', { args: ['query.limit', { key: 'query.extra' }] }],
+    ['a schema', { request_schema: { type: 'object', properties: { 'query.limit': {}, 'query.extra': {} } } }],
+  ])('shows and sends a fixed value as the installed pack does, with its fields in %s', async (_where, declared) => {
+    const comp = composition({
+      operations: [
+        { ...readOp('deal.search', '/v3/search'), ...declared, bind: { kind: 'rest', method: 'GET', path_template: '/v3/search', static_query: { limit: '50', where: 'open', tags: 'a' }, merge_query: ['tags'] } } as unknown as PackOperationRow,
+      ],
+    });
+    let sent: Record<string, unknown> = {};
+    const h = previewHarness({ comp, execute: async (call) => { sent = call.input; return { status: 200, headers: {}, result: {} }; } });
+    const shownFor = async (args: Record<string, unknown>): Promise<string> =>
+      okResult(await runIngredientPreview(h.deps, { draft_id: h.draftId, operation_key: 'deal.search', args })).target.request.split('?')[1]!;
+
+    // Each value once, and the one that is sent.
+    expect(await shownFor({ 'query.limit': 80, 'query.where': 'all', 'query.tags': 'b', 'query.extra': 'x' })).toBe('limit=80&where=open&tags=a%2Cb&extra=x');
+    expect(sent).toMatchObject({ 'query.limit': 80, 'query.where': 'open', 'query.tags': 'a,b', 'query.extra': 'x' });
+    expect(await shownFor({ 'query.limit': 5 })).toBe('limit=50&where=open&tags=a');
+    expect(sent).toMatchObject({ 'query.limit': '50', 'query.where': 'open', 'query.tags': 'a' });
+  });
+
   it('read with no enrolled connection → no_connection, execute untouched', async () => {
     const h = previewHarness({ enrolled: false });
     const r = okResult(await runIngredientPreview(h.deps, { draft_id: h.draftId, operation_key: 'deal.read' }));

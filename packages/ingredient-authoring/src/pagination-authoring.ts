@@ -17,6 +17,7 @@ const styleHelp: Record<Style, string> = {
   query_token_link: 'Extract one query parameter from a returned next-page URL and replay that token on the same operation.',
   offset: 'Advance a page number or record offset. Termination and runtime page/record ceilings still apply.',
   graphql_relay: 'Read Relay pageInfo and replay the cursor in a declared GraphQL variable. Page size uses a variable, not a query/body placement.',
+  last_id: 'Ask each time for the records after the last ID. The operation itself must ask for them in the order of their IDs. A long import can then carry on days later, and past a vendor limit on the length of a list.',
   single_page: 'Explicit author assertion that the entire collection fits in one call. Provider completeness is not inferred; runtime record ceilings can still truncate.',
 };
 const style: Field = { type: 'string', required: true, values: OPERATION_PAGINATION_STYLES, description: 'Reviewed pagination mechanic from the shared contract. Pagination is read-only; selecting a style does not establish provider completeness.' };
@@ -32,6 +33,7 @@ const roots: RootFields = {
   query_token_link: { style, page_size: pageSize, link_from: bodyPath('Location of the returned next-page URL.'), query_param: { type: 'string', required: true, description: 'Query-string key extracted from that URL; the URL itself does not replace the admitted operation.' }, token_to: target, done_when: condition },
   offset: { style, page_size: pageSize, param: target, start: { type: 'number', required: true, description: 'Explicit first page number or offset, a non-negative integer. Completion chooses no starting value.' }, increment: { type: 'string', required: true, values: Object.keys(increments), description: 'page advances by one; by_page_size advances by page_size.value and requires that declaration.' }, done_when: condition },
   graphql_relay: { style, page_size: { type: 'object', description: 'Explicit GraphQL page-size variable and positive integer value.' }, page_info_path: bodyPath('Location of Relay pageInfo.'), cursor_variable: { type: 'string', required: true, description: 'GraphQL variable receiving the next cursor.' }, has_next_field: { type: 'string', description: 'Continue flag within pageInfo. Omission retains the runtime Relay default.' }, end_cursor_field: { type: 'string', description: 'Cursor field within pageInfo. Omission retains the runtime Relay default.' } },
+  last_id: { style, page_size: pageSize, id_from: { type: 'string', required: true, description: 'Path of the ID inside a record.' }, after: { type: 'object', required: true, description: 'The query, body or GraphQL variable that takes the condition, and the condition with {id} in it.' }, done_when: condition },
   single_page: { style, page_size: pageSize },
 };
 const placement: Field = { type: 'string', required: true, values: OPERATION_PAGINATION_PLACEMENTS, description: 'Where the runtime writes the declared request parameter.' };
@@ -40,6 +42,7 @@ const value: Field = { type: 'number', required: true, description: 'Positive in
 const pageFields: Record<keyof NonNullable<Exclude<OperationPaginationSpec, { style: 'graphql_relay' }>['page_size']>, Field> = { placement, param, value, max: { type: 'number', description: 'Optional documented provider maximum, a positive integer. value must not exceed it.' } };
 const relayPageFields: Record<keyof NonNullable<Extract<OperationPaginationSpec, { style: 'graphql_relay' }>['page_size']>, Field> = { variable: { type: 'string', required: true, description: 'GraphQL page-size variable name.' }, value };
 const sourceFields: Record<keyof Extract<OperationPaginationSpec, { style: 'body_cursor' }>['cursor_from'], Field> = { path: bodyPath('Location of the current page item array.'), select: { type: 'string', required: true, values: Object.keys(selections), description: 'Select the first or last item before reading the cursor field.' }, field: { type: 'string', required: true, description: 'Explicit cursor field path inside the selected item.' } };
+const afterFields: Record<keyof Extract<OperationPaginationSpec, { style: 'last_id' }>['after'], Field> = { placement: { ...placement, values: [...OPERATION_PAGINATION_PLACEMENTS, 'variable'] }, param, value: { type: 'string', required: true, description: 'The provider condition for IDs above {id}, with {id} in it once.' } };
 const conditionFields: Record<keyof NonNullable<Extract<OperationPaginationSpec, { style: 'body_cursor' }>['next_when']>, Field> = { path: bodyPath('Location of the continuation/terminal value.'), equals: { type: 'scalar', required: true, description: 'Authored JSON scalar to compare with the provider value; no predicate value is chosen automatically.' } };
 export const operationPaginationStyleHelp = (value: unknown): string | undefined => typeof value === 'string' && Object.hasOwn(roots, value) ? styleHelp[value as Style] : undefined;
 export const operationPaginationFields = (selected: unknown, path: readonly string[] = [], increment?: unknown) => {
@@ -51,6 +54,7 @@ export const operationPaginationFields = (selected: unknown, path: readonly stri
     if (key === 'page_size') fields = selected === 'graphql_relay' ? relayPageFields : pageFields;
     else if (['next_when', 'done_when'].includes(key!)) fields = conditionFields;
     else if (key === 'cursor_from') fields = sourceFields;
+    else if (key === 'after') fields = afterFields;
     else if (['cursor_to', 'token_to', 'param'].includes(key!)) fields = { placement, param };
   }
   return Object.entries(fields).map(([key, field]) => ({ key, ...field, required: !!field.required || selected === 'offset' && !path.length && key === 'page_size' && increment === 'by_page_size' }));

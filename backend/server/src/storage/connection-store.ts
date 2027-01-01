@@ -22,6 +22,7 @@
 import type Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { initializePreapprovalConnections, mutatePreapprovalConnection } from './preapproval-connections.js';
+import { currentServiceRow, savedConnectionConfig } from '../connection-service-address.js';
 import { createAuthenticationRepairActionStore, type AuthenticationRepairStart, type AuthenticationRepairActionStore } from '../authentication-repair-action-store.js';
 import {
   CONNECTION_AUTH_TYPES,
@@ -240,7 +241,7 @@ const dbRowToConnectionRow = (row: ConnectionDbRow): ConnectionRow => {
   if (row.health_json !== null) out.health_json = row.health_json;
   if (row.subresource_path !== null) out.subresource_path = row.subresource_path;
   if (row.granted_scopes_json !== null) out.granted_scopes_json = row.granted_scopes_json;
-  return out;
+  return currentServiceRow(out);
 };
 
 /** Resolve a connection row's declared VENDOR — the SINGLE source of truth shared
@@ -893,7 +894,7 @@ export const createConnectionStore = (
     subtype: input.subtype ?? null,
     display_name: input.display_name,
     publisher_id: input.publisher_id ?? null,
-    config_json: input.config_json,
+    config_json: configToStore(input),
     auth_json: input.auth_ciphertext,
     enrolled_at: input.enrolled_at,
     updated_at: input.updated_at,
@@ -1095,6 +1096,12 @@ export const createConnectionStore = (
     const row = getStmt.get(kind, name) as ConnectionDbRow | undefined;
     return row ? dbRowToConnectionRow(row) : null;
   };
+  // A health probe or a metadata edit may write back the projected row.
+  // Preserve its saved config unless the owner actually edited the settings.
+  function configToStore(input: ConnectionUpsert) {
+    const previous = input.kind === 'api' && readConnection(input.kind, input.name);
+    return previous && previous.config_json === input.config_json ? savedConnectionConfig(previous) : input.config_json;
+  }
   return {
     realmDatabase: db,
     authenticationRepairHistory: repairHistory,
@@ -1169,7 +1176,7 @@ export const createConnectionStore = (
         if (!current || current.auth_ciphertext !== previous.auth_ciphertext
           || current.config_json !== previous.config_json || current.enrolled_at !== previous.enrolled_at) return false;
         const sourceId = authSource(current);
-        let config_json = current.config_json;
+        let config_json = savedConnectionConfig(current);
         if (configPatch !== undefined) {
           const config: unknown = JSON.parse(config_json);
           if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('The connection config is malformed.');

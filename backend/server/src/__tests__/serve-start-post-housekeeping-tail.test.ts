@@ -153,12 +153,15 @@ describe('startPostHousekeepingTail', () => {
     const args = tailMocks.startRetentionPruners.mock.calls.at(-1)![0] as Record<string, { pruneBatch?: unknown } | undefined>;
     expect(typeof args.recordsReceipts?.pruneBatch).toBe('function');
     expect(typeof args.occurrenceLedgers?.pruneBatch).toBe('function');
+    // D-443 (2026-12-31) — and the one over the passwords and keys in the run log's older entries.
+    expect(typeof (args.commitSecrets as { hideBatch?: unknown } | undefined)?.hideBatch).toBe('function');
     tailMocks.startRetentionPruners.mockClear();
     const options = makeOptions();
     startPostHousekeepingTail({ ...options, storage: { ...options.storage, db: undefined } } as unknown as StartPostHousekeepingTailOptions);
     const without = tailMocks.startRetentionPruners.mock.calls.at(-1)![0];
     expect(without).not.toHaveProperty('recordsReceipts');
     expect(without).not.toHaveProperty('occurrenceLedgers');
+    expect(without).not.toHaveProperty('commitSecrets');
   });
 
   it('D-201 — passes the webhook delivery store, whose retention had no caller', () => {
@@ -207,6 +210,7 @@ describe('startPostHousekeepingTail', () => {
       // D-403 (2026-11-28) — with a database, the two ledgers' passes.
       recordsReceipts: expect.objectContaining({ pruneBatch: expect.any(Function) }),
       occurrenceLedgers: expect.objectContaining({ pruneBatch: expect.any(Function) }),
+      commitSecrets: { hideBatch: expect.any(Function) },
     });
     expect(tailMocks.startDdnsUpdatePoller).toHaveBeenCalledWith({
       db: options.storage.db,

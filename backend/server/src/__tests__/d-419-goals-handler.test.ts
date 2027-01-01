@@ -38,6 +38,8 @@ describe('goals.* — the paired owner\'s only', () => {
     const { handlers: call } = boot();
     const { goal } = await call['goals.save']({ goal_id: id, revision: null, draft: DRAFT }, paired);
     expect(goal).toMatchObject({ goal_id: id, state: 'draft', revision: 1, words: DRAFT.words });
+    // It is asked for a new count, and an answer of its owner's has no first day.
+    await expect(call['goals.start']({ goal_id: id, revision: 1, value: 3, count_from: '2027-01-01' }, paired)).rejects.toMatchObject({ code: 'conflict' });
     expect((await call['goals.start']({ goal_id: id, revision: 1, value: 3 }, paired)).goal).toMatchObject({ state: 'running', revision: 2 });
     expect((await call['goals.answer']({ goal_id: id, value: 4 }, paired)).page).toMatchObject({ standing: { now: { value: 4 } } });
     expect((await call['goals.list']({}, paired)).goals).toEqual([expect.objectContaining({ goal: expect.objectContaining({ goal_id: id }), waiting: { count: 0 } })]);
@@ -103,7 +105,7 @@ describe('goals.* — the paired owner\'s only', () => {
       ['goals.try_number', { number: DRAFT.number, target_on: '31/01/2027' }], ['goals.try_number', { number: DRAFT.number, target_on: '2027-01-31' }],
       ['goals.save', { goal_id: id, revision: 0, draft: DRAFT }], ['goals.save', { goal_id: id, draft: DRAFT }], ['goals.save', { goal_id: id, revision: null, draft: DRAFT, state: 'running' }],
       ['goals.save', { goal_id: id, revision: null, draft: DRAFT, value: '3' }], ['goals.save', { goal_id: id, revision: null, draft: { ...DRAFT, state: 'running' } }],
-      ['goals.start', { goal_id: id }], ['goals.start', { goal_id: id, revision: 1.5 }], ['goals.end', { goal_id: id, revision: '1' }],
+      ['goals.start', { goal_id: id }], ['goals.start', { goal_id: id, revision: 1.5 }], ['goals.start', { goal_id: id, revision: 1, count_from: '1 January' }], ['goals.start', { goal_id: id, revision: 1, count_from: 20270101 }], ['goals.end', { goal_id: id, revision: '1' }],
       ['goals.answer', { goal_id: id, value: 'six' }], ['goals.answer', { goal_id: id, value: Number.NaN }],
       ['goals.pause', { goal_id: id, revision: 1 }], ['goals.pause', { goal_id: id, revision: 1, paused: 'yes' }], ['goals.go_on', { goal_id: id }], ['goals.go_on', { goal_id: id, yes: 1 }],
       ['goals.tell', { goal_id: id }], ['goals.tell', { goal_id: id, text: 1 }], ['goals.tell', { goal_id: id, text: 'x', at: 1 }], ['goals.tell', { text: 'x' }],

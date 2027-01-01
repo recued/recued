@@ -1,0 +1,838 @@
+{
+  "about": "One real one-time sale and its full refund in a Paddle test account, 2026-12-31: a $15 pass bought by a buyer in Spain, tax included. Numbers, addresses and keys are replaced; every field, amount and time is as Paddle sent it.",
+  "notices": [
+    {
+      "data": {
+        "id": "txn_01000000000000000000000001",
+        "items": [
+          {
+            "price": {
+              "id": "pri_01000000000000000000000001",
+              "name": "Day pass",
+              "type": "custom",
+              "status": "active",
+              "quantity": {
+                "maximum": 1,
+                "minimum": 1
+              },
+              "tax_mode": "location",
+              "created_at": "2027-01-01T04:43:12.395Z",
+              "product_id": "pro_01000000000000000000000001",
+              "unit_price": {
+                "amount": "1500",
+                "currency_code": "USD"
+              },
+              "updated_at": "2027-01-01T04:43:12.395Z",
+              "custom_data": null,
+              "description": "Day pass",
+              "trial_period": null,
+              "billing_cycle": null,
+              "unit_price_overrides": []
+            },
+            "quantity": 1,
+            "proration": null
+          }
+        ],
+        "origin": "api",
+        "status": "draft",
+        "details": {
+          "totals": {
+            "fee": null,
+            "tax": "0",
+            "total": "1500",
+            "credit": "0",
+            "balance": "1500",
+            "discount": "0",
+            "earnings": null,
+            "subtotal": "1500",
+            "grand_total": "1500",
+            "currency_code": "USD",
+            "grand_total_tax": "0",
+            "credit_to_balance": "0"
+          },
+          "line_items": [
+            {
+              "id": "txnitm_01000000000000000000000001",
+              "totals": {
+                "tax": "0",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1500"
+              },
+              "product": {
+                "id": "pro_01000000000000000000000001",
+                "name": "Day pass",
+                "type": "custom",
+                "status": "active",
+                "image_url": null,
+                "created_at": "2027-01-01T04:43:12.385Z",
+                "updated_at": "2027-01-01T04:43:12.385Z",
+                "custom_data": null,
+                "description": null,
+                "tax_category": "standard"
+              },
+              "price_id": "pri_01000000000000000000000001",
+              "quantity": 1,
+              "tax_rate": "0",
+              "unit_totals": {
+                "tax": "0",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1500"
+              }
+            }
+          ],
+          "payout_totals": null,
+          "tax_rates_used": [
+            {
+              "totals": {
+                "tax": "0",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1500"
+              },
+              "tax_rate": "0"
+            }
+          ],
+          "adjusted_totals": {
+            "fee": null,
+            "tax": "0",
+            "total": "1500",
+            "earnings": null,
+            "subtotal": "1500",
+            "grand_total": "1500",
+            "retained_fee": "0",
+            "currency_code": "USD",
+            "grand_total_tax": "0"
+          },
+          "adjusted_payout_totals": null
+        },
+        "checkout": {
+          "url": "https://shop.example.com/checkout/?_ptxn=txn_01000000000000000000000001"
+        },
+        "payments": [],
+        "billed_at": null,
+        "address_id": null,
+        "created_at": "2027-01-01T04:43:12.452090166Z",
+        "invoice_id": null,
+        "revised_at": null,
+        "updated_at": "2027-01-01T04:43:12.452090166Z",
+        "business_id": null,
+        "custom_data": {
+          "recued_order_handle": "oh_sample_order",
+          "recued_workflow_key": "ord:day-pass:sample-request"
+        },
+        "customer_id": null,
+        "discount_id": null,
+        "receipt_data": null,
+        "currency_code": "USD",
+        "billing_period": null,
+        "invoice_number": null,
+        "billing_details": null,
+        "collection_mode": "automatic",
+        "subscription_id": null
+      },
+      "event_id": "evt_01000000000000000000000001",
+      "event_type": "transaction.created",
+      "occurred_at": "2027-01-01T04:43:12.466898Z",
+      "notification_id": "ntf_01000000000000000000000001"
+    },
+    {
+      "data": {
+        "id": "ctm_01000000000000000000000001",
+        "name": null,
+        "email": "buyer@example.com",
+        "locale": "en",
+        "status": "active",
+        "created_at": "2027-01-01T04:51:55.603Z",
+        "updated_at": "2027-01-01T04:51:55.603Z",
+        "custom_data": null,
+        "import_meta": null,
+        "marketing_consent": false
+      },
+      "event_id": "evt_01000000000000000000000002",
+      "event_type": "customer.created",
+      "occurred_at": "2027-01-01T04:51:55.609134Z",
+      "notification_id": "ntf_01000000000000000000000002"
+    },
+    {
+      "data": {
+        "id": "add_01000000000000000000000001",
+        "city": null,
+        "region": null,
+        "status": "active",
+        "created_at": "2027-01-01T04:51:55.619Z",
+        "first_line": null,
+        "updated_at": "2027-01-01T04:51:55.619Z",
+        "custom_data": null,
+        "customer_id": "ctm_01000000000000000000000001",
+        "description": null,
+        "import_meta": null,
+        "postal_code": "41001",
+        "second_line": null,
+        "country_code": "ES"
+      },
+      "event_id": "evt_01000000000000000000000003",
+      "event_type": "address.created",
+      "occurred_at": "2027-01-01T04:51:55.625741Z",
+      "notification_id": "ntf_01000000000000000000000003"
+    },
+    {
+      "data": {
+        "id": "txn_01000000000000000000000001",
+        "items": [
+          {
+            "price": {
+              "id": "pri_01000000000000000000000001",
+              "name": "Day pass",
+              "type": "custom",
+              "status": "active",
+              "quantity": {
+                "maximum": 1,
+                "minimum": 1
+              },
+              "tax_mode": "location",
+              "created_at": "2027-01-01T04:43:12.395Z",
+              "product_id": "pro_01000000000000000000000001",
+              "unit_price": {
+                "amount": "1500",
+                "currency_code": "USD"
+              },
+              "updated_at": "2027-01-01T04:43:12.395Z",
+              "custom_data": null,
+              "description": "Day pass",
+              "trial_period": null,
+              "billing_cycle": null,
+              "unit_price_overrides": []
+            },
+            "quantity": 1,
+            "proration": null
+          }
+        ],
+        "origin": "api",
+        "status": "paid",
+        "details": {
+          "totals": {
+            "fee": null,
+            "tax": "260",
+            "total": "1500",
+            "credit": "0",
+            "balance": "0",
+            "discount": "0",
+            "earnings": null,
+            "subtotal": "1240",
+            "grand_total": "1500",
+            "currency_code": "USD",
+            "grand_total_tax": "260",
+            "credit_to_balance": "0"
+          },
+          "line_items": [
+            {
+              "id": "txnitm_01000000000000000000000002",
+              "totals": {
+                "tax": "260",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1240"
+              },
+              "product": {
+                "id": "pro_01000000000000000000000001",
+                "name": "Day pass",
+                "type": "custom",
+                "status": "active",
+                "image_url": null,
+                "created_at": "2027-01-01T04:43:12.385Z",
+                "updated_at": "2027-01-01T04:43:12.385Z",
+                "custom_data": null,
+                "description": null,
+                "tax_category": "standard"
+              },
+              "price_id": "pri_01000000000000000000000001",
+              "quantity": 1,
+              "tax_rate": "0.21",
+              "unit_totals": {
+                "tax": "260",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1240"
+              }
+            }
+          ],
+          "payout_totals": null,
+          "tax_rates_used": [
+            {
+              "totals": {
+                "tax": "260",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1240"
+              },
+              "tax_rate": "0.21"
+            }
+          ],
+          "adjusted_totals": {
+            "fee": null,
+            "tax": "260",
+            "total": "1500",
+            "earnings": null,
+            "subtotal": "1240",
+            "grand_total": "1500",
+            "retained_fee": "0",
+            "currency_code": "USD",
+            "grand_total_tax": "260"
+          },
+          "adjusted_payout_totals": null
+        },
+        "checkout": {
+          "url": "https://shop.example.com/checkout/?_ptxn=txn_01000000000000000000000001"
+        },
+        "payments": [
+          {
+            "amount": "1500",
+            "status": "captured",
+            "created_at": "2027-01-01T04:51:57.773365Z",
+            "error_code": null,
+            "captured_at": "2027-01-01T04:52:01.749171Z",
+            "method_details": {
+              "card": {
+                "type": "visa",
+                "last4": "4242",
+                "expiry_year": 2030,
+                "expiry_month": 12,
+                "cardholder_name": "Test Buyer"
+              },
+              "type": "card",
+              "paypal": null,
+              "south_korea_local_card": null
+            },
+            "payment_method_id": "paymtd_01000000000000000000000001",
+            "payment_attempt_id": "00000000-0000-4000-8000-000000000001",
+            "stored_payment_method_id": "00000000-0000-4000-8000-000000000002"
+          }
+        ],
+        "billed_at": "2027-01-01T04:52:02.27605003Z",
+        "address_id": "add_01000000000000000000000001",
+        "created_at": "2027-01-01T04:43:12.45209Z",
+        "invoice_id": null,
+        "revised_at": null,
+        "updated_at": "2027-01-01T04:52:02.276051291Z",
+        "business_id": null,
+        "custom_data": {
+          "recued_order_handle": "oh_sample_order",
+          "recued_workflow_key": "ord:day-pass:sample-request"
+        },
+        "customer_id": "ctm_01000000000000000000000001",
+        "discount_id": null,
+        "receipt_data": null,
+        "currency_code": "USD",
+        "billing_period": null,
+        "invoice_number": null,
+        "billing_details": null,
+        "collection_mode": "automatic",
+        "subscription_id": null
+      },
+      "event_id": "evt_01000000000000000000000004",
+      "event_type": "transaction.paid",
+      "occurred_at": "2027-01-01T04:52:02.297732Z",
+      "notification_id": "ntf_01000000000000000000000004"
+    },
+    {
+      "data": {
+        "id": "txn_01000000000000000000000001",
+        "items": [
+          {
+            "price": {
+              "id": "pri_01000000000000000000000001",
+              "name": "Day pass",
+              "type": "custom",
+              "status": "active",
+              "quantity": {
+                "maximum": 1,
+                "minimum": 1
+              },
+              "tax_mode": "location",
+              "created_at": "2027-01-01T04:43:12.395Z",
+              "product_id": "pro_01000000000000000000000001",
+              "unit_price": {
+                "amount": "1500",
+                "currency_code": "USD"
+              },
+              "updated_at": "2027-01-01T04:43:12.395Z",
+              "custom_data": null,
+              "description": "Day pass",
+              "trial_period": null,
+              "billing_cycle": null,
+              "unit_price_overrides": []
+            },
+            "quantity": 1,
+            "proration": null
+          }
+        ],
+        "origin": "api",
+        "status": "completed",
+        "details": {
+          "totals": {
+            "fee": "125",
+            "tax": "260",
+            "total": "1500",
+            "credit": "0",
+            "balance": "0",
+            "discount": "0",
+            "earnings": "1115",
+            "subtotal": "1240",
+            "grand_total": "1500",
+            "currency_code": "USD",
+            "grand_total_tax": "260",
+            "credit_to_balance": "0"
+          },
+          "line_items": [
+            {
+              "id": "txnitm_01000000000000000000000002",
+              "totals": {
+                "tax": "260",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1240"
+              },
+              "product": {
+                "id": "pro_01000000000000000000000001",
+                "name": "Day pass",
+                "type": "custom",
+                "status": "active",
+                "image_url": null,
+                "created_at": "2027-01-01T04:43:12.385Z",
+                "updated_at": "2027-01-01T04:43:12.385Z",
+                "custom_data": null,
+                "description": null,
+                "tax_category": "standard"
+              },
+              "price_id": "pri_01000000000000000000000001",
+              "quantity": 1,
+              "tax_rate": "0.21",
+              "unit_totals": {
+                "tax": "260",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1240"
+              }
+            }
+          ],
+          "payout_totals": {
+            "fee": "125",
+            "tax": "260",
+            "total": "1500",
+            "credit": "0",
+            "balance": "0",
+            "discount": "0",
+            "earnings": "1115",
+            "fee_rate": "0.05",
+            "subtotal": "1240",
+            "grand_total": "1500",
+            "currency_code": "USD",
+            "exchange_rate": "1",
+            "grand_total_tax": "260",
+            "credit_to_balance": "0"
+          },
+          "tax_rates_used": [
+            {
+              "totals": {
+                "tax": "260",
+                "total": "1500",
+                "discount": "0",
+                "subtotal": "1240"
+              },
+              "tax_rate": "0.21"
+            }
+          ],
+          "adjusted_totals": {
+            "fee": "125",
+            "tax": "260",
+            "total": "1500",
+            "earnings": "1115",
+            "subtotal": "1240",
+            "grand_total": "1500",
+            "retained_fee": "0",
+            "currency_code": "USD",
+            "grand_total_tax": "260"
+          },
+          "adjusted_payout_totals": {
+            "fee": "125",
+            "tax": "260",
+            "total": "1500",
+            "earnings": "1115",
+            "subtotal": "1240",
+            "retained_fee": "0",
+            "currency_code": "USD",
+            "exchange_rate": "1",
+            "chargeback_fee": {
+              "amount": "0",
+              "original": null
+            }
+          }
+        },
+        "checkout": {
+          "url": "https://shop.example.com/checkout/?_ptxn=txn_01000000000000000000000001"
+        },
+        "payments": [
+          {
+            "amount": "1500",
+            "status": "captured",
+            "created_at": "2027-01-01T04:51:57.773365Z",
+            "error_code": null,
+            "captured_at": "2027-01-01T04:52:01.749171Z",
+            "method_details": {
+              "card": {
+                "type": "visa",
+                "last4": "4242",
+                "expiry_year": 2030,
+                "expiry_month": 12,
+                "cardholder_name": "Test Buyer"
+              },
+              "type": "card",
+              "paypal": null,
+              "south_korea_local_card": null
+            },
+            "payment_method_id": "paymtd_01000000000000000000000001",
+            "payment_attempt_id": "00000000-0000-4000-8000-000000000001",
+            "stored_payment_method_id": "00000000-0000-4000-8000-000000000002"
+          }
+        ],
+        "billed_at": "2027-01-01T04:52:02.27605Z",
+        "address_id": "add_01000000000000000000000001",
+        "created_at": "2027-01-01T04:43:12.45209Z",
+        "invoice_id": "inv_01000000000000000000000001",
+        "revised_at": null,
+        "updated_at": "2027-01-01T04:52:03.538861182Z",
+        "business_id": null,
+        "custom_data": {
+          "recued_order_handle": "oh_sample_order",
+          "recued_workflow_key": "ord:day-pass:sample-request"
+        },
+        "customer_id": "ctm_01000000000000000000000001",
+        "discount_id": null,
+        "receipt_data": null,
+        "currency_code": "USD",
+        "billing_period": null,
+        "invoice_number": "10000-10001",
+        "billing_details": null,
+        "collection_mode": "automatic",
+        "subscription_id": null
+      },
+      "event_id": "evt_01000000000000000000000005",
+      "event_type": "transaction.completed",
+      "occurred_at": "2027-01-01T04:52:03.549750Z",
+      "notification_id": "ntf_01000000000000000000000005"
+    },
+    {
+      "data": {
+        "id": "adj_01000000000000000000000001",
+        "type": "full",
+        "items": [
+          {
+            "id": "adjitm_01000000000000000000000001",
+            "type": "full",
+            "amount": "1500",
+            "totals": {
+              "tax": "260",
+              "total": "1500",
+              "subtotal": "1240"
+            },
+            "item_id": "txnitm_01000000000000000000000002",
+            "proration": null
+          }
+        ],
+        "action": "refund",
+        "reason": "test of a full refund",
+        "status": "pending_approval",
+        "totals": {
+          "fee": "125",
+          "tax": "260",
+          "total": "1500",
+          "earnings": "1115",
+          "subtotal": "1240",
+          "retained_fee": "0",
+          "currency_code": "USD"
+        },
+        "created_at": "2027-01-01T04:56:20.106868Z",
+        "updated_at": "2027-01-01T04:56:20.106869Z",
+        "customer_id": "ctm_01000000000000000000000001",
+        "currency_code": "USD",
+        "payout_totals": {
+          "fee": "125",
+          "tax": "260",
+          "total": "1500",
+          "earnings": "1115",
+          "subtotal": "1240",
+          "retained_fee": "0",
+          "currency_code": "USD"
+        },
+        "tax_rates_used": [
+          {
+            "totals": {
+              "tax": "260",
+              "total": "1500",
+              "subtotal": "1240"
+            },
+            "tax_rate": "0.21"
+          }
+        ],
+        "transaction_id": "txn_01000000000000000000000001",
+        "subscription_id": null,
+        "credit_applied_to_balance": null
+      },
+      "event_id": "evt_01000000000000000000000006",
+      "event_type": "adjustment.created",
+      "occurred_at": "2027-01-01T04:56:20.110296Z",
+      "notification_id": "ntf_01000000000000000000000006"
+    },
+    {
+      "data": {
+        "id": "adj_01000000000000000000000001",
+        "type": "full",
+        "items": [
+          {
+            "id": "adjitm_01000000000000000000000001",
+            "type": "full",
+            "amount": "1500",
+            "totals": {
+              "tax": "260",
+              "total": "1500",
+              "subtotal": "1240"
+            },
+            "item_id": "txnitm_01000000000000000000000002",
+            "proration": null
+          }
+        ],
+        "action": "refund",
+        "reason": "test of a full refund",
+        "status": "approved",
+        "totals": {
+          "fee": "125",
+          "tax": "260",
+          "total": "1500",
+          "earnings": "1115",
+          "subtotal": "1240",
+          "retained_fee": "125",
+          "currency_code": "USD"
+        },
+        "created_at": "2027-01-01T04:56:20.106868Z",
+        "updated_at": "2027-01-01T05:00:05.080774Z",
+        "customer_id": "ctm_01000000000000000000000001",
+        "currency_code": "USD",
+        "payout_totals": {
+          "fee": "125",
+          "tax": "260",
+          "total": "1500",
+          "earnings": "1115",
+          "subtotal": "1240",
+          "retained_fee": "125",
+          "currency_code": "USD"
+        },
+        "tax_rates_used": [
+          {
+            "totals": {
+              "tax": "260",
+              "total": "1500",
+              "subtotal": "1240"
+            },
+            "tax_rate": "0.21"
+          }
+        ],
+        "transaction_id": "txn_01000000000000000000000001",
+        "subscription_id": null,
+        "credit_applied_to_balance": null
+      },
+      "event_id": "evt_01000000000000000000000007",
+      "event_type": "adjustment.updated",
+      "occurred_at": "2027-01-01T05:00:05.090314Z",
+      "notification_id": "ntf_01000000000000000000000007"
+    }
+  ],
+  "transaction": {
+    "id": "txn_01000000000000000000000001",
+    "status": "completed",
+    "customer_id": "ctm_01000000000000000000000001",
+    "address_id": "add_01000000000000000000000001",
+    "business_id": null,
+    "custom_data": {
+      "recued_order_handle": "oh_sample_order",
+      "recued_workflow_key": "ord:day-pass:sample-request"
+    },
+    "origin": "api",
+    "collection_mode": "automatic",
+    "subscription_id": null,
+    "invoice_id": "inv_01000000000000000000000001",
+    "invoice_number": "10000-10001",
+    "billing_details": null,
+    "billing_period": null,
+    "currency_code": "USD",
+    "discount_id": null,
+    "created_at": "2027-01-01T04:43:12.45209Z",
+    "updated_at": "2027-01-01T04:52:03.538861Z",
+    "revised_at": null,
+    "billed_at": "2027-01-01T04:52:02.27605Z",
+    "items": [
+      {
+        "price": {
+          "id": "pri_01000000000000000000000001",
+          "description": "Day pass",
+          "type": "custom",
+          "name": "Day pass",
+          "product_id": "pro_01000000000000000000000001",
+          "billing_cycle": null,
+          "trial_period": null,
+          "tax_mode": "location",
+          "unit_price": {
+            "amount": "1500",
+            "currency_code": "USD"
+          },
+          "unit_price_overrides": [],
+          "allowances": [],
+          "custom_data": null,
+          "quantity": {
+            "minimum": 1,
+            "maximum": 1
+          },
+          "status": "active",
+          "created_at": "2027-01-01T04:43:12.395Z",
+          "updated_at": "2027-01-01T04:43:12.395Z",
+          "import_meta": null
+        },
+        "quantity": 1,
+        "proration": null
+      }
+    ],
+    "details": {
+      "tax_rates_used": [
+        {
+          "tax_rate": "0.21",
+          "totals": {
+            "subtotal": "1240",
+            "discount": "0",
+            "tax": "260",
+            "total": "1500"
+          }
+        }
+      ],
+      "totals": {
+        "subtotal": "1240",
+        "tax": "260",
+        "discount": "0",
+        "total": "1500",
+        "grand_total": "1500",
+        "grand_total_tax": "260",
+        "fee": "125",
+        "credit": "0",
+        "credit_to_balance": "0",
+        "balance": "0",
+        "earnings": "1115",
+        "currency_code": "USD",
+        "exchange_rate": "1"
+      },
+      "adjusted_totals": {
+        "subtotal": "1240",
+        "tax": "260",
+        "total": "1500",
+        "grand_total": "1500",
+        "grand_total_tax": "260",
+        "fee": "125",
+        "retained_fee": "0",
+        "earnings": "1115",
+        "currency_code": "USD"
+      },
+      "payout_totals": {
+        "subtotal": "1240",
+        "tax": "260",
+        "discount": "0",
+        "total": "1500",
+        "credit": "0",
+        "credit_to_balance": "0",
+        "balance": "0",
+        "grand_total": "1500",
+        "grand_total_tax": "260",
+        "fee": "125",
+        "fee_rate": "0.05",
+        "earnings": "1115",
+        "currency_code": "USD",
+        "exchange_rate": "1"
+      },
+      "adjusted_payout_totals": {
+        "subtotal": "1240",
+        "tax": "260",
+        "total": "1500",
+        "fee": "125",
+        "retained_fee": "0",
+        "chargeback_fee": {
+          "amount": "0",
+          "original": null
+        },
+        "earnings": "1115",
+        "currency_code": "USD",
+        "exchange_rate": "1"
+      },
+      "line_items": [
+        {
+          "id": "txnitm_01000000000000000000000002",
+          "price_id": "pri_01000000000000000000000001",
+          "quantity": 1,
+          "totals": {
+            "subtotal": "1240",
+            "tax": "260",
+            "discount": "0",
+            "total": "1500"
+          },
+          "product": {
+            "id": "pro_01000000000000000000000001",
+            "name": "Day pass",
+            "description": null,
+            "type": "custom",
+            "tax_category": "standard",
+            "image_url": null,
+            "custom_data": null,
+            "status": "active",
+            "import_meta": null,
+            "created_at": "2027-01-01T04:43:12.385Z",
+            "updated_at": "2027-01-01T04:43:12.385Z"
+          },
+          "tax_rate": "0.21",
+          "unit_totals": {
+            "subtotal": "1240",
+            "tax": "260",
+            "discount": "0",
+            "total": "1500"
+          },
+          "proration": null
+        }
+      ]
+    },
+    "payments": [
+      {
+        "payment_attempt_id": "00000000-0000-4000-8000-000000000001",
+        "stored_payment_method_id": "00000000-0000-4000-8000-000000000002",
+        "payment_method_id": "paymtd_01000000000000000000000001",
+        "amount": "1500",
+        "status": "captured",
+        "error_code": null,
+        "method_details": {
+          "type": "card",
+          "underlying_details": null,
+          "south_korea_local_card": null,
+          "card": {
+            "type": "visa",
+            "last4": "4242",
+            "expiry_month": 12,
+            "expiry_year": 2030,
+            "cardholder_name": "Test Buyer"
+          },
+          "paypal": null
+        },
+        "created_at": "2027-01-01T04:51:57.773365Z",
+        "captured_at": "2027-01-01T04:52:01.749171Z"
+      }
+    ],
+    "checkout": {
+      "url": "https://shop.example.com/checkout/?_ptxn=txn_01000000000000000000000001"
+    },
+    "receipt_data": null
+  }
+}

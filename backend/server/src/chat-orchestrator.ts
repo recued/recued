@@ -6,15 +6,21 @@ import {
   askAfterWaiting, checkableWhileWaiting, conversationCarriesOn, isOwnAppChatSource, isOwnMessengerSource, noteAnsweredInTurn,
   noteWaitingInTurn, notAskedYetMessage, OWNER_CHAT_HELD_WAIT_MS,
 } from './chat-carries-on.js';
-import type { ChatModelCallWatch } from './chat-model-call-watch.js';
+import { watchedModelCall, type ChatModelCallWatch } from './chat-model-call-watch.js';
 import {
   beginRoundGather,
   closeRoundGather,
   deferToRound,
   gatherCallKey,
+  cardTakes,
+  deferToCard,
   gathersInRound,
   heldOnceAsked,
   heldRunOf,
+  mayHaveCard,
+  openCard,
+  raiseCard,
+  waitsOnCard,
   raiseRoundGather,
   readsOnceAsked,
   roundAccepts,
@@ -29,7 +35,7 @@ import { CHAIN_REQUEST_STATE_KEY, noteChainHeldRun, noteChainUnheld, openChainRe
 import { calledRecipeOnlyReads, calledRecipeTitle } from './recipe-tool-name.js';
 import { withResourceReview } from './resource-review.js';
 import { reviewedLocalMutationKind } from './storage/ordinary-local-mutation-receipts.js';
-import { addDays, ASSET_LOAN_KIND, assetDateAt, captureResourceReview, contractUnavailableSentence, mergeValueLabels, type ApprovalValueLabels,
+import { addDays, ASSET_LOAN_KIND, assetDateAt, captureResourceReview, contractUnavailableSentence, mergeValueLabels, RpcError, type ApprovalValueLabels,
   type ResourceReview } from '@recued/contracts';
 import { heldPeopleValueLabels } from './held-people-labels.js';
 /** D-137 / D-164 P6.3 — Server-side chat orchestrator: single AI main
@@ -114,11 +120,12 @@ import {
   AI_AUTOMATION_TURN_TOOLS, aiAutomationOnlyToolEntriesFor, aiAutomationTurnAdmitsCall, isAiAutomationOnlyTool,
   type AiAutomationPreparedCall, type AiAutomationTurnSource,
 } from '@recued/contracts';
-import { GOAL_RECORD_TOOL, goalCallAsks, goalTurnSource, goalWakeOf, tier1CallTitle, type GoalSourceContext } from '@recued/contracts';
+import { CHAT_CARD_KEY, goalCallAsks, goalTurnSource, goalWakeOf, tier1CallTitle, type GoalSourceContext } from '@recued/contracts';
 import { AI_AUTOMATION_ONLY_TOOL_REFUSED, AI_AUTOMATION_TOOL_REFUSED } from './ai-automation/turn-text.js';
 import { isAiAutomationTurnCall, type AiAutomationRun } from './ai-automation/case-reply.js';
 import type { GoalRead, GoalTools } from './goals/goal-tools.js';
 import { GOAL_ASKED_DETAIL } from './goals/goal-turn-text.js';
+import { goalOpeningCalls, type GoalOpening } from './goals/goal-openings.js';
 import { goalTurnTools } from './goals/goal-turn-tools.js';
 import { setupStepKeysOf, type PromptSetupStep } from './next-steps/prompt-steps.js';
 import { featuresSearchedWithNone, isConversationFileSearch, type SearchedFeatureStep } from './next-steps/searched-features.js';
@@ -237,6 +244,8 @@ import { mediaClassForMimeType } from './collections/file/inbound-file-collectio
 import {
   ChatContextLengthError,
   ChatTurnUnansweredError,
+  buildChatMainTurnManifest,
+  chatTurnModelInput,
   runChatTurn,
   resolveChatTimeZone,
   isNonTerminalToolResult,
@@ -244,6 +253,7 @@ import {
   type RunChatTurnResult,
   type ChatPriorToolPointers,
 } from './chat-turn-executor.js';
+import { PACK_LIST_WAIT_MS, letSearchesReadPacks } from './install-offers/pack-list.js';
 import { CHAT_TURN_TIME_ZONE_STATE_KEY, dueValueLabels, withTurnDates, withTurnZone } from './chat-clock.js';
 import { CITE_AHEAD_DAYS, closingItemDue, closingRecordsSince, closingStatementsOf, closingToolNames, createOpenClosings, dayRecordWaits,
   closingItemBefore, doneBeforeItsDay, isEveningNotice, keptClosingItems, todayGoesOn, withDueAhead, withRecorded,
@@ -304,6 +314,7 @@ import { PROMPT_CACHE_MIDDLEWARE_ID } from '@recued/middleware-prompt-cache';
 // outbound packet + restore every returned body (N.9 ENACT).
 import {
   createPiiEgressPlanForSession,
+  maskedNamesOf,
   readPiiEgressPlan,
   readPiiRedactionSummary,
   readPiiRestoredText,
@@ -1551,6 +1562,9 @@ export interface ChatOrchestratorDeps {
    *  the message goes, and reaches the owner beyond the app. Only then is it kept (`aiAutomationKeepNotifyFirst`). False, absent, or
    *  a throw ⇒ it asks as any ask does, gathered with its round's. */
   aiAutomationMessageOn?: (timing: import('@recued/contracts').NotifyFirstTiming) => Promise<boolean>;
+  /** D-433 — the changes one reply makes to the owner's own records are asked for once, on one card, when the reply is
+   *  finished (`cardTakes`). Absent: after each round, one approval for each kind. */
+  changesOnOneCard?: boolean;
   /** D-410 slice 4b — an automation's name as its owner knows it (its dish's, or its recipe's), for its asks: "Your AI
    *  automation “Front desk” wants to …". Absent, or none ⇒ the ask says "Your AI automation". */
   aiAutomationName?: (automation_id: string) => string | undefined;
@@ -1660,6 +1674,8 @@ export interface ChatTurnInput {
    *  them when it started the turn (§5.8). Never accepted from `chat.send` or a model's arguments. Like an automation's
    *  turn it starts without the Chat's history, its message is Recued's own, and it runs only the tools its goal may use. */
   goal_turn?: GoalSourceContext;
+  /** D-419 §5.13 — host-only, with `goal_turn`: what is read for it before its first round, after its record. */
+  goal_opens?: readonly GoalOpening[];
   /** D-419 slice 3 — host-only: what the model reads in place of `message`, which the Chat keeps and shows its owner. A
    *  goal's turn is told how to work at length; its Chat says that it worked, and why. */
   model_message?: string;
@@ -2006,6 +2022,9 @@ export const CARRIED_HELD_RESULTS_NOTE =
   'Calls this conversation waited on settled while no model could carry it on. They come first in '
   + 'prior_tool_calls with their outcomes, as if they had just returned: take them into account, '
   + 'and pick up any work in progress they were part of, as well as answering the message.';
+/** D-433 §6 — the same, for changes answered line by line while another of their card still waits. */
+export const CARRIED_CARD_LINES_NOTE = `${CARRIED_HELD_RESULTS_NOTE.replace('settled while no model could carry it on',
+  'have settled since your last answer')} Others asked for with them may still wait for the owner.`;
 
 /** D-337 slice W (2026-11-04) — what a conversation carrying on after an approval is told of the
  *  recipe tools its request was using, listed again in full (`carryRecipeTools`).
@@ -3777,7 +3796,7 @@ export const createChatOrchestrator = (
     // mailbox and the id that lets it go only once) is settled here, before its owner is asked.
     const goalWake = goalWakeOf(execution_source);
     const goalPrepared = await deps.goalTools?.()?.prepare({ source: execution_source, tool: tool_name, args: arg_values,
-      ...(results_seen !== undefined ? { seen: results_seen } : {}) })
+      ...(results_seen !== undefined ? { seen: results_seen } : {}), masked: () => maskedNamesOf(turn_state) })
       ?? (goalWake === undefined ? undefined
         : { ok: false as const, reason: 'classification_blocked' as const, detail: 'This server keeps no goals. Nothing was done.' });
     /** Told to a goal's turn, which then goes on. */
@@ -3801,7 +3820,7 @@ export const createChatOrchestrator = (
     };
     /** What stays with its owner is done without asking them: a result on the goal, a task, the turn's end, and a recipe
      *  proven to only read. */
-    const staysWithOwner = goalWake !== undefined && entry !== null
+    const staysWithOwner = goalWake !== undefined && entry !== null && !(goalPrepared?.ok === true && goalPrepared.asks === true)
       && ((goalPrepared?.ok === true && goalPrepared.reads === true) || !goalCallAsks(tool_name, entry.classification));
 
     // D-196 shared-turn hardening — a gateway meter is valid only on a
@@ -4158,7 +4177,11 @@ export const createChatOrchestrator = (
       // its kind (its "Allow in this chat" kind, `tier1GatherOpKey`) and asked once when the round
       // ends (Q7): while the round takes it, they do not hold it back (slice K).
       const tier1CallKey = gatherCallKey(tool_name, arg_values);
-      const tier1Gather = approved === undefined && holdsTier1 && !sameTurnPending && pendingHeld === undefined
+      // D-433 — or with everything else the reply changes, of any kind, on its card.
+      const tier1Card = deps.changesOnOneCard === true && approved === undefined && holdsTier1 && !sameTurnPending
+        && pendingHeld === undefined && !needsFreshApproval && tier1Grid === undefined && goalWake === undefined
+        && cardTakes(turn_state, tool_name);
+      const tier1Gather = !tier1Card && approved === undefined && holdsTier1 && !sameTurnPending && pendingHeld === undefined
         && !needsFreshApproval
         && gathersInRound(turn_state, holdSource, tool_name, arg_values)
         && roundAccepts(turn_state, tier1CallKey, tier1GatherOpKey(tool_name, arg_values));
@@ -4299,9 +4322,23 @@ export const createChatOrchestrator = (
         // conversation carries on with that call's outcome, and the model makes this call then,
         // if it should still happen. A repeat of a call already asked (this turn's, or one still
         // out from an earlier turn) is that ask, and goes on below.
-        const waitingFor = !sameTurnPending && pendingHeld === undefined && !tier1Gather
+        const waitingFor = !sameTurnPending && pendingHeld === undefined && !tier1Gather && !tier1Card
           ? askAfterWaiting(internalDispatchCtx.execution_source, turn_state)
           : undefined;
+        /** Not put to the owner, and nothing has run: the model reads why. */
+        const refuse = (result: ChatDispatchResult): ChatDispatchResult => {
+          safeBroadcast(deps.broadcast, {
+            kind: 'chat.tool_call_completed',
+            session_id,
+            turn_id,
+            tool_name,
+            tier,
+            status: 'error',
+            reason: result.ok ? 'execution_error' : result.reason,
+            detail: result.ok ? '' : result.detail ?? '',
+          });
+          return result;
+        };
         // D-329 — a call its own arguments refuse is not put to the owner: they would
         // approve it and then read that it did not run. The model reads the refusal now
         // and can call again (an AI sent an asset's details as `body`, live 2026-10-25).
@@ -4311,40 +4348,13 @@ export const createChatOrchestrator = (
         if (!sameTurnPending && pendingHeld === undefined
           && (waitingFor === undefined || checkableWhileWaiting(turn_state, tool_name, arg_values))) {
           const refused = await deps.registry.checkBeforeAsking?.(tool_name, arg_values, internalDispatchCtx);
-          if (refused) {
-            safeBroadcast(deps.broadcast, {
-              kind: 'chat.tool_call_completed',
-              session_id,
-              turn_id,
-              tool_name,
-              tier,
-              status: 'error',
-              reason: refused.ok ? 'execution_error' : refused.reason,
-              detail: refused.ok ? '' : refused.detail ?? '',
-            });
-            return refused;
-          }
+          if (refused) return refuse(refused);
         }
         if (waitingFor !== undefined) {
-          const result: ChatDispatchResult = {
-            ok: false,
-            reason: 'not_asked_yet',
-            detail: notAskedYetMessage(waitingFor),
-          };
           // D-177 §N.15.9 — and its round gathers nothing more: a later call of the round must not
           // be asked ahead of this one.
           closeRoundGather(turn_state);
-          safeBroadcast(deps.broadcast, {
-            kind: 'chat.tool_call_completed',
-            session_id,
-            turn_id,
-            tool_name,
-            tier,
-            status: 'error',
-            reason: result.reason,
-            detail: result.detail!,
-          });
-          return result;
+          return refuse({ ok: false, reason: 'not_asked_yet', detail: notAskedYetMessage(waitingFor) });
         }
         // No consumable approval — pause behind a card. Re-emit the
         // same turn's still-proposed plan for reconnect /
@@ -4379,7 +4389,14 @@ export const createChatOrchestrator = (
             now,
           });
         if (!reEmit) {
-          const resourceReview = deps.getResourceReview?.()?.capture(tool_name, arg_values as Record<string, unknown>);
+          let resourceReview: ResourceReview | undefined;
+          try { resourceReview = deps.getResourceReview?.()?.capture(tool_name, arg_values as Record<string, unknown>); }
+          catch (error) {
+            // 2026-12-28 — a change that cannot be looked at before it is asked for says why. It read `execution_error` alone, so
+            // the model sent it again as it was. ⚠ Model-facing — see `chat-prompt-optimization-log.md`.
+            if (!(error instanceof RpcError)) throw error;
+            return refuse({ ok: false, reason: 'invalid_args', detail: error.message });
+          }
           if (resourceReview) proposal.resource_review = resourceReview;
           // D-329 — the records it names, by their names, for its card and its ask. A lookup
           // that fails leaves the ids: the names are for the owner's eyes, never a gate.
@@ -4497,6 +4514,7 @@ export const createChatOrchestrator = (
             }
             proposal = await holdProposal(proposal, run_id, forItsTime ?? (tier1Gather
               ? (hold) => deferToRound(turn_state, { ...hold, tool_name, call_key: tier1CallKey, args: arg_values })
+              : tier1Card ? (hold) => deferToCard(turn_state, { ...hold, tool_name, call_key: tier1CallKey, args: arg_values })
               : pastLimitOf !== undefined && keepPastLimit !== undefined
                 ? (hold) => keepPastLimit(pastLimitOf, { ...hold, tool_name, call_key: tier1CallKey })
                 : undefined), automationAsk, forItsTime !== undefined);
@@ -4512,10 +4530,11 @@ export const createChatOrchestrator = (
             }
             // D-177 §N.15.9 (1c-b) — kept for its round's one approval: its card joins the round's
             // group, so the round's cards are one card (`hold.group`).
+            // D-433 — or, kept for the reply's one approval, a line of its card (`hold.card`).
             const round = heldKept && tier1Gather && !heldForItsTime ? roundGroupKey(turn_state) : undefined;
-            if (round !== undefined && proposal.hold !== undefined) {
-              proposal = (await deps.planApprovalStore.setHoldGroup?.(proposal.plan_id, run_id, `${turn_id}:${round}`))
-                ?? proposal;
+            const group = heldKept && tier1Card ? `${CHAT_CARD_KEY}${turn_id}` : round !== undefined ? `${turn_id}:${round}` : undefined;
+            if (group !== undefined && proposal.hold !== undefined) {
+              proposal = (await deps.planApprovalStore.setHoldGroup?.(proposal.plan_id, run_id, group)) ?? proposal;
             }
           }
         }
@@ -4544,6 +4563,7 @@ export const createChatOrchestrator = (
           ...(proposal.hold?.always_allow !== undefined ? { always_allow: proposal.hold.always_allow } : {}),
           ...(proposal.hold?.always_allow_note !== undefined ? { always_allow_note: proposal.hold.always_allow_note } : {}),
           ...(proposal.hold?.group !== undefined ? { group: proposal.hold.group } : {}),
+          ...(proposal.hold?.card !== undefined ? { card: proposal.hold.card } : {}),
         });
         // D-336 slice G — what the write meets, told beside "it was sent to the owner".
         const told = heldNotices?.agent !== undefined ? ` ${heldNotices.agent}` : '';
@@ -4578,7 +4598,7 @@ export const createChatOrchestrator = (
           const run_id = proposal.hold.run_id;
           withHeldRun(result, run_id);
           readsOnceAsked(turn_state, run_id, (channels) => withHeldRun({ ...result, detail: heldDetail(channels) }, run_id));
-        } else if (proposal.hold !== undefined) {
+        } else if (proposal.hold !== undefined && !(heldKept && tier1Card) && proposal.hold.card !== `${CHAT_CARD_KEY}${turn_id}`) {
           // 2026-12-12 (D-342 §67) — with its arguments: a further call's own check may run first.
           noteWaitingInTurn(turn_state, tool_name, proposal.hold.run_id, arg_values);
         }
@@ -5110,6 +5130,8 @@ export const createChatOrchestrator = (
     readonly messenger_owner?: true;
     /** D-406 (Q4) — the calendar events the owner picked for the turn's message, read before its first round. */
     readonly calendar_refs?: readonly ChatCalendarRef[];
+    /** D-419 §5.13 — what is read for a goal's turn before its first round, after its record. */
+    readonly goal_opens?: readonly GoalOpening[];
     /** D-337 — the answered calls the turn opens holding. */
     readonly held_results?: ReadonlyArray<ChatPriorToolCall>;
     /** With `held_results`: whether they answer calls of one request (`ChatTurnInput.held_several_requests`). */
@@ -5434,7 +5456,7 @@ export const createChatOrchestrator = (
       }
       const inFlightContext = [
         goalWake !== undefined ? undefined : deps.buildInFlightContext?.(params.execution_source, carried?.run_ids),
-        carried !== undefined ? CARRIED_HELD_RESULTS_NOTE : undefined,
+        carried === undefined ? undefined : carried.of_a_card ? CARRIED_CARD_LINES_NOTE : CARRIED_HELD_RESULTS_NOTE,
         namedPages.length > 0 ? NAMED_PAGES_NOTE : undefined,
         pickedMail.length > 0
           ? (caseMail ? aiAutomationMailNote(ownMail.length, repliedMail !== undefined ? 'replied' : besideMail !== undefined ? 'answered' : undefined)
@@ -5735,9 +5757,19 @@ export const createChatOrchestrator = (
       if (offersMailReplyDraft) streamState.set(MAIL_REPLY_DRAFT_OFFER_STATE_KEY, true);
       // D-342 §70 — a turn the owner's own message started, in the app or a messenger, waits for its model's answer
       // however long; a background run keeps Node's limit, as no message of the owner's comes to stop it.
-      const modelCallWatch = deps.modelCallWatch !== undefined
-        && (isOwnAppChatSource(params.execution_source) || isOwnMessengerSource(params.execution_source))
-        ? deps.modelCallWatch : undefined;
+      const ownerWrote = isOwnAppChatSource(params.execution_source) || isOwnMessengerSource(params.execution_source);
+      const modelCallWatch = ownerWrote ? deps.modelCallWatch : undefined;
+      // D-419 §5.14 — a search of this turn that finds no pack by its words has the turn's model read what each pack does. A call
+      // like the turn's own, on its model, with private names hidden and stopped with the turn, but without the contacts looked up
+      // for its message. ⛔ Not in a scheduled conversation: it would read the list again at each run, with nobody there to add one.
+      // ⛔ One limit for the whole read: `timeout_ms` starts again when an answer cut at its cap is asked for again, twice at most.
+      if (trackedExecuteAiCall !== undefined && (ownerWrote || goalWake !== undefined)) {
+        const small = piiPlan === undefined ? trackedExecuteAiCall : wrapExecuteAiCallForPii(trackedExecuteAiCall, piiPlan, (prompt, model) => { modelInputs.push({ prompt, model, ts: now() }); });
+        const ask = modelCallWatch === undefined ? small : watchedModelCall(small, (started) => modelCallWatch.start(session_id, started));
+        letSearchesReadPacks(streamState, async (instruction, words) => (await ask(buildChatMainTurnManifest(), {
+          'llm.system_prompt': instruction, 'llm.system_role': deps.resolveSystemPrompt?.('chat')?.role ?? 'system', 'llm.prompt': JSON.stringify({ user_message: words }), 'llm.output_format': 'json', ...chatTurnModelInput(params),
+        }, { signal: AbortSignal.timeout(PACK_LIST_WAIT_MS[goalWake === undefined ? 'chat' : 'goal']) })).body, params.owner_words ?? content.user_message);
+      }
       // D-340 slice 4 — a managed run's own tool rounds (the streams' AI suggestions, ruling 9).
       const toolRoundCap = deps.getSituationAccess?.()?.toolRoundCap(params.execution_source);
       // 2026-11-30 (the owner: "add the wait to the morning suggestions too") — a run nobody is there to try
@@ -5789,7 +5821,8 @@ export const createChatOrchestrator = (
           //   earlier statements, not the rolling brief (§15.1). Skipping the tail alone left both.
           // D-419 slice 3 — nor a goal's turn: it starts from the goal's record, which is its first call.
           // ⛔ Not the turn that looks something up for it, which is given its question and nothing of the goal's.
-          ...(goalWake !== undefined && goalWake.looks_up !== true ? { opening_calls: [{ tool: GOAL_RECORD_TOOL, args: {} }] } : {}),
+          ...(goalWake !== undefined && goalWake.looks_up !== true
+            ? { opening_calls: goalOpeningCalls(params.goal_opens ?? [], (tool) => surfaceCatalogTools.some(({ recipe_slug }) => recipe_slug === tool)) } : {}),
           ...(aiAutomationOf(params.execution_source) !== undefined || goalWake !== undefined
             || deps.getSituationAccess?.()?.runStartsFresh?.(params.execution_source) === true ? { fresh_context: true as const } : {}),
           ...(notePauseWait !== undefined ? { waits_out_source_pause: true as const } : {}),
@@ -5869,6 +5902,8 @@ export const createChatOrchestrator = (
           ...(deps.recipeTitle ? { recipeTitle: deps.recipeTitle } : {}),
           ...(deps.checkMessage ? { checkMessage: deps.checkMessage } : {}),
           ...(deps.titleLabels ? { titleLabels: deps.titleLabels } : {}),
+          ...(deps.changesOnOneCard === true && mayHaveCard(params.execution_source)
+            ? { card: { open: (prompt: string) => openCard(streamState, prompt), waits: () => waitsOnCard(streamState) } } : {}),
           ...(deps.recipeActsInBrowser ? { recipeActsInBrowser: deps.recipeActsInBrowser } : {}),
           ...(params.assert_active ? { assertActive: params.assert_active } : {}),
           ...(notePauseWait !== undefined ? { onSourcePauseWait: (until: number) => notePauseWait(turn_id, until) } : {}),
@@ -6214,7 +6249,11 @@ export const createChatOrchestrator = (
           now,
         },
       // D-177 §N.15.9 — a turn stopped mid-round leaves no kept hold unasked.
-      )).finally(() => raiseRoundGather(takeRoundGather(streamState)).catch(() => undefined));
+      // D-433 — and the reply's card goes out when the reply is finished, or stopped.
+      )).finally(async () => {
+        await raiseRoundGather(takeRoundGather(streamState)).catch(() => undefined);
+        await raiseCard(streamState).catch(() => undefined);
+      });
       // D-405 slice 6 — none from the owner's words: the model's own search of mail, a calendar or files
       // that found none of the owner's (`searched-features.ts`). The same rules as slice 1's (P3): never a
       // step an earlier answer carried, and one per answer, so not beside a step the turn's own calls
@@ -6684,6 +6723,7 @@ export const createChatOrchestrator = (
           ? { read_only: true }
           : {}),
         ...(input.mail_work ? { mail_work: input.mail_work } : {}),
+        ...(input.goal_turn !== undefined && input.goal_opens !== undefined ? { goal_opens: input.goal_opens } : {}),
         ...(input.mail_refs !== undefined && input.mail_refs.length > 0 ? { mail_refs: input.mail_refs } : {}),
         ...(input.calendar_refs !== undefined && input.calendar_refs.length > 0 ? { calendar_refs: input.calendar_refs } : {}),
         ...(input.held_results ? { held_results: input.held_results,

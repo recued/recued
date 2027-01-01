@@ -223,12 +223,12 @@ describe.each(TAPPED)('%s', (vendor) => {
     expect(w.given).toEqual([option]);
   });
 
-  it('what cannot be undone takes a second step to approve, and none to deny', async () => {
+  it('what can’t always be undone takes a second step to approve, and none to deny', async () => {
     const yes = await world(vendor);
     await yes.ask(approval('destructive', {}));
     const window = await yes.tap('Approve');
     expect(yes.given).toEqual([]);
-    const words = 'This cannot be undone. Confirm only if you mean it.';
+    const words = 'This can’t always be undone. Confirm only if you mean it.';
     if (vendor === 'slack') {
       expect(window).toEqual({ title: 'Approve?', text: words });
       await yes.confirmWindow('Approve');

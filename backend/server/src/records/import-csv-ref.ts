@@ -4,9 +4,9 @@
  *  ⛔⛔ WHY THIS SITS OUTSIDE THE STORE, not inside `importCsv`. Two reasons,
  *  either of which alone would decide it:
  *
- *   1. `RecordsStore.execute` is SYNCHRONOUS end to end — `db.transaction(...)`
- *      with no `await` anywhere beneath it. Dereferencing inside the store would
- *      mean making the whole records execute path async for one action.
+ *   1. What `RecordsStore.execute` decides and writes is over in one go: a
+ *      `db.transaction(...)` holds no `await`. Only `import` gives others a turn,
+ *      and only between two of its transactions (D-437).
  *   2. The store would have to gain a file-reading dependency. Records is the
  *      substrate for a pack's own rows; handing it a reader is a new capability
  *      edge on the one component that should have none.
@@ -14,8 +14,8 @@
  *  ⇒ The rewrite happens in the server wiring (`execute-handler.ts`, the
  *  `recordsOperationExecutor` closure), AFTER the D-165 catalog gateway has
  *  admitted the op — grant, approval, reachability and principal all resolved —
- *  and BEFORE `execute`. The store keeps receiving `{ csv: string }` and stays
- *  both synchronous and file-ignorant.
+ *  and BEFORE `execute`. The store keeps receiving `{ csv: string }` and knows
+ *  nothing of files.
  *
  *  ⛔⛔ AND WHY ONLY A `temp` BACKING IS ADMITTED. The full ruling lives on the
  *  `import` entry in `packages/contracts/src/records.ts`; the short form is that
@@ -164,11 +164,10 @@ export const composeRecordsOperationExecutor = (
   execute: (call: RecordsExecutionCall) => unknown,
   run_id: string,
 ) => (call: RecordsExecutionCall): unknown => {
-  const resolved = resolveRecordsImportCsvRef(call, run_id);
-  const result = execute(resolved.call.binding.action === 'import'
-    ? { ...resolved.call, import_run_id: run_id }
-    : resolved.call);
-  return resolved.source_sha256 === undefined
-    ? result
-    : { ...(result as RecordsImportResult), source_sha256: resolved.source_sha256 };
+  if (call.binding.action !== 'import') return execute(call);
+  return (async () => {
+    const { call: resolved, source_sha256 } = resolveRecordsImportCsvRef(call, run_id);
+    const result = await execute({ ...resolved, import_run_id: run_id }) as RecordsImportResult;
+    return source_sha256 === undefined ? result : { ...result, source_sha256 };
+  })();
 };

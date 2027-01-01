@@ -177,10 +177,10 @@ describe('the editor, from an email (§6.1)', () => {
     });
     const h = harness({ readEmail: async () => content, createTemplate });
     await h.view.openFromEmail({ slug: 'work', record_id: 'mail:1' });
-    h.act('mail-facts-ed-pick', { 'data-pick': h.pickIndex('UPS Update: Delivered') });
+    h.act('mail-facts-ed-pick', { 'data-pick': h.pickIndex('Delivered') });
     h.view.handleChange(el({ [MAIL_FACTS_FIELD_ATTR]: 'ed:pick-variable' }, 'state'));
     h.act('mail-facts-ed-pick-add');
-    expect(h.html()).toContain('Say which state “UPS Update: Delivered” means.');
+    expect(h.html()).toContain('Say which state “Delivered” means.');
     h.view.handleChange(el({ [MAIL_FACTS_FIELD_ATTR]: 'ed:pick-means' }, 'delivered'));
     h.act('mail-facts-ed-pick-add');
     expect(h.html()).toContain('“UPS Update: Delivered” means Delivered');
@@ -257,6 +257,33 @@ describe('the editor, from a pasted email', () => {
       definition: { entrance: { variables: [] }, rules: [{ find: { kind: 'constant', value: 'UPS' } }] },
     });
     await vi.waitFor(() => expect(h.html()).toContain('None among the 120 newest emails.'));
+  });
+});
+
+describe('the subject of the email it shows', () => {
+  const shown = (subject: string) => {
+    const h = harness({ createTemplate: async () => ({ template: template() }) });
+    h.act('mail-facts-tpl-new');
+    for (const [part, value] of [['from', 'Ana <ana@company.example>'], ['subject', subject], ['body', 'Fine by me.']] as const) {
+      h.view.handleInput(el({ [MAIL_FACTS_FIELD_ATTR]: `ed:sample-${part}` }, value));
+    }
+    h.act('mail-facts-ed-sample-use');
+    const picks = [...h.html().matchAll(/data-pick="(\d+)"[^>]*>([^<]*)</g)].map(([, index, text]) => ({ index: index!, text: text! }));
+    return { h, texts: picks.map(({ text }) => text), pick: (text: string) => h.act('mail-facts-ed-pick', { 'data-pick': picks.find((row) => row.text === text)!.index }) };
+  };
+
+  it('offers the number in it, and all of it beside', () => {
+    const { h, texts, pick } = shown('Re: Order request OR-1042');
+    expect(texts).toEqual(['Ana', 'ana@company.example', 'OR-1042', 'The whole subject']);
+    expect(h.html()).toContain('Re: Order request <button');
+    pick('OR-1042');
+    expect(h.html()).toContain('“OR-1042” is');
+    pick('The whole subject');
+    expect(h.html()).toContain('“Re: Order request OR-1042” is');
+  });
+
+  it('is one value where it holds none', () => {
+    expect(shown('Lunch?').texts).toEqual(['Ana', 'ana@company.example', 'Lunch?']);
   });
 });
 
@@ -368,6 +395,10 @@ describe('reading past mail (§6.3)', () => {
     state = { ...state, job: job({ status: 'done', read: 40, facts: 31, events: 4, kept: 2 }) };
     await h.view.refresh();
     expect(h.html()).toContain('Read 40 of 40 emails from the last 90 days: 31 facts, 4 changes passed to your recipes. 2 could not be read again from your mailbox and kept what Recued had read.');
+
+    state = { ...state, job: job({ status: 'done', days: 1, total: 3, read: 3, facts: 1, events: 0, kept: 0 }) };
+    await h.view.refresh();
+    expect(h.html()).toContain('Read 3 of 3 emails from the last 1 day: 1 fact.');
   });
 });
 
@@ -541,6 +572,159 @@ describe('AI on a template (§4.3)', () => {
     h.view.handleChange(el({ [MAIL_FACTS_FIELD_ATTR]: 'ed:ai-on' }, '', true));
     expect(h.html()).toContain('UPS mail.');
     expect(h.html()).toMatch(/ed:ai-slot:carrier"[^>]*checked/);
+  });
+});
+
+describe('a one-word answer (D-444 §10)', () => {
+  const ANSWERS: MailFactTypeSpec = {
+    id: 'custom_answers', name: 'Answers', description: 'What they answer.', states: [], notices: [], identity: [['answered_email']],
+    variables: [
+      { name: 'answer', kind: 'enum', values: ['approved', 'not_now'], required: true },
+      { name: 'answered_email', kind: 'id', required: false },
+    ],
+  };
+  const reply: MailFactEmailContent = { ...content, body_text: 'Approved\n\nAna' };
+  const field = (name: string) => ({ [MAIL_FACTS_FIELD_ATTR]: name });
+  /** What `dishes.list` says of a server that knows one-word answers. */
+  const listDishes = async () => ({ dishes: [], automation_limits: { one_word_answers: true } as const });
+  const open = async (over: Partial<MailTemplate> = {}, callers: MailFactTemplateCallers = {}) => {
+    const h = harness({
+      getTemplate: async () => ({ template: template({ type: 'custom_answers', entrance: { conditions: [], variables: [] }, rules: [], ...over }) }),
+      listTemplates: async () => ({ templates: [] }), listTypes: async () => ({ types: [ANSWERS] }), listDishes, ...callers,
+    });
+    h.view.openAddress(['mtpl_1']);
+    await h.view.refresh();
+    return h;
+  };
+  const WORDS: MailTemplate['rules'] = [{
+    target: { variable: 'answer' }, source: 'body',
+    find: { kind: 'word_alone', cases: [{ word: 'Approved', value: 'approved' }, { word: 'Yes', value: 'approved' }, { word: 'Not now', value: 'not_now' }] },
+  }];
+
+  it('is set up with one click: a word for each value, the sentence that asks for them, and the owner asked for any other answer', async () => {
+    const createTemplate = vi.fn(async (args: { definition: MailTemplateDefinition }) => ({ template: template({ ...args.definition }) }));
+    const h = harness({ readEmail: async () => reply, createTemplate, listTemplates: async () => ({ templates: [] }), listTypes: async () => ({ types: [ANSWERS] }), listDishes });
+    await h.view.refresh();
+    await h.view.openFromEmail({ slug: 'work', record_id: 'mail:1' });
+    h.view.handleChange(el(field('ed:type'), 'custom_answers'));
+    expect(h.html()).toMatch(/ed:ask-owner"[^>]*>\s*<option value="" selected>nothing</u);
+    h.act('mail-facts-ed-word-add', { 'data-variable': 'answer' });
+    const html = h.html();
+    expect(html).toContain('<q data-one-word-sentence>Please reply with only one of these: Approved or Not now.</q>');
+    expect(html).toMatch(/ed:word:0:not_now"[^>]*value="Not now"/u);
+    expect(html).toMatch(/<option value="answer" selected>Answer</u);
+    expect(html).not.toContain('from a one-word answer</button>');
+    // The value the owner is asked for cannot be one that an email must have.
+    expect(html).toContain('<input type="checkbox" disabled> Answer (you are asked when an email does not say)');
+    h.act('mail-facts-ed-save');
+    await vi.waitFor(() => expect(createTemplate).toHaveBeenCalled());
+    expect(createTemplate.mock.calls[0]![0].definition).toMatchObject({
+      type: 'custom_answers', ask_owner: 'answer', entrance: { variables: [] },
+      rules: [{ target: { variable: 'answer' }, source: 'body', find: { kind: 'word_alone', cases: [{ word: 'Approved', value: 'approved' }, { word: 'Not now', value: 'not_now' }] } }],
+    });
+  });
+
+  // ⛔ A server at 26.12.28 drops the question and still says that the template is saved.
+  it('is not offered on a server that would drop it, which the form says, and is there once the server is updated', async () => {
+    const limits: Array<{ one_word_answers?: true } | undefined> = [undefined, {}, { one_word_answers: true }];
+    const asked = vi.fn(async () => { const automation_limits = limits.shift(); return { dishes: [], ...(automation_limits && { automation_limits }) }; });
+    const older = async () => {
+      const html = (await open({}, { listDishes: asked })).html();
+      expect(html).not.toContain('ed:ask-owner'); expect(html).not.toContain('mail-facts-ed-word-add');
+      expect(html).toContain('Your server cannot read a one-word answer yet, or ask you when an email does not say. Update Recued on it, then open this form again.');
+    };
+    await older(); await older();
+    const h = await open({}, { listDishes: asked });
+    for (let again = 0; again < 2; again += 1) {
+      expect(h.html()).toContain('ed:ask-owner'); expect(h.html()).toContain('mail-facts-ed-word-add'); expect(h.html()).not.toContain('Your server cannot');
+      h.view.openAddress([]); h.view.openAddress(['mtpl_1']); await h.view.refresh();
+    }
+    expect(asked, 'a yes is kept').toHaveBeenCalledTimes(3);
+  });
+
+  it('is offered in the page that said no, as soon as the server is updated and the form opens again', async () => {
+    let limits: { one_word_answers?: true } = {};
+    const h = await open({}, { listDishes: async () => ({ dishes: [], automation_limits: limits }) });
+    expect(h.html()).toContain('Your server cannot');
+    limits = { one_word_answers: true };
+    h.view.openAddress([]); h.view.openAddress(['mtpl_1']); await h.view.refresh();
+    expect(h.html()).toContain('ed:ask-owner'); expect(h.html()).not.toContain('Your server cannot');
+  });
+
+  it('opens without it when the server does not answer, says so, and keeps what a template already has', async () => {
+    const offline = { listDishes: async () => { throw new Error('offline'); } };
+    const plain = (await open({}, offline)).html();
+    expect(plain).toContain('What it reads'); expect(plain).not.toContain('ed:ask-owner'); expect(plain).not.toContain('Your server cannot');
+    expect(plain).toContain('Recued could not check whether your server can read a one-word answer. Open this form again to try once more.');
+    expect((await open({ ask_owner: 'answer' }, offline)).html()).toMatch(/<option value="answer" selected>Answer</u);
+    expect((await open({ rules: WORDS }, offline)).html()).toContain('ed:ask-owner');
+  });
+
+  it('says nothing about the server while it is still being asked', async () => {
+    const h = harness({ readEmail: async () => reply, listTemplates: async () => ({ templates: [] }), listTypes: async () => ({ types: [ANSWERS] }), listDishes: () => new Promise(() => undefined) });
+    await h.view.refresh();
+    void h.view.openFromEmail({ slug: 'work', record_id: 'mail:1' });
+    h.view.handleChange(el(field('ed:type'), 'custom_answers'));
+    expect(h.html()).toContain('What it reads');
+    expect(h.html()).not.toMatch(/Your server cannot|could not check|ed:ask-owner/u);
+  });
+
+  it('keeps the question and the words through an edit, changes one answer’s words, and the sentence follows', async () => {
+    const updateTemplate = vi.fn(async (args: { definition?: MailTemplateDefinition }) => ({ template: template({ ...args.definition }) }));
+    const h = await open({ ask_owner: 'answer', rules: WORDS }, { updateTemplate });
+    expect(h.view.hasUnsavedChanges()).toBe(false);
+    expect(h.html()).toMatch(/ed:word:0:approved"[^>]*value="Approved, Yes"/u);
+    const said = { textContent: '', parentElement: { hidden: false } };
+    const typed = { ...el(field('ed:word:0:not_now'), 'Later， Not now'), closest: () => ({ querySelector: () => said }) } as unknown as HTMLElement;
+    expect(h.view.handleInput(typed)).toBe(true);
+    expect(said.textContent).toBe('Please reply with one word: Approved or Later.');
+    h.act('mail-facts-ed-save');
+    await vi.waitFor(() => expect(updateTemplate).toHaveBeenCalled());
+    expect(updateTemplate.mock.calls[0]![0].definition).toMatchObject({
+      ask_owner: 'answer',
+      rules: [{ find: { cases: [
+        { word: 'Approved', value: 'approved' }, { word: 'Yes', value: 'approved' }, { word: 'Later', value: 'not_now' }, { word: 'Not now', value: 'not_now' },
+      ] } }],
+    });
+  });
+
+  it('copies the sentence, and says so when the browser does not let it', async () => {
+    const h = await open({ ask_owner: 'answer', rules: WORDS });
+    const press = (writeText?: (text: string) => Promise<void>) => {
+      const button = {
+        ...el({ 'data-index': '0' }), textContent: 'Copy', setAttribute: vi.fn(),
+        ownerDocument: { defaultView: { navigator: writeText === undefined ? {} : { clipboard: { writeText } } } },
+      };
+      h.view.handleAction('mail-facts-ed-copy-sentence', button as unknown as HTMLElement);
+      return button;
+    };
+    const writeText = vi.fn(async () => undefined);
+    const copied = press(writeText);
+    await vi.waitFor(() => expect(copied.textContent).toBe('Copied'));
+    expect(writeText).toHaveBeenCalledWith('Please reply with only one of these: Approved or Not now.');
+    const refused = press();
+    await vi.waitFor(() => expect(refused.textContent).toBe('Select it and copy it by hand'));
+  });
+
+  it('takes the question back, and leaves it behind with the rule when the kind of email has no such value', async () => {
+    const h = await open({ ask_owner: 'answer', rules: WORDS });
+    h.view.handleChange(el(field('ed:ask-owner'), ''));
+    expect(h.html()).toMatch(/<option value="" selected>nothing</u);
+    h.view.handleChange(el(field('ed:ask-owner'), 'answer'));
+    h.view.handleChange(el(field('ed:type'), 'shipment'));
+    h.act('mail-facts-ed-type-confirm');
+    expect(h.html()).not.toContain('data-one-word-sentence');
+    expect(h.html()).toMatch(/ed:ask-owner"[^>]*>\s*<option value="" selected>nothing</u);
+  });
+
+  it('a preview says which emails the owner would be asked about', async () => {
+    const h = await open({ ask_owner: 'answer', rules: WORDS }, {
+      previewTemplate: async () => ({ recent: [], scanned: 1, source: {
+        outcome: 'entered', read: 'provider', facts: [{ variables: { answered_email: 'a@b' }, passes: {}, data: null, missing: ['answer'], complete: false }],
+      } } as unknown as MailTemplatePreviewResult),
+    });
+    h.act('mail-facts-ed-preview');
+    await vi.waitFor(() => expect(h.html()).toContain('It does not say: Answer. Recued asks you about a new answer like this.'));
   });
 });
 
@@ -1092,7 +1276,7 @@ describe('another kind of email for a new template (§6.1)', () => {
     };
     add('1Z999AA10123456784', 'tracking_number');
     add('UPS', 'merchant');
-    add('UPS Update: Delivered', 'state', 'delivered');
+    add('Delivered', 'state', 'delivered');
     // A data field fits every kind.
     h.act('mail-facts-ed-pick', { 'data-pick': h.pickIndex('1Z999AA10123456784') });
     h.view.handleInput(el({ [MAIL_FACTS_FIELD_ATTR]: 'ed:pick-data' }, 'reference'));

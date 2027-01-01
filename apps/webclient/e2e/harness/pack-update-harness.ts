@@ -139,7 +139,7 @@ const root = document.querySelector<HTMLElement>('#root')!;
 mountPacksPanel({ host: root,document,initialSlug: slug,runList: async () => ({ packs: scenario === 'restore-catalog-unavailable' ? [] : [entry()],installed_versions: [{ slug,version: read().view.installed_version ?? 1 }] }),packUpdateCaller: caller,packUpdateRegressionCaller: savedTests,
   ...(scenario === 'restore-missing-manifest' || scenario === 'restore-catalog-unavailable' ? { runResolvePack: async () => {
     const state = read(); state.catalog_reads = (state.catalog_reads ?? 0) + 1; write(state);
-    return { manifest: null,failure: { code: 'unresolved' as const,message: 'Catalog unavailable' } };
+    return { manifest: null,failure: { code: 'fetch_error' as const,message: 'Catalog unavailable' } };
   } } : {}),
   runInstallPreview: async () => ({ resolved: true,will_enable: [],hidden_count: 2,update_tests: { managed: read().view.managed,manifest_hash: hash } }),
   runInstall: async args => {

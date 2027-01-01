@@ -223,20 +223,83 @@ const renderFooter = (tz_label: string | null, trust_footer?: string | null): st
   return `<div class="rcp-footer">${trustLine}Powered by Recued${timezone}</div>`;
 };
 
-/** A fixed page for expired and revoked links, independent of endpoint data. `newer_link` is for the client whose link it
- *  was, once a reminder has brought them another (2026-12-24). */
-export const renderReceptionLinkUnavailableHtml = (newer_link = false): string => `${renderHead('Link unavailable')}
+/** A fixed page with nothing of the endpoint on it. */
+const renderNotice = (title: string, heading: string, sentences: readonly (string | false)[]): string => `${renderHead(title)}
 <body>
 <main class="rcp-shell">
 <div class="rcp-card">
-<h1 class="rcp-name">This link is unavailable</h1>
-<p class="rcp-tagline">${newer_link ? 'A newer email has the link that works now.' : 'Ask the sender for a new link.'}</p>
+<h1 class="rcp-name">${heading}</h1>
+<p class="rcp-tagline">${sentences.filter(Boolean).join(' ')}</p>
 ${renderFooter(null)}
 </div>
 </main>
 </body>
 </html>
 `;
+
+/** They had filled something in and sent it, and nobody has read it. "Just now": reloading the page that thanked them sends
+ *  the same once more, and the first one did arrive. */
+const NOT_ARRIVED = 'What you sent just now did not arrive.';
+
+/** For expired and revoked links. `newer_link` is for the client whose link it was, once a reminder has brought them another
+ *  (2026-12-24). */
+export const renderReceptionLinkUnavailableHtml = (newer_link = false, sent = false): string =>
+  renderNotice('Link unavailable', 'This link is unavailable', [
+    sent && NOT_ARRIVED,
+    newer_link ? 'A newer email has the link that works now.' : 'Ask the sender for a new link.',
+  ]);
+
+/** For somebody who is refused before anything answers their link.
+ *
+ *  ⛔ A wrong link reads the same whatever is wrong with it: cut off, switched off or made up. Which links there are is
+ *  nobody's business (§ A.11 T-8). */
+export const renderReceptionRefusedHtml = (status: number, sent: boolean): string => {
+  if (status >= 500) {
+    return renderNotice('Closed for the moment', 'Closed for the moment', [
+      sent ? `${NOT_ARRIVED} Please open the page again later, and send it once more.` : 'Please come back later.',
+      'If it can’t wait, get in touch another way.',
+    ]);
+  }
+  if (status === 403) {
+    return renderNotice('Not available', 'You can’t use this page', [
+      sent && NOT_ARRIVED,
+      'This page doesn’t accept visits from your internet connection. If that is a mistake, get in touch another way.',
+    ]);
+  }
+  return renderNotice('Link not working', 'This link doesn’t work', [
+    sent ? `${NOT_ARRIVED} Ask the sender for a new link.`
+      : 'Part of it may be missing. Open it again from where you got it, or ask the sender for a new link.',
+  ]);
+};
+
+/** "a minute", "12 minutes", "an hour", "5 hours": never less than it is. */
+const waitText = (seconds: number): string => {
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return minutes <= 1 ? 'a minute' : `${minutes} minutes`;
+  const hours = Math.ceil(minutes / 60);
+  return hours === 1 ? 'an hour' : `${hours} hours`;
+};
+
+export interface ReceptionTryLater {
+  readonly seconds: number;
+  readonly sent: boolean;
+  /** The link has had its visits for the day, from everybody together. */
+  readonly day: boolean;
+}
+
+/** For somebody who came more often than a limit allows.
+ *
+ *  A browser sends a form again when its page is reloaded, with all they typed. But a form is out of date 30 minutes after it was
+ *  opened, and then reloading only says so again and again. So after a longer wait they open the page anew. */
+export const renderReceptionTryLaterHtml = ({ seconds, sent, day }: ReceptionTryLater): string => {
+  const wait = waitText(seconds);
+  return renderNotice('Try again later', `Please try again in ${wait}`, [
+    sent && NOT_ARRIVED,
+    day ? 'This link has had too many visits today.' : 'There were too many visits from your internet connection.',
+    sent && (seconds <= 600 ? `Reload this page in ${wait}, and your browser sends it again.` : `Open the page again in ${wait}, and send it once more.`),
+    day && 'If it can’t wait, get in touch another way.',
+  ]);
+};
 
 /** Render the substrate placeholder body. Wrapped in the same shell as
  *  the configured render so the configured vs unconfigured surfaces

@@ -489,26 +489,43 @@ describe('POST /auth/pair bounds failed attempts', () => {
     db.close();
   });
 
-  const post = (code: string, instanceId: string) =>
+  /** Through a proxy on this computer, which names `visitor`, or nobody. */
+  const post = (code: string, visitor?: string) =>
     fetch(`http://127.0.0.1:${server!.port}/auth/pair`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, clientKind: 'webclient', instanceId }),
+      headers: { 'Content-Type': 'application/json', ...(visitor === undefined ? {} : { 'X-Forwarded-For': visitor }) },
+      body: JSON.stringify({ code, clientKind: 'webclient', instanceId: `device of ${visitor}` }),
     });
 
   it('refuses a source past its limit without checking, even the right code, until the cooldown ends', async () => {
     const real = pairing.refreshCode();
     for (let i = 0; i < 10; i += 1) {
-      expect((await post('ZZZZZZZZ', 'guesser')).status).toBe(401);
+      expect((await post('ZZZZZZZZ', '203.0.113.9')).status).toBe(401);
     }
-    const refused = await post('ZZZZZZZZ', 'guesser');
+    // Writing oneself another name in front of the proxy's does not help.
+    const refused = await post('ZZZZZZZZ', '192.0.2.1, 203.0.113.9');
     expect(refused.status).toBe(429);
     expect(refused.headers.get('retry-after')).toBe('60');
     expect(((await refused.json()) as { error: { code: string } }).error.code).toBe('too_many_attempts');
     // Not checked — so not used up either.
-    expect((await post(real, 'owner-device')).status).toBe(429);
+    expect((await post(real, '203.0.113.9')).status).toBe(429);
 
     clock += 61_000;
-    expect((await post(real, 'owner-device')).status).toBe(200);
+    expect((await post(real, '203.0.113.9')).status).toBe(200);
+  });
+
+  it('behind the same proxy, the owner gets in while a stranger guesses', async () => {
+    clock += 61_000;
+    for (let i = 0; i < 11; i += 1) await post('ZZZZZZZZ', '203.0.113.9');
+    expect((await post(pairing.refreshCode(), '198.51.100.22')).status).toBe(200);
+  });
+
+  it('a proxy that names nobody is not refused for one stranger, only past the limit for all together', async () => {
+    clock += 61_000;
+    for (let i = 0; i < 20; i += 1) expect((await post('ZZZZZZZZ')).status).toBe(401);
+    expect((await post(pairing.refreshCode())).status).toBe(200);
+    for (let i = 20; i < 60; i += 1) expect((await post('ZZZZZZZZ')).status).toBe(401);
+    expect((await post('ZZZZZZZZ')).status).toBe(429);
+    expect((await post(pairing.refreshCode(), '198.51.100.22')).status).toBe(429);
   });
 });

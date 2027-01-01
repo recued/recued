@@ -92,6 +92,7 @@ export const shopifyStoreOrderRead = (node: unknown): ShopifyStoreOrderRead | nu
       order_id: node.id, name: node.name.trim(),
       paid: financial === 'PAID' || financial === 'PARTIALLY_REFUNDED',
       fulfilled: fulfilment === 'FULFILLED', delivered: false,
+      ...(fulfilment === 'FULFILLMENT_NOT_REQUIRED' ? { nothing_to_send: true } : {}),
       cancelled: financial === 'VOIDED', refunded: financial === 'REFUNDED',
       ...(total !== undefined ? { total } : {}),
     },

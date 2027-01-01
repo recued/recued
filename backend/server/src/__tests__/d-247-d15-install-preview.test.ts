@@ -134,6 +134,14 @@ describe('D-247 D15.1 — what a recipe may do', () => {
     expect(risk([op('core.mail.get'), op('{{config.op}}')])).toBeNull();
   });
 
+  it('D-437 — counts what an import saves with, which none of its steps says', () => {
+    const imports = (save?: string) => ({ output: { sidebar: [], import: { rows: '{{step.s}}', next: null, ...(save !== undefined ? { save } : {}) } } });
+    const reads = [op('recued-core.shed.list')];
+    expect(risk(reads, imports('recued-core.shed.add'))).toBe('write');
+    expect(risk(reads, imports('somebody.else.unheard'))).toBeNull();
+    expect(risk(reads, imports())).toBe('read');
+  });
+
   it('goes by the action a step calls, not by the catalog that holds it', () => {
     const call = (operation: unknown) => ({ id: 's', ingredient: 'shed', input: { operation, args: {} } });
     expect(risk([call('list')])).toBe('read');

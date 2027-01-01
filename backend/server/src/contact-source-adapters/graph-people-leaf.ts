@@ -72,10 +72,8 @@ import {
   profileCatalogSlugs,
 } from '@recued/contracts';
 
-import {
-  runSourceMirrorFetch,
-  type SourceMirrorFetchDeps,
-} from '../source-mirror/fetch.js';
+import type { SourceMirrorFetchDeps } from '../source-mirror/fetch.js';
+import { fetchWholeList } from '../source-mirror/whole-list.js';
 import type {
   ContactSourceListFn,
   ContactSourceListOutcome,
@@ -368,7 +366,7 @@ export const createGraphPeopleLeaf = (deps: GraphPeopleLeafDeps): ContactSourceL
       };
     }
 
-    const outcome = await runSourceMirrorFetch(deps.fetchDeps, {
+    const outcome = await fetchWholeList(deps.fetchDeps, {
       connection_name,
       manifest,
       catalogSlug,
@@ -409,6 +407,7 @@ export const createGraphPeopleLeaf = (deps: GraphPeopleLeafDeps): ContactSourceL
       // thing — reading that as complete would tear the linkage off every contact
       // past the first page. Fail-closed: no proof ⇒ no disconnects.
       complete: outcome.complete,
+      ...(outcome.pages === undefined ? {} : { requests: outcome.pages }),
     };
   };
 };

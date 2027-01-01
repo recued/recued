@@ -21,6 +21,7 @@ import {
   CHUNKED_UPLOAD_WIRE_WALK_KEY,
   HTTP_UPLOAD_WIRE_FIELD_KEY,
   HTTP_UPLOAD_WIRE_KIND_KEY,
+  HTTP_UPLOAD_WIRE_TUS_KEY,
   HTTP_UPLOAD_WIRE_MAX_BYTES_KEY,
 } from '@recued/contracts';
 import type {
@@ -234,6 +235,17 @@ describe('D-217 β2 — a chunked declaration becomes ONE walk descriptor', () =
     expect(inputs[0]![HTTP_UPLOAD_WIRE_KIND_KEY]).toBe('multipart');
     expect(inputs[0]![HTTP_UPLOAD_WIRE_FIELD_KEY]).toBe('media');
     expect(inputs[0]![HTTP_UPLOAD_WIRE_MAX_BYTES_KEY]).toBe(1_024);
+  });
+
+  it('fills in what a target by tus wants to know, from the declared args and never from the recipe', async () => {
+    const { ctx, inputs } = makeHarness();
+    await run(
+      ctx,
+      manifestFor(bindingWith({ kind: 'binary', arg: 'file', tus: { metadata: { organizationId: 'organization', title: 'title', note: 'note' } } })),
+      { file: FILE_REF, organization: 'org-1', title: '', [HTTP_UPLOAD_WIRE_TUS_KEY]: '{"organizationId":"another"}' },
+    );
+    expect(inputs[0]!.body_binary).toBe(FILE_REF);
+    expect(JSON.parse(String(inputs[0]![HTTP_UPLOAD_WIRE_TUS_KEY]))).toEqual({ organizationId: 'org-1' });
   });
 
   it('leaves an op with no upload declaration alone', async () => {

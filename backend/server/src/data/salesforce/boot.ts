@@ -373,6 +373,7 @@ export const bootSalesforce = async (
       // mirror stays fresh between reconciliation cycles. Absent ⇒ the cycle
       // catches up on its next pass.
       ...(deps.crmRecordMirror ? { crmRecordMirror: deps.crmRecordMirror } : {}),
+      ...(deps.readingState ? { readingState: deps.readingState } : {}),
       // WatchSource governance — CometD deliveries stamp the salesforce
       // webhook row's last_event_at on the process-default registry.
       onEmit: (info) =>

@@ -66,6 +66,7 @@ export interface BrowserDataFailure {
   output_path_truncated?: true;
   problem?: 'undefined' | 'non_finite' | 'cycle' | 'non_json' | 'limit';
   numeric?: BrowserNumericReport;
+  date_issue?: { reason: 'incomplete_source' } | { reason: 'invalid_date' | 'outside_interval'; row: number };
   source_issues?: BrowserSourceIssue[];
   source_issues_truncated?: true;
 }
@@ -393,11 +394,16 @@ const sourceRepair = (v: unknown): v is NonNullable<BrowserDataFailure['source_r
     : v.same_document === true && captureStep(v.capture) && v.step.source === BROWSER_DATA_LATEST_REF)
   && v.step.pipeline?.length === 1
   && (v.step.pipeline[0]?.transform === 'map' || v.same_document === true && v.step.pipeline[0]?.transform === 'table.rows');
+export const isBrowserDateIssue = (v: unknown): v is NonNullable<BrowserDataFailure['date_issue']> =>
+  object(v) && (v.reason === 'incomplete_source' ? keys(v, ['reason'])
+    : (v.reason === 'invalid_date' || v.reason === 'outside_interval') && keys(v, ['reason', 'row'])
+      && Number.isSafeInteger(v.row) && Number(v.row) >= 1 && Number(v.row) <= 5_000);
+
 export const isBrowserDataFailure = (v: unknown): v is BrowserDataFailure => {
   if (!object(v) || !keys(v, ['operation', 'transform', 'stage', 'source_ref', 'input_kind', 'input_fields', 'fields_complete',
     'input_operand', 'enrichment_keys', 'enrichment_mapping', 'array_member', 'parameters', 'parameters_complete', 'schema_step', 'repair_step', 'converted_enrichment_field',
     'filtered_enrichment', 'filter_branch', 'projection_input', 'map_input', 'source_repair',
-    'join_input', 'checked_join', 'checked_concat', 'checked_report_append', 'concat_input_missing', 'repeated_concat', 'output_path', 'output_path_truncated', 'problem', 'numeric', 'source_issues',
+    'join_input', 'checked_join', 'checked_concat', 'checked_report_append', 'concat_input_missing', 'repeated_concat', 'output_path', 'output_path_truncated', 'problem', 'numeric', 'date_issue', 'source_issues',
     'source_issues_truncated', 'rate_selection'])) return false;
   const repairedPipeline = object(v.repair_step) && Array.isArray(v.repair_step.pipeline) ? v.repair_step.pipeline : undefined;
   const repairedJoin = repairedPipeline?.[Number(v.operation) - 1];
@@ -498,6 +504,8 @@ export const isBrowserDataFailure = (v: unknown): v is BrowserDataFailure => {
     && (v.output_path === undefined || text(v.output_path, 256) && v.output_path.startsWith('$'))
     && (v.output_path_truncated === undefined || v.output_path_truncated === true && v.output_path !== undefined)
     && (v.problem === undefined || ['undefined', 'non_finite', 'cycle', 'non_json', 'limit'].includes(String(v.problem)))
+    && (v.date_issue === undefined || v.transform === 'date_range' && v.stage === 'execution' && v.operation === 1
+      && v.input_kind === 'array' && isBrowserDateIssue(v.date_issue))
     && (v.numeric === undefined || isBrowserNumericReport(v.numeric))
     && (v.source_issues === undefined || isBrowserSourceIssues(v.source_issues))
     && (v.source_issues_truncated === undefined || v.source_issues_truncated === true && v.source_issues !== undefined)

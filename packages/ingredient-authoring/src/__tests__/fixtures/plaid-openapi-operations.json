@@ -28,15 +28,15 @@
       }
     },
     "official_operation_count": 331,
-    "admitted_official_operation_count": 301,
-    "admitted_catalog_operation_count": 303,
-    "exclusion_count": 30,
+    "admitted_official_operation_count": 296,
+    "admitted_catalog_operation_count": 298,
+    "exclusion_count": 35,
     "compatibility_catalog_operation_count": 27,
     "compatibility_official_operation_count": 25,
-    "generated_official_operation_count": 276,
-    "root_feature_operation_count": 73,
-    "root_operation_count": 100,
-    "leaf_operation_count": 203,
+    "generated_official_operation_count": 271,
+    "root_feature_operation_count": 72,
+    "root_operation_count": 99,
+    "leaf_operation_count": 199,
     "official_method_counts": {
       "GET": 4,
       "POST": 326,
@@ -44,7 +44,7 @@
     },
     "admitted_method_counts": {
       "GET": 4,
-      "POST": 296,
+      "POST": 291,
       "PUT": 1
     },
     "official_deprecated_operation_count": 17,
@@ -60,45 +60,46 @@
     "exclusion_counts": {
       "hidden_from_public_docs": 5,
       "post_binary_capture_unsupported": 8,
-      "provider_deprecated": 17
+      "provider_deprecated": 17,
+      "provider_withdrawn": 5
     },
     "pack_operation_counts": {
-      "plaid": 100,
-      "plaid-core-link-items": 23,
+      "plaid": 99,
+      "plaid-core-link-items": 22,
       "plaid-transactions-investments": 8,
-      "plaid-credit-reports": 33,
+      "plaid-credit-reports": 32,
       "plaid-risk-identity": 35,
       "plaid-transfers-ledger": 31,
       "plaid-payment-rails": 45,
-      "plaid-platform-partners": 11,
-      "plaid-sandbox": 17
+      "plaid-platform-partners": 10,
+      "plaid-sandbox": 16
     },
     "composition_bytes": {
-      "plaid": 223845,
-      "plaid-core-link-items": 40384,
+      "plaid": 222193,
+      "plaid-core-link-items": 39330,
       "plaid-transactions-investments": 17872,
-      "plaid-credit-reports": 59500,
+      "plaid-credit-reports": 57713,
       "plaid-risk-identity": 53427,
       "plaid-transfers-ledger": 54714,
-      "plaid-payment-rails": 80709,
-      "plaid-platform-partners": 14002,
-      "plaid-sandbox": 27681
+      "plaid-payment-rails": 80547,
+      "plaid-platform-partners": 12176,
+      "plaid-sandbox": 26592
     },
     "risk_counts": {
-      "admin": 85,
+      "admin": 82,
       "destructive": 35,
-      "read": 155,
+      "read": 153,
       "write": 28
     },
     "approval_counts": {
-      "always": 140,
+      "always": 137,
       "ask": 8,
-      "never": 155
+      "never": 153
     },
     "idempotency_counts": {
       "idempotent": 14,
-      "non_idempotent": 134,
-      "safe": 155
+      "non_idempotent": 131,
+      "safe": 153
     },
     "binary_capture": {
       "operation_count": 0,
@@ -177,8 +178,8 @@
       "static_version_header": {
         "Plaid-Version": "2020-09-14"
       },
-      "closed_new_request_schemas": 264,
-      "empty_json_body_contracts": 299
+      "closed_new_request_schemas": 260,
+      "empty_json_body_contracts": 294
     },
     "compatibility": {
       "operation_sha256": "3d28899f02334ca8a4615d83a9a7401c7d7c201bf10268aec71e2fc21392ffc8",
@@ -289,7 +290,6 @@
         "POST /payment_initiation/consent/revoke",
         "PUT /fdx/consents/{consentId}/revocation",
         "POST /sandbox/item/application/seed",
-        "POST /link_delivery/create",
         "POST /cra/loans/applications/register",
         "POST /issues/subscribe",
         "POST /transfer/intent/create",
@@ -885,7 +885,6 @@
       "POST /beta/partner/customer/v1/enable",
       "POST /beta/partner/customer/v1/get",
       "POST /beta/partner/customer/v1/update",
-      "POST /beta/transactions/v1/enhance",
       "POST /cashflow_report/get",
       "POST /cashflow_report/insights/get",
       "POST /cashflow_report/transactions/get",
@@ -1041,7 +1040,6 @@
       "POST /credit/audit_copy_token/remove",
       "POST /credit/audit_copy_token/update",
       "POST /credit/bank_income/get",
-      "POST /credit/bank_income/webhook/update",
       "POST /credit/bank_statements/uploads/get",
       "POST /credit/employment/get",
       "POST /credit/freddie_mac/reports/get",
@@ -1080,7 +1078,6 @@
       "POST /liabilities/get",
       "POST /link/token/create",
       "POST /link/token/get",
-      "POST /link_delivery/create",
       "POST /network/status/get",
       "POST /oauth/introspect",
       "POST /oauth/revoke",
@@ -1195,7 +1192,7 @@
       {
         "severity": "high",
         "finding": "The previous Plaid pack exposed 27 catalog operations over 25 official routes and carried no immutable OpenAPI pin.",
-        "resolution": "Preserve all established catalog contracts, add 8 bounded feature packs, and cover 301 of 331 official routes from one immutable source."
+        "resolution": "Preserve all established catalog contracts, add 8 bounded feature packs, and cover 296 of 331 official routes from one immutable source."
       },
       {
         "severity": "high",
@@ -1215,7 +1212,7 @@
       {
         "severity": "high",
         "finding": "The public OpenAPI contains deprecated routes and x-hidden-from-docs intent-only routes, including an inbound FDX notification receiver.",
-        "resolution": "Exclude all 30 deprecated or hidden operations with an exact census instead of presenting them as public outbound capabilities."
+        "resolution": "Exclude all 35 withdrawn, deprecated, hidden or unsupported operations with an exact census instead of presenting them as public outbound capabilities."
       },
       {
         "severity": "high",
@@ -1259,7 +1256,7 @@
       }
     ],
     "official_operation_ids_sha256": "7ad855255f528d863880ea6349d48beec3899a006997e6936ffd87d6b018a889",
-    "generated_operation_ids_sha256": "fda7fc0ec0ec3a7e2e0bfab1adaeea9e10b46086f0294cf221310e9b3e4ce084"
+    "generated_operation_ids_sha256": "1e76075da9f577d60c084ed24235c36b63c3541502532e269041d3b06d4cbffb"
   },
   "official_operations": [
     {
@@ -2326,13 +2323,11 @@
       "success_media": [
         "application/json"
       ],
-      "selected": true,
-      "catalog_operation_count": 1,
-      "packs": [
-        "plaid-platform-partners"
-      ],
-      "exclusion_category": null,
-      "exclusion_reason": null
+      "selected": false,
+      "catalog_operation_count": 0,
+      "packs": [],
+      "exclusion_category": "provider_withdrawn",
+      "exclusion_reason": "Plaid retired this route after the pin. See plaid-openapi CHANGELOG and the bank income webhook notice in 2020-09-14.yml."
     },
     {
       "key": "POST /business_verification/create",
@@ -3102,13 +3097,11 @@
       "success_media": [
         "application/json"
       ],
-      "selected": true,
-      "catalog_operation_count": 1,
-      "packs": [
-        "plaid-credit-reports"
-      ],
-      "exclusion_category": null,
-      "exclusion_reason": null
+      "selected": false,
+      "catalog_operation_count": 0,
+      "packs": [],
+      "exclusion_category": "provider_withdrawn",
+      "exclusion_reason": "Plaid retired this route after the pin. See plaid-openapi CHANGELOG and the bank income webhook notice in 2020-09-14.yml."
     },
     {
       "key": "POST /credit/bank_statements/uploads/get",
@@ -4500,13 +4493,11 @@
       "success_media": [
         "application/json"
       ],
-      "selected": true,
-      "catalog_operation_count": 1,
-      "packs": [
-        "plaid"
-      ],
-      "exclusion_category": null,
-      "exclusion_reason": null
+      "selected": false,
+      "catalog_operation_count": 0,
+      "packs": [],
+      "exclusion_category": "provider_withdrawn",
+      "exclusion_reason": "Plaid retired this route after the pin. See plaid-openapi CHANGELOG and the bank income webhook notice in 2020-09-14.yml."
     },
     {
       "key": "POST /link_delivery/get",
@@ -4522,13 +4513,11 @@
       "success_media": [
         "application/json"
       ],
-      "selected": true,
-      "catalog_operation_count": 1,
-      "packs": [
-        "plaid-core-link-items"
-      ],
-      "exclusion_category": null,
-      "exclusion_reason": null
+      "selected": false,
+      "catalog_operation_count": 0,
+      "packs": [],
+      "exclusion_category": "provider_withdrawn",
+      "exclusion_reason": "Plaid retired this route after the pin. See plaid-openapi CHANGELOG and the bank income webhook notice in 2020-09-14.yml."
     },
     {
       "key": "POST /network/status/get",
@@ -6158,13 +6147,11 @@
       "success_media": [
         "application/json"
       ],
-      "selected": true,
-      "catalog_operation_count": 1,
-      "packs": [
-        "plaid-sandbox"
-      ],
-      "exclusion_category": null,
-      "exclusion_reason": null
+      "selected": false,
+      "catalog_operation_count": 0,
+      "packs": [],
+      "exclusion_category": "provider_withdrawn",
+      "exclusion_reason": "Plaid retired this route after the pin. See plaid-openapi CHANGELOG and the bank income webhook notice in 2020-09-14.yml."
     },
     {
       "key": "POST /sandbox/transfer/simulate",
@@ -13010,70 +12997,6 @@
       "manual_pagination": false
     },
     {
-      "official_key": "POST /beta/transactions/v1/enhance",
-      "official_operation_id": "transactionsEnhance",
-      "pack": "plaid-platform-partners",
-      "op": "plaid_api.transactions_enhance",
-      "method": "POST",
-      "path": "/beta/transactions/v1/enhance",
-      "wire_path": "/beta/transactions/v1/enhance",
-      "compatibility": false,
-      "beta": true,
-      "security": [
-        [
-          "clientId",
-          "plaidVersion",
-          "secret"
-        ]
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "binary_capture": false,
-      "omitted_inputs": [
-        {
-          "field": "body.client_id",
-          "reason": "connection_owned_credential_omitted"
-        },
-        {
-          "field": "body.secret",
-          "reason": "connection_owned_credential_omitted"
-        }
-      ],
-      "required_body_fields": [
-        "account_type",
-        "transactions"
-      ],
-      "sensitive_request_field_count": 2,
-      "sensitive_request_fields_sample": [
-        "client_id",
-        "secret"
-      ],
-      "sensitive_request_fields_sha256": "b686154fb11156d7f1cb219f13057a893b00cbc8bb2a92c9141aa7ce992b60b4",
-      "sensitive_response_field_count": 2,
-      "sensitive_response_fields_sample": [
-        "enhanced_transactions[].enhancements.counterparties[].phone_number",
-        "enhanced_transactions[].enhancements.location.address"
-      ],
-      "sensitive_response_fields_sha256": "062ce0fffe4cdd4a40da4bd84218dd8e88b1425863baff7f9599c3f1518cd60c",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "arg_keys": [
-        "body.account_type",
-        "body.transactions"
-      ],
-      "result_path": "enhanced_transactions",
-      "pagination": null,
-      "pagination_signal": false,
-      "manual_pagination": false
-    },
-    {
       "official_key": "POST /cashflow_report/get",
       "official_operation_id": "cashflowReportGet",
       "pack": "plaid-transactions-investments",
@@ -14694,69 +14617,6 @@
         "body.options"
       ],
       "result_path": "bank_income",
-      "pagination": null,
-      "pagination_signal": false,
-      "manual_pagination": false
-    },
-    {
-      "official_key": "POST /credit/bank_income/webhook/update",
-      "official_operation_id": "creditBankIncomeWebhookUpdate",
-      "pack": "plaid-credit-reports",
-      "op": "plaid_api.credit_bank_income_webhook_update",
-      "method": "POST",
-      "path": "/credit/bank_income/webhook/update",
-      "wire_path": "/credit/bank_income/webhook/update",
-      "compatibility": false,
-      "beta": false,
-      "security": [
-        [
-          "clientId",
-          "plaidVersion",
-          "secret"
-        ]
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "binary_capture": false,
-      "omitted_inputs": [
-        {
-          "field": "body.client_id",
-          "reason": "connection_owned_credential_omitted"
-        },
-        {
-          "field": "body.secret",
-          "reason": "connection_owned_credential_omitted"
-        }
-      ],
-      "required_body_fields": [
-        "user_token",
-        "enable_webhooks"
-      ],
-      "sensitive_request_field_count": 3,
-      "sensitive_request_fields_sample": [
-        "client_id",
-        "secret",
-        "user_token"
-      ],
-      "sensitive_request_fields_sha256": "4cf6b4566f7b523c0dedf8a8baf5d0b6ff50cb92c18650975768bee7c0146bef",
-      "sensitive_response_field_count": 0,
-      "sensitive_response_fields_sample": [],
-      "sensitive_response_fields_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "arg_keys": [
-        "body.user_token",
-        "body.user_id",
-        "body.enable_webhooks"
-      ],
-      "result_path": null,
       "pagination": null,
       "pagination_signal": false,
       "manual_pagination": false
@@ -17137,127 +16997,6 @@
       "idempotency": "non_idempotent",
       "arg_keys": [
         "body.link_correlation_id"
-      ],
-      "result_path": null,
-      "pagination": null,
-      "pagination_signal": false,
-      "manual_pagination": false
-    },
-    {
-      "official_key": "POST /link_delivery/create",
-      "official_operation_id": "linkDeliveryCreate",
-      "pack": "plaid",
-      "op": "plaid_api.link_delivery_create",
-      "method": "POST",
-      "path": "/link_delivery/create",
-      "wire_path": "/link_delivery/create",
-      "compatibility": false,
-      "beta": false,
-      "security": [
-        [
-          "clientId",
-          "plaidVersion",
-          "secret"
-        ]
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "binary_capture": false,
-      "omitted_inputs": [
-        {
-          "field": "body.client_id",
-          "reason": "connection_owned_credential_omitted"
-        },
-        {
-          "field": "body.secret",
-          "reason": "connection_owned_credential_omitted"
-        }
-      ],
-      "required_body_fields": [
-        "link_token"
-      ],
-      "sensitive_request_field_count": 4,
-      "sensitive_request_fields_sample": [
-        "client_id",
-        "link_token",
-        "options.recipient.communication_methods[].address",
-        "secret"
-      ],
-      "sensitive_request_fields_sha256": "d1e49886b497756d8433355cdc4a4b4a8af594f17e29a4aacacfeb782794d535",
-      "sensitive_response_field_count": 0,
-      "sensitive_response_fields_sample": [],
-      "sensitive_response_fields_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "arg_keys": [
-        "body.link_token",
-        "body.options"
-      ],
-      "result_path": null,
-      "pagination": null,
-      "pagination_signal": false,
-      "manual_pagination": false
-    },
-    {
-      "official_key": "POST /link_delivery/get",
-      "official_operation_id": "linkDeliveryGet",
-      "pack": "plaid-core-link-items",
-      "op": "plaid_api.link_delivery_get",
-      "method": "POST",
-      "path": "/link_delivery/get",
-      "wire_path": "/link_delivery/get",
-      "compatibility": false,
-      "beta": false,
-      "security": [
-        [
-          "clientId",
-          "plaidVersion",
-          "secret"
-        ]
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "binary_capture": false,
-      "omitted_inputs": [
-        {
-          "field": "body.client_id",
-          "reason": "connection_owned_credential_omitted"
-        },
-        {
-          "field": "body.secret",
-          "reason": "connection_owned_credential_omitted"
-        }
-      ],
-      "required_body_fields": [
-        "link_delivery_session_id"
-      ],
-      "sensitive_request_field_count": 2,
-      "sensitive_request_fields_sample": [
-        "client_id",
-        "secret"
-      ],
-      "sensitive_request_fields_sha256": "b686154fb11156d7f1cb219f13057a893b00cbc8bb2a92c9141aa7ce992b60b4",
-      "sensitive_response_field_count": 0,
-      "sensitive_response_fields_sample": [],
-      "sensitive_response_fields_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "arg_keys": [
-        "body.link_delivery_session_id"
       ],
       "result_path": null,
       "pagination": null,
@@ -21516,61 +21255,6 @@
         "body.failure_reason",
         "body.webhook"
       ],
-      "result_path": null,
-      "pagination": null,
-      "pagination_signal": false,
-      "manual_pagination": false
-    },
-    {
-      "official_key": "POST /sandbox/transfer/repayment/simulate",
-      "official_operation_id": "sandboxTransferRepaymentSimulate",
-      "pack": "plaid-sandbox",
-      "op": "plaid_api.sandbox_transfer_repayment_simulate",
-      "method": "POST",
-      "path": "/sandbox/transfer/repayment/simulate",
-      "wire_path": "/sandbox/transfer/repayment/simulate",
-      "compatibility": false,
-      "beta": false,
-      "security": [
-        [
-          "clientId",
-          "plaidVersion",
-          "secret"
-        ]
-      ],
-      "request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "binary_capture": false,
-      "omitted_inputs": [
-        {
-          "field": "body.client_id",
-          "reason": "connection_owned_credential_omitted"
-        },
-        {
-          "field": "body.secret",
-          "reason": "connection_owned_credential_omitted"
-        }
-      ],
-      "required_body_fields": [],
-      "sensitive_request_field_count": 2,
-      "sensitive_request_fields_sample": [
-        "client_id",
-        "secret"
-      ],
-      "sensitive_request_fields_sha256": "b686154fb11156d7f1cb219f13057a893b00cbc8bb2a92c9141aa7ce992b60b4",
-      "sensitive_response_field_count": 0,
-      "sensitive_response_fields_sample": [],
-      "sensitive_response_fields_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "arg_keys": [],
       "result_path": null,
       "pagination": null,
       "pagination_signal": false,

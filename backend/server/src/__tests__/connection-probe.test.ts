@@ -247,6 +247,19 @@ describe('handleConnectionProbe real health probes', () => {
     expect(health.last_error).toBe('http_status_401');
   });
 
+  it('does not call a reached limit a refused sign-in (D-437 §4.7)', async () => {
+    const api = await probe('api', await enroll('api'), async () =>
+      jsonResponse(403, [{ message: 'TotalRequests Limit exceeded.', errorCode: 'REQUEST_LIMIT_EXCEEDED' }]));
+    expect(api).toMatchObject({ status: 'unknown', last_error: 'http_status_403' });
+    // An MCP server is read by its headers, as a run reads it.
+    const limited = { ...jsonResponse(403), headers: new Headers({ 'retry-after': '60' }) };
+    const server = await enroll('mcp', { subtype: 'sse' });
+    const mcp = await probe('mcp', server, async () => limited);
+    expect(mcp).toMatchObject({ status: 'unreachable', last_error: 'http_status_403' });
+    const denied = await probe('mcp', server, async () => jsonResponse(403));
+    expect(denied).toMatchObject({ status: 'auth_failed', last_error: 'http_status_403' });
+  });
+
   it('binds an auth rejection to the checked row and returns only closed-list correction fields', async () => {
     const name = await enroll('api', {
       name: 'revision-bound-rejection',

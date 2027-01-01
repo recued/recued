@@ -124,6 +124,7 @@ export const mailFactSourceEmail = (
   from_address: msg.from.trim().toLowerCase(),
   from_name: msg.from_name ?? '',
   headers: msg.headers ?? {},
+  ...(msg.in_reply_to !== undefined ? { in_reply_to: msg.in_reply_to } : {}),
   labels: labelsOf(msg),
   relationships,
   attachments: ctx.attachments,

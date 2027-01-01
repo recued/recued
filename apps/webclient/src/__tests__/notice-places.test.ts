@@ -21,6 +21,8 @@ const written = (): Map<string, string[]> => {
     const file = join(entry.parentPath, entry.name);
     const at = relative(SERVER, file);
     if (!entry.isFile() || !/(?<!\.test)\.ts$/u.test(entry.name) || /(?:^|\/)(?:__tests__|dev)\//u.test(at)) continue;
+    // No notice's: the buttons of the list in Settings → Updates, held to the app by `after-update-points-shipped.test.ts`.
+    if (at === 'after-update/points.ts') continue;
     const code = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '').replace(/(?:^|\s)\/\/ .*$/gmu, '');
     for (const [, , place] of code.matchAll(new RegExp(`(['"\`])(#(?:${SURFACES})(?:/(?:\\$\\{[^}]*\\}|[^'"\`\\\\\\s$])*)?)\\1`, 'gu'))) {
       const one = place!.replace(/\$\{[^}]*\}/gu, 'id-1');
@@ -39,7 +41,6 @@ const NOT_A_NOTICES: Readonly<Record<string, string>> = {
   '#data/files/': 'the start of a repair’s address: built below',
   '#data/records/id-1/id-1/id-1/id-1': 'a handed-in document’s: built below',
   '#data/mail/record/': 'the start of an email’s address, in an answer’s sources',
-  '#data/mail/record/id-1/id-1': 'an email’s, in the task made from its reply watch',
   '#data/id-1/record/id-1/id-1': 'an email’s or event’s, in the task made from a reminder',
   '#data/files/record/received/id-1': 'a file’s, in a note or an answer’s sources',
   '#data/files/record/received/id-1/preview': 'a file’s, in a case',

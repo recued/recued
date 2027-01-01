@@ -46,6 +46,7 @@ import type {
 
 import { fnv1aHex } from './_fnv1a.js';
 import {
+  hubSpotChangedAt,
   searchHubSpotObjects,
   type HubSpotSearchDeps,
   type RawHubSpotRecord,
@@ -110,7 +111,7 @@ export class HubSpotContactReconciler implements VendorReconciler {
       },
       this.deps.search,
     )) {
-      const modifiedAt = parseUnixMs(raw.properties.hs_lastmodifieddate);
+      const modifiedAt = hubSpotChangedAt('contacts', raw);
       if (modifiedAt === null) continue;
       yield {
         id: composePlatformRecordTargetId(this.vendor, this.entity, connection.name, String(raw.id)),
@@ -322,7 +323,7 @@ const nullIfEmpty = (raw: string | null | undefined): string | null => {
 const parseUnixMs = (raw: string | null | undefined): number | null => {
   if (raw === null || raw === undefined || raw === '') return null;
   // HubSpot emits ms epoch as a numeric string for native date fields
-  // (`hs_lastmodifieddate`, `notes_last_contacted`); ISO strings appear
+  // (`notes_last_contacted`); ISO strings appear
   // on `createdAt` / `updatedAt` envelope fields. Try numeric first,
   // then fall through to ISO parsing.
   const asInt = Number(raw);

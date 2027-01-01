@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   canonicalFilterableFields,
-  DEFAULT_SEARCH_LIMIT,
   deriveVendorSearchArgs,
   type SearchArgsResult,
 } from '@recued/recipes';
@@ -58,6 +57,15 @@ const pipedriveDealRows = (): EntityFieldRow[] => [
   }),
 ];
 
+const zohoDealRows = (): EntityFieldRow[] => [
+  entityField({ entity: 'deal', field_path: 'id', maps_to: 'id' }),
+  entityField({ entity: 'deal', field_path: 'Deal_Name', maps_to: 'name' }),
+  entityField({ entity: 'deal', field_path: 'Stage', maps_to: 'stage' }),
+  entityField({ entity: 'deal', field_path: 'Stage', maps_to: 'close_state' }),
+  entityField({ entity: 'deal', field_path: 'Account_Name.id', maps_to: 'account_id' }),
+  entityField({ entity: 'deal', field_path: 'Modified_Time', maps_to: 'updated_at', type: 'datetime', date_granularity: 'datetime' }),
+];
+
 // The builder is now selected by the catalog-declared search DIALECT
 // (`SearchStyle`), not the vendor id — `hubspot_search` for the HubSpot
 // filterGroups body, `soql` for Salesforce SOQL.
@@ -69,6 +77,9 @@ const salesforceSearch = (rawArgs: Record<string, unknown>): SearchArgsResult =>
 
 const pipedriveSearch = (rawArgs: Record<string, unknown>): SearchArgsResult =>
   deriveVendorSearchArgs('pipedrive_filter', 'deal', pipedriveDealRows(), rawArgs);
+
+const zohoSearch = (rawArgs: Record<string, unknown>): SearchArgsResult =>
+  deriveVendorSearchArgs('zoho_records', 'deal', zohoDealRows(), rawArgs);
 
 const salesforceRowsWithFieldPath = (
   canonicalField: string,
@@ -121,10 +132,10 @@ describe('deriveVendorSearchArgs - HubSpot search body', () => {
     ]);
   });
 
-  it('uses the default search limit when omitted', () => {
+  it('asks for the largest page HubSpot gives when the limit is omitted', () => {
     const args = expectOk(hubspotSearch({}));
 
-    expect(args['body.limit']).toBe(DEFAULT_SEARCH_LIMIT);
+    expect(args['body.limit']).toBe(100);
   });
 
   it('maps a not_equal filter to a HubSpot filter group', () => {
@@ -366,7 +377,7 @@ describe('deriveVendorSearchArgs - HubSpot search body', () => {
 
     expect(args).toEqual({
       'body.properties': [exoticProperty],
-      'body.limit': DEFAULT_SEARCH_LIMIT,
+      'body.limit': 100,
       'body.filterGroups': [
         {
           filters: [{ propertyName: exoticProperty, operator: 'GT', value: '10' }],
@@ -390,6 +401,13 @@ describe('deriveVendorSearchArgs - Salesforce SOQL', () => {
 
     expect(args).toEqual({
       'query.q': `${salesforceBaseSelect} LIMIT ${PAGINATION_MAX_RECORDS}`,
+    });
+  });
+
+  it('⛔ has no LIMIT where the list is read in parts: it would end at the 1,000th record, as if that were the last', () => {
+    const open = { filter: { field: 'stage', operator: 'equal', value: 'Prospecting' }, sort: { field: 'amount' } };
+    expect(expectOk(deriveVendorSearchArgs('soql', 'opportunity', salesforceOpportunityRows(), open, true))).toEqual({
+      'query.q': `${salesforceBaseSelect} WHERE StageName = 'Prospecting' ORDER BY Amount ASC`,
     });
   });
 
@@ -589,11 +607,36 @@ describe('deriveVendorSearchArgs - Salesforce SOQL', () => {
   });
 });
 
-describe('deriveVendorSearchArgs - Pipedrive list params', () => {
-  it('derives the per-page limit query param and clamps it to the Pipedrive page size', () => {
-    const args = expectOk(pipedriveSearch({ limit: 500 }));
+describe('deriveVendorSearchArgs - Zoho CRM list params', () => {
+  it('asks for each field once by its own name, since Zoho answers no list without them', () => {
+    expect(expectOk(zohoSearch({ limit: 500 }))).toEqual({ 'query.fields': 'id,Deal_Name,Stage,Account_Name,Modified_Time' });
+  });
 
-    expect(args).toEqual({ 'query.limit': 50 });
+  it('picks out records by ID and sorts by the three fields Zoho sorts by', () => {
+    expect(expectOk(zohoSearch({ filter: { field: 'id', operator: 'equal', value: '57' } }))['query.ids']).toBe('57');
+    expect(expectOk(zohoSearch({ filter: { field: 'id', operator: 'in', value: ['57', '58'] } }))['query.ids']).toBe('57,58');
+    expect(expectOk(zohoSearch({ sort: { field: 'updated_at', direction: 'desc' } })))
+      .toMatchObject({ 'query.sort_by': 'Modified_Time', 'query.sort_order': 'desc' });
+  });
+
+  it('refuses what the list cannot do, rather than hand back every record as if it had been filtered', () => {
+    expectFailure(zohoSearch({ filter: { field: 'stage', operator: 'equal', value: 'Qualification' } }), 'by ID only');
+    expectFailure(zohoSearch({ filter: { field: 'updated_at', operator: 'greater', value: '2026-12-01T00:00:00Z' } }), 'by ID only');
+    expectFailure(zohoSearch({ sort: { field: 'name', direction: 'asc' } }), "not by 'Deal_Name'");
+    expect([...canonicalFilterableFields('zoho_records', 'deal', zohoDealRows())]).toEqual(['id']);
+  });
+});
+
+describe('deriveVendorSearchArgs - Pipedrive list params', () => {
+  it('asks for the largest page Pipedrive gives, as each request costs the account the same, and for no larger one', () => {
+    expect(expectOk(pipedriveSearch({}))).toEqual({ 'query.limit': 500 });
+    expect(expectOk(pipedriveSearch({ limit: 900 }))).toEqual({ 'query.limit': 500 });
+    expect(expectOk(pipedriveSearch({ limit: 20 }))).toEqual({ 'query.limit': 20 });
+  });
+
+  it('asks for what changed since a moment, in whole seconds as Pipedrive wants them', () => {
+    expect(expectOk(pipedriveSearch({ filter: { field: 'updated_at', operator: 'greater_or_equal', value: 1_800_000_000_987 } })))
+      .toEqual({ 'query.limit': 500, 'query.updated_since': '2027-01-15T08:00:00Z' });
   });
 
   it('maps supported equality filters to Pipedrive query params', () => {
@@ -607,7 +650,7 @@ describe('deriveVendorSearchArgs - Pipedrive list params', () => {
     );
 
     expect(args).toEqual({
-      'query.limit': 50,
+      'query.limit': 500,
       'query.owner_id': '42',
       'query.status': 'open',
     });

@@ -17,15 +17,15 @@
  *  at registration (`collection.file.enroll`).
  *
  *  ⚠ THE AUTHORED SET RUNS AHEAD OF THIS UNION, and always has. Measured
- *  over `community/recipes/` on 2026-12-23 — 5,100 variable hints name a
+ *  over `community/recipes/` on 2027-01-01 — 5,055 variable hints name a
  *  type that is not a member below:
  *
- *      'string'      4,341 in 1,747 recipes
- *      'array'         669 in   413 recipes
- *      'object'         48 in    39 recipes
+ *      'string'      4,280 in 1,734 recipes
+ *      'array'         670 in   415 recipes
+ *      'object'         49 in    40 recipes
+ *      'long_text'      27 in    18 recipes
  *      'connection'     15 in    15 recipes
- *      'json'           15 in    14 recipes
- *      'long_text'      12 in     6 recipes
+ *      'json'           14 in    13 recipes
  *
  *  `'connection'` was 1,836 on 2026-08-06, second only to `'string'`: D-320
  *  took the API connection settings out of the shipped recipes (a recipe
@@ -49,7 +49,7 @@
  *  ⛔ SO DO NOT ADD ONE MEMBER TO CLOSE A TYPECHECK LANE. `'connection'`
  *  is the obvious candidate — this note used to name it first — and
  *  declaring it alone closes 0.3% of the gap (29% before D-320) while
- *  leaving `'string'` undeclared in 1,747 recipes, so a lane blocked by
+ *  leaving `'string'` undeclared in 1,734 recipes, so a lane blocked by
  *  this stays blocked on the identical error. A member added without a
  *  renderer branch also asserts support that D-222 § 7 says is a text
  *  fallback. Declare all five WITH their renderers, or leave the cast; a

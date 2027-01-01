@@ -203,6 +203,7 @@ export const startPostAppCollectionExecutionRuntime = async (
         ...(execution.autoRunSwitchOnNotice !== undefined
           ? { autoRunSwitchOnNotice: execution.autoRunSwitchOnNotice }
           : {}),
+        ...(execution.afterUpdate !== undefined ? { afterUpdate: execution.afterUpdate } : {}),
         collection,
       },
       preListener: {

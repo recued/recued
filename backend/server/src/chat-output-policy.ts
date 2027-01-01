@@ -43,6 +43,22 @@ export const CHAT_OUTPUT_SHAPE = `AIOutput shape:
   "nothing_outstanding": <true only when you plan no further action — the ask is answered, or you have concluded it cannot be answered. Omit it otherwise.>
 }`;
 
+/** D-433 §4, §6 — the envelope of a reply whose changes go on one card: a change may carry a short name, and one that must wait
+ *  for another names it. ⚠ Model-facing, as measured: see `chat-prompt-optimization-log.md`. */
+export const CHAT_CARD_OUTPUT_SHAPE = CHAT_OUTPUT_SHAPE.replace(/^  "tool_calls":[^\n]*/m,
+  () => '  "tool_calls": [{ "tool": "<recipe_slug>", "args": {...}, "name": "<a change only: two to five words for it>", '
+    + '"after": <only for a change that must wait for another change of this list: that change\'s "name", word for word> }],');
+const CHANGES_TOGETHER = 'Put every change the message calls for in the same "tool_calls", so the owner sees them together and '
+  + 'answers each. Where one of them should happen only once another has gone through (they said "once", "after", "if" or "then", or '
+  + 'it takes the place of what the other one cancels, moves or removes, like a new event at the hour of the one taken out), give it '
+  + '"after", the other\'s name: it is put to them only once that one has gone through, and falls away if they decline that one. '
+  + 'Leave "after" out of a change that is good on its own.';
+/** The prompt with both, the words right behind its sentence on what acts. `undefined`: it has no place for them. */
+export const withChangeMarks = (prompt: string): string | undefined => {
+  const told = prompt.replace(CHAT_OUTPUT_SHAPE, () => CHAT_CARD_OUTPUT_SHAPE);
+  const both = told.replace(/only (?:"tool_calls" requests an action|a "tool_calls" entry does anything at all)\./u, (said) => `${said} ${CHANGES_TOGETHER}`);
+  return told === prompt || both === told ? undefined : both;
+};
 
 // Use a separate envelope only when no tool is available. A lookup
 // must never inherit the reply field from a tool-call example.
@@ -79,8 +95,8 @@ const REASONING_LINE = /^  "reasoning":[^\n]*\n/m;
  *  once 40 of 41 times. A Claude thinks before it answers, as a rule, so it needs no room for it in the answer.
  *  ⛔ Every other model keeps the line: under JSON mode it is worth 11 of 16 → 16 of 16 (the head of this file).
  *  The envelope of an automation's reply says only "<internal, never shown>" and was answered 6 of 6: it stays. */
-export const chatClaudeSystemPrompt = (prompt: string): string =>
-  prompt.replace(CHAT_OUTPUT_SHAPE, () => CHAT_OUTPUT_SHAPE.replace(REASONING_LINE, ''));
+export const chatClaudeSystemPrompt = (prompt: string): string => [CHAT_OUTPUT_SHAPE, CHAT_CARD_OUTPUT_SHAPE].reduce(
+  (sent, shape) => sent.replace(shape, () => shape.replace(REASONING_LINE, '')), prompt);
 
 /** A model call with that prompt beside its own. Every door that sends the envelope above goes through here: Chat, and the
  *  gateway other apps reach the owner's AI by. */
@@ -93,7 +109,7 @@ export const withClaudePrompt = (input: Readonly<Record<string, unknown>>): Reco
 /** Replaces only host-owned envelopes; evidence and owner text stay untouched. */
 export const chatThinkingOffPrompt = (prompt: string, additionalShape: string, browserAction = false): string => {
   let changed = false;
-  for (const shape of [CHAT_OUTPUT_SHAPE, AUTOMATION_REPLY_OUTPUT_SHAPE, additionalShape]) {
+  for (const shape of [CHAT_OUTPUT_SHAPE, CHAT_CARD_OUTPUT_SHAPE, AUTOMATION_REPLY_OUTPUT_SHAPE, additionalShape]) {
     if (!shape || !prompt.includes(shape)) continue;
     const compact = shape.replace(REASONING_LINE, '');
     prompt = prompt.replace(shape, () => `${compact}\n${CHAT_THINKING_OFF_GUIDANCE}`);

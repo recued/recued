@@ -50,7 +50,7 @@ export const describeReviewedDom = (db: Database.Database, dispatcher: BridgeDis
   if (!token || token.client_kind !== 'bridge' || token.revoked_at !== null) throw new Error('The reviewed browser pairing is no longer valid.');
   const snapshot: ReviewedDomSnapshot = { version: 1, binding, commands: requests.map(describeDomCommand) };
   const browser = dispatcher.listBrowserBridges?.().find(row => row.bridge_id === binding.client_token_id)?.bridge_label;
-  return { family: 'dom', label: call.manifest.name,
+  return { family: 'dom',
     detail: `Use the displayed selectors and values in the existing browser document ${binding.document.url}${browser ? ` in Browser Bridge ${JSON.stringify(browser)}` : ''}.`,
     binding: parsePreapprovalJson(snapshot), dispatch_snapshot: parsePreapprovalJson(snapshot),
     connection_id: binding.client_token_id, account_id: null, resources: [], dependencies: [],

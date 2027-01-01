@@ -78,7 +78,8 @@ import {
 import { toolVersionReviewForPackUpdate } from './pack-tool-version-update-review.js';
 import type { LocalManifestStore } from './ingredient-authoring/local-manifest-store.js';
 import type { SellerInstallAudienceStore } from './ingredient-authoring/install-composition.js';
-import { currentPackAudience, currentPackConnection, packCurrentAccess } from './pack-update-carry-over.js';
+import { currentPackAudience, packCurrentAccess } from './pack-update-carry-over.js';
+import { updateAccounts, type AccountLookup } from './pack-install-accounts.js';
 import type { RecipeStore } from './recipe-store.js';
 import type { ContractRow, ContractStore } from './storage/contract-store.js';
 import type { WsClient } from './ws-server.js';
@@ -91,7 +92,7 @@ export interface PackListRpcDeps {
    *  with none chosen fell back to the pack's authored name and replaced the list with
    *  it (`currentPackConnection`). Wired from the connection store
    *  (`composePackListRpcDeps`). */
-  isConnectionSetUp?: (connection_name: string) => boolean;
+  isConnectionSetUp?: AccountLookup;
   /** D-321 W2 / S8 — the installed packs as the run path resolves them
    *  (`buildPackOpResolution`'s refs), so an installed pack's row can name the
    *  packs its recipes call that are missing (`missing_packs`). Absent ⇒ no row
@@ -294,7 +295,7 @@ const projectManifest = (
   lookups: PackRosterLookups,
   localManifestStore?: Pick<LocalManifestStore, 'getManifest'>,
   sellerStore?: SellerInstallAudienceStore,
-  isConnectionSetUp?: (connection_name: string) => boolean,
+  isConnectionSetUp?: AccountLookup,
   getManifest?: (slug: string) => IngredientManifest | undefined,
 ): PackListEntry => {
   const recordsNamespace = lookups.namespace(manifest.publisher, manifest.slug);
@@ -416,10 +417,10 @@ const projectManifest = (
     })
     : undefined;
   // …and Connect at the account it uses now.
-  const currentConnection = contractStore !== undefined && installedAnyVersion && !installed
+  const connections = contractStore !== undefined && installedAnyVersion && !installed
     && !carriesRecords(manifest)
-    ? currentPackConnection(contractStore, manifest.slug, isConnectionSetUp)
-    : undefined;
+    ? updateAccounts(contractStore, manifest, isConnectionSetUp)
+    : {};
   return {
     slug: manifest.slug,
     publisher: manifest.publisher,
@@ -436,7 +437,7 @@ const projectManifest = (
     ...(operationDiff !== undefined ? { operation_diff: operationDiff } : {}),
     ...(currentAccess !== undefined ? { current_access: currentAccess } : {}),
     ...(currentAudience !== undefined ? { current_audience: currentAudience } : {}),
-    ...(currentConnection !== undefined ? { current_connection: currentConnection } : {}),
+    ...connections,
     requires: [...manifest.requires],
     recipe_count: manifest.recipes.length,
     body_visibility_grant_count:

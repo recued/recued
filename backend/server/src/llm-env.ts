@@ -4,7 +4,7 @@ import type { LLMConfig, LLMSlot } from '@recued/llm';
  *
  *  Env var convention:
  *    RECUED_LLM_PROVIDER=openai            (slot_1 provider)
- *    RECUED_LLM_MODEL=gpt-4.1-mini         (slot_1 model)
+ *    RECUED_LLM_MODEL=gpt-6-luna           (slot_1 model)
  *    RECUED_LLM_API_KEY=sk-...             (slot_1 API key)
  *    RECUED_LLM_BASE_URL=...               (slot_1 base URL, optional)
  *    RECUED_LLM_SLOT2_PROVIDER=anthropic   (slot_2 provider)

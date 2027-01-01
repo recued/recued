@@ -26,13 +26,16 @@ export const replaceElementRefs = (expr: string, by: (ref: { path: string; hint?
     return (ref && by(ref)) ?? written;
   });
 
+/** What `{{item.x | …}}` can make of a field. `close_state` is a deal's outcome: 'open', 'won' or 'lost'. */
+export type ElementFilter = 'number' | 'date_ms' | 'local_part' | 'close_state';
+
 /** What a text in an expression makes of the element, `path` being the field it reads ('' the element itself). */
 export type ElementText =
   /** One name and nothing else: the value itself, its type kept. A format counts only in a longer text. */
   | { readonly makes: 'the value'; readonly path: string }
-  /** `{{item.x | number}}` and its two siblings. The filter sits INSIDE the braces, so `elementRef` leaves it out and it is
+  /** `{{item.x | number}}` and its three siblings. The filter sits INSIDE the braces, so `elementRef` leaves it out and it is
    *  never mistaken for a name in a sum or in a text. */
-  | { readonly makes: 'number' | 'date_ms' | 'local_part'; readonly path: string }
+  | { readonly makes: ElementFilter; readonly path: string }
   /** A sum: only names, figures, operators and the six functions are in it. */
   | { readonly makes: 'a sum' }
   /** A text with what it names filled in, or one that names nothing. */
@@ -41,8 +44,8 @@ export type ElementText =
 export const readElementText = (expr: string): ElementText => {
   const single = elementRef(/^\{\{([^{}]+)\}\}$/.exec(expr)?.[1] ?? '');
   if (single) return { makes: 'the value', path: single.path };
-  const [, path = '', filter] = /^\{\{\s*item(?:\.([^{}|]+?))?\s*\|\s*(number|date_ms|local_part)\s*\}\}$/.exec(expr) ?? [];
-  if (filter) return { makes: filter as 'number' | 'date_ms' | 'local_part', path };
+  const [, path = '', filter] = /^\{\{\s*item(?:\.([^{}|]+?))?\s*\|\s*(number|date_ms|local_part|close_state)\s*\}\}$/.exec(expr) ?? [];
+  if (filter) return { makes: filter as ElementFilter, path };
   // ⛔ An operator is not enough for a sum: a text has them too. `rental_contract/{{item.id}}` was read as a division, and each
   // row went on with nothing in that place, with no error (`ad88dca964`). So nothing but figures and operators may be left once
   // the names are out, and the functions `evaluateMathExpression` knows: `round({{item.minutes}} * 125 / 60 * 100) / 100` is a

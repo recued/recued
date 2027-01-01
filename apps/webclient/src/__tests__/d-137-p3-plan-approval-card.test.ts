@@ -11,7 +11,9 @@ import type {
   ChatToolCallRecord,
   ServerEvent,
 } from '@recued/contracts';
+import { HIDDEN_SECRET_VALUE } from '@recued/contracts';
 
+import { SECRET_GONE_FROM_CHAT_LINE, SECRET_IN_CHAT_LINE } from '../recipes/secret-in-result.js';
 import {
   applyPlanResolution,
   beginInFlightTurn,
@@ -34,6 +36,7 @@ import {
   CHAT_ROUTE_PLAN_CARD_ATTR,
   CHAT_ROUTE_PLAN_GROUP_ATTR,
   CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR,
+  CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR,
   CHAT_PLAN_CONFLICT_ATTR,
   CHAT_ROUTE_PLAN_CONTEXT_ATTR,
   CHAT_ROUTE_PLAN_CONTEXT_CLEAR_ATTR,
@@ -1025,6 +1028,23 @@ describe('a reloaded conversation shows its tool calls as the live one does', ()
     expect(heading).not.toContain('casey@example.com');
     const list = card!.children.find((child) => child.tagName.toLowerCase() === 'dl');
     expect(allText(list!)).toContain('casey@example.com');
+  });
+
+  // D-443 (2026-12-31) — the row is hidden after a day, so the reader hears it while there is something to copy.
+  it('says above a result with a new key that it can be copied for a day, then what became of it, and nothing above another', async () => {
+    const shown = async (result: unknown): Promise<string> => {
+      const h = mountChatRoute({ messages: [
+        { ...assistantMessage('reply', 'Done.'), turn_id: 'turn_1', tool_calls: [{ tool_name: TOOL, tier: 2, args: {}, status: 'ok', run_id: 'run_1', started_at: 1 }] },
+        tool('settle:run_1', 'shop: ' + JSON.stringify({ ok: true, result }), { ts: 9_000 }),
+      ] });
+      await openMountedRoute(h);
+      return allText(collectByAttr(h.root, CHAT_ROUTE_LATE_RESULT_ATTR)[0]!);
+    };
+    expect(await shown({ id: 'key_7', token: 'made-up' })).toContain(SECRET_IN_CHAT_LINE);
+    expect(await shown({ id: 'key_7', token: HIDDEN_SECRET_VALUE })).toContain(SECRET_GONE_FROM_CHAT_LINE);
+    const other = await shown({ id: 'key_7' });
+    expect(other).not.toContain(SECRET_IN_CHAT_LINE);
+    expect(other).not.toContain(SECRET_GONE_FROM_CHAT_LINE);
   });
 
   it('folds the calls into the answer, shows the late result readably, and keeps a lone call as a row', async () => {
@@ -2963,6 +2983,24 @@ describe("D-336 slice E — a held save's relationship, changed on its card as p
     h.route.dispose();
   });
 
+  it('D-433 — a change typed before others joined its card is not sent from its line, which shows it as proposed', async () => {
+    const h = mountChatRoute({ messages: [assistantMessage('msg_before', 'Tell me more.')], approvePlan: heldApproval });
+    await openMountedRoute(h);
+    h.publish(held({ card: 'card:turn_save' }));
+    await tick();
+    typeIn(h, 'claim-relation', 'stepdaughter of');
+    h.publish(planProposed({ plan_id: 'plan_task', turn_id: 'turn_save', tool: 'work.create', tier: 1, held: true,
+      args: { kind: 'task', title: 'Call Mia' }, card: 'card:turn_save', cursor: 2 }));
+    await tick();
+    const line = collectByAttr(h.root, CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR)[0]!;
+    expect(allText(line)).toContain('daughter of');
+    expect(allText(line)).not.toContain('stepdaughter');
+    collectByAttr(line, CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR)[0]!.click();
+    await vi.waitFor(() => expect(approved(h)).toHaveLength(1));
+    expect(approved(h)[0]).toEqual({ plan_id: 'plan_save' });
+    h.route.dispose();
+  });
+
   it("an older server's card says nothing may change: the relationship is a detail, as before", async () => {
     const h = mountChatRoute();
     const { editable_args: _editable, ...older } = held();
@@ -3926,6 +3964,192 @@ describe('D-177 §N.15.9 (1c-b) — a round\'s held writes of one kind are one c
     const [card] = groupCards(h);
     expect(card!.getAttribute(CHAT_ROUTE_PLAN_GROUP_ATTR)).toBe('2');
     expect(allText(requireChildClass(card!, 'chat-plan-card-tool'))).toBe('Mark a milestone reached');
+    h.route.dispose();
+  });
+});
+
+describe('D-433 — a reply\'s changes are one card, each line with its own answer', () => {
+  const CARD = 'card:turn_reply';
+  const ALLOW = 'Allow in this chat';
+  const NOTE = '“Allow in this chat” stops asking about “Add a task” in this conversation.';
+  type Proposal = Partial<Omit<PlanProposedEvent, 'kind'>>;
+  const line = (n: number, tool: string, args: Record<string, unknown>, more: Proposal = {}): PlanProposedEvent => planProposed({
+    plan_id: `plan_${String(n)}`, turn_id: 'turn_reply', tool, tier: 1, held: true, args, card: CARD, cursor: n, ...more });
+  const task = (n: number, title: string): PlanProposedEvent =>
+    line(n, 'work.create', { kind: 'task', title }, { always_allow: ALLOW, always_allow_note: NOTE });
+  const note = (n: number): PlanProposedEvent => line(n, 'work.create', { kind: 'note', title: 'Doorbell man', body: '40 euros' });
+  const ended = (n: number): PlanProposedEvent => line(n, 'work.update', { kind: 'asset', id: 'm1', ended_as: 'reached' },
+    { value_labels: { id: { m1: 'Run 14 km' }, kind: { asset: 'Milestone' }, ended_as: { reached: 'Reached' } } });
+  const THREE = [task(1, 'Buy shoes'), note(2), ended(3)];
+  const stage = async (events: readonly PlanProposedEvent[], options: RouteHarnessOptions = {}): Promise<RouteHarness> => {
+    const h = mountChatRoute(options);
+    await openMountedRoute(h);
+    for (const event of events) h.publish(event);
+    h.publish(messageComplete('turn_reply', assistantMessage('msg_reply', 'I asked you for all of them.')));
+    await tick();
+    return h;
+  };
+  const cardOf = (h: RouteHarness): FakeEl => collectByAttr(h.root, CHAT_ROUTE_PLAN_GROUP_ATTR)[0]!;
+  const rowOf = (h: RouteHarness, n: number): FakeEl =>
+    collectByAttr(cardOf(h), CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR).find((row) => row.getAttribute(CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR) === `plan_${String(n)}`)!;
+  const answersOf = (h: RouteHarness, n: number): FakeEl[] => collectByAttr(rowOf(h, n), CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR);
+  const said = (h: RouteHarness): string[] => collectByAttr(cardOf(h), CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR)
+    .map((row) => allText(row).replace(/\s+/gu, ' ').trim());
+  /** The buttons under the list, and nothing once there are none. */
+  const below = (h: RouteHarness): string[] => cardOf(h).children.filter((child) => child.className === 'chat-plan-card-actions')
+    .flatMap((actions) => actions.children.filter((child) => child.tagName === 'BUTTON').map((child) => child.textContent));
+  const press = (h: RouteHarness, attr: string): void => { collectByAttr(cardOf(h), attr)[0]!.click(); };
+  const sent = (h: RouteHarness) => h.connSpy.mock.calls.filter(([method]) => method.startsWith('chat.plan.'))
+    .map(([method, payload]) => [method.slice('chat.plan.'.length), payload]);
+  const heading = (h: RouteHarness): string => ['chat-plan-card-status', 'chat-plan-card-tool', 'chat-plan-card-scope']
+    .map((name) => allText(requireChildClass(cardOf(h), name)).trim()).join(' | ');
+  const settled = (n: number, status: 'approved' | 'cancelled', hold: Partial<NonNullable<ChatPlanProposal['hold']>> = {}): ServerEvent =>
+    planResolved(chatPlan({ plan_id: `plan_${String(n)}`, turn_id: 'turn_reply', tool: 'work.create', tier: 1, status, resolved_at: 4_000,
+      hold: { run_id: `run-${String(n)}`, card: CARD, ...hold } }));
+  const ran = (n: number, how: 'ok' | 'error' = 'ok'): ServerEvent => ({ kind: 'chat.tool_call_completed', session_id: 'chat_1', turn_id: 'turn_reply',
+    tool_name: 'work.create', tier: 1, status: how, ...(how === 'ok' ? { result_ref: `r${String(n)}` } : {}), run_id: `run-${String(n)}`,
+    plan_id: `plan_${String(n)}`, cursor: 20 + n } as ServerEvent);
+
+  it('carries its card from the live proposal, a reload and a late answer', () => {
+    expect(onlyPlanCard(reduceChatThreadEvent(hydrated(), note(1))).card).toBe(CARD);
+    const recovered = hydrateThreadFromSnapshot(initialChatThreadState(), { ...chatSession(), messages: [],
+      plans: [{ plan: chatPlan({ plan_id: 'plan_1', hold: { run_id: 'run-1', card: CARD } }), payload_available: true }] });
+    expect(onlyPlanCard(recovered).card).toBe(CARD);
+    const late = applyPlanResolution(hydrated(), chatPlan({ plan_id: 'plan_1', status: 'approved', hold: { run_id: 'run-1', card: CARD } }));
+    expect(onlyPlanCard(late).card).toBe(CARD);
+  });
+
+  it('names each change by what it does, with all it writes, and offers a Yes and a No on each', async () => {
+    const h = await stage(THREE);
+    expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_CARD_ATTR)).toHaveLength(1);
+    expect(heading(h)).toBe('Needs a look | 3 changes | One yes for all 3, or each on its own');
+    expect(said(h)).toEqual(['• Add a task Buy shoes Yes No', '• Add a note Doorbell man · Details: 40 euros Yes No',
+      '• Mark a milestone reached Run 14 km · Ended as: Reached Yes No']);
+    expect(answersOf(h, 2).map((button) => button.getAttribute('aria-label')))
+      .toEqual(['Yes: Add a note, Doorbell man, Details: 40 euros', 'No: Add a note, Doorbell man, Details: 40 euros']);
+    // Of different kinds, so nothing that would stand for one of them.
+    expect(below(h)).toEqual(['Say yes to all 3', 'No to all']);
+    expect(allText(cardOf(h))).toContain('Answer each one, or all of them at once below.');
+    h.route.dispose();
+  });
+
+  it('a yes is for its own line; the others can be answered meanwhile, and the buttons below count what is left', async () => {
+    const approve = deferred<{ plan: ChatPlanProposal }>();
+    const h = await stage(THREE, { approvePlan: () => approve.promise });
+    answersOf(h, 1)[0]!.click();
+    await tick();
+    expect(sent(h)).toEqual([['approve', { plan_id: 'plan_1' }]]);
+    expect(answersOf(h, 1).map((button) => button.getAttribute('aria-disabled'))).toEqual(['true', 'true']);
+    // Pressed again, or its No: one answer.
+    for (const button of answersOf(h, 1)) button.click();
+    expect(sent(h)).toHaveLength(1);
+    expect(below(h)).toEqual(['Say yes to the other 2', 'No to the other 2']);
+    answersOf(h, 2)[1]!.click();
+    await tick();
+    expect(sent(h).at(-1)).toEqual(['cancel', { plan_id: 'plan_2' }]);
+    h.publish(settled(2, 'cancelled'));
+    h.publish(settled(1, 'approved'));
+    h.publish(ran(1));
+    await tick();
+    expect(said(h)).toEqual(['✓ Add a task Buy shoes (done) Review run', '– Add a note Doorbell man · Details: 40 euros (you said no)',
+      '• Mark a milestone reached Run 14 km · Ended as: Reached Yes No']);
+    expect(heading(h)).toBe('Needs a look | 3 changes | 1 of 3 still to answer');
+    // One line left has its own Yes and No.
+    expect(below(h)).toEqual([]);
+    expect(allText(cardOf(h))).toContain('One still waits for your answer.');
+    h.publish(settled(3, 'approved'));
+    h.publish(ran(3));
+    await tick();
+    expect(heading(h)).toBe('Completed | 3 changes | 2 of 3 done');
+    expect(allText(cardOf(h))).toContain('What you said yes to is done. Nothing else ran.');
+    expect(cardOf(h).getAttribute('data-status')).toBe('approved');
+    h.route.dispose();
+  });
+
+  it('a yes to all names the lines that were drawn and still wait, and stops their own buttons', async () => {
+    const h = await stage(THREE, { approvePlan: () => new Promise(() => {}) });
+    h.publish(settled(1, 'cancelled'));
+    await tick();
+    expect(below(h)).toEqual(['Say yes to the other 2', 'No to the other 2']);
+    press(h, CHAT_ROUTE_PLAN_APPROVE_ATTR);
+    await tick();
+    expect(sent(h)).toEqual([['approve', { plan_id: 'plan_1', card_plan_ids: ['plan_2', 'plan_3'] }]]);
+    expect(below(h)).toEqual(['Approving…', 'No to the other 2']);
+    for (const button of [...answersOf(h, 2), ...answersOf(h, 3)]) button.click();
+    press(h, CHAT_ROUTE_PLAN_CANCEL_ATTR);
+    expect(sent(h)).toHaveLength(1);
+    h.route.dispose();
+  });
+
+  it('a no to all refuses every line, and one that failed says so', async () => {
+    const h = await stage(THREE);
+    press(h, CHAT_ROUTE_PLAN_CANCEL_ATTR);
+    await tick();
+    expect(sent(h)).toEqual([['cancel', { plan_id: 'plan_1', card_plan_ids: ['plan_1', 'plan_2', 'plan_3'] }]]);
+    h.route.dispose();
+    const other = await stage(THREE);
+    other.publish(settled(1, 'approved'));
+    other.publish(ran(1, 'error'));
+    other.publish(settled(2, 'cancelled', { lapsed_at: 4_000 }));
+    other.publish(settled(3, 'cancelled'));
+    await tick();
+    expect(said(other)).toEqual([
+      '! Add a task Buy shoes It did not do what you said yes to. Recued will not try again by itself. Review run',
+      '– Add a note Doorbell man · Details: 40 euros (expired)', '– Mark a milestone reached Run 14 km · Ended as: Reached (you said no)']);
+    expect(heading(other)).toBe('Check what happened | 3 changes | 0 of 3 done');
+    other.route.dispose();
+  });
+
+  it('of one kind it keeps its title and "Allow in this chat", which takes its second click and names the lines', async () => {
+    const h = await stage([task(1, 'Buy shoes'), task(2, 'Call the plumber'), task(3, 'Pack the bag')]);
+    expect(heading(h)).toBe('Needs a look | Add a task | One yes for all 3, or each on its own');
+    expect(said(h)).toEqual(['• Buy shoes Yes No', '• Call the plumber Yes No', '• Pack the bag Yes No']);
+    h.publish(settled(1, 'cancelled'));
+    await tick();
+    expect(below(h)).toEqual(['Say yes to the other 2', ALLOW, 'No to the other 2']);
+    press(h, CHAT_ROUTE_PLAN_ALWAYS_ATTR);
+    expect(sent(h)).toEqual([]);
+    expect(below(h)[1]).toBe(`Confirm: ${ALLOW}`);
+    press(h, CHAT_ROUTE_PLAN_ALWAYS_ATTR);
+    await tick();
+    expect(sent(h)).toEqual([['approve', { plan_id: 'plan_1', always_allow: true, card_plan_ids: ['plan_2', 'plan_3'] }]]);
+    h.route.dispose();
+  });
+
+  it('a line that cannot be shown gets no yes, alone or with the others', async () => {
+    const message = assistantMessage('msg_kept', 'I asked you for all of them.');
+    const kept = (n: number, payload_available: boolean) => ({ message_id: message.id, payload_available, plan: chatPlan({ plan_id: `plan_${String(n)}`,
+      turn_id: 'turn_reply', tool: 'work.create', tier: 1, args: payload_available ? { kind: 'task', title: `Task ${String(n)}` } : null,
+      hold: { run_id: `run-${String(n)}`, card: CARD } }) });
+    const h = mountChatRoute({ messages: [message], plans: [kept(1, false), kept(2, true), kept(3, true)] });
+    await openMountedRoute(h);
+    expect(said(h)[0]).toContain('Recued cannot show this one');
+    expect(answersOf(h, 1).map((button) => button.disabled)).toEqual([true, false]);
+    expect(below(h)).toEqual(['Say yes to the other 2', 'No to all']);
+    press(h, CHAT_ROUTE_PLAN_APPROVE_ATTR);
+    await tick();
+    expect(sent(h)).toEqual([['approve', { plan_id: 'plan_1', card_plan_ids: ['plan_2', 'plan_3'] }]]);
+    h.route.dispose();
+  });
+
+  it('says on its line what a change empties, and folds no line away', async () => {
+    const events = Array.from({ length: 7 }, (_, i) => task(i + 1, `Task ${String(i + 1)}`));
+    const h = await stage([...events, line(8, 'calendar.update', { source_id: 'e1', location: '' },
+      { value_labels: { source_id: { e1: 'Lunch' }, empties: { fields: 'Location (now: Room 4)' } } })]);
+    expect(said(h)).toHaveLength(8);
+    expect(said(h)[7]).toContain('Empties: Location (now: Room 4) Yes No');
+    expect(allText(cardOf(h))).not.toContain('Show all');
+    expect(allText(cardOf(h)).match(/Empties/gu)).toHaveLength(1);
+    h.route.dispose();
+  });
+
+  it('one change alone is today\'s card', async () => {
+    const h = await stage([note(1)]);
+    expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_GROUP_ATTR)).toHaveLength(0);
+    expect(collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.textContent).toBe('Say yes, once');
+    collectByAttr(h.root, CHAT_ROUTE_PLAN_APPROVE_ATTR)[0]!.click();
+    await tick();
+    expect(sent(h)).toEqual([['approve', { plan_id: 'plan_1' }]]);
     h.route.dispose();
   });
 });

@@ -26,6 +26,8 @@
  *  (D-090/D-097/D-168).
  */
 
+import type { ConnectionRequirement } from '@recued/contracts';
+
 import type { ContractStore } from './contract-store.js';
 
 /** The `connection_catalog_binding` scope name (a `composite_keys` entry in the
@@ -65,6 +67,9 @@ export interface ConnectionCatalogBindingStore {
    *  the boot seed iterates this to seed each local-catalog connection's operation
    *  profile, independent of the connection's kind. */
   list(): Array<{ connection_name: string } & CatalogBinding>;
+  /** The service a binding signs in to, as its pack's install kept it (`installed_pack_info.sign_in`). Undefined for a pack
+   *  installed before that was kept, for one that signs in to nothing, and for a slot other than the one that was kept. */
+  serviceOf(binding: Pick<CatalogBinding, 'installed_pack_id' | 'slot'>): ConnectionRequirement | undefined;
   /** Record the binding of `connection_name` to `catalog_slug`, for `slot` when the
    *  caller knows it. Re-binding the same pair for the same pack and slot writes
    *  nothing, so the row keeps its place in the order. The install planner writes it
@@ -249,6 +254,13 @@ export const createConnectionCatalogBindingStore = (
         installed_pack_id: r.installed_pack_id,
         ...(r.slot !== undefined ? { slot: r.slot } : {}),
       }));
+    },
+
+    serviceOf({ installed_pack_id, slot }) {
+      const pack = contractStore.get('installed_pack', [installed_pack_id])?.value as
+        { sign_in?: { requirement?: ConnectionRequirement; slot?: string } } | undefined;
+      const kept = pack?.sign_in;
+      return slot !== undefined && kept?.slot !== undefined && kept.slot !== slot ? undefined : kept?.requirement;
     },
 
     bind(connection_name, catalog_slug, installed_pack_id, slot) {

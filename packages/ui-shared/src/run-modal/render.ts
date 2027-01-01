@@ -16,6 +16,7 @@ import {
   readMonthlyWorkingDay,
   WORKING_DAY_CRON_PRESETS,
   DEFAULT_MISSED_SCHEDULE_POLICY,
+  fileSettingsOf,
   MAIL_FACT_BUILTIN_TYPES,
   MISSED_SCHEDULE_POLICIES,
   MISSED_SCHEDULE_POLICY_COPY,
@@ -38,6 +39,7 @@ import {
   toWidgetShape,
 } from '../variable-widgets.js';
 
+import { fileSources } from './file-trigger.js';
 import {
   describeMailFactTrigger,
   humanizeFactName,
@@ -49,7 +51,7 @@ import {
 import { eventTriggerInWords } from '../dish-lead.js';
 import { configTextAsDish, parseRunConfig, plural, recipeDisplayName, recipeMaker, runConnectionLines, runTargetGate, settingLabel, targetRequiredText } from './model.js';
 import { connectionSettings } from '../connection-lines.js';
-import type { RunModalNextStep, RunModalState, RunModalTab } from './types.js';
+import type { RunModalNextStep, RunModalState, RunModalTab, RunModalTriggerKind } from './types.js';
 
 /** The dialog surface: the stylesheet's hook, and the wiring's for putting focus
  *  back on the surface a repaint replaced. */
@@ -103,6 +105,8 @@ export const RUN_MODAL_TRIGGER_ERROR_ATTR = 'data-recued-run-modal-trigger-error
 /** D-315 §5.1 — a control of the "A mail fact" form: `type`, `field:<name>`,
  *  `where-variable`, `where-value`, `template`. */
 export const RUN_MODAL_FACT_ATTR = 'data-recued-run-modal-fact';
+/** A control of the "A file that arrives" form (D-427 §3.5), by the part of the draft it sets. */
+export const RUN_MODAL_FILE_ATTR = 'data-recued-run-modal-file';
 /** Each "A mail fact" control's id: a choice repaints the form, and the focus
  *  returns to the control by its id — keyboard owners keep their place. */
 export const factControlId = (control: string): string => `run-modal-fact-${control.replace(/[^a-z0-9_-]/gi, '-')}`;
@@ -739,6 +743,7 @@ const renderTriggerTab = (
   const busyAttrs = state.trigger_mutating
     ? ' aria-disabled="true" aria-busy="true"'
     : '';
+  const files = fileSettingsOf(recipe.recipe);
   const rows = state.triggers
     .map((t) => {
       const fact = describeMailFactTrigger(t, state.mail_fact_templates, state.mail_fact_types);
@@ -751,7 +756,7 @@ const renderTriggerTab = (
   <li class="run-modal-rule-row">
     <div>
       <div>${fact !== null ? `on ${e(fact)}` : `when ${e(words!)}`}${t.enabled ? '' : ' — paused'}${t.origin === 'recipe' ? ' · from recipe' : ''}${dishOfRow(dishes, t.dish_id)}</div>
-      <div class="run-modal-meta">${fact === null ? `<code>${e(t.pattern)}</code> · ` : ''}last fired ${
+      <div class="run-modal-meta">${t.fills !== undefined ? `used as “${e(files.find(({ key }) => key === t.fills)?.label ?? t.fills)}” · ` : ''}${fact === null ? `<code>${e(t.pattern)}</code> · ` : ''}last fired ${
         t.last_fired_at !== null ? e(formatClientDateTime(t.last_fired_at)) : 'never'
       }${t.last_error ? ` · ${e(t.last_error)}` : ''}</div>
     </div>
@@ -779,12 +784,13 @@ const renderTriggerTab = (
   const error = state.trigger_error !== null
     ? `<div id="${errorId}" ${RUN_MODAL_TRIGGER_ERROR_ATTR} tabindex="-1" role="alert" class="run-modal-target-warning">${e(state.trigger_error)}</div>`
     : '';
-  const kindButton = (kind: 'pattern' | 'mail_fact', label: string): string => `
+  const kindButton = (kind: RunModalTriggerKind, label: string): string => `
         <button type="button" class="run-modal-button"
           ${RUN_MODAL_ACTION_ATTR}="trigger-kind:${kind}"
           aria-pressed="${state.trigger_kind === kind ? 'true' : 'false'}">${label}</button>`;
   const form = state.trigger_kind === 'mail_fact'
     ? renderMailFactForm(state, busyAttrs)
+    : state.trigger_kind === 'file' ? renderFileForm(state, files)
     : `
       <label class="run-modal-copy" for="run-modal-pattern">Fire when warehouse data matching this pattern changes</label>
       <div class="run-modal-actions">
@@ -798,6 +804,7 @@ const renderTriggerTab = (
       <div class="run-modal-rule-editor">
         ${renderDishChoice(state, dishes, 'Add to')}
         <div class="run-modal-actions" role="group" aria-label="What sets it off">
+          ${files.length > 0 ? kindButton('file', 'A file that arrives') : ''}
           ${kindButton('pattern', 'An event pattern')}
           ${kindButton('mail_fact', 'A mail fact')}
         </div>
@@ -809,6 +816,33 @@ const renderTriggerTab = (
 
 const option = (value: string, label: string, selected: boolean): string =>
   `<option value="${e(value)}"${selected ? ' selected' : ''}>${e(label)}</option>`;
+
+/** D-427 §3.5 — "A file that arrives": where, named like which file, and the setting that takes it. */
+const renderFileForm = (state: RunModalState, settings: ReadonlyArray<{ readonly key: string; readonly label: string }>): string => {
+  const { from, named, setting } = state.file_start;
+  const control = (part: string): string => `class="run-modal-select" ${RUN_MODAL_FILE_ATTR}="${part}" id="run-modal-file-${part}"`;
+  return `
+      <div class="run-modal-fact-form">
+        <label class="run-modal-copy">Where the file arrives
+          <select ${control('from')}>
+            ${[{ value: '', label: 'choose…' }, ...fileSources(state.file_folders ?? [])]
+              .map(({ value, label }) => option(value, label, value === from)).join('')}
+          </select>
+        </label>
+        ${state.file_folders?.length === 0 ? '<p class="run-modal-meta">To choose a folder here, add it on the Connections page first.</p>' : ''}
+        <label class="run-modal-copy">Only files named like this one (optional)
+          <input type="text" ${control('named')} value="${e(named)}" placeholder="e.g. Statement 2026-12.csv" />
+        </label>
+        <p class="run-modal-meta">Numbers and months in the name may differ. Leave it empty for every file that arrives there.</p>
+        ${settings.length > 1
+          ? `<label class="run-modal-copy">Used as
+          <select ${control('setting')}>
+            ${[{ key: '', label: 'choose…' }, ...settings].map(({ key, label }) => option(key, label, key === setting)).join('')}
+          </select>
+        </label>`
+          : `<p class="run-modal-meta">Each run uses the file that arrived as “${e(settings[0]?.label ?? '')}”.</p>`}
+      </div>`;
+};
 
 /** D-315 §5.1 — "A mail fact": the kind of email (or any kind), the values
  *  whose change wakes it (none: every change), one "only when", and the

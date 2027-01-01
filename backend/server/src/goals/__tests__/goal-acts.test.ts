@@ -5,7 +5,7 @@ import { GOAL_NOES_IN_A_ROW, GOAL_REFUSED_FOR_MS, goalAnswersBack, goalAskRefuse
 import { goalEmailId, type GoalCameBack } from '../goal-email.js';
 import type { GoalWaitOutcome } from '../goal-look.js';
 import type { GoalActKept } from '../goal-store.js';
-import { goalActionPath, goalTargetsMeet, goalTargetsOf } from '../goal-targets.js';
+import { goalActionPath, goalPackTarget, goalTargetsMeet, goalTargetsOf } from '../goal-targets.js';
 
 const NOW = Date.UTC(2026, 11, 22, 12); const HOUR = 3_600_000; const DAY = 24 * HOUR;
 const EMAIL = 'goal.send_email'; const MAKE = 'recued_op_recued-core.airtable.record.create';
@@ -120,7 +120,7 @@ describe('⛔ whether it may be asked', () => {
 });
 
 describe('what became of it', () => {
-  const settled = (act: GoalActKept, from: Partial<Parameters<typeof settleGoalActs>[1]>) => settleGoalActs([act], { now: NOW, asks: new Map(), outcomes: {}, tasks: new Map(), ...from });
+  const settled = (act: GoalActKept, from: Partial<Parameters<typeof settleGoalActs>[1]>) => settleGoalActs([act], { now: NOW, asks: new Map(), outcomes: {}, tasks: new Map(), packHere: () => false, ...from });
   const said = (act: GoalActKept, outcome: Parameters<typeof settleGoalActs>[1]['outcomes'][string]) => settled(act, { outcomes: { [act.ref]: outcome } });
 
   it('waits while its approval is open, and is kept under the one that took its place', () => {
@@ -183,6 +183,17 @@ describe('what became of it', () => {
     expect(settled(task, { tasks: new Map([['task_1', 'done']]) })).toMatchObject({ acts: [{ state: 'done' }], reasons: ['task_done'] });
     expect(settled(task, { tasks: new Map([['task_1', 'gone']]) }).lines[0]!.text).toBe('A task it gave you is off your list: Call Acme.');
   });
+
+  it('⛔ a task to add a pack: done once the pack is there, ticked off or not; any other task on that pack\'s page is not', () => {
+    const task = ask({ kind: 'task', text: 'Add Kit Hire', ref: 'task_1', targets: [goalPackTarget('kit-hire')], opens: { kind: 'pack', slug: 'kit-hire', name: 'Kit Hire' } });
+    const open = new Map([['task_1', 'open']] as const); const here = (slug: string): boolean => slug === 'kit-hire';
+    expect(settled(task, { tasks: open }).acts).toEqual([]);
+    expect(settled(task, { tasks: open, packHere: here })).toMatchObject({ acts: [{ state: 'done' }], reasons: ['task_done'], lines: [{ kind: 'task', text: '“Kit Hire” is there now, as it asked.' }] });
+    expect(settled({ ...task, targets: [goalPackTarget('tool-shed')] }, { tasks: open, packHere: here }).acts).toEqual([]);
+    expect(settled({ ...task, targets: [] }, { tasks: open, packHere: here }).acts).toEqual([]);
+    // Ticked off as well: said once, as theirs.
+    expect(settled(task, { tasks: new Map([['task_1', 'done']]), packHere: here }).lines.map((line) => line.text)).toEqual(['You did what it asked of you: Add Kit Hire.']);
+  });
 });
 
 describe('what came back to the emails it sent', () => {
@@ -194,7 +205,7 @@ describe('what came back to the emails it sent', () => {
     const act = sent(); const asked: unknown[] = [];
     const now = goalAnswersBack([act], (one) => { asked.push(one); return came(); }, NOW);
     expect(asked).toEqual([{ to: TO, reconciliation_id: goalEmailId('g', act.content!), at: NOW - HOUR }]);
-    expect(now).toEqual({ acts: [{ ...act, came_back: came() }], lines: [{ kind: 'reply', text: `${TO} answered its email: “Re: Invoice 12”.`, would_start: 'replied' }], reasons: ['replied'] });
+    expect(now).toEqual({ acts: [{ ...act, came_back: came(), came_back_at: NOW }], lines: [{ kind: 'reply', text: `${TO} answered its email: “Re: Invoice 12”.`, would_start: 'replied' }], reasons: ['replied'] });
     const line = (over: Partial<GoalCameBack>): string | undefined => goalAnswersBack([sent()], () => came(over), NOW).lines[0]?.text;
     expect(line({ from: 'ana@acme.example' })).toBe(`ana@acme.example answered its email to ${TO}: “Re: Invoice 12”.`);
     expect(line({ subject: ' ' })).toBe(`${TO} answered its email.`);

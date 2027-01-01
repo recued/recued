@@ -17,17 +17,14 @@
  *    3. Walk `reconciler.listUpdatedSince(connection, cursor, limit)`
  *       batched. Per slim record:
  *         - Compute `new_hash = reconciler.hashOf(slim)`.
- *         - Look up existing enrichment rows for `(scope, target_id)`
- *           via `enrichmentStore.listByTarget`.
- *         - Old hash = first row's `meta.snapshot_hash` (or null on
- *           first sighting).
- *         - If hash matches: skip (no-op — idempotent re-run safety).
- *         - If hash differs / first sighting: refresh meta on every
- *           existing row + emit synthetic warehouse event
- *           (`event_kind: 'updated'` when rows existed, `'created'`
- *           otherwise) carrying the FAT payload: `record` = the new
- *           meta snapshot minus stamping fields, plus `prev` +
- *           `changed_fields` on updates whose prior row carried meta —
+ *         - Look up what Recued has of the record (`heldCrmRecord`): its
+ *           copy in the mirror, else the snapshot beside its stored facts.
+ *         - If hash matches: no event (idempotent re-run safety).
+ *         - If hash differs / first sighting: emit synthetic warehouse
+ *           event (`event_kind: 'updated'` when Recued had the record,
+ *           `'created'` otherwise) carrying the FAT payload: `record` = the
+ *           new meta snapshot minus stamping fields, plus `prev` +
+ *           `changed_fields` on updates whose prior snapshot carried meta —
  *           so sugar `fields`/`where` dispatch filters evaluate for
  *           real on reconciler-fed vendors (they used to pass-through
  *           on these doorbell events).
@@ -35,6 +32,14 @@
  *       `event_kind: 'deleted'` for each target_id, with `prev` = the
  *       last known meta snapshot when one exists.
  *    5. Advance cursor to `max(modified_at)` seen.
+ *
+ *  A reader with `readStep` (the CRMs of packs, D-437) replaces 3 to 5: it reads
+ *  its list in parts and keeps its own place; each record it brings is kept and
+ *  announced as in 3.
+ *
+ *  Until the list has been read through once (`inFirstReading`), a record
+ *  Recued did not have is announced with `in_drain`: it starts no recipe
+ *  (D-437 ruling 3). A change to one it had is news then too.
  *
  *  Idempotent by construction — the cursor + hash skip-rule mean
  *  re-runs do no work. The cascade engine bridge
@@ -60,7 +65,10 @@ import {
 } from '@recued/contracts';
 import { diffChangedFields } from '@recued/warehouse-events';
 
-import type { HousekeepingContext, HousekeepingTaskInstance } from '../registry.js';
+import type { CrmRecordMirrorStore } from '../../storage/crm-record-mirror-store.js';
+import type { EnrichmentStore } from '../../storage/enrichment-store.js';
+import { vendorWaits } from '../../vendor-waits.js';
+import { getHousekeepingTask, type HousekeepingContext, type HousekeepingTaskInstance } from '../registry.js';
 import type { RateGateLease } from './vendor-rate-gate.js';
 
 // ────────────────────────────────────────────────────────────────
@@ -201,6 +209,26 @@ export interface DeltaCursorReconciler {
   takeWatermark(connection_name: string): string | null;
 }
 
+/** D-437 — what a reader comes by in a list that it reads in parts. */
+export type ListFinding =
+  | {
+      readonly record: SlimRecord;
+      /** It was as it is before Recued had read this far: where Recued does not have it, it comes in quietly. */
+      readonly old: boolean;
+    }
+  | { readonly gone: string };
+
+/** Where one step of such a reading ended. */
+export interface ListStepEnd {
+  readonly cursor: HousekeepingCursor;
+  /** There is more to read, and why not now. */
+  readonly more?: 'budget_exhausted' | 'vendor_budget_suspended';
+  /** How long the vendor asked to wait, where it said so. */
+  readonly wait_ms?: number;
+  /** How many requests to the vendor the step took. */
+  readonly requests: number;
+}
+
 /** D-128 — vendor reconciler interface. One instance per `(vendor,
  *  entity)` pair. Vendor Ds (D-129 HubSpot, D-130 Salesforce)
  *  implement this; D-128 ships only the interface + the harness
@@ -220,12 +248,18 @@ export interface VendorReconciler {
    *  implementation — typically a SOQL query, REST endpoint with
    *  `?since=`, or GraphQL filter. The harness reads slim records
    *  one at a time and respects the per-step `limit` to keep cycle
-   *  budgets bounded. */
-  listUpdatedSince(
+   *  budgets bounded. A reader carries this or `readStep`. */
+  listUpdatedSince?(
     connection: ConnectionRecord,
     cursor: number,
     limit: number,
   ): AsyncIterable<SlimRecord>;
+  /** D-437 — one step of a list that is read in parts. The reader keeps its own place, in the cursor, and ends the step by
+   *  itself once `until` has passed. All it yields is handled: it has been paid for. */
+  readStep?(
+    connection: ConnectionRecord,
+    from: { readonly cursor: HousekeepingCursor; readonly completed_at?: number | undefined; readonly until: number },
+  ): AsyncGenerator<ListFinding, ListStepEnd>;
   /** Compute a stable canonical-field hash for the record. Must be
    *  deterministic across runs; vendor-specific field set determines
    *  what counts as a meaningful change. Convention is `<algo>:<hex>`
@@ -372,6 +406,9 @@ export const buildVendorReconciliationTask = (
         'provide either selfIngest or both hashOf + toMeta',
     );
   }
+  if (reconciler.listUpdatedSince === undefined && reconciler.readStep === undefined) {
+    throw new Error(`buildVendorReconciliationTask: reconciler '${reconciler.vendor}.${reconciler.entity}' reads no list`);
+  }
   const scope: EnrichmentScope = composeVendorEntityScope(
     reconciler.vendor,
     reconciler.entity,
@@ -399,9 +436,17 @@ export const buildVendorReconciliationTask = (
       ctx: HousekeepingContext,
       cursor: HousekeepingCursor,
       budget_ms: number,
+      _signal?: AbortSignal,
+      completed_at?: number,
     ): Promise<HousekeepingStepResult> {
       const startedAt = ctx.now();
       const cursorMs = cursor.kind === 'time' ? cursor.last_seen_at : 0;
+      const firstReading = inFirstReading(cursor);
+      // The last step said that it had read the list to its end. Until 2026-12-29 Salesforce's said so after 200 records. A
+      // record nobody has seen, changed well before that step, shows that it had not: such a one is as old as those of a
+      // first reading, and starts no recipe either.
+      const readUpTo = (completed_at ?? 0) - VENDOR_LAG_MS;
+      let missed = false;
       // D-192 S4c2 — delta-cursor path. A `delta` reconciler persists an opaque
       // token instead of numeric time; `priorToken` is the last terminal
       // watermark (`''` cold). `holdCursor` is the cursor returned on any
@@ -411,7 +456,11 @@ export const buildVendorReconciliationTask = (
       const isDelta = reconciler.delta !== undefined;
       const priorToken = cursor.kind === 'delta' ? cursor.token : '';
       const holdCursor = (seen: number): HousekeepingCursor =>
-        isDelta ? { kind: 'delta', token: priorToken } : { kind: 'time', last_seen_at: seen };
+        isDelta ? { kind: 'delta', token: priorToken } : listPosition(seen, firstReading || missed);
+      // Removing a connection takes its tasks off the list (each vendor's boot). Whatever this step still had to read is
+      // then nobody's: kept, it would bring back records the owner had removed with the connection.
+      const listed = getHousekeepingTask(taskId);
+      const removed = (): boolean => getHousekeepingTask(taskId) !== listed;
 
       const conn = await lookupConnection(connection_name);
       if (conn === null) {
@@ -422,6 +471,12 @@ export const buildVendorReconciliationTask = (
           reason: 'no_work',
           cursor: holdCursor(cursorMs),
         };
+      }
+
+      // D-437 §4.7 — told to wait, by this reading or by an import, nothing here is read until then.
+      const waits = vendorWaits(ctx.db, ctx.now);
+      if (waits.until([connection_name]) !== undefined) {
+        return { status: 'yield', reason: 'vendor_budget_suspended', cursor: holdCursor(cursorMs) };
       }
 
       // D-184 — claim the shared per-(connection, vendor) rate slot + budget.
@@ -457,10 +512,66 @@ export const buildVendorReconciliationTask = (
       let maxSeen = cursorMs;
       let processed = 0;
       let yieldedForBudget = false;
+      let requests: number | undefined;
+
+      /** Keep a record as it is now, and say so if that is news. Returns whether it came in quietly. */
+      const take = (slim: SlimRecord, old: boolean): boolean => {
+        const held = heldCrmRecord(ctx, scope, slim.id);
+        const quiet = !held.known && old;
+        const newMeta = reconciler.toMeta!(slim);
+        if (keepCrmRecord(ctx, scope, slim.id, held, newMeta, reconciler.hashOf!(slim), ctx.now())) {
+          ctx.bus.emit({
+            platform: scope,
+            slug: connection_name,
+            entity_type: reconciler.entity,
+            event_kind: held.known ? 'updated' : 'created',
+            record_id: slim.id,
+            at: ctx.now(),
+            ...buildFatEventFields(newMeta, held.meta),
+            ...(quiet ? { in_drain: true as const } : {}),
+          });
+        }
+        return quiet;
+      };
+      const drop = (targetId: string): void => {
+        const held = heldCrmRecord(ctx, scope, targetId);
+        // D-190 — drop the record's mirror row on delete (delete-cascade), so
+        // `deal.search` stops surfacing a record the vendor removed.
+        ctx.crmRecordMirror?.deleteForSource(scope, targetId);
+        ctx.bus.emit({
+          platform: scope,
+          slug: connection_name,
+          entity_type: reconciler.entity,
+          event_kind: 'deleted',
+          record_id: targetId,
+          at: ctx.now(),
+          // Last known canonical snapshot — the D-124 `prev` convention
+          // for deletes (no current state to carry as `record`).
+          ...(held.meta !== null ? { prev: metaToEventRecord(held.meta) } : {}),
+          ...(firstReading && !held.known ? { in_drain: true as const } : {}),
+        });
+      };
 
       try {
+      if (reconciler.readStep) {
+        const reading = reconciler.readStep(conn, { cursor, completed_at, until: startedAt + budget_ms });
+        for (;;) {
+          const found = await reading.next();
+          // Nor is its place in the list kept. A connection made again under this name is read from the start.
+          if (removed()) return { status: 'yield', reason: 'no_work', cursor: { kind: 'complete' } };
+          if (found.done) {
+            requests = found.value.requests;
+            const { cursor: place, more, wait_ms } = found.value;
+            if (more === 'vendor_budget_suspended') waits.put([connection_name], wait_ms); else waits.answered([connection_name]);
+            return more === undefined ? { status: 'complete', cursor: place } : { status: 'yield', reason: more, cursor: place };
+          }
+          if ('gone' in found.value) drop(found.value.gone);
+          else take(found.value.record, found.value.old);
+        }
+      }
       // ── Updates ─────────────────────────────────────────────────
-      for await (const slim of reconciler.listUpdatedSince(conn, cursorMs, batch_size)) {
+      for await (const slim of reconciler.listUpdatedSince!(conn, cursorMs, batch_size)) {
+        if (removed()) break;
         // D-192 S4c2 — a delta reconciler drains its whole feed atomically before
         // yielding the first record + only advances its opaque token on a FULL
         // ingest (a partial ingest can't persist a mid-walk delta position). So a
@@ -485,45 +596,15 @@ export const buildVendorReconciliationTask = (
         } else {
         // Default write — `hashOf`/`toMeta` are present by the construction
         // invariant (a reconciler without `selfIngest` carries both).
-        const newHash = reconciler.hashOf!(slim);
-        const newMeta = reconciler.toMeta!(slim);
-        // D-190 — mirror EVERY record UNCONDITIONALLY: independent of the
-        // hash-diff branch below AND of whether any AI producer wrote an
-        // enrichment row. `deal.search` reads this dedicated store, so
-        // completeness can't hinge on the producer-gated enrichment path
-        // (`refreshMetaForTarget` is a no-op on first sighting, so un-enriched
-        // records would otherwise never become listable). Idempotent — the
-        // upsert preserves `created_at` on conflict. Skips when no mirror is
-        // wired (dbless harnesses / non-CRM reconcilers / tests).
-        ctx.crmRecordMirror?.upsert({ scope, target_id: slim.id, meta: newMeta, now: ctx.now() });
-        const existing = ctx.enrichmentStore.listByTarget(scope, slim.id, { limit: 1 });
-        const prevMeta = pickSnapshotMeta(existing);
-        const oldHash = prevMeta?.snapshot_hash ?? null;
-
-        if (oldHash !== newHash) {
-          // Refresh meta on every existing row first so subscribers
-          // reading meta on `'updated'` events see the new values.
-          // No-op when no rows exist (first sighting); the upsert path
-          // for the producer's first write picks up new meta directly
-          // when D-129 producers land.
-          if (existing.length > 0) {
-            ctx.enrichmentStore.refreshMetaForTarget(scope, slim.id, newMeta);
-          }
-          ctx.bus.emit({
-            platform: scope,
-            slug: connection_name,
-            entity_type: reconciler.entity,
-            event_kind: existing.length > 0 ? 'updated' : 'created',
-            record_id: slim.id,
-            at: ctx.now(),
-            ...buildFatEventFields(newMeta, existing.length > 0 ? prevMeta : null),
-          });
-        }
+        if (take(slim, firstReading || slim.modified_at < readUpTo)) missed = true;
         }
 
         if (slim.modified_at > maxSeen) maxSeen = slim.modified_at;
         processed += 1;
       }
+
+      if (removed()) return { status: 'yield', reason: 'no_work', cursor: { kind: 'complete' } };
+      waits.answered([connection_name]);
 
       if (yieldedForBudget) {
         return {
@@ -543,23 +624,7 @@ export const buildVendorReconciliationTask = (
               cursor: holdCursor(maxSeen),
             };
           }
-          const deletedMeta = pickSnapshotMeta(
-            ctx.enrichmentStore.listByTarget(scope, targetId, { limit: 1 }),
-          );
-          // D-190 — drop the record's mirror row on delete (delete-cascade), so
-          // `deal.search` stops surfacing a record the vendor removed.
-          ctx.crmRecordMirror?.deleteForSource(scope, targetId);
-          ctx.bus.emit({
-            platform: scope,
-            slug: connection_name,
-            entity_type: reconciler.entity,
-            event_kind: 'deleted',
-            record_id: targetId,
-            at: ctx.now(),
-            // Last known canonical snapshot — the D-124 `prev` convention
-            // for deletes (no current state to carry as `record`).
-            ...(deletedMeta !== null ? { prev: metaToEventRecord(deletedMeta) } : {}),
-          });
+          drop(targetId);
         }
       }
 
@@ -573,10 +638,13 @@ export const buildVendorReconciliationTask = (
           cursor: { kind: 'delta', token: watermark ?? priorToken },
         };
       }
-      return {
-        status: 'complete',
-        cursor: { kind: 'time', last_seen_at: maxSeen },
-      };
+      return { status: 'complete', cursor: listPosition(maxSeen, false) };
+      } catch (e) {
+        // The vendor's own limit (D-437 §4.7) ends this step as a used-up time budget does: go on from here next time.
+        // Thrown on, it would count as a failure, and three of those switch the task off for a day.
+        if (!isVendorLimit(e)) throw e;
+        waits.put([connection_name], e.wait_ms);
+        return { status: 'yield', reason: 'vendor_budget_suspended', cursor: holdCursor(maxSeen) };
       } finally {
         if (lease) {
           // api_calls ≈ pages fetched (≥1, since a pull ran). The per-vendor
@@ -584,7 +652,7 @@ export const buildVendorReconciliationTask = (
           // a per-record associations GET so they add `processed` (→ pages +
           // processed); record reconcilers AND Salesforce engagement reconcilers
           // (single SOQL round trip per page) keep the default 1 call/page.
-          const pages = Math.max(1, Math.ceil(processed / batch_size));
+          const pages = requests ?? Math.max(1, Math.ceil(processed / batch_size));
           const api_calls = reconciler.apiCallsFor?.(processed, pages, connection_name) ?? pages;
           lease.record({ api_calls, entity: reconciler.entity, pages, now: ctx.now() });
           lease.release();
@@ -597,6 +665,72 @@ export const buildVendorReconciliationTask = (
 // ────────────────────────────────────────────────────────────────
 // Helpers
 // ────────────────────────────────────────────────────────────────
+
+/** How long a vendor may take to list a record it has, and how far its clock may be off. */
+export const VENDOR_LAG_MS = 60 * 60_000;
+
+/** A reader's error for a limit its vendor reports: `HUBSPOT_RATE_LIMITED`, `SALESFORCE_RATE_LIMITED`. By the code, as
+ *  each vendor's reader has an error class of its own. `wait_ms` is there where the vendor said how long. */
+const isVendorLimit = (e: unknown): e is Error & { readonly wait_ms?: number } =>
+  e instanceof Error && String((e as { code?: unknown }).code).endsWith('_RATE_LIMITED');
+
+/** Whether a connection's list is still being read for the first time: what it held before Recued came starts no recipe
+ *  (D-437 ruling 3). A task that has not run yet has no position of its own. */
+export const inFirstReading = (cursor: HousekeepingCursor | undefined): boolean => {
+  if (cursor?.kind === 'delta') return cursor.token === '';
+  return cursor?.kind === 'time' ? cursor.first_reading ?? cursor.last_seen_at === 0 : true;
+};
+
+/** Where a reading stands. The mark is written only where the number alone would say the opposite. */
+export const listPosition = (last_seen_at: number, first_reading: boolean): HousekeepingCursor & { kind: 'time' } => ({
+  kind: 'time',
+  last_seen_at,
+  ...(first_reading !== (last_seen_at === 0) ? { first_reading } : {}),
+});
+
+/** Where Recued keeps what it knows of a CRM's records. */
+export interface CrmRecordStores {
+  readonly enrichmentStore: EnrichmentStore;
+  readonly crmRecordMirror?: CrmRecordMirrorStore;
+}
+
+/** What Recued had of a CRM record when a reading or a webhook brought it. */
+export interface HeldCrmRecord {
+  readonly known: boolean;
+  /** The snapshot it was last seen with. */
+  readonly meta: EnrichmentMeta | null;
+  /** The hash beside its stored facts; `null` when they carry none, `undefined` when it has no facts. */
+  readonly facts_hash: string | null | undefined;
+}
+
+/** ⛔ The copy decides whether a record is known (D-190: every record gets one when it is first read), and stored facts
+ *  only where no copy is kept. Most records have no facts: judged by those, each was announced as new whenever it was read
+ *  again, and a change to it never as a change (D-437). */
+export const heldCrmRecord = (stores: CrmRecordStores, scope: EnrichmentScope, target_id: string): HeldCrmRecord => {
+  const facts = stores.enrichmentStore.listByTarget(scope, target_id, { limit: 1 });
+  const besideFacts = pickSnapshotMeta(facts);
+  const copy = stores.crmRecordMirror?.list(scope, { target_id, limit: 1 })[0];
+  return {
+    known: copy !== undefined || facts.length > 0,
+    meta: copy?.meta ?? besideFacts,
+    facts_hash: facts.length > 0 ? besideFacts?.snapshot_hash ?? null : undefined,
+  };
+};
+
+/** Keep the record as it is now, and say whether that is anything new to Recued. */
+export const keepCrmRecord = (
+  stores: CrmRecordStores, scope: EnrichmentScope, target_id: string,
+  held: HeldCrmRecord, meta: EnrichmentMeta, hash: string, now: number,
+): boolean => {
+  // D-190 — EVERY record, UNCONDITIONALLY: `deal.search` reads this copy, so it cannot wait for a change or for an AI
+  // producer's row. Idempotent: `created_at` survives. No mirror wired (a harness without a database) ⇒ skipped.
+  stores.crmRecordMirror?.upsert({ scope, target_id, meta, now });
+  // Before the event goes out: who reads the facts' snapshot on an `updated` sees the new values.
+  if (held.facts_hash !== undefined && held.facts_hash !== hash) {
+    stores.enrichmentStore.refreshMetaForTarget(scope, target_id, meta);
+  }
+  return held.meta?.snapshot_hash !== hash;
+};
 
 /** Pick the freshest stamped meta snapshot from a row list, or null
  *  when no rows exist / no row carries meta yet (pre-reconciler row

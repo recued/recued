@@ -23,7 +23,8 @@ export type RunConnectionNeed = {
   step_id: string;
   /** `set_up`: the connection the step named is not set up (the gateway's
    *  `no_connection_profile`). `reconnect`: the service did not accept the
-   *  sign-in (`OAUTH_EXPIRED`: a 401 or 403, or an OAuth token never acquired). */
+   *  sign-in (`OAUTH_EXPIRED`: a 401, a 403 that reports no reached limit, or an
+   *  OAuth token never acquired). */
   problem: 'set_up' | 'reconnect';
   /** The pack's connection name the step signs in through (D-320). */
   slot: string;

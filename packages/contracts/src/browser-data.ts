@@ -1,3 +1,4 @@
+import { calendarDayMs, DAY_MS } from './due-day.js';
 import { browserItemReferences } from './browser-item-path.js';
 import { BROWSER_LOOKUP_MAX_SOURCES, browserRowLookups, parseBrowserJsonConcat, parseBrowserJsonDecode, parseBrowserJsonLookup, parseBrowserRowExpression, parseBrowserRowLookup } from './browser-row-conditional.js';
 export { parseBrowserJsonLookup, type BrowserJsonLookup } from './browser-row-conditional.js';
@@ -6,7 +7,7 @@ export * from './browser-row-conditional.js';
 /** Server-side operations over retained browser data. No new Bridge command or
  * model tool: these are read-only steps in core.dom.act. */
 export const BROWSER_DATA_TRANSFORMS = [
-  'filter', 'sort', 'map', 'project', 'reduce', 'unique', 'flatten', 'slice', 'chunk', 'group_by', 'enrich_by', 'currency_convert', 'to_list', 'partition',
+  'filter', 'date_range', 'sort', 'map', 'project', 'reduce', 'unique', 'flatten', 'slice', 'chunk', 'group_by', 'enrich_by', 'currency_convert', 'to_list', 'partition',
   'merge', 'prefix_keys', 'pick', 'omit', 'rename', 'set', 'json_byte_length', 'json_stringify', 'json_parse', 'csv_parse',
   'utf8_byte_length', 'sha256', 'lowercase', 'uppercase', 'trim', 'string_length', 'split', 'contains_any', 'concat', 'replace',
   'template', 'truncate', 'strip_html', 'encode_base64', 'decode_base64', 'round', 'clamp', 'to_number', 'math', 'decimal_math',
@@ -43,6 +44,37 @@ export interface BrowserDataOperation {
   readonly id?: string;
   readonly [parameter: string]: unknown;
 }
+export const BROWSER_DATE_FORMATS = ['YYYY-MM-DD', 'M/D/YY', 'D/M/YY', 'M/D/YYYY', 'D/M/YYYY', 'MMM D, YYYY', 'ISO_UTC'] as const;
+export interface BrowserDateRange {
+  field: string;
+  format: typeof BROWSER_DATE_FORMATS[number];
+  century?: number;
+  from: string;
+  to: string;
+  include_from: boolean;
+  include_to: boolean;
+  require_all?: boolean;
+}
+
+/** Calendar days, never locale inference, a moving pivot year or implicit endpoints. */
+export function browserDateRange(op: Record<string, unknown>): BrowserDateRange | undefined {
+  const { field, format, century, from, to, include_from, include_to, require_all } = op;
+  const choice = BROWSER_DATE_FORMATS.find(name => name === format);
+  if (op.transform !== 'date_range' || Object.keys(op).some(key =>
+    !['transform', 'id', 'field', 'format', 'century', 'from', 'to', 'include_from', 'include_to', 'require_all'].includes(key))
+    || typeof field !== 'string' || !field || field !== field.trim() || field.length > 160 || field.startsWith('$')
+    || !choice || typeof from !== 'string' || typeof to !== 'string'
+    || typeof include_from !== 'boolean' || typeof include_to !== 'boolean'
+    || require_all !== undefined && typeof require_all !== 'boolean') return;
+  if (choice === 'M/D/YY' || choice === 'D/M/YY') {
+    if (typeof century !== 'number' || century < 100 || century > 9900 || century % 100 !== 0) return;
+  } else if (century !== undefined) return;
+  const start = calendarDayMs(from), end = calendarDayMs(to);
+  if (start === null || end === null || start + (include_from ? 0 : DAY_MS) > end - (include_to ? 0 : DAY_MS)) return;
+  return { field, format: choice, from, to, include_from, include_to,
+    ...(typeof century === 'number' ? { century } : {}), ...(require_all !== undefined ? { require_all } : {}) };
+}
+
 export interface BrowserDataClassification {
   readonly categories: readonly string[];
   readonly context: string;
@@ -505,6 +537,10 @@ export const parseBrowserDataStep = (value: Record<string, unknown>): { ok: true
     }
     if (item.id !== undefined && (!isBrowserDataName(item.id) || named.has(item.id))) return fail(`data: operation ${n + 1} has an invalid or duplicate id`);
     if (typeof item.id === 'string') named.add(item.id);
+    if (item.transform === 'date_range' && (n !== 0 || !browserDateRange(item))) {
+      return fail('data: date_range must be first. Give field, format, ISO from/to days, include_from and include_to for a nonempty interval. Set century only for two-digit years. Use the step source, without an array override.');
+    }
+    if (item.apply === 'date_range') return fail('data: date_range checks the whole source as the first operation');
     if (item.apply !== undefined && !operation(item.apply)) return fail(`data: operation ${n + 1} apply must name an available pure transform`);
     // At the first JSON assembly, the declared source identifies the input for a nested latest operand.
     const latestUsesInput = item.transform === 'json_stringify' && n === 0 && typeof source === 'string';

@@ -1523,13 +1523,17 @@ describe('GcalProvider — createEvent', () => {
     });
   });
 
-  it('maps 429 to quota_exceeded', async () => {
+  it.each([
+    [429, '{"error":"rate"}'],
+    // Google's documentation gives both statuses for the same limits. As `auth_expired` the calendar asked for a new sign-in.
+    [403, '{"error":{"code":403,"errors":[{"domain":"usageLimits","reason":"rateLimitExceeded"}]}}'],
+  ])('maps a reached limit (%i) to quota_exceeded', async (status, body) => {
     const store = seedStore();
     const { fetcher } = makeRouter([
       {
         match: (u, init) =>
           u.includes('/calendars/primary/events') && init?.method === 'POST',
-        response: { status: 429, body: '{"error":"rate"}' },
+        response: { status, body },
       },
     ]);
     const provider = createGcalProvider({

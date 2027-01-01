@@ -83,10 +83,10 @@
       "POST": 51
     },
     "admitted_method_counts": {
-      "DELETE": 31,
+      "DELETE": 30,
       "GET": 72,
       "PATCH": 24,
-      "POST": 49
+      "POST": 50
     },
     "official_tag_counts": {
       "Account Management": 1,
@@ -145,13 +145,14 @@
     },
     "composition_bytes": {
       "fivetran-public-metadata": 2203,
-      "fivetran-connections-data-pipeline": 99214,
+      "fivetran-connections-data-pipeline": 98574,
       "fivetran-identity-access": 92357,
       "fivetran-networking-deployment": 85033,
       "fivetran-transformations-observability": 63495
     },
     "body_mode_counts": {
-      "none": 110,
+      "none": 109,
+      "one_warning": 1,
       "raw_json": 66
     },
     "success_status_counts": {
@@ -178,8 +179,8 @@
       "never": 72
     },
     "idempotency_counts": {
-      "idempotent": 31,
-      "non_idempotent": 73,
+      "idempotent": 30,
+      "non_idempotent": 74,
       "safe": 72
     },
     "pagination": {
@@ -238,8 +239,8 @@
       "exact_path_parameter_contract": true,
       "operation_id_uniqueness": true,
       "official_request_body_required_count": 0,
-      "effective_request_body_required_count": 66,
-      "exact_content_type_operation_count": 66,
+      "effective_request_body_required_count": 67,
+      "exact_content_type_operation_count": 67,
       "declared_accept_operation_count": 176,
       "exact_accept_operation_count": 175,
       "accept_override_operation_keys": [
@@ -319,6 +320,7 @@
       "exact_decimal_string_parameters": [],
       "dropped_vendor_patterns": [],
       "explicit_destructive_post_operations": [
+        "POST /v1/connections/{connectionId}/dismiss-warnings",
         "POST /v1/connections/{connectionId}/move",
         "POST /v1/connections/{connectionId}/resync",
         "POST /v1/connections/{connectionId}/schemas/drop-columns",
@@ -393,7 +395,7 @@
       {
         "severity": "high",
         "finding": "The OpenAPI omits requestBody.required on every body even where mutations need provider-declared payload fields.",
-        "resolution": "Requires bounded complete body_raw on all 64 admitted JSON-body operations and sends it verbatim."
+        "resolution": "Requires a bounded complete body_raw on 66 operations and a single warning type on dismissal."
       },
       {
         "severity": "high",
@@ -8388,16 +8390,16 @@
     },
     "DELETE /v1/connections/{connectionId}/warnings/{warningType}": {
       "key": "DELETE /v1/connections/{connectionId}/warnings/{warningType}",
-      "operation_id": "dismiss_connection_warning",
+      "operation_id": "dismiss_connection_warnings",
       "pack": "fivetran-connections-data-pipeline",
       "op": "connection.dismiss_connection_warning",
-      "method": "DELETE",
-      "path": "/v1/connections/{connectionId}/warnings/{warningType}",
+      "method": "POST",
+      "path": "/v1/connections/{connectionId}/dismiss-warnings",
       "tag": "Connection Management",
       "public": false,
       "risk": "destructive",
       "approval": "always",
-      "idempotency": "idempotent",
+      "idempotency": "non_idempotent",
       "parameters": [
         {
           "in": "path",
@@ -8412,29 +8414,19 @@
           "authority": "official_openapi_parameter",
           "dropped_pattern": false,
           "integer_as_decimal_string": false
-        },
-        {
-          "in": "path",
-          "wire_name": "warningType",
-          "required": true,
-          "official_types": [
-            "string"
-          ],
-          "admitted_key": "warningType",
-          "admitted_type": "string",
-          "serialization": "scalar",
-          "authority": "official_openapi_parameter",
-          "dropped_pattern": false,
-          "integer_as_decimal_string": false
         }
       ],
       "declared_accept": "application/json;version=2",
       "accept": "application/json;version=2",
-      "request_media": [],
+      "request_media": [
+        "application/json"
+      ],
       "official_request_body_required": false,
-      "effective_request_body_required": false,
-      "request_body_types": [],
-      "request_body_mode": "none",
+      "effective_request_body_required": true,
+      "request_body_types": [
+        "object"
+      ],
+      "request_body_mode": "one_warning",
       "success_status": "200",
       "success_statuses": [
         "200"

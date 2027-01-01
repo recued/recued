@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import type { ConnectionView, PackListEntry } from '@recued/contracts';
 
 import {
+  connectionProblem,
   connectionNeedsFromSignIns,
   createConnectionsReadinessController,
   rejectedConnectionSlots,
@@ -118,6 +119,16 @@ describe('unsetConnectionSlots — what the pack list badge counts (D-321)', () 
 });
 
 describe('resolveSlotStatus (vendor-match + reduce)', () => {
+  it('agrees with the pack detail for broad Xero grants and a missing payment permission', () => {
+    const needed = ['accounting.invoices.read', 'accounting.payments'];
+    const full = conn('xero', ['accounting.transactions']);
+    const partial = conn('xero', ['accounting.invoices']);
+    expect(resolveSlotStatus('xero', needed, [partial, full]).status).toBe('covered');
+    expect(connectionProblem(full, needed)).toBeNull();
+    expect(resolveSlotStatus('xero', needed, [partial])).toMatchObject({ status: 'under_scoped', missing: ['accounting.payments'] });
+    expect(connectionProblem(partial, needed)).toEqual({ problem: 'under_scoped', missing: ['accounting.payments'] });
+  });
+
   it('not_set_up when no api connection carries the vendor', () => {
     expect(resolveSlotStatus('hubspot', ['s'], [])).toEqual({ status: 'not_set_up' });
     expect(resolveSlotStatus('hubspot', ['s'], [conn('slack', ['s'])]))

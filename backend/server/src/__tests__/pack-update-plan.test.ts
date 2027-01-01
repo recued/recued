@@ -17,7 +17,7 @@ import { ensureReceptionSchema } from '../storage/reception-store.js';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const close of cleanups.splice(0)) close(); vi.restoreAllMocks(); });
-const fixture = async () => { const f = await packUpdatePlanFixture(); cleanups.push(f.close); return f; };
+const fixture = async (...more: Parameters<typeof packUpdatePlanFixture>) => { const f = await packUpdatePlanFixture(...more); cleanups.push(f.close); return f; };
 const pairRecipe = (f: Awaited<ReturnType<typeof fixture>>) => {
   ensureReceptionSchema(f.db);
   const pairs = createReceptionIntakeRecipePairStore(f.db);
@@ -165,12 +165,11 @@ it('rolls back recipes, versions, variable retirement, grants and the receipt on
 });
 // D-247 D15.1 — nobody picks an Access level for a group: each pack keeps the one its last install picked.
 it('reads each recipe again at the level its pack was installed at, and leaves one set by hand',async () => {
-  const f = await fixture(), grants = createContractGrantEntryStore(f.contracts), [first,second] = f.candidates, required = f.dependencyCandidate;
+  const f = await fixture({ chat_exposed: true }), grants = createContractGrantEntryStore(f.contracts), [first,second] = f.candidates, required = f.dependencyCandidate;
   f.deps.grantEntryStore = grants;
   const key = (id: string) => recipeGrantEntry('recued-core',id), row = (id: string) => grants.getRow(OWNER_CONTRACT_ID,key(id));
   // The update gives them a step that keeps something, which "Read only" does not cover.
   for (const recipe of [first!,second!,required]) {
-    recipe.chat_exposed = true;
     recipe.steps.push({ id: 'keep',ingredient: 'shared-write',input: { key: 'k',value: 1 },skip_when: '{{step.count}} is_not_null' });
   }
   grants.set(OWNER_CONTRACT_ID,key(first!.recipe_id),true,1,undefined,{ [f.manifest.slug]: 'read' });
@@ -182,14 +181,13 @@ it('reads each recipe again at the level its pack was installed at, and leaves o
   expect(row(required.recipe_id)).toEqual({ granted: true,set_at: 1 });
 });
 it.each([['read',false],['write',true]] as const)('knows what a recipe does through an action of another installed pack: at %s it is on: %s',async (level,on) => {
-  const f = await fixture(), grants = createContractGrantEntryStore(f.contracts), recipe = f.candidates[0]!;
+  const f = await fixture({ chat_exposed: true }), grants = createContractGrantEntryStore(f.contracts), recipe = f.candidates[0]!;
   f.deps.grantEntryStore = grants;
   recordPackInventory(f.contracts,{ pack_slug: 'desk',publisher: 'recued-core',pack_version: 1,contents: [],installed_at: 1,
     local_catalogs: [{ ingredient_id: 'desk-catalog',version: 1,catalog_kind: 'private_byo' }] });
   const desk = { slug: 'desk-catalog',operations: { 'note.write': { operation_id: 'desk.note.write',risk_tier: 'write' } } };
   f.deps.registry = { get: (slug: string) => (slug === desk.slug ? desk : null) } as unknown as NonNullable<typeof f.deps.registry>;
   f.deps.getManifest = slug => (slug === desk.slug ? desk as unknown as IngredientManifest : undefined);
-  recipe.chat_exposed = true;
   recipe.steps.push({ id: 'note',op: 'recued-core.desk.note.write',args: { text: 'x' },skip_when: '{{step.count}} is_not_null' } as never);
   const key = recipeGrantEntry('recued-core',recipe.recipe_id);
   grants.set(OWNER_CONTRACT_ID,key,true,1,undefined,{ [f.manifest.slug]: level });

@@ -94,10 +94,13 @@ export const fires = async (live: Live, recipe_id: string): Promise<string[]> =>
   (await live.fired()).filter((f) => f.recipe_id === recipe_id).sort((a, b) => a.timestamp - b.timestamp).map((f) => f.detail ?? '');
 
 /** Armed on a file's arrival, as slice 3's offer will arm it: the settings on the recipe's dish. */
-export const arm = (live: Live, recipe_id: string, pattern: string, settings: Record<string, unknown>) => {
+export const arm = (
+  live: Live, recipe_id: string, pattern: string, settings: Record<string, unknown>,
+  more: { filter?: Record<string, string>; fills?: string } = {},
+) => {
   const dishes = live.execution.executeDeps.dishStore!;
   const dish = dishes.getDefault(recipe_id);
-  const row = { recipe_id, publisher_id: 'recued-core', pattern };
+  const row = { recipe_id, publisher_id: 'recued-core', pattern, ...more };
   if (dish === null) return handleTriggersCreate(live.triggers.triggersDeps, { ...row, config_overlay: settings });
   dishes.set({ ...dish, config_overlay: { ...dish.config_overlay, ...settings } });
   return handleTriggersCreate(live.triggers.triggersDeps, { ...row, dish_id: dish.dish_id });

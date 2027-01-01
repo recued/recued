@@ -340,6 +340,7 @@ export const composeIngressRpcContext = async (
     auditLog: storage.auditLog,
     keys: app.keys,
     eventBus: storage.eventBus,
+    ...(runtimeConfig ? { runtimeConfig } : {}),
     dbPath,
     // D-172 step 5a — the per-pair db handle backs the SHARED `upload_session`
     // store for the reception resumable-upload service.

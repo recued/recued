@@ -277,6 +277,20 @@ describe('a timer with a time window (2026-10-05: "use a real time in the messag
     expect(html).not.toContain(`next ${when(nextCheck)}`);
   });
 
+  it('a recipe that runs once a day and ran today comes next tomorrow', () => {
+    const gate = today!.trigger_steps![0] as unknown as { args: object };
+    const html = renderRunningAs(view({
+      recipe_id: 'today', recipe_name: 'Today',
+      recipe: { ...today!, trigger_steps: [{ ...gate, args: { ...gate.args, once_a_day: true } }] } as unknown as RunningAsView['recipe'],
+      dishes: [dish({ dish_id: 'dsh_today', recipe_id: 'today' })],
+      autoRun: [{ ...timer, next_run_at: Date.parse('2026-10-05T08:32:00-07:00') }],
+      lastRuns: { dsh_today: { run_id: 'r1', started_at: Date.parse('2026-10-05T08:22:00-07:00'), commit_status: 'succeeded' } },
+      timeZone: 'America/Los_Angeles',
+    }));
+    expect(html).toContain('Runs once between 8:00 and 9:00 AM on weekdays');
+    expect(html).toContain(`next ${when(Date.parse('2026-10-06T08:02:00-07:00'))}`);
+  });
+
   it('with nothing switched on, says the recipe\'s own window', () => {
     expect(renderRunningAs(view({ recipe_id: 'today', recipe_name: 'Today', recipe: today })))
       .toContain('Not switched on. It runs every 10 minutes from 8:00 to 9:00 AM on weekdays.');

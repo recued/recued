@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  approvalHides,
   BRIDGE_DESCRIBE_OUTPUT_KEYS,
   BRIDGE_PAGE_CHANGED_MESSAGE,
   BRIDGE_PAGE_GONE_MESSAGE,
@@ -147,13 +148,13 @@ const unreadable = (message: string): DispatchOutcome => ({ kind: 'completed', b
     error: { code: 'selector_not_found', message } } as BridgeResult });
 
 /** The card's rows for the held run, as `notification.pending_asks` serves them. */
-const cardRows = async (checkpoint: Checkpoint) => createAskCardDetailResolver({
+const cardRows = async (checkpoint: Checkpoint, asked = false) => createAskCardDetailResolver({
   getCheckpoint: async (id) => (id === checkpoint.checkpoint_id ? checkpoint : null),
   getAnchor: async () => ({ commit_status: 'awaiting_approval', recipe_id: checkpoint.recipe_id } as AuditEntry),
   resolveArgEditSchema: () => ({ fields: [] }),
   timeZone: 'UTC',
 })({ ask_id: 'ask-1', handler_kind: PREFLIGHT_HANDLER_KIND,
-  handler_payload: { checkpoint_id: checkpoint.checkpoint_id } } as unknown as PendingAsk);
+  handler_payload: { checkpoint_id: checkpoint.checkpoint_id } } as unknown as PendingAsk, asked);
 
 const CLICK = { op: 'core.dom.click', args: { target: TARGET, page: PAGE, ref: 'e12' } };
 const TYPE = (value: string) => ({ op: 'core.dom.write', args: { target: TARGET, page: PAGE, ref: 'e5', value } });
@@ -215,6 +216,21 @@ describe('D-335 slice B — a held browser step names its element as the page sh
     const json = await hold(TYPE('{"pin":"sesame-1","rest":"sesame-2"}'), async () => described({ role: 'password field', label: 'Password', protected: true }));
     expect(json.text + JSON.stringify(await cardRows(json.checkpoint))).not.toContain('sesame-');
     expect(await cardRows(json.checkpoint)).toContainEqual(expect.objectContaining({ value: 'Not shown: the field is for a password, a sign-in code or a card' }));
+  });
+
+  it('what goes into a password field is on its card once the owner asks for it, and hidden again after', async () => {
+    const field = async () => described({ role: 'password field', label: 'Password', protected: true });
+    const steps = [{ do: 'type', ref: 'e5', value: 'sesame-1' }, { do: 'click', ref: 'e7' }];
+    for (const [step, bridge] of [[TYPE('sesame-1'), field], [{ op: 'core.dom.act', args: { target: '*://*/*', page: PAGE, steps } }, field],
+      [TYPE('sesame-1'), async () => unreadable('The page is busy.')]] as const) {
+      const { checkpoints, asks } = await run(step, bridge);
+      const covered = await cardRows(checkpoints[0]!);
+      expect(asks[0]! + JSON.stringify(covered)).not.toContain('sesame-');
+      // The rows or the text say that something is hidden: the card offers to show it.
+      expect(approvalHides({ text: asks[0]!, details: covered! })).toBe(true);
+      expect(JSON.stringify(await cardRows(checkpoints[0]!, true))).toContain('sesame-1');
+      expect(await cardRows(checkpoints[0]!)).toEqual(covered);
+    }
   });
 
   it('an unread field may be for a password, even when only one call is held', async () => {

@@ -40,7 +40,7 @@ import {
 } from './canonical-op-tool-catalog.js';
 import { buildCanonicalOpRecipe, CANONICAL_OP_CONNECTION_VAR, formatTier2ToolName } from '@recued/recipes';
 import { CANONICAL_OP_TOOL_PREFIX, KERNEL_AUTHOR, type ApprovalValueLabels, type HeldCallNotices } from '@recued/contracts';
-import { deriveChannelSessionId, planApproval } from '@recued/gateway';
+import { planApproval } from '@recued/gateway';
 import { resolveConnectionVendor } from './storage/connection-store.js';
 import { buildVersionedContractSnapshot } from './contract-snapshot-version.js';
 import { withContractDispatchReservation } from './contract-dispatch-reservation.js';
@@ -51,7 +51,10 @@ import {
   projectRunResultForAgent,
   runErrorForAgent,
   withoutRenderAlias,
+  type AgentImportResult,
 } from './run-result-agent-projection.js';
+import { importAnswer, stopOwn } from './imports/app-answers.js';
+import { beginImport } from './imports/run-door.js';
 import {
   dispatchRawOp,
   findWaitingHold,
@@ -75,7 +78,7 @@ import {
   rawOpToolEntries,
   type RawOpToolDescriptor,
 } from './raw-op-tool-catalog.js';
-import { executionSourceContractId, isAiAutomationOnlyTool, isExchangeEnvelopeKey, isGoalOnlyTool, parseOpId } from '@recued/contracts';
+import { executionSourceContractId, IMPORT_PAGE_MAX, isAiAutomationOnlyTool, isExchangeEnvelopeKey, isGoalOnlyTool, parseOpId } from '@recued/contracts';
 import { recipeToolOfApp } from './recipe-tools.js';
 import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
 import { browserFlows as processBrowserFlows } from './bridges/browser-flow-record.js';
@@ -859,7 +862,7 @@ const TOOLS = [
   },
   {
     name: 'recued_runRecipe',
-    description: 'Execute a Recued recipe. Pass recipe_id for a stored recipe, or a full recipe object for inline execution. Optionally pass config (recipe variable overrides) and context (page/entity context). Credentials are never arguments: the owner\'s connections hold them.',
+    description: 'Execute a Recued recipe. Pass recipe_id for a stored recipe, or a full recipe object for inline execution. Optionally pass config (recipe variable overrides) and context (page/entity context). Credentials are never arguments: the owner\'s connections hold them. A recipe that imports a list answers at once with status `import`: the list is read in the background, for minutes to days, and saved only after the user says yes in Recued. Follow it with its action_ref.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -890,7 +893,7 @@ const TOOLS = [
   {
     name: MCP_STOP_RECIPE_TOOL_NAME,
     description:
-      'Stop one attended recipe run started by this same MCP token. Pass exactly one of run_id or recipe_id. A recipe_id is refused as ambiguous when more than one matching run is active; no run is stopped in that case.',
+      'Stop one attended recipe run started by this same MCP token. Pass exactly one of run_id or recipe_id. A recipe_id is refused as ambiguous when more than one matching run is active; no run is stopped in that case. An import this app started is ended the same way, by its action_ref as run_id: what it saved stays.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -915,7 +918,7 @@ const TOOLS = [
   {
     name: MCP_ACTION_STATUS_TOOL_NAME,
     description:
-      'Query a token-bound async action returned by a Recued tool that paused for out-of-band owner approval. The same action_ref follows the entire original invocation across additional approval gates. Terminal responses include the deferred final result. Do not resend the original tool call while this reports awaiting_approval or running.',
+      'Query a token-bound async action returned by a Recued tool that paused for out-of-band owner approval. The same action_ref follows the entire original invocation across additional approval gates. Terminal responses include the deferred final result. Do not resend the original tool call while this reports awaiting_approval or running. It also follows an import this app started, with its numbers: awaiting_approval then means the user has yet to look at the records and say yes in Recued, and paused that it keeps its place and says why.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -924,6 +927,8 @@ const TOOLS = [
           maxLength: 128,
           description: 'Opaque action_ref returned by the original held tool call.',
         },
+        after: { type: 'string', description: 'Reads the records of an import that saves none: "" for the first page, then the next of the page before.' },
+        limit: { type: 'integer', minimum: 1, maximum: IMPORT_PAGE_MAX },
       },
       required: ['action_ref'],
       additionalProperties: false,
@@ -2496,12 +2501,21 @@ const attachMcpActionRef = async (
   }
 };
 
+/** D-437 — running a recipe that imports comes back at once, so this answer names the import as `recued_actionStatus` takes it.
+ *  ⚠ Model-facing. */
+const withImportRef = (projected: unknown): unknown => {
+  const { status, import_id, message, phase } = (projected ?? {}) as Partial<AgentImportResult>;
+  return status !== 'import' ? projected : { ...(projected as AgentImportResult), message: phase === 'adding' ? message! : `${message} Ask ${MCP_ACTION_STATUS_TOOL_NAME} `
+    + 'with this action_ref how far it is. That can take from minutes to days, so tell the user and end your turn instead of asking again and again.',
+  action_ref: import_id, action_query_tool: MCP_ACTION_STATUS_TOOL_NAME };
+};
+
 const textProjectedExecuteResult = async (
   result: unknown,
   deps: McpDeps,
   toolName: string,
 ) => {
-  const projected = projectRunResultForAgent(result);
+  const projected = withImportRef(projectRunResultForAgent(result));
   const held =
     result !== null
     && typeof result === 'object'
@@ -3379,7 +3393,7 @@ const dispatchToolCall = async (
                 kind: await mcpActionKindForRun(deps, result.run_id),
                 projected: result.result,
               })
-            : result.result;
+            : withImportRef(result.result);
         // D-335 slice H — a recipe tool's screenshot reaches the AI app as an image.
         const response = textWithImages(projected);
         return result.run_failed || result.run_held
@@ -3740,13 +3754,14 @@ const dispatchToolCall = async (
       }
 
       const source = buildMcpExecutionSource(deps);
-      // Same derivation the chat door uses — one scope vocabulary, so a stop
-      // means the same thing whichever surface asked (§ 7.4.3).
-      const internal = deps.inFlightRegistry!.stopOwnRun(
-        deriveChannelSessionId(source),
+      // The one the chat door asks, so a stop means the same thing whichever
+      // surface asked (§ 7.4.3).
+      const internal = stopOwn(
+        { imports: deps.imports, registry: deps.inFlightRegistry! },
         hasRunId
           ? { run_id: args.run_id as string }
           : { recipe_id: args.recipe_id as string },
+        source,
       );
       // Unknown and wrong-principal share one public result: a guessed id must
       // not become an existence or ownership oracle. The private audit below
@@ -3783,19 +3798,22 @@ const dispatchToolCall = async (
 
     // ── async action status/result ───────────────────────────
     case MCP_ACTION_STATUS_TOOL_NAME: {
+      const { action_ref, after, limit, ...more } = args;
       if (
-        Object.keys(args).some((key) => key !== 'action_ref')
-        || typeof args.action_ref !== 'string'
-        || args.action_ref.length === 0
-        || args.action_ref.length > 128
+        Object.keys(more).length > 0
+        || typeof action_ref !== 'string'
+        || action_ref.length === 0
+        || action_ref.length > 128
       ) {
-        return err('action_ref is required and is the only accepted argument.');
+        return err('action_ref is required. Only after and limit can go with it, to read the records of an import.');
       }
       const record = await deps.mcpActionStore!.getOwned(
-        args.action_ref,
+        action_ref,
         mcpActionPrincipalId(deps),
       );
       if (record === null) {
+        const imported = importAnswer(deps.imports, { action_ref, after, limit }, buildMcpExecutionSource(deps));
+        if (imported !== undefined) return 'refused' in imported ? err(imported.refused) : text(imported);
         // Unknown and wrong-principal intentionally share one response: an
         // opaque ref must not become an action-existence oracle.
         return err('Async action not found for this MCP token.');
@@ -3963,7 +3981,8 @@ const dispatchToolCall = async (
               deps.recordsStore!.isInstalledCatalogOperation(catalogSlug, operationKey),
           });
         }
-        const result = await handleExecute(deps, req, { entry_tool_name: params.name });
+        const internal = { entry_tool_name: params.name };
+        const result = await beginImport(deps, req, internal) ?? await handleExecute(deps, req, internal);
         noteRunOutcome(note, result);
         // Project a preflight-HELD run to its clean agent-facing shape (no
         // bare `success:false`, which an MCP agent reads as a silent failure).

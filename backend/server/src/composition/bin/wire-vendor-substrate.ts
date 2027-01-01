@@ -59,6 +59,7 @@ import {
   VENDOR_BOOT_REGISTRY,
   type UpstreamMergeRegistry,
   type VendorBootBundle,
+  type VendorBootDeps,
   type VendorRefreshAuth,
 } from '../../data/vendor-boot-registry.js';
 
@@ -80,6 +81,8 @@ export interface ComposeVendorSubstrateDeps {
    *  an in-process webhook funnel (Salesforce CometD) mirrors records on
    *  accelerated changes. Absent ⇒ funnels rely on the reconciliation cycle. */
   crmRecordMirror: CrmRecordMirrorStore | undefined;
+  /** D-437 — for each vendor boot (`VendorBootDeps.readingState`). */
+  readingState?: VendorBootDeps['readingState'];
   contactStore: ContactStore | undefined;
   upstreamMergeStore: UpstreamMergeStore | undefined;
   upstreamMergeRegistry: UpstreamMergeRegistry | undefined;
@@ -289,6 +292,7 @@ export const composeVendorSubstrate = async (
       ...(deps.prefsTimezone ? { prefsTimezone: deps.prefsTimezone } : {}),
       enrichmentStore: deps.enrichmentStore,
       crmRecordMirror: deps.crmRecordMirror,
+      readingState: deps.readingState,
       upstreamMergeRegistry: deps.upstreamMergeRegistry,
       warehouseBus: deps.warehouseBus,
       lookupConnection,

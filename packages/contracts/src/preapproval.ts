@@ -276,6 +276,10 @@ export interface PreapprovalInspection extends PreapprovalResult {
    * it. No challenge is minted by inspecting an accepted execution. */
   reviewed?: Omit<PreapprovalReview, 'challenge' | 'challenge_expires_at'>;
   execution_status: PreapprovalExecutionStatus;
+  /** It had started. Its status no longer tells of one that waited for a further answer until its time was up. */
+  begun?: true;
+  /** Nobody can tell how it ended, so Recued left the automation it was the next run of off. Until then that was on. */
+  automation_left_off?: true;
   status_reason: string | null;
   grant: { grant_id: string; revision: number; status: PreapprovalGrantStatus } | null;
   decision: PreapprovalDecisionReceipt | null;

@@ -33,6 +33,11 @@ const source = (values: Record<string, string>, publisher = 'acme-co') => ([{
 }]);
 
 describe('D-223 — applying connection hints', () => {
+  it('opens a saved service hint at the current address, still editable and attributed', () => {
+    expect(applyConnectionHints(schema(), source({ 'config.base_url': 'https://rest.runpod.io' }), 'acme'))
+      .toEqual([{ key: 'config.base_url', value: 'https://api.runpod.io', publisher: 'acme-co' }]);
+  });
+
   it('places a value on a visible, editable field (the permitting case)', () => {
     // ⭐ Everything else here proves a drop. This is the input that must WORK, and
     // it is what separates the rule from a blanket refusal to seed anything.

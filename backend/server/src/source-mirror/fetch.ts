@@ -33,6 +33,7 @@ import type {
   ExecutionSource,
   GatewayCallAudit,
   IngredientManifest,
+  ListPart,
   RecipeDefinition,
   RecipeErrorCode,
   ScanFn,
@@ -41,7 +42,7 @@ import {
   executionSourceContractId,
   isPreflightRequiredSignal,
 } from '@recued/contracts';
-import type { ExecutionContext } from '@recued/engine';
+import type { ExecutionContext, ListPositionHost } from '@recued/engine';
 import { adapterErrorCode, createTransformContext, runCatalogOperation } from '@recued/engine';
 import { getTransform } from '@recued/transforms';
 import type { ServerExecutorConfig } from '../server-executor.js';
@@ -135,6 +136,9 @@ export interface SourceMirrorFetchRequest {
   execution_source?: ExecutionSource;
   trigger_source?: string;
   correlation_id?: string;
+  /** D-437 — read only this part of the list: whole pages, and `next` to go on from. Left out: the gateway follows the
+   *  pages by itself, and stops at 1,000 records. */
+  part?: ListPart;
 }
 
 export type SourceMirrorFetchOutcome =
@@ -159,6 +163,10 @@ export type SourceMirrorFetchOutcome =
       /** Raw rows dropped for lacking an `id` (observability — a
        *  registry/vendor drift signal, not an error). */
       skipped_no_id: number;
+      /** Where the list goes on after the part asked for; `null` when it has ended. Only for a part. */
+      next?: string | null;
+      /** How many requests to the vendor it took, where the gateway followed its pages. */
+      pages?: number;
     }
   | {
       ok: false;
@@ -170,6 +178,13 @@ export type SourceMirrorFetchOutcome =
        *  (reserved for callers whose source can vanish, e.g. dom). */
       kind: 'config' | 'policy' | 'error' | 'unavailable';
       reason: string;
+      /** The vendor's or adapter's error as a recipe would see it, when the call itself failed. */
+      recipe_code?: RecipeErrorCode;
+      /** How long the vendor asked to wait, where it said so. */
+      wait_ms?: number;
+      /** Asked again, the vendor would answer the same: it turned down this very request, or says that its list goes on
+       *  and not where. Not a limit, a sign-in or a failure of its own. */
+      stuck?: true;
     };
 
 const asRecordArray = (value: unknown): Array<Record<string, unknown>> | null => {
@@ -272,7 +287,12 @@ export interface GatedCatalogOperationRequest {
    *  it NEVER bypasses a policy `deny`. Absent ⇒ the standalone spine's degrade-on-
    *  ask posture stands (a background poll has no approval path). */
   preflight_admitted?: boolean;
+  /** D-437 — one part of the list the operation answers with. Its result carries `next_position`, as the vendor gave it. */
+  part?: ListPart;
 }
+
+/** The server keeps the places of its own readings itself, and nobody else gets to see one: they need no name. */
+const OWN_PLACES: ListPositionHost = { keep: (place) => place, open: (place) => place };
 
 export type GatedCatalogOperationOutcome =
   | {
@@ -294,6 +314,11 @@ export type GatedCatalogOperationOutcome =
       /** 2026-12-25 — what a recipe step calls this failure (an ended sign-in, a rate limit, a write whose answer never
        *  came), for a caller that hands it on to one. It proves nothing: only `error_code` does. */
       recipe_code?: RecipeErrorCode;
+      /** How long the vendor asked to wait, where it said so. */
+      wait_ms?: number;
+      /** Asked again, the vendor would answer the same: it turned down this very request, or says that its list goes on
+       *  and not where. Not a limit, a sign-in or a failure of its own. */
+      stuck?: true;
     };
 
 export type RunGatedCatalogOperationFn = (
@@ -358,6 +383,7 @@ export const runGatedCatalogOperation: RunGatedCatalogOperationFn = async (
       ? { correlation_id: request.correlation_id }
       : {}),
     ...(deps.contractScan ? { contractScan: deps.contractScan } : {}),
+    ...(request.part !== undefined ? { listPositions: OWN_PLACES } : {}),
   };
 
   try {
@@ -368,7 +394,7 @@ export const runGatedCatalogOperation: RunGatedCatalogOperationFn = async (
       { operation: operationKey, args: request.args },
       connection_name,
       undefined,
-      undefined,
+      request.part !== undefined ? { part: request.part } : undefined,
       {
         step_id: request.stepId,
         recipe_id: request.auditRecipe.recipe_id,
@@ -423,12 +449,17 @@ export const runGatedCatalogOperation: RunGatedCatalogOperationFn = async (
         ? 'API_NOT_FOUND' as const
         : undefined;
     const recipeCode = denied ? undefined : adapterErrorCode(e);
+    const details = (e as { details?: { refused?: unknown; retry_after_ms?: unknown } | null } | null)?.details;
+    const stuck = recipeCode === 'API_SERVER_ERROR'
+      || (details?.refused === true && recipeCode !== 'API_RATE_LIMITED' && recipeCode !== 'OAUTH_EXPIRED');
     return {
       ok: false,
       kind: denied ? 'policy' : 'error',
       reason: msg,
       ...(errorCode !== undefined ? { error_code: errorCode } : {}),
       ...(recipeCode !== undefined ? { recipe_code: recipeCode } : {}),
+      ...(typeof details?.retry_after_ms === 'number' ? { wait_ms: details.retry_after_ms } : {}),
+      ...(stuck ? { stuck } : {}),
     };
   }
 };
@@ -461,6 +492,7 @@ export const runSourceMirrorFetch = async (
     ...(request.correlation_id !== undefined
       ? { correlation_id: request.correlation_id }
       : {}),
+    ...(request.part !== undefined ? { part: request.part } : {}),
   });
   if (!invoked.ok) return invoked;
   const raw = invoked.raw;
@@ -470,7 +502,8 @@ export const runSourceMirrorFetch = async (
   // wrapper — the SAME envelope the install resolver's projection ref
   // reads (`{{step.<raw>.result.<result_path>}}`) and the gateway's
   // pagination follower merges at (`['result', ...resultPath]`).
-  const recordsRaw = asRecordArray(getByDotPath(raw, `result.${resultPath}`));
+  // An answer without content (204) is an empty list: Zoho CRM says so of a kind it has no record of.
+  const recordsRaw = getByDotPath(raw, 'result') === '' ? [] : asRecordArray(getByDotPath(raw, `result.${resultPath}`));
   if (recordsRaw === null) {
     return {
       ok: false,
@@ -522,6 +555,8 @@ export const runSourceMirrorFetch = async (
   return {
     ok: true,
     records,
+    ...(request.part !== undefined ? { next: (raw as { next_position: string | null }).next_position } : {}),
+    ...(captured?.pages_fetched !== undefined ? { pages: captured.pages_fetched } : {}),
     truncated: captured?.truncated === true,
     // S2 — the gateway records `pages_fetched` on the audit ONLY when the pagination
     // follower ran (a catalog WITH `pagination_style`/legacy dialect). Its presence +

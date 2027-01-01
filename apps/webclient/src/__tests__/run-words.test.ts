@@ -1,10 +1,15 @@
 /** 2026-12-25 — the page of a run looked at before it starts, in a person's words. It read "Execution: prepared", "Owner
  *  decision: approve", "Applies to: next trigger" and "preapproval stale". */
 import { describe, expect, it } from 'vitest';
-import { parsePreapprovalActivation, PREAPPROVAL_NEXT_RUN_ONLY, preapprovalRunComesAnyway, preapprovalUncoveredName, type PreapprovalInspection,
+import { parsePreapprovalActivation, PREAPPROVAL_NEXT_RUN_ONLY, preapprovalReasonWords, preapprovalRunComesAnyway, preapprovalUncoveredName, type PreapprovalInspection,
   type PreapprovalMemberReview } from '@recued/contracts';
-import { ACTION_STATE_WORDS, DECISION_WORDS, RUN_STATE_WORDS, RUN_WHEN_WORDS, runReasonWords, runStateWords } from '../approvals/run-words.js';
+import { ACTION_STATE_WORDS, automationLeftOff, DECISION_WORDS, RUN_STATE_WORDS, RUN_WHEN_WORDS, runReasonWords as wordsOfRun, runStateWords } from '../approvals/run-words.js';
 import { reviewActions, reviewSelection } from '../approvals/preapproval-members.js';
+import { parseShellRoute } from '../shell/route.js';
+
+/** Of a run that never began: of a schedule's next one, or of one asked for once. */
+const runReasonWords = (status_reason: string, comes = false) =>
+  wordsOfRun({ execution_status: 'invalidated', decision: null, status_reason }, comes ? 'next_schedule' : 'one_shot');
 
 /** The server's words for itself, which no person is to meet. */
 const ENGINE = /_|\b(execution|preapproval|dispatch\w*|invalidated|in doubt|prepared|provider|lineage|checkpoint|operation|occurrence)\b/iu;
@@ -23,6 +28,19 @@ describe('a run looked at before it starts', () => {
       members: [{ status: 'in_doubt', reconciled_outcome }] }) as unknown as PreapprovalInspection;
     expect(runStateWords(run(null))).toBe('Needs checking');
     expect(runStateWords(run('succeeded'))).toBe('Checked');
+  });
+
+  // 2027-01-01 — nobody could turn such an automation on again, and nothing said that it was off.
+  it.each([
+    [{ kind: 'next_schedule', schedule_id: 'sch/1', expected_revision: 1 }, ['schedules', 'sch/1']],
+    [{ kind: 'next_trigger', trigger_id: 'trg 2', expected_revision: 1 }, ['triggers', 'trg 2']],
+    [{ kind: 'next_auto_run', recipe_id: 'r', publisher_id: 'p', dish_id: 'dsh_3', expected_revision: 1 }, ['auto-run', 'dsh_3']],
+  ] as const)('leads to the automation that is off because nobody can tell how its run ended, and only to one that is (%o)', (activation, segments) => {
+    const off = automationLeftOff({ automation_left_off: true }, activation)!;
+    expect(off.text).toBe('Recued turned its automation off. Turn it on again when you have checked.');
+    expect(parseShellRoute(off.href)).toMatchObject({ surface: 'automation', segments });
+    expect(automationLeftOff({}, activation)).toBeUndefined();
+    expect(automationLeftOff({ automation_left_off: true }, { kind: 'one_shot', run_at: 1, time_zone: 'UTC' })).toBeUndefined();
   });
 
   // 2026-12-25 — "Decline" and "Cancel action" stood side by side and did the same. After a no the page said "Cancelled. It
@@ -50,6 +68,20 @@ describe('a run looked at before it starts', () => {
     expect(PREAPPROVAL_NEXT_RUN_ONLY).toContain('If you decline, the next run still comes');
   });
 
+  // 2026-12-31 — "It was taken back before it ran", of a run half done whose time had run out.
+  it('of one stopped on its way it does not say that it did not run', () => {
+    const on_its_way = (status_reason: string, decision: 'approve' | null = 'approve') =>
+      wordsOfRun({ execution_status: 'partial', decision: decision && { decision }, status_reason } as Parameters<typeof wordsOfRun>[0], 'next_schedule').text;
+    expect(on_its_way('preapproval_expired')).toBe('Its time ran out before it was done.');
+    expect(on_its_way('preapproval_cancelled')).toBe('It was taken back before it was done.');
+    expect(on_its_way('preapproval_stale')).toBe('Something it depends on changed after it was shown, so it was stopped there.');
+    expect(preapprovalReasonWords('preapproval_expired').text).toBe('Its time passed, so it did not run.');
+    // Its time ran out while it waited for a further answer: its status alone does not tell that it had started.
+    const waited = (begun?: true) => wordsOfRun({ execution_status: 'expired', decision: { decision: 'approve' }, status_reason: 'preapproval_expired',
+      ...(begun ? { begun } : {}) } as Parameters<typeof wordsOfRun>[0], 'next_schedule').text;
+    expect([waited(true), waited()]).toEqual(['Its time ran out before it was done.', 'Its time passed, so it did not run.']);
+  });
+
   it('says why it stopped in a sentence, and keeps a word nobody can read apart', () => {
     for (const code of ['preapproval_expired', 'preapproval_stale', 'member_failed', 'mail_recipient_paused', 'schedule_mailbox_sync_skipped',
       'schedule_occurrence_changed', 'automation_deal_paused', 'restored_lineage', 'local_mutation_recovered', 'applied_as_atomic_change_set']) {
@@ -64,7 +96,8 @@ describe('a run looked at before it starts', () => {
   it('names what the yes does not cover, and folds the reason written for the AI that prepared it', () => {
     expect(preapprovalUncoveredName('core.mail.send')).toBe('Send an email');
     expect(preapprovalUncoveredName('recued-core/hubspot.deal.update')).toBe('Update deal · HubSpot');
-    for (const unknown of [null, 'something-else', 'recued-core/reception-intake.intake.materialize']) {
+    expect(preapprovalUncoveredName('recued-core/reception-intake.intake.materialize')).toBe('Intake materialize · Reception Intake');
+    for (const unknown of [null, 'something-else']) {
       expect(preapprovalUncoveredName(unknown)).toBe('An action Recued cannot name in advance');
     }
     class Part {

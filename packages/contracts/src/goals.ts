@@ -3,11 +3,14 @@
  *  The server reads the goal's number, looks every hour at what its automations did, and says whether it is on track,
  *  with no AI. The work a goal does of its own, when its owner lets it, is `goal-work.ts`.
  *
- *  ⛔ The number is never the AI's (§5.2, G2): a recipe that only reads gives it, or the owner does. */
+ *  ⛔ The number is never the goal's AI's (§5.2, G2): a recipe that only reads gives it, the owner does, or Recued counts
+ *  the emails of one kind that others wrote (D-444). */
 
 import { isAiAutomationPlaybookId, type AiAutomationPlaybookId } from './ai-automation-playbook.js';
 import { isAssetDate } from './assets.js';
+import { parseGoalMailNumber, type GoalMailChoices, type GoalMailNumber } from './goal-mail.js';
 import type { GoalUses } from './goal-source.js';
+import type { MailFactEmailRef } from './mail-facts.js';
 import { GOAL_WHY_MAX, parseGoalWork, type GoalPackChoice, type GoalPointer, type GoalWork, type GoalWorkStanding } from './goal-work.js';
 import type { PromptModelOptions } from './prompt-schedule.js';
 
@@ -40,6 +43,9 @@ export interface GoalAutomationDraft {
   readonly counts: GoalCounts;
   /** Why it serves the goal, in the owner's words. */
   readonly why?: string;
+  /** What it finds starts the goal's own work (§5.13), for one that runs about once a day. Absent, the goal reads it the next time it
+   *  works. Nothing starts from one that Recued's AI works: a mailbox's can finish a hundred times a day. */
+  readonly wakes?: true;
 }
 export interface GoalAutomationLink extends GoalAutomationDraft {
   readonly since: number;
@@ -48,14 +54,16 @@ export interface GoalAutomationLink extends GoalAutomationDraft {
   readonly switched_on_by_goal?: true;
 }
 /** What the owner set of an automation, without what the server keeps beside it. */
-export const goalAutomationDraftOf = ({ ref, counts, why }: GoalAutomationLink): GoalAutomationDraft =>
-  ({ ref, counts, ...(why !== undefined ? { why } : {}) });
+export const goalAutomationDraftOf = ({ ref, counts, why, wakes }: GoalAutomationLink): GoalAutomationDraft =>
+  ({ ref, counts, ...(why !== undefined ? { why } : {}), ...(wakes === true ? { wakes } : {}) });
 
 export type GoalConfigValue = string | number | boolean;
 
 /** What the goal is measured by. A recipe names one of its `output.measures` by label; the owner answers a question
- *  with a number, or with yes or no, on the days they choose (ISO weekdays, Monday 1 to Sunday 7). */
+ *  with a number, or with yes or no, on the days they choose (ISO weekdays, Monday 1 to Sunday 7); and emails of one kind
+ *  are counted, or one value of theirs added up. */
 export type GoalNumber =
+  | GoalMailNumber
   | { readonly kind: 'recipe'; readonly recipe_id: string; readonly measure: string;
       readonly config: Readonly<Record<string, GoalConfigValue>> }
   | { readonly kind: 'owner'; readonly question: string; readonly answer: 'number' | 'yes_no'; readonly ask_on: readonly number[] };
@@ -147,6 +155,8 @@ export interface Goal extends Omit<GoalDraft, 'automations'> {
   readonly paced_from?: number;
   readonly ended_at?: number;
   readonly ended_why?: GoalEndedWhy;
+  /** The last day it had when it ended, once its owner has set another and until it starts again. */
+  readonly ended_target_on?: string;
   /** Its own work is paused, by its owner or because its turns kept failing (§5.9). Its looks go on. */
   readonly paused?: { readonly at: number; readonly by: 'owner' | 'failures' };
   /** One more with each change, so a change made from an old page is refused, not saved over a newer one. */
@@ -156,10 +166,10 @@ export interface Goal extends Omit<GoalDraft, 'automations'> {
 /** One read of the number (§5.2). A read that failed or was incomplete is kept as that: never a zero, never a reason
  *  to call the goal reached. */
 export type GoalReading =
-  | { readonly at: number; readonly state: 'read'; readonly value: number; readonly unit?: string; readonly by: 'recipe' | 'owner';
-      /** What its recipe says the number leaves out, as a sentence. */
+  | { readonly at: number; readonly state: 'read'; readonly value: number; readonly unit?: string; readonly by: GoalNumber['kind'];
+      /** What the number leaves out, as a sentence. */
       readonly not_counted?: string; readonly run_id?: string }
-  | { readonly at: number; readonly state: 'incomplete' | 'failed'; readonly why: string; readonly by: 'recipe';
+  | { readonly at: number; readonly state: 'incomplete' | 'failed'; readonly why: string; readonly by: 'recipe' | 'mail';
       readonly run_id?: string };
 
 /** Where a goal stands: the server's arithmetic, from its readings, its target and its date (§5.2).
@@ -219,10 +229,11 @@ export const goalAtBestText = (goal: Pick<Goal, 'number' | 'target'>, { now, at_
 
 /** Why a goal's turn starts (§5.5). A look finds the first ten, and a goal that only watches counts them. The others are
  *  the work's own: the last turn named a next piece, its owner told it something, did a task it gave them or let it go on,
- *  Recued stopped in the middle of its last turn, an email it sent was answered or did not arrive, or its number came nearer
- *  by what it had said cannot come in time. */
+ *  Recued stopped in the middle of its last turn, an email it sent was answered or did not arrive, its number came nearer
+ *  by what it had said cannot come in time, or what its owner let start it came: an email of a kind they named, or something one
+ *  of its automations found. */
 export const GOAL_TURN_REASONS = ['started', 'failing', 'stuck', 'switched_off', 'behind', 'caught_up', 'moved', 'answered', 'changed', 'check',
-  'went_on', 'looked_up', 'told', 'task_done', 'let_go_on', 'interrupted', 'replied', 'returned', 'came_after_all'] as const;
+  'went_on', 'looked_up', 'told', 'task_done', 'let_go_on', 'interrupted', 'replied', 'returned', 'came_after_all', 'email', 'found'] as const;
 export type GoalTurnReason = typeof GOAL_TURN_REASONS[number];
 /** Each as its owner reads it, in the goal's Chat and on its page. */
 const TURN_REASON_WORDS: Readonly<Record<GoalTurnReason, string>> = {
@@ -245,12 +256,14 @@ const TURN_REASON_WORDS: Readonly<Record<GoalTurnReason, string>> = {
   replied: 'somebody answered an email it sent',
   returned: 'an email it sent did not arrive',
   came_after_all: 'its number moved by as much as it had said could not come in time',
+  email: 'an email came in that you let wake it',
+  found: 'one of its automations found something',
 };
 /** Why a turn started: "you changed it; it was time to look again". */
 export const goalTurnWhyWords = (why: readonly GoalTurnReason[]): string => why.map((reason) => TURN_REASON_WORDS[reason]).join('; ');
 
 export const GOAL_ENTRY_KINDS = ['set', 'started', 'changed', 'number', 'standing', 'automation', 'approval', 'check', 'date', 'ended',
-  'result', 'task', 'turn', 'quota', 'paused', 'told', 'reply'] as const;
+  'result', 'task', 'turn', 'quota', 'paused', 'told', 'reply', 'email'] as const;
 export type GoalEntryKind = typeof GOAL_ENTRY_KINDS[number];
 /** One line of a goal's trail, in words the server writes for the owner. */
 export interface GoalEntry {
@@ -261,6 +274,8 @@ export interface GoalEntry {
   /** The automation it is about ({@link goalAutomationKey}). */
   readonly automation?: string;
   readonly would_start?: GoalTurnReason;
+  /** The email it is about, and what it was read to. */
+  readonly email?: MailFactEmailRef & { readonly thing_id: string };
   /** The line a turn ends with: why it started, the pointer it left, and the turn in the goal's own Chat. */
   readonly turn?: { readonly why: readonly GoalTurnReason[]; readonly pointer?: GoalPointer; readonly turn_id?: string };
 }
@@ -306,6 +321,26 @@ export interface GoalSummary {
   readonly answer_due?: string;
 }
 
+/** What starting a goal again can mean when its number counts from a first day (§5.14): more time for the same goal, or a new
+ *  period from nothing. Nothing in the goal says which, so its owner does. */
+export interface GoalAgain {
+  /** The day it has counted from. Absent when what came since then is its target already: no goal starts there. */
+  readonly go_on_from?: string;
+  /** The day a new count begins: the one after its last day, or today while that is still to come. */
+  readonly anew_from: string;
+}
+
+/** One thing its number counts, by the emails about it: since when, and how much where a value is added up. ⛔ Nothing of what
+ *  they say: it stays once the emails are deleted. */
+export interface GoalCountedThing {
+  readonly at: number;
+  readonly amount?: number;
+  /** What was read from its emails, while they are here. */
+  readonly thing_id?: string;
+}
+/** The most of them its page lists. */
+export const GOAL_COUNTED_SHOWN = 100;
+
 /** How far back a goal's page counts the moments that needed a decision. */
 export const GOAL_MOMENTS_DAYS = 7;
 export interface GoalPage extends GoalSummary {
@@ -323,6 +358,11 @@ export interface GoalPage extends GoalSummary {
   readonly work?: GoalWorkStanding;
   /** What it is let read by itself, as its owner is told it. */
   readonly reads?: readonly string[];
+  /** The emails that wake it, as its owner is told of them. */
+  readonly wakes?: readonly string[];
+  readonly again?: GoalAgain;
+  /** What its number counts, when it counts emails: how many things, and the newest of them. */
+  readonly counted?: { readonly total: number; readonly latest: readonly GoalCountedThing[] };
 }
 
 /** An automation the owner can put in a goal. */
@@ -344,6 +384,10 @@ export interface GoalChoices {
   readonly web?: true;
   /** The AI its own work can use, as it stands now. */
   readonly models?: PromptModelOptions;
+  /** The kinds of email its number can count and that can wake it. Absent where the server reads none, or knew neither yet. */
+  readonly mail?: GoalMailChoices;
+  /** Its own work reads what its automations find (§5.13). A server from before that says nothing. */
+  readonly finds?: true;
 }
 
 const amounts = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
@@ -397,7 +441,9 @@ const parseAutomations = (raw: unknown): Parsed<readonly GoalAutomationDraft[]> 
   if (raw.length > GOAL_AUTOMATIONS_MAX) return { error: `A goal follows at most ${String(GOAL_AUTOMATIONS_MAX)} automations.` };
   const seen = new Set<string>(); const out: GoalAutomationDraft[] = [];
   for (const item of raw) {
-    if (!isRecord(item) || unknownKey(item, ['ref', 'counts', 'why']) !== undefined) return { error: 'Choose its automations from the list.' };
+    if (!isRecord(item) || unknownKey(item, ['ref', 'counts', 'why', 'wakes']) !== undefined || (item.wakes !== undefined && item.wakes !== true)) {
+      return { error: 'Choose its automations from the list.' };
+    }
     const ref = parseGoalAutomationRef(item.ref);
     if ('error' in ref) return ref;
     const key = goalAutomationKey(ref.value);
@@ -407,7 +453,7 @@ const parseAutomations = (raw: unknown): Parsed<readonly GoalAutomationDraft[]> 
     if ('error' in counts) return counts;
     const why = item.why === undefined || item.why === '' ? undefined : textOf(item.why, GOAL_WHY_MAX);
     if (item.why !== undefined && item.why !== '' && why === undefined) return { error: `Keep why it helps under ${String(GOAL_WHY_MAX)} characters.` };
-    out.push({ ref: ref.value, counts: counts.value, ...(why !== undefined ? { why } : {}) });
+    out.push({ ref: ref.value, counts: counts.value, ...(why !== undefined ? { why } : {}), ...(item.wakes === true ? { wakes: true } : {}) });
   }
   return { value: out };
 };
@@ -446,7 +492,8 @@ export const parseGoalNumber = (raw: unknown): Parsed<GoalNumber> => {
     }
     return { value: { kind: 'owner', question, answer: raw.answer, ask_on: [...(days as number[])].sort((a, b) => a - b) } };
   }
-  return { error: 'Choose what the goal is measured by: a number from the list, or a question you answer.' };
+  if (isRecord(raw) && raw.kind === 'mail') return parseGoalMailNumber(raw);
+  return { error: 'Choose what the goal is measured by: a number from the list, your emails, or a question you answer.' };
 };
 
 /** A draft from the owner's form or a caller, closed. The error is a sentence for the form. Whether its date is still
@@ -468,10 +515,12 @@ export const parseGoalDraft = (raw: unknown): Parsed<GoalDraft> => {
     return { error: 'A yes or no question is reached on yes.' };
   }
   if (!isAssetDate(raw.target_on)) return { error: 'Set the day to reach it by.' };
+  if (number.value.kind === 'mail' && number.value.since > raw.target_on) return { error: 'The first day that counts comes after the day to reach it by.' };
   const automations = parseAutomations(raw.automations);
   if ('error' in automations) return automations;
   const work = raw.work === undefined ? undefined : parseGoalWork(raw.work);
   if (work !== undefined && 'error' in work) return work;
+  if (work === undefined && automations.value.some((one) => one.wakes === true)) return { error: 'Let Recued work on it too, or what an automation finds starts nothing.' };
   return { value: { words, number: number.value, target: { value: target.value, way: target.way }, target_on: raw.target_on,
     automations: automations.value, ...(work !== undefined ? { work: work.value } : {}) } };
 };

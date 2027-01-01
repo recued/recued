@@ -4,7 +4,8 @@ const confirm = (page: Page) => page.locator('[data-recued-packs-row-delete-conf
 for (const width of [280,1280]) {
   const open = async (page: Page,scenario = '') => {
     await page.setViewportSize({ width,height: 900 });await page.goto('/pack-removal-harness.html?scenario='+scenario);
-    if (['missing-manifest','withdrawn','lost-refresh-withdrawn'].includes(scenario)) await expect(page.getByRole('alert')).toContainText('Catalog unavailable');
+    if (scenario === 'missing-manifest') await expect(page.getByRole('alert')).toContainText('Catalog unavailable');
+    if (scenario.endsWith('withdrawn')) await expect(page.getByRole('alert')).toHaveText('This pack is no longer on the marketplace. What you installed stays until you delete it.');
     await page.locator('[data-recued-packs-row-delete="removal-fixture"]').click();
     return page.locator('[data-pack-removal-review]');
   };
@@ -70,6 +71,7 @@ for (const width of [280,1280]) {
   for (const scenario of ['missing-manifest','withdrawn','older']) test(`local removal remains available for ${scenario} packs at ${width}px`,async ({ page }) => {
     const panel = await open(page,scenario);await panel.locator('[data-pack-removal-ack]').check();await confirm(page).click();await expect(page.locator('[data-pack-removal-completed]')).toBeVisible();
     expect((await state(page)).writes).toBe(1);expect((await state(page)).legacy_calls).toBe(0);
+    if (scenario === 'withdrawn') await expect(page.getByRole('alert')).toHaveText('This pack is no longer on the marketplace.');
   });
   test(`an unavailable review holds the destructive action at ${width}px`,async ({ page }) => {
     const panel = await open(page,'unavailable');await expect(panel.getByRole('alert')).toContainText('unavailable');await expect(confirm(page)).toBeDisabled();expect((await state(page)).legacy_calls).toBe(0);

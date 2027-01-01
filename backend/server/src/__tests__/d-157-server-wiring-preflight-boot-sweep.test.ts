@@ -213,8 +213,8 @@ describe('sweepAwaitingCheckpoints', () => {
     });
     expect(notes.ask).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: expect.stringContaining('recued-core.hubspot-pack.deal.create'),
-        text: expect.stringContaining('main-crm'),
+        title: 'Approve: Create deal · HubSpot',
+        text: expect.stringMatching(/ on main-crm\.[^]*\nTechnical: action recued-core\.hubspot-pack\.deal\.create\.\n/u),
       }),
       expect.any(Array),
       expect.objectContaining({

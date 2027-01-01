@@ -48,6 +48,7 @@ import {
   type UpdateModeStore,
 } from './update/update-mode-store.js';
 import type { ServerEvent } from '@recued/contracts';
+import type { AfterUpdateStore } from './after-update/after-update.js';
 import type { WsClient } from './ws-server.js';
 
 /** Apply-policy deps: the persisted user override + the build-stamped channel +
@@ -91,6 +92,8 @@ export interface UpdateHandlerDeps {
   releaseCheckDeps: ReleaseCheckDeps;
   /** Apply-policy read/write deps. */
   modeDeps: UpdateModeDeps;
+  /** D-446 — what to look at after an update. Absent in a harness without it: nothing to look at. */
+  afterUpdate?: Pick<AfterUpdateStore, 'list' | 'setDone'>;
   /** Apply / rollback execution. Absent → `update.apply`/`update.rollback`
    *  resolve to `not-applicable` (delegated channel) without touching disk. */
   applyDeps?: UpdateApplyDeps;
@@ -103,7 +106,9 @@ export type UpdateMethods =
   | 'update.apply'
   | 'update.rollback'
   | 'update.operation_status'
-  | 'update.operation_close';
+  | 'update.operation_close'
+  | 'update.points'
+  | 'update.point_done';
 
 /** Map a non-applyable resolve outcome to the apply wire status. */
 const NOT_APPLYABLE: Record<Exclude<ResolveForApplyResult['status'], 'applyable'>, UpdateApplyResponse['status']> = {
@@ -171,6 +176,8 @@ export const makeUpdateHandlers = (
       'update.rollback',
       'update.operation_status',
       'update.operation_close',
+      'update.points',
+      'update.point_done',
     ],
     handlers: {
       'update.check': async (_args, client) => {
@@ -181,6 +188,20 @@ export const makeUpdateHandlers = (
       'update.mode': async (_args, client) => {
         requireRegisteredClient(client);
         return status();
+      },
+      'update.points': async (_args, client) => {
+        requireRegisteredClient(client);
+        return deps.afterUpdate?.list() ?? { points: [] };
+      },
+      'update.point_done': async (args, client) => {
+        requireRegisteredClient(client);
+        if (typeof args?.id !== 'string' || typeof args.done !== 'boolean') {
+          throw new RpcError('invalid_args', 'id and done are required', 400);
+        }
+        if (deps.afterUpdate?.setDone(args.id, args.done, Date.now()) !== true) {
+          throw new RpcError('not_found', 'This is not on the list after an update.', 404);
+        }
+        return deps.afterUpdate.list();
       },
       'update.set_mode': async (args, client) => {
         requireRegisteredClient(client);

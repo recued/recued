@@ -1,10 +1,11 @@
 import { aiAutomationUsesModel, describeCron, type AutomationHistoryPage } from '@recued/contracts';
-import { e, eventTriggerInWords, intervalInWords, timerRunsPhrase } from '@recued/ui-shared';
+import { e, intervalInWords, timerRunsPhrase } from '@recued/ui-shared';
 import { dishStartSummary, renderDishStarts } from './dish-starts.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { mountAutomationRehearsalPanel } from './automation-rehearsal-panel.js';
 import { caseOptionsForm, offersCaseSteps } from './flow-case-options.js';
 import { caseChange, pauseChange, type FlowChange } from './flow-changes.js';
+import { emailUnfollowChange, startInWords } from './flow-email-step.js';
 import { addForm, aiForm, gridForm, notesForm, promptForm, runSample, sampleForm, startRules } from './flow-forms.js';
 import { aiAutomationSettingsHref } from './ai-automation-line.js';
 import { flowTimer, parentStop, selectedSchedule, selectedTimer, startLabel } from './flow-starts.js';
@@ -42,6 +43,7 @@ export const stepTools = (source: FlowSource, history: boolean, step: FlowStep) 
   if (history) return step.role === 'decision' ? tool('why', 'Why this decision?') : '';
   const ai = aiForFlow(source);
   if (step.rule) return tool('rule', 'Test or edit this rule');
+  if (step.follows) return tool('unfollow', 'Take out of this flow');
   switch (step.role) {
     case 'case-options': return tool('cases', 'Edit case steps');
     case 'permission': return tool('grid', 'Change approval rules');
@@ -136,7 +138,7 @@ export const createFlowTools = ({ host, call, beginWork, refresh, highlight }: T
       const starts = startsReview ? `<section class="af-starts" tabindex="0" aria-label="Starts to review">${list(change.lines)}<strong>${e(dishStartSummary(startsReview))}</strong>
         ${renderDishStarts(startsReview, {
           cadence: s => s.mode === 'one_shot' ? 'Runs once' : `${describeCron(s.cron_expression)} · ${s.time_zone ?? 'server time'}`,
-          trigger: eventTriggerInWords,
+          trigger: rule => startInWords(source, rule),
           timer: t => source.recipe ? timerRunsPhrase(source.recipe, t.interval_ms, t.config_overlay)
             : `Checks every ${intervalInWords(t.interval_ms)}`,
           waiting: s => s.preapproval?.execution_status === 'held',
@@ -210,6 +212,7 @@ export const createFlowTools = ({ host, call, beginWork, refresh, highlight }: T
         return;
       }
       if (action === 'case' && page) { review(caseChange(call, source, page, name ?? source.name)); return; }
+      if (action === 'unfollow' && selected?.follows) { review(emailUnfollowChange(call, source, selected.follows)); return; }
       if (action === 'switch') {
         show('Checking starts…', '');
         try {
@@ -246,8 +249,8 @@ export const createFlowTools = ({ host, call, beginWork, refresh, highlight }: T
         form.onsubmit = event => { event.preventDefault(); runSample(context); };
         return;
       }
-      if (action === 'ai' || action === 'notes') form.innerHTML = '<p role="status">Reading your choices…</p>';
-      const build = action === 'cases' ? caseOptionsForm(context) : action === 'add' ? addForm(context) : action === 'prompt' ? promptForm(context)
+      if (action === 'ai' || action === 'notes' || action === 'add') form.innerHTML = '<p role="status">Reading your choices…</p>';
+      const build = action === 'cases' ? caseOptionsForm(context) : action === 'add' ? await addForm(context) : action === 'prompt' ? promptForm(context)
         : action === 'grid' ? gridForm(context) : action === 'notes' ? await notesForm(context) : await aiForm(context);
       form.onsubmit = async event => {
         event.preventDefault();

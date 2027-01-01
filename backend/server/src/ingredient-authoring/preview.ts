@@ -26,13 +26,16 @@
  *  (`buildApiDispatchInput` / `buildGraphqlDispatchInput`) does for live
  *  dispatch — the binding owns method/path (Invariant 4), caller `args` carry
  *  only the per-call payload + path params, engine-locked keys are stripped,
- *  and `static_query` / `static_headers` fold authoritatively. So a previewed
+ *  `static_query` folds by the same rule (`fixedQuery`) and `static_headers`
+ *  authoritatively. So a previewed
  *  read is the same call the installed catalog would make.
  *
  *  Spec: D-170 § N.4 (test-before-save), N.15 (server-side rpc,
  *  "preview runs through the real gateway connection adapter"). */
 
 import {
+  fixedQuery,
+  listedArgumentNames,
   isLockedInputKey,
   walkPath,
   INGREDIENT_PREVIEW_MAX_OUTPUT_BYTES,
@@ -271,6 +274,7 @@ const asRecord = (v: unknown): Record<string, unknown> =>
 const buildRestWireInput = (
   binding: RestExecutionBinding,
   args: Record<string, unknown>,
+  listed: ReadonlySet<string>,
   connectionName: string,
 ): Record<string, unknown> => {
   const input: Record<string, unknown> = {};
@@ -278,7 +282,7 @@ const buildRestWireInput = (
     if (PROTO_KEYS.has(k) || isLockedInputKey(k.trim().toLowerCase())) continue;
     input[k] = v;
   }
-  for (const [k, v] of Object.entries(binding.static_query ?? {})) {
+  for (const [k, v] of Object.entries(fixedQuery(binding, listed, args))) {
     input[`query.${k}`] = v;
   }
   for (const [k, v] of Object.entries(binding.static_headers ?? {})) {
@@ -391,6 +395,7 @@ const interpolatePathForDisplay = (
 const apiRequestDescriptor = (
   binding: RestExecutionBinding | GraphQLExecutionBinding,
   args: Record<string, unknown>,
+  listed: ReadonlySet<string>,
   baseUrl: string | undefined,
 ): { verb: string; request: string } => {
   if (binding.kind === 'graphql') {
@@ -400,7 +405,7 @@ const apiRequestDescriptor = (
     return { verb: 'POST', request: `POST ${where} (graphql ${binding.operation_type})` };
   }
   const path = interpolatePathForDisplay(binding.path_template, args);
-  // Compose the query string from static_query + caller `query.*` args, masking
+  // Compose the query string from the binding's values + caller `query.*` args, masking
   // auth-like param VALUES at build time so EVERY return branch below (base-url,
   // no-base-url, and the catch) is pre-redacted — `redactUrl` on the base-url
   // branch is then a second line of defense, not the only one.
@@ -408,9 +413,11 @@ const apiRequestDescriptor = (
   const appendQuery = (name: string, raw: unknown): void => {
     query.append(name, isAuthLikeKey(name) ? REDACTED : String(raw));
   };
-  for (const [k, v] of Object.entries(binding.static_query ?? {})) appendQuery(k, v);
+  const fixed = fixedQuery(binding, listed, args);
+  for (const [k, v] of Object.entries(fixed)) appendQuery(k, v);
   for (const [k, v] of Object.entries(args)) {
-    if (k.startsWith('query.') && v != null) appendQuery(k.slice('query.'.length), v);
+    const name = k.startsWith('query.') ? k.slice('query.'.length) : undefined;
+    if (name !== undefined && v != null && !Object.hasOwn(fixed, name)) appendQuery(name, v);
   }
   const qs = query.toString();
   if (baseUrl) {
@@ -597,9 +604,13 @@ export const runIngredientPreview = async (
   const baseUrl = resolveBaseUrl(record);
 
   const callerArgs = asRecord(args.args);
+  const listed = new Set([
+    ...listedArgumentNames(row.request_schema),
+    ...(Array.isArray(row.args) ? row.args.map((entry) => (typeof entry === 'string' ? entry : entry?.key)) : []),
+  ]);
   const descriptor =
     binding.kind === 'rest' || binding.kind === 'graphql'
-      ? apiRequestDescriptor(binding, callerArgs, baseUrl)
+      ? apiRequestDescriptor(binding, callerArgs, listed, baseUrl)
       : binding.kind === 'mcp'
       ? mcpRequestDescriptor(binding)
       : binding.kind === 'cli_invocation' || binding.kind === 'method_call'
@@ -628,6 +639,7 @@ export const runIngredientPreview = async (
     bindingClass,
     binding,
     callerArgs,
+    listed,
     connectionName,
     connectionEnrolled: record !== null,
   });
@@ -643,6 +655,7 @@ interface ExecutionDecision {
   bindingClass: BindingClass;
   binding: ApiExecutionBinding | ConnectorExecutionBinding;
   callerArgs: Record<string, unknown>;
+  listed: ReadonlySet<string>;
   connectionName: string | null;
   connectionEnrolled: boolean;
 }
@@ -691,7 +704,7 @@ const decideExecution = async (d: ExecutionDecision): Promise<IngredientPreviewE
   }
   const input =
     d.bindingClass === 'rest_read'
-      ? buildRestWireInput(d.binding as RestExecutionBinding, d.callerArgs, d.connectionName)
+      ? buildRestWireInput(d.binding as RestExecutionBinding, d.callerArgs, d.listed, d.connectionName)
       : buildGraphqlWireInput(d.binding as GraphQLExecutionBinding, d.callerArgs, d.connectionName);
 
   // Empty `output` → the adapter returns the raw `{status, headers, result}`

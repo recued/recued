@@ -52,6 +52,10 @@ import {
   type MailDraft, type MailDraftUpdateRequest,
   normalizeMailSend,
   githubDiscussionProject,
+  growthRejections,
+  isDelegatedMcpToken,
+  isReservedOwnerContractId,
+  isReservedPublicContractId,
   type PreparePreapproval,
   type PreapprovalResult,
   canonicalizeEmail,
@@ -87,6 +91,7 @@ import {
   SELLER_ORDER_ORIGIN_KINDS,
   SELLER_OFFER_KINDS,
   SELLER_OFFER_PRICING_KINDS,
+  sellerOfferPricingRequiresAmount,
   isSellerOfferPricingKind,
   isSellerOfferState,
   isTempFileRef,
@@ -611,7 +616,9 @@ export interface KernelSellerOrderAttachArtifactInput {
 }
 
 export interface KernelSellerOrderTransitionInput {
-  order_key: string;
+  /** Which order: one of the two. */
+  order_key?: string;
+  order_handle?: string;
   expected_revision: number;
   next_phase: SellerOrderPhase;
   error_code?: string | null;
@@ -663,6 +670,8 @@ export interface KernelCustomerAccessTargetInput {
   lifecycle_source?: SellerLifecycleSource;
   door_id?: string;
   source_customer_id?: string;
+  /** D-443 — which of the buyer's accesses: each subscription has its own. */
+  external_subscription_id?: string | null;
 }
 
 export interface KernelCustomerAccessIssueInput {
@@ -674,13 +683,16 @@ export interface KernelCustomerAccessIssueInput {
   current_period_end?: number | null;
   source_status?: string | null;
   external_subscription_id?: string | null;
+  /** D-443 — a one-time pass: the paid order this access is for, given once. */
+  order_key?: string;
 }
 
 export interface KernelCustomerAccessIssueResult {
   result: 'created' | 'extended';
   customer: SellerCustomer;
-  /** Short-lived, single-use delivery capability. Present only on create; the
-   * long-lived bearer never crosses the kernel/recipe boundary. */
+  /** Short-lived, single-use delivery capability. Present on create, and for a paid
+   * order whose buyer never opened the link they had; the long-lived bearer never
+   * crosses the kernel/recipe boundary. */
   claim: SellerCustomerClaim | null;
   /** Automatic post-commit mail outcome for newly created non-manual
    * customers. Replays and manual-source kernel issues leave this null. */
@@ -702,6 +714,8 @@ export interface KernelCustomerAccessSwapTierInput extends KernelCustomerAccessT
 export interface KernelCustomerAccessCloseInput extends KernelCustomerAccessTargetInput {
   reason: SellerCustomerCloseReason;
   source_status?: string | null;
+  /** Instead of the customer fields: the order of a one-time pass whose money went back. */
+  order_key?: string;
 }
 
 export interface KernelDispatchers {
@@ -1097,6 +1111,16 @@ export interface KernelDispatchers {
     input: { event_ref: string; project: string },
     authority: { recipe_id: string; run_id: string },
   ) => Promise<{ accepted: boolean }>;
+
+  /** D-438. The server checks the live grants and projects the shared review. */
+  campaignReview?: (
+    input: { campaign: string },
+    authority: { contract_id: string; recipe_id: string },
+  ) => Promise<unknown>;
+  campaignDecide?: (
+    input: { campaign: string; revision: number; id: string; decision: string },
+    authority: { contract_id: string; recipe_id: string },
+  ) => Promise<{ accepted: boolean; revision: number }>;
 
   // Phase D (D-106) — warehouse reader slots. Dispatched by platform
   // extracted from the kernel slug (`file-list` → platform='file').
@@ -2188,6 +2212,26 @@ const webhookRun = ({ slug, stepMeta }: ResolvedCall): { recipe_id: string; run_
   return { recipe_id, run_id };
 };
 
+// An unbound MCP caller has a synthetic contract equal to its token ID.
+// Neither that caller nor the owner's local MCP client represents a shared campaign key.
+const campaignAuthority = ({ slug, stepMeta }: ResolvedCall, recipe: string) => {
+  const source = stepMeta?.execution_source;
+  const contract_id = stepMeta?.contract_id;
+  if (source?.channel !== 'mcp' || source.actor !== 'contracted_user'
+    || (stepMeta?.actor !== undefined && stepMeta.actor !== source.actor)
+    || typeof contract_id !== 'string' || !contract_id.trim() || contract_id !== source.contract_id
+    || isReservedOwnerContractId(contract_id) || isReservedPublicContractId(contract_id)
+    || typeof source.mcp_token_id !== 'string' || !source.mcp_token_id.trim()
+    || !isDelegatedMcpToken(source.mcp_token_id) || source.mcp_token_id === contract_id
+    || stepMeta?.recipe_id !== recipe) {
+    throw new IngredientError('NOT_AUTHORIZED', 'Use the Marketing Desk recipe with a key for a shared campaign.', { slug });
+  }
+  return { contract_id, recipe_id: stepMeta.recipe_id };
+};
+
+const campaignUuid = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
+
 /** Produce an Adapter that dispatches the shared-* kernel slugs
  *  to the provided callbacks. Useful from both the server runtime (in-
  *  process) and the ext runtime (rpc). */
@@ -2199,6 +2243,32 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
     // to the same case as its bare slug; `slug` stays the raw value for error context.
     const operation = stripCorePrefix(slug);
     switch (operation) {
+      case 'campaign-review':
+      case 'campaign-decide': {
+        const review = operation === 'campaign-review';
+        // The engine supplies the recipe identity. The caller cannot change
+        // the projection by adding fields to a public-find request.
+        const companyRecipe = review ? 'read-audience-companies' : 'decide-audience-company';
+        const company = call.stepMeta?.recipe_id === companyRecipe;
+        const authority = campaignAuthority(call, company ? companyRecipe : review ? 'read-audience-review' : 'decide-audience-find');
+        assertOnlyKernelInputFields(call.input, review ? ['campaign'] : ['campaign', 'revision', 'id', 'decision'], slug);
+        const { campaign, id, decision } = call.input;
+        if (campaign !== 'default' && !(review && campaign === 'list') && !campaignUuid(campaign)) {
+          throw new IngredientError('BAD_INPUT', 'Choose a shared campaign.', { slug });
+        }
+        if (review) {
+          if (!dispatchers.campaignReview) throw new IngredientError('SERVER_NOT_REACHABLE', 'Campaign review is unavailable.', { slug });
+          return dispatchers.campaignReview({ campaign }, authority);
+        }
+        const revision = requireKernelNumber(call.input.revision, 'revision', slug);
+        if (revision < 1 || !campaignUuid(id) || typeof decision !== 'string'
+          || (decision !== 'keep' && (company ? decision !== 'dismiss' : !Object.hasOwn(growthRejections, decision)))) {
+          throw new IngredientError('BAD_INPUT', 'Choose a find, its campaign revision and a decision.', { slug });
+        }
+        if (!dispatchers.campaignDecide) throw new IngredientError('SERVER_NOT_REACHABLE', 'Campaign decisions are unavailable.', { slug });
+        const result = await dispatchers.campaignDecide({ campaign, revision, id, decision }, authority);
+        return { accepted: result.accepted, revision: result.revision };
+      }
       case 'approval-workflow-continue': {
         if (!dispatchers.approvalWorkflowContinue) throw new IngredientError('SERVER_NOT_REACHABLE', 'Workflow approvals are unavailable.', { slug });
         const input = call.input as Record<string, unknown>;
@@ -3649,6 +3719,14 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             delete args.run_id;
           }
         }
+        // `once_a_day` asks what ran that day for the dish whose timer is checking,
+        // and two dishes of one recipe each have their own day: the scheduler names
+        // it on the run's source, never the recipe in its args.
+        if (slug === 'time-watcher') {
+          const source = call.stepMeta?.execution_source;
+          delete args.dish_id;
+          if (source?.channel === 'reactive' && source.dish_id !== undefined) args.dish_id = source.dish_id;
+        }
         return dispatchers.watcher({
           slug: slug as KernelWatcherSlug,
           args,
@@ -4889,7 +4967,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         if (fulfillment_config !== undefined) {
           dispatchInput.fulfillment_config = fulfillment_config;
         }
-        if (input.pricing_kind === 'fixed') {
+        if (sellerOfferPricingRequiresAmount(input.pricing_kind)) {
           if (
             typeof input.amount_minor !== 'number'
             || !Number.isSafeInteger(input.amount_minor)
@@ -4897,7 +4975,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
           ) {
             throw new IngredientError(
               'BAD_INPUT',
-              'seller-offer-ensure: amount_minor must be a positive safe integer for fixed pricing',
+              `seller-offer-ensure: amount_minor must be a positive safe integer for ${input.pricing_kind} pricing`,
               { slug },
             );
           }
@@ -4907,7 +4985,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
           if (input.amount_minor !== undefined && input.amount_minor !== null) {
             throw new IngredientError(
               'BAD_INPUT',
-              'seller-offer-ensure: amount_minor must be absent for unspecified pricing',
+              `seller-offer-ensure: amount_minor must be absent for ${input.pricing_kind} pricing`,
               { slug },
             );
           }
@@ -4918,7 +4996,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
           ) {
             throw new IngredientError(
               'BAD_INPUT',
-              'seller-offer-ensure: currency must be absent for unspecified pricing',
+              `seller-offer-ensure: currency must be absent for ${input.pricing_kind} pricing`,
               { slug },
             );
           }
@@ -5371,9 +5449,18 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         const input = call.input as Record<string, unknown>;
         assertOnlyKernelInputFields(
           input,
-          ['order_key', 'expected_revision', 'next_phase', 'error_code'],
+          ['order_key', 'order_handle', 'expected_revision', 'next_phase', 'error_code'],
           slug,
         );
+        const order_key = optionalKernelString(input.order_key, 'order_key', slug);
+        const order_handle = optionalKernelString(input.order_handle, 'order_handle', slug);
+        if ((order_key === undefined) === (order_handle === undefined)) {
+          throw new IngredientError(
+            'BAD_INPUT',
+            'seller-order-transition: supply exactly one of order_key or order_handle',
+            { slug },
+          );
+        }
         // ⛔ F5 — a first, cheap refusal. The REAL fence is at the storage
         // boundary (`transitionOrder`), and it must stay there: this layer can be
         // bypassed by any other caller of the store, and a check that lives only
@@ -5389,7 +5476,7 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
           );
         }
         return dispatchers.sellerOrderTransition({
-          order_key: requireKernelString(input.order_key, 'order_key', slug),
+          ...(order_key !== undefined ? { order_key } : { order_handle }),
           expected_revision: requireKernelNumber(
             input.expected_revision,
             'expected_revision',
@@ -5578,6 +5665,8 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
         if (external_subscription_id !== undefined) {
           dispatchInput.external_subscription_id = external_subscription_id;
         }
+        const order_key = optionalKernelString(input.order_key, 'order_key', slug);
+        if (order_key !== undefined) dispatchInput.order_key = order_key;
         return dispatchers.customerAccessIssue(dispatchInput);
       }
 
@@ -5637,8 +5726,16 @@ export const createKernelAdapter = (dispatchers: KernelDispatchers): Adapter => 
             { slug },
           );
         }
+        const order_key = optionalKernelString(input.order_key, 'order_key', slug);
+        if (order_key !== undefined && CUSTOMER_TARGET_FIELDS.some((field) => (input[field] ?? '') !== '')) {
+          throw new IngredientError(
+            'BAD_INPUT',
+            `customer-access-close: order_key says whose access it is, so leave out ${CUSTOMER_TARGET_FIELDS.join(', ')}`,
+            { slug },
+          );
+        }
         const dispatchInput: KernelCustomerAccessCloseInput = {
-          ...parseCustomerAccessTarget(input, slug),
+          ...(order_key === undefined ? parseCustomerAccessTarget(input, slug) : { order_key }),
           reason,
         };
         const source_status = optionalNullableKernelString(input.source_status, 'source_status', slug);
@@ -6525,6 +6622,10 @@ const optionalSellerLifecycleSource = (
   return requireSellerLifecycleSource(value, slug);
 };
 
+const CUSTOMER_TARGET_FIELDS = [
+  'customer_id', 'lifecycle_source', 'door_id', 'source_customer_id', 'external_subscription_id',
+] as const satisfies readonly (keyof KernelCustomerAccessTargetInput)[];
+
 const parseCustomerAccessTarget = (
   input: Record<string, unknown>,
   slug: string,
@@ -6537,6 +6638,12 @@ const parseCustomerAccessTarget = (
     'source_customer_id',
     slug,
   );
+  const external_subscription_id = optionalNullableKernelString(
+    input.external_subscription_id,
+    'external_subscription_id',
+    slug,
+  );
+  const which = external_subscription_id !== undefined ? { external_subscription_id } : {};
   if (customer_id === undefined) {
     if (
       lifecycle_source === undefined
@@ -6549,10 +6656,10 @@ const parseCustomerAccessTarget = (
         { slug },
       );
     }
-    return { lifecycle_source, door_id, source_customer_id };
+    return { lifecycle_source, door_id, source_customer_id, ...which };
   }
 
-  const target: KernelCustomerAccessTargetInput = { customer_id };
+  const target: KernelCustomerAccessTargetInput = { customer_id, ...which };
   if (lifecycle_source !== undefined) target.lifecycle_source = lifecycle_source;
   if (door_id !== undefined) target.door_id = door_id;
   if (source_customer_id !== undefined) target.source_customer_id = source_customer_id;

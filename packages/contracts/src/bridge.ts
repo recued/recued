@@ -23,7 +23,7 @@
  *     (DL-1) — WS connection auth (pair-blob) is the trust boundary.
  */
 
-import type { BrowserClickObstruction } from './browser-failure.js';
+import type { BrowserClickObstruction, BrowserTargetMismatch } from './browser-failure.js';
 
 /** CSS-pixel offsets from the top-left of the target's bounding box. */
 export interface BrowserClickPoint {
@@ -280,7 +280,7 @@ export const bridgeRunsCommand = (
   profile: Pick<BridgeCapabilityProfile, 'supported_actions' | 'guarded_links' | 'structural_reads' | 'row_checks'
     | 'card_rows' | 'settled_reads' | 'settled_table_reads' | 'table_row_windows' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'triple_click' | 'point_click' | 'point_wheel'
     | 'modified_click' | 'middle_click' | 'right_click' | 'modified_wheel' | 'modified_drag' | 'file_drop'
-    | 'text_paste' | 'scroll_positioning' | 'controlled_region_read'>,
+    | 'text_paste' | 'scroll_positioning' | 'controlled_region_read' | 'target_checks' | 'form_target_checks'>,
   action: BridgeAction,
   args: Record<string, unknown>,
 ): boolean => bridgeRunsAction(profile, action)
@@ -313,6 +313,9 @@ export const bridgeRunsCommand = (
   // 2026-11-21 (task P) — and one named by the card it sits in needs a Bridge that finds the card: one that
   // checks rows alone finds no row around it and refuses every such step.
   && (args.within_card === undefined || profile.card_rows === true)
+  && (args.require_target === undefined || action === 'click' && profile.target_checks === true
+    && typeof args.require_target === 'object' && args.require_target !== null
+    && (!('form' in args.require_target || 'fields' in args.require_target) || profile.form_target_checks === true))
   // 2026-11-21 (D-402, task H) — a click or a sent form watched longer than an older Bridge watches needs one that watches
   // that long: an older one stops at 10 s, and the step's check fails before its time.
   && (Math.max(Number(args.watch_ms ?? 0), Number(args.send_watch_ms ?? 0)) <= BRIDGE_SHORT_WAIT_MAX_MS || profile.long_waits === true)
@@ -346,6 +349,10 @@ export const BRIDGE_INSPECT_CEILING_CHARS = 600_000;
 export const BRIDGE_INSPECT_OUTPUT_KEYS = ['page', 'url', 'title', 'html', 'truncated', 'selector_matches', 'selected_index',
   'document_response_status'] as const;
 export const BRIDGE_FORM_DATA_OUTPUT_KEYS = ['page', 'url', 'title', 'form_data', 'form_controls', 'control_name'] as const;
+/** Drafts alone may verify visible fields when every omission is a native
+ * hidden input with a name disjoint from visible controls and captured entries.
+ * Never evidence of a complete submission. No hidden names or values travel. */
+export const BRIDGE_DRAFT_FORM_OUTPUT_KEYS = [...BRIDGE_FORM_DATA_OUTPUT_KEYS, 'only_hidden_inputs_omitted'] as const;
 export const BRIDGE_TRANSCRIPT_OUTPUT_KEYS = ['page', 'url', 'title', 'transcript'] as const;
 
 export interface BridgeMediaTranscript {
@@ -1182,6 +1189,8 @@ export interface BridgeResult {
     ambiguous_ref?: { ref: string; count: number; buttons: boolean };
     /** Present only for a confirmed, hit-tested click refusal. */
     obstruction?: BrowserClickObstruction;
+    /** Confirmed refusal before a guarded click. */
+    target_mismatch?: BrowserTargetMismatch;
   };
   duration_ms: number;
   bridge_version: string;
@@ -1405,6 +1414,10 @@ export interface BridgeCapabilityProfile {
    *  `within` names: `div[data-testid="note-card"]`) as it checks a row, for an item that is no list item, table
    *  row, article or row by its role (Bridge 0.0.14). */
   card_rows?: boolean;
+  /** Rechecks the required URL and record in the document that receives the click. */
+  target_checks?: boolean;
+  /** Checks live native fields and their submitter immediately before the press. */
+  form_target_checks?: boolean;
   /** 2026-11-21 (D-402, benchmark task H, live) — watches a click or a sent form, and waits for a page to change, up to
    *  30 s ({@link BRIDGE_WATCH_MAX_MS}, {@link BRIDGE_WAIT_CHANGE_MAX_MS}), as long as one wait or check may take; an
    *  older Bridge stops both at {@link BRIDGE_SHORT_WAIT_MAX_MS} (Bridge 0.0.14). */

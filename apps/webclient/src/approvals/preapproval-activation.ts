@@ -3,6 +3,16 @@
 import { parsePreparePreapproval, PREAPPROVAL_LIMITS, type PreparePreapproval, type PreapprovalResult } from '@recued/contracts';
 import { RunModal, wireFocusTrap } from '@recued/ui-shared';
 
+/** Until when the owner may say yes to the run, and until when it may start.
+ *  ⛔ To a schedule's run only until it is due: the server takes no later time. Until 2027-01-01 none that was due within a day could
+ *  be looked at: "The review or dispatch window has already passed." */
+export const nextRunDeadlines = (kind: PreparePreapproval['activation']['kind'], scheduledFor: number | null | undefined, until: number, now: number,
+): Pick<PreparePreapproval, 'decision_deadline' | 'dispatch_deadline'> => ({
+  decision_deadline: Math.min(until - 1, now + PREAPPROVAL_LIMITS.default_decision_ms,
+    ...(kind === 'next_schedule' && scheduledFor && scheduledFor > now ? [scheduledFor] : [])),
+  dispatch_deadline: until,
+});
+
 export const openPreapprovalActivation = (opts: {
   document: Document; recipe_id: string; publisher_id: string; name: string;
   activation: PreparePreapproval['activation'];
@@ -90,8 +100,7 @@ export const openPreapprovalActivation = (opts: {
           idempotency_key: crypto.randomUUID(),
           subject: { kind: 'recipe', recipe_id: opts.recipe_id, publisher_id: opts.publisher_id, config: {} },
           activation: opts.activation,
-          decision_deadline: Math.min(deadline - 1, Date.now() + PREAPPROVAL_LIMITS.default_decision_ms),
-          dispatch_deadline: deadline,
+          ...nextRunDeadlines(opts.activation.kind, opts.scheduledFor, deadline, Date.now()),
         }) };
         progress.hidden = false; progress.focus({ preventScroll: true });
         busy = true; submit.disabled = true; until.disabled = true; submit.textContent = 'Opening review…'; error.textContent = '';

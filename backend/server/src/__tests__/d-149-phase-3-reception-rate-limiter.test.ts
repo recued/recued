@@ -44,30 +44,27 @@ describe('D-149 P3 § Contract Tightening — Rate-limit substrate', () => {
     if (!overflow.ok) expect(overflow.bucket_kind).toBe('per_ip_global');
   });
 
-  it('per_endpoint_kind drop_link caps at 5 per hour (tighter than global)', () => {
+  it.each(['drop_link', 'approval_link'] as const)('%s: 60 an hour from one visitor, for all links of the kind together', (endpoint_kind) => {
     const db = new Database(':memory:');
     ensureReceptionSchema(db);
     const limiter = createReceptionRateLimiter({ db });
-    for (let i = 0; i < 5; i++) {
-      const r = limiter.consumePreVerify({
-        source_ip_hash: 'hash-2',
-        endpoint_kind: 'drop_link',
-        now: NOW,
-      });
-      expect(r.ok).toBe(true);
-    }
-    const overflow = limiter.consumePreVerify({
-      source_ip_hash: 'hash-2',
-      endpoint_kind: 'drop_link',
-      now: NOW,
-    });
-    expect(overflow.ok).toBe(false);
-    if (!overflow.ok) {
-      // Could either be global (60/min) or per-endpoint-kind (5/hour)
-      // depending on which bucket exhausts first; with 5 requests it's
-      // the per-kind bucket.
-      expect(['per_ip_per_endpoint', 'per_ip_global']).toContain(overflow.bucket_kind);
-    }
+    // Half a minute apart: the limit over everything, 60 a minute, is never the one that stops them.
+    const visit = (minutes: number) => limiter.consumePreVerify({ source_ip_hash: 'hash-2', endpoint_kind, now: NOW + minutes * 60_000 });
+    for (let i = 0; i < 60; i++) expect(visit(i / 2)).toEqual({ ok: true });
+    expect(visit(30)).toEqual({ ok: false, bucket_kind: 'per_ip_per_endpoint', retry_after_at: NOW + 3_600_000 });
+    expect(visit(60)).toEqual({ ok: true });
+  });
+
+  it('an address that stands for many has a hundred times as much of both, and a link no more a day', () => {
+    const db = new Database(':memory:');
+    ensureReceptionSchema(db);
+    const limiter = createReceptionRateLimiter({ db });
+    const visit = (endpoint_kind: 'scheduling_link' | 'reception_page') => limiter.consumePreVerify({ source_ip_hash: 'a proxy', many: true, endpoint_kind, now: NOW });
+    const allowed = (endpoint_kind: 'scheduling_link' | 'reception_page') => { let n = 0; while (visit(endpoint_kind).ok) n += 1; return n; };
+    expect(allowed('scheduling_link')).toBe(3_000);
+    // The turned-away one counted towards the limit over everything, which is 6,000 a minute.
+    expect(allowed('reception_page')).toBe(2_999);
+    expect(RECEPTION_RATE_LIMIT_DEFAULTS.per_endpoint_daily_cap.drop_link).toBe(50);
   });
 
   it('per_endpoint_daily_cap enforces drop_link 50/day post-verify', () => {

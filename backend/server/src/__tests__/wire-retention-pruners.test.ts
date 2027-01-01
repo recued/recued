@@ -10,6 +10,8 @@ import {
   WEBHOOK_RETENTION_BATCHES_PER_TICK,
   ENGAGEMENT_LEDGER_COMPACT_BATCH,
   ENGAGEMENT_LEDGER_BATCHES_PER_TICK,
+  COMMIT_SECRETS_BATCH,
+  COMMIT_SECRETS_BATCHES_PER_TICK,
   LEDGER_RETENTION_BATCH,
   LEDGER_RETENTION_BATCHES_PER_TICK,
 } from '../composition/bin/wire-retention-pruners.js';
@@ -911,6 +913,24 @@ describe('the Reception inbox cleanup', () => {
 
 // D-403 (2026-11-28, the owner: "do these") — two ledgers nothing trimmed: the Records outbox's delivery receipts
 // ("Receipts only") and the schedules' and triggers' occurrences ("Unread + 90-day window").
+describe('the run log\'s pass over the passwords and keys of before (D-443)', () => {
+  it('goes at start-up and every hour, a batch at a time, until it has nothing left or the hour\'s share is done', async () => {
+    const batches = [true, true, false], hideBatch = vi.fn(() => ({ hidden: 1, more: batches.shift() ?? true }));
+    const [pass] = composeWithDeps({ commitSecrets: { hideBatch }, now: () => 4_242 }).filter((one) => one.name === 'commit-secrets-pass');
+    expect(pass).toMatchObject({ intervalMs: 3_600_000, fireImmediate: true });
+    await pass!.tick();
+    expect(hideBatch.mock.calls).toEqual(Array(3).fill([4_242, COMMIT_SECRETS_BATCH]));
+    await pass!.tick();
+    expect(hideBatch).toHaveBeenCalledTimes(3 + COMMIT_SECRETS_BATCHES_PER_TICK);
+  });
+
+  it('is not there without a database, and a failure waits for the next hour', async () => {
+    expect(composeWithDeps().map((one) => one.name)).not.toContain('commit-secrets-pass');
+    const [pass] = composeWithDeps({ commitSecrets: { hideBatch: () => { throw new Error('busy'); } } }).filter((one) => one.name === 'commit-secrets-pass');
+    await expect(Promise.resolve(pass!.tick())).resolves.toBeUndefined();
+  });
+});
+
 describe('the Records receipts\' and the occurrence ledgers\' passes', () => {
   const passes = [
     ['records-receipt-retention', 'recordsReceipts'],

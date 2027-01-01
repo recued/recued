@@ -158,6 +158,14 @@ describe('dishStartsLine', () => {
     expect(dishStartsLine({}, [schedule({ cron_expression: '30 14 * * 2,4' })])).toBe('Runs Tuesday and Thursday at 2:30 PM');
   });
 
+  it('a paid order, by what it sells and through whom, as far as the recipe says', () => {
+    const starts = (event: string) => dishStartsLine({ event_triggers: [{ event }] } as never, []);
+    expect(starts('data.paid_order.stripe.pass.created')).toBe('Starts when an order for a one-time pass is paid through Stripe');
+    expect(starts('data.paid_order.lemonsqueezy.plan.created')).toBe('Starts when an order for a subscription is paid through Lemon Squeezy');
+    expect(starts('data.paid_order.paddle.other.created')).toBe('Starts when an order is paid through Paddle');
+    expect(starts('data.paid_order.**')).toBe('Starts when an order is paid');
+  });
+
   it('the phrase and the sentence say the same thing', () => {
     expect(whatStartsIt(watcher)).toBe(`It ${startPhrase(watcher)}.`);
   });

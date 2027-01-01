@@ -26,7 +26,7 @@ const WATER: RunQuestion = {
     { label: 'Send an email', where: 'to accounts@example.com' },
     { label: 'Write a file', where: 'to Bills/', times: { exactly: 1 } },
   ],
-  still: [{ label: 'Move a file', reason: 'It deletes or can\'t be undone.' }],
+  still: [{ label: 'Move a file', reason: 'It deletes or can\'t always be undone.' }],
   ai: true, secrets: [], saves_files: 1, asked_by: { kind: 'owner_chat' },
 };
 
@@ -154,6 +154,14 @@ describe('D-402 ruling 19 — "Yes, this time" is never pressed on something the
     const stored = readRunQuestionHold(JSON.parse(JSON.stringify({ question: { ...EMAIL, calls: [{ label: 'Save a value', rows }] },
       caller: { kind: 'owner_chat' }, recipe_sha256: 'a'.repeat(64), always: true })));
     expect(stored?.question.calls).toEqual([{ label: 'Save a value', rows }]);
+  });
+
+  it('2026-12-28 — a hold keeps its calls without covers too; one that cannot be read is left out, and the hold stands', () => {
+    const calls = (value: string) => [{ label: 'Save a value', rows: [{ label: 'Password', value }] }];
+    const hold = { question: { ...EMAIL, calls: calls('Hidden: this looks like a secret') }, caller: { kind: 'owner_chat' as const }, recipe_sha256: 'a'.repeat(64), always: true };
+    const kept = { ...hold, open_calls: calls('sesame-1') };
+    expect(readRunQuestionHold(JSON.parse(JSON.stringify(kept)))).toEqual(kept);
+    expect(readRunQuestionHold({ ...hold, open_calls: [{ label: 'Save a value' }] })).toEqual(hold);
   });
 
   it('the app and a messenger both show them after what the answer covers, and say that "Always" goes further than this one', () => {

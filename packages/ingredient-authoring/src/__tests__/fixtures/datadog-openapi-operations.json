@@ -27,8 +27,8 @@
     "documentary_compatibility": {
       "monitor.mute": {
         "url": "https://docs.datadoghq.com/api/latest/monitors/mute-a-monitor.md",
-        "sha256": "83ee2fccd738a6e38cb81ee712a073186d4ad32bf4a22a3b7d1419fccee8d23e",
-        "bytes": 262450,
+        "sha256": "7290ac240f771ac8eb38abd28ee07ce19c00fd4d39e043a55faa76c547989add",
+        "bytes": 275769,
         "method": "POST",
         "path": "/api/v1/monitor/{monitor_id}/mute",
         "requiredText": [
@@ -38,8 +38,8 @@
       },
       "monitor.unmute": {
         "url": "https://docs.datadoghq.com/api/latest/monitors/unmute-a-monitor.md",
-        "sha256": "f768f54253053dfdaa28def9c4da1e9789e60bbbad62c0f0e0ee1097596462eb",
-        "bytes": 262509,
+        "sha256": "414793f6132368179a137597edc32e457a5fb56ee4af87d202946c837a9bfbe2",
+        "bytes": 275830,
         "method": "POST",
         "path": "/api/v1/monitor/{monitor_id}/unmute",
         "requiredText": [
@@ -50,9 +50,9 @@
     },
     "official_operation_count": 1645,
     "stable_nondeprecated_operation_count": 1038,
-    "schema_admitted_operation_count": 1033,
+    "schema_admitted_operation_count": 1016,
     "documentary_supplement_operation_count": 2,
-    "suite_operation_count": 1035,
+    "suite_operation_count": 1018,
     "deprecated_operation_count": 82,
     "unstable_operation_count": 538,
     "unstable_deprecated_overlap_count": 13,
@@ -67,20 +67,20 @@
     "pack_operation_counts": {
       "datadog": 10,
       "datadog-v1-observability": 86,
-      "datadog-v1-platform-integrations": 80,
+      "datadog-v1-platform-integrations": 76,
       "datadog-v2-observability": 67,
       "datadog-v2-catalog-dashboards": 56,
       "datadog-v2-telemetry-data": 44,
       "datadog-v2-synthetics-rum": 77,
       "datadog-v2-incidents-cases-oncall": 81,
       "datadog-v2-security-monitoring": 78,
-      "datadog-v2-appsec-csm": 59,
+      "datadog-v2-appsec-csm": 53,
       "datadog-v2-identity-access-1": 90,
       "datadog-v2-identity-access-2": 7,
       "datadog-v2-org-governance": 36,
-      "datadog-v2-cloud-integrations": 55,
+      "datadog-v2-cloud-integrations": 49,
       "datadog-v2-collaboration-integrations": 66,
-      "datadog-v2-finops-usage": 58,
+      "datadog-v2-finops-usage": 57,
       "datadog-v2-automation-platform": 77,
       "datadog-v1-network-ranges": 1,
       "datadog-v2-event-intake": 1,
@@ -91,20 +91,20 @@
     "composition_bytes": {
       "datadog": 17239,
       "datadog-v1-observability": 99244,
-      "datadog-v1-platform-integrations": 86878,
+      "datadog-v1-platform-integrations": 81965,
       "datadog-v2-observability": 63717,
       "datadog-v2-catalog-dashboards": 57405,
       "datadog-v2-telemetry-data": 40890,
       "datadog-v2-synthetics-rum": 77029,
       "datadog-v2-incidents-cases-oncall": 77773,
       "datadog-v2-security-monitoring": 80287,
-      "datadog-v2-appsec-csm": 51594,
+      "datadog-v2-appsec-csm": 43645,
       "datadog-v2-identity-access-1": 87701,
       "datadog-v2-identity-access-2": 7772,
       "datadog-v2-org-governance": 35822,
-      "datadog-v2-cloud-integrations": 43711,
+      "datadog-v2-cloud-integrations": 38720,
       "datadog-v2-collaboration-integrations": 57479,
-      "datadog-v2-finops-usage": 57886,
+      "datadog-v2-finops-usage": 57292,
       "datadog-v2-automation-platform": 71536,
       "datadog-v1-network-ranges": 894,
       "datadog-v2-event-intake": 1957,
@@ -138,7 +138,7 @@
       "datadog-v2-product-analytics-intake"
     ],
     "pagination_counts": {
-      "none": 994,
+      "none": 977,
       "offset": 27,
       "query_token": 14
     },
@@ -156,15 +156,15 @@
       "v2:SearchSecurityMonitoringSignals"
     ],
     "semantic_read_post_operation_count": 41,
-    "raw_body_operation_count": 136,
-    "file_response_operation_count": 2,
-    "sensitive_read_operation_count": 296,
+    "raw_body_operation_count": 134,
+    "file_response_operation_count": 1,
+    "sensitive_read_operation_count": 292,
     "policy_counts": {
-      "read/never/safe": 468,
+      "read/never/safe": 462,
       "write/ask/non_idempotent": 2,
-      "admin/always/idempotent": 181,
-      "admin/always/non_idempotent": 200,
-      "destructive/always/idempotent": 167,
+      "admin/always/idempotent": 179,
+      "admin/always/non_idempotent": 195,
+      "destructive/always/idempotent": 163,
       "destructive/always/non_idempotent": 17
     },
     "compatibility_operation_ids": [
@@ -1230,11 +1230,11 @@
       "path": "/api/v1/integration/aws/logs",
       "tag": "AWS Logs Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.delete_aws_lambda_arn",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog retires this AWS Logs request on 20 February 2027. Its v1 description names no direct replacement.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -1260,11 +1260,11 @@
       "path": "/api/v1/integration/aws/logs",
       "tag": "AWS Logs Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.create_aws_lambda_arn",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog retires this AWS Logs request on 20 February 2027. Its v1 description names no direct replacement.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -1275,11 +1275,11 @@
       "path": "/api/v1/integration/aws/logs/check_async",
       "tag": "AWS Logs Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.check_aws_logs_lambda_async",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog retires this AWS Logs request on 20 February 2027. Its v1 description names no direct replacement.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -1320,11 +1320,11 @@
       "path": "/api/v1/integration/aws/logs/services_async",
       "tag": "AWS Logs Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.check_aws_logs_services_async",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog retires this AWS Logs request on 20 February 2027. Its v1 description names no direct replacement.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -8152,11 +8152,11 @@
       "path": "/api/v2/cost/oci_config",
       "tag": "Cloud Cost Management",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-finops-usage",
-      "op": "v2.list_cost_oci_configs",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog retires the OCI list on 1 January 2027. GET /api/v2/cost/cloud_accounts with filter[cloud]=oci returns a different resource type, cloud_account.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -12434,11 +12434,11 @@
       "path": "/api/v2/integration/salesforce-incidents/incident-templates",
       "tag": "Salesforce Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.get_incident_templates",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog removed the Salesforce incident template and organization routes from its current v2 OpenAPI.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -12449,11 +12449,11 @@
       "path": "/api/v2/integration/salesforce-incidents/incident-templates",
       "tag": "Salesforce Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.create_incident_template",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog removed the Salesforce incident template and organization routes from its current v2 OpenAPI.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -12464,11 +12464,11 @@
       "path": "/api/v2/integration/salesforce-incidents/incident-templates/{incident_template_id}",
       "tag": "Salesforce Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.delete_incident_template",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog removed the Salesforce incident template and organization routes from its current v2 OpenAPI.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -12479,11 +12479,11 @@
       "path": "/api/v2/integration/salesforce-incidents/incident-templates/{incident_template_id}",
       "tag": "Salesforce Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.update_incident_template",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog removed the Salesforce incident template and organization routes from its current v2 OpenAPI.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -12494,11 +12494,11 @@
       "path": "/api/v2/integration/salesforce-incidents/organizations",
       "tag": "Salesforce Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.get_salesforce_organizations",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog removed the Salesforce incident template and organization routes from its current v2 OpenAPI.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -12509,11 +12509,11 @@
       "path": "/api/v2/integration/salesforce-incidents/organizations/{salesforce_org_id}",
       "tag": "Salesforce Integration",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.delete_salesforce_organization",
+      "selected": false,
+      "exclusion": "withdrawn",
+      "exclusion_reason": "Datadog removed the Salesforce incident template and organization routes from its current v2 OpenAPI.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -19824,11 +19824,11 @@
       "path": "/api/v2/security/cloud_workload/policy/download",
       "tag": "CSM Threats",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.download_cloud_workload_policy_file",
+      "selected": false,
+      "exclusion": "renamed",
+      "exclusion_reason": "Datadog now directs all sites, including US1-FED, to the remote_config CSM Threats operations already in this pack. The policy download changed from YAML to ZIP.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -20599,11 +20599,11 @@
       "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules",
       "tag": "CSM Threats",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.list_cloud_workload_security_agent_rules",
+      "selected": false,
+      "exclusion": "renamed",
+      "exclusion_reason": "Datadog now directs all sites, including US1-FED, to the remote_config CSM Threats operations already in this pack.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -20614,11 +20614,11 @@
       "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules",
       "tag": "CSM Threats",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.create_cloud_workload_security_agent_rule",
+      "selected": false,
+      "exclusion": "renamed",
+      "exclusion_reason": "Datadog now directs all sites, including US1-FED, to the remote_config CSM Threats operations already in this pack.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -20629,11 +20629,11 @@
       "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules/{agent_rule_id}",
       "tag": "CSM Threats",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.delete_cloud_workload_security_agent_rule",
+      "selected": false,
+      "exclusion": "renamed",
+      "exclusion_reason": "Datadog now directs all sites, including US1-FED, to the remote_config CSM Threats operations already in this pack.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -20644,11 +20644,11 @@
       "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules/{agent_rule_id}",
       "tag": "CSM Threats",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.get_cloud_workload_security_agent_rule",
+      "selected": false,
+      "exclusion": "renamed",
+      "exclusion_reason": "Datadog now directs all sites, including US1-FED, to the remote_config CSM Threats operations already in this pack.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -20659,11 +20659,11 @@
       "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules/{agent_rule_id}",
       "tag": "CSM Threats",
       "stable_nondeprecated": true,
-      "selected": true,
-      "exclusion": null,
-      "exclusion_reason": null,
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.update_cloud_workload_security_agent_rule",
+      "selected": false,
+      "exclusion": "renamed",
+      "exclusion_reason": "Datadog now directs all sites, including US1-FED, to the remote_config CSM Threats operations already in this pack.",
+      "pack": null,
+      "op": null,
       "x_pagination": null,
       "operation_server_override": null
     },
@@ -25747,66 +25747,6 @@
       "pack": "datadog-v1-observability",
       "op": "v1.add_security_monitoring_signal_to_incident"
     },
-    "v1:CheckAWSLogsLambdaAsync": {
-      "spec": "v1",
-      "operation_id": "CheckAWSLogsLambdaAsync",
-      "method": "POST",
-      "path": "/api/v1/integration/aws/logs/check_async",
-      "tag": "AWS Logs Integration",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "fields",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.check_aws_logs_lambda_async"
-    },
-    "v1:CheckAWSLogsServicesAsync": {
-      "spec": "v1",
-      "operation_id": "CheckAWSLogsServicesAsync",
-      "method": "POST",
-      "path": "/api/v1/integration/aws/logs/services_async",
-      "tag": "AWS Logs Integration",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "fields",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.check_aws_logs_services_async"
-    },
     "v1:CheckCanDeleteMonitor": {
       "spec": "v1",
       "operation_id": "CheckCanDeleteMonitor",
@@ -25946,36 +25886,6 @@
       "required_scopes": [],
       "pack": "datadog-v1-platform-integrations",
       "op": "v1.create_application_key"
-    },
-    "v1:CreateAWSLambdaARN": {
-      "spec": "v1",
-      "operation_id": "CreateAWSLambdaARN",
-      "method": "POST",
-      "path": "/api/v1/integration/aws/logs",
-      "tag": "AWS Logs Integration",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "fields",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.create_aws_lambda_arn"
     },
     "v1:CreateAzureIntegration": {
       "spec": "v1",
@@ -26806,36 +26716,6 @@
       "required_scopes": [],
       "pack": "datadog-v1-platform-integrations",
       "op": "v1.delete_application_key"
-    },
-    "v1:DeleteAWSLambdaARN": {
-      "spec": "v1",
-      "operation_id": "DeleteAWSLambdaARN",
-      "method": "DELETE",
-      "path": "/api/v1/integration/aws/logs",
-      "tag": "AWS Logs Integration",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "fields",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v1-platform-integrations",
-      "op": "v1.delete_aws_lambda_arn"
     },
     "v1:DeleteAzureIntegration": {
       "spec": "v1",
@@ -35086,36 +34966,6 @@
       "pack": "datadog-v2-cloud-integrations",
       "op": "v2.create_cloudflare_account"
     },
-    "v2:CreateCloudWorkloadSecurityAgentRule": {
-      "spec": "v2",
-      "operation_id": "CreateCloudWorkloadSecurityAgentRule",
-      "method": "POST",
-      "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules",
-      "tag": "CSM Threats",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "body_raw",
-      "request_int64_mode": "body_raw",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.create_cloud_workload_security_agent_rule"
-    },
     "v2:CreateComponent": {
       "spec": "v2",
       "operation_id": "CreateComponent",
@@ -36066,36 +35916,6 @@
       ],
       "pack": "datadog-v2-incidents-cases-oncall",
       "op": "v2.create_incident_impact"
-    },
-    "v2:CreateIncidentTemplate": {
-      "spec": "v2",
-      "operation_id": "CreateIncidentTemplate",
-      "method": "POST",
-      "path": "/api/v2/integration/salesforce-incidents/incident-templates",
-      "tag": "Salesforce Integration",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "fields",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.create_incident_template"
     },
     "v2:CreateJiraIssues": {
       "spec": "v2",
@@ -39303,44 +39123,6 @@
       "pack": "datadog-v2-cloud-integrations",
       "op": "v2.delete_cloudflare_account"
     },
-    "v2:DeleteCloudWorkloadSecurityAgentRule": {
-      "spec": "v2",
-      "operation_id": "DeleteCloudWorkloadSecurityAgentRule",
-      "method": "DELETE",
-      "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules/{agent_rule_id}",
-      "tag": "CSM Threats",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": null,
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "agent_rule_id",
-          "official_type": "string",
-          "official_format": null,
-          "admitted_name": "agent_rule_id",
-          "admitted_type": "string",
-          "required": true
-        }
-      ],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": null,
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.delete_cloud_workload_security_agent_rule"
-    },
     "v2:DeleteComponent": {
       "spec": "v2",
       "operation_id": "DeleteComponent",
@@ -40559,44 +40341,6 @@
       ],
       "pack": "datadog-v2-incidents-cases-oncall",
       "op": "v2.delete_incident_impact"
-    },
-    "v2:DeleteIncidentTemplate": {
-      "spec": "v2",
-      "operation_id": "DeleteIncidentTemplate",
-      "method": "DELETE",
-      "path": "/api/v2/integration/salesforce-incidents/incident-templates/{incident_template_id}",
-      "tag": "Salesforce Integration",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": null,
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "incident_template_id",
-          "official_type": "string",
-          "official_format": null,
-          "admitted_name": "incident_template_id",
-          "admitted_type": "string",
-          "required": true
-        }
-      ],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": null,
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.delete_incident_template"
     },
     "v2:DeleteIssueAssignee": {
       "spec": "v2",
@@ -41881,44 +41625,6 @@
       "required_scopes": [],
       "pack": "datadog-v2-synthetics-rum",
       "op": "v2.delete_rum_replay_session_watch"
-    },
-    "v2:DeleteSalesforceOrganization": {
-      "spec": "v2",
-      "operation_id": "DeleteSalesforceOrganization",
-      "method": "DELETE",
-      "path": "/api/v2/integration/salesforce-incidents/organizations/{salesforce_org_id}",
-      "tag": "Salesforce Integration",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": null,
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "salesforce_org_id",
-          "official_type": "string",
-          "official_format": null,
-          "admitted_name": "salesforce_org_id",
-          "admitted_type": "string",
-          "required": true
-        }
-      ],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": null,
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "destructive",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.delete_salesforce_organization"
     },
     "v2:DeleteScanningGroup": {
       "spec": "v2",
@@ -43668,42 +43374,6 @@
       ],
       "pack": "datadog-v2-identity-access-1",
       "op": "v2.disable_user"
-    },
-    "v2:DownloadCloudWorkloadPolicyFile": {
-      "spec": "v2",
-      "operation_id": "DownloadCloudWorkloadPolicyFile",
-      "method": "GET",
-      "path": "/api/v2/security/cloud_workload/policy/download",
-      "tag": "CSM Threats",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json",
-        "application/yaml"
-      ],
-      "selected_response_media": "application/yaml",
-      "parameters": [],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": null,
-      "response_capture": {
-        "kind": "file_ref",
-        "mime_type": "application/yaml",
-        "filename_source": {
-          "kind": "static",
-          "value": "download_cloud_workload_policy_file.yaml"
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "required_scopes": [],
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.download_cloud_workload_policy_file"
     },
     "v2:DownloadCSMThreatsPolicy": {
       "spec": "v2",
@@ -45648,44 +45318,6 @@
       "pack": "datadog-v2-cloud-integrations",
       "op": "v2.get_cloudflare_account"
     },
-    "v2:GetCloudWorkloadSecurityAgentRule": {
-      "spec": "v2",
-      "operation_id": "GetCloudWorkloadSecurityAgentRule",
-      "method": "GET",
-      "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules/{agent_rule_id}",
-      "tag": "CSM Threats",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "agent_rule_id",
-          "official_type": "string",
-          "official_format": null,
-          "admitted_name": "agent_rule_id",
-          "admitted_type": "string",
-          "required": true
-        }
-      ],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "required_scopes": [],
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.get_cloud_workload_security_agent_rule"
-    },
     "v2:GetComponent": {
       "spec": "v2",
       "operation_id": "GetComponent",
@@ -47487,34 +47119,6 @@
       ],
       "pack": "datadog-v2-finops-usage",
       "op": "v2.get_hourly_usage"
-    },
-    "v2:GetIncidentTemplates": {
-      "spec": "v2",
-      "operation_id": "GetIncidentTemplates",
-      "method": "GET",
-      "path": "/api/v2/integration/salesforce-incidents/incident-templates",
-      "tag": "Salesforce Integration",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "required_scopes": [],
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.get_incident_templates"
     },
     "v2:GetInterfaces": {
       "spec": "v2",
@@ -49444,34 +49048,6 @@
       "required_scopes": [],
       "pack": "datadog-v2-synthetics-rum",
       "op": "v2.get_rum_replay_playlist"
-    },
-    "v2:GetSalesforceOrganizations": {
-      "spec": "v2",
-      "operation_id": "GetSalesforceOrganizations",
-      "method": "GET",
-      "path": "/api/v2/integration/salesforce-incidents/organizations",
-      "tag": "Salesforce Integration",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "required_scopes": [],
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.get_salesforce_organizations"
     },
     "v2:GetSAMLConfiguration": {
       "spec": "v2",
@@ -54136,34 +53712,6 @@
       "pack": "datadog-v2-cloud-integrations",
       "op": "v2.list_cloudflare_accounts"
     },
-    "v2:ListCloudWorkloadSecurityAgentRules": {
-      "spec": "v2",
-      "operation_id": "ListCloudWorkloadSecurityAgentRules",
-      "method": "GET",
-      "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules",
-      "tag": "CSM Threats",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "required_scopes": [],
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.list_cloud_workload_security_agent_rules"
-    },
     "v2:ListComponents": {
       "spec": "v2",
       "operation_id": "ListComponents",
@@ -54506,36 +54054,6 @@
       ],
       "pack": "datadog-v2-finops-usage",
       "op": "v2.list_cost_gcp_usage_cost_configs"
-    },
-    "v2:ListCostOCIConfigs": {
-      "spec": "v2",
-      "operation_id": "ListCostOCIConfigs",
-      "method": "GET",
-      "path": "/api/v2/cost/oci_config",
-      "tag": "Cloud Cost Management",
-      "documented_request_media": [],
-      "selected_request_media": null,
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [],
-      "body_mode": "none",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": "data",
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "read",
-      "approval": "never",
-      "idempotency": "safe",
-      "required_scopes": [
-        "cloud_cost_management_read"
-      ],
-      "pack": "datadog-v2-finops-usage",
-      "op": "v2.list_cost_oci_configs"
     },
     "v2:ListCostTagDescriptions": {
       "spec": "v2",
@@ -64939,46 +64457,6 @@
       "pack": "datadog-v2-cloud-integrations",
       "op": "v2.update_cloudflare_account"
     },
-    "v2:UpdateCloudWorkloadSecurityAgentRule": {
-      "spec": "v2",
-      "operation_id": "UpdateCloudWorkloadSecurityAgentRule",
-      "method": "PATCH",
-      "path": "/api/v2/security_monitoring/cloud_workload_security/agent_rules/{agent_rule_id}",
-      "tag": "CSM Threats",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "agent_rule_id",
-          "official_type": "string",
-          "official_format": null,
-          "admitted_name": "agent_rule_id",
-          "admitted_type": "string",
-          "required": true
-        }
-      ],
-      "body_mode": "body_raw",
-      "request_int64_mode": "body_raw",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-appsec-csm",
-      "op": "v2.update_cloud_workload_security_agent_rule"
-    },
     "v2:UpdateComponent": {
       "spec": "v2",
       "operation_id": "UpdateComponent",
@@ -66183,46 +65661,6 @@
       ],
       "pack": "datadog-v2-identity-access-1",
       "op": "v2.update_identity_provider"
-    },
-    "v2:UpdateIncidentTemplate": {
-      "spec": "v2",
-      "operation_id": "UpdateIncidentTemplate",
-      "method": "PATCH",
-      "path": "/api/v2/integration/salesforce-incidents/incident-templates/{incident_template_id}",
-      "tag": "Salesforce Integration",
-      "documented_request_media": [
-        "application/json"
-      ],
-      "selected_request_media": "application/json",
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "parameters": [
-        {
-          "in": "path",
-          "wire_name": "incident_template_id",
-          "official_type": "string",
-          "official_format": null,
-          "admitted_name": "incident_template_id",
-          "admitted_type": "string",
-          "required": true
-        }
-      ],
-      "body_mode": "fields",
-      "request_int64_mode": "none",
-      "request_decimal_integer_fields": [],
-      "response_unsafe_integers": "string",
-      "response_capture": null,
-      "result_path": null,
-      "pagination": null,
-      "pagination_transport_gap": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "required_scopes": [],
-      "pack": "datadog-v2-cloud-integrations",
-      "op": "v2.update_incident_template"
     },
     "v2:UpdateInterfaceUserTags": {
       "spec": "v2",
@@ -69921,7 +69359,7 @@
       "pack": "datadog",
       "op": "monitor.mute",
       "url": "https://docs.datadoghq.com/api/latest/monitors/mute-a-monitor.md",
-      "sha256": "83ee2fccd738a6e38cb81ee712a073186d4ad32bf4a22a3b7d1419fccee8d23e"
+      "sha256": "7290ac240f771ac8eb38abd28ee07ce19c00fd4d39e043a55faa76c547989add"
     },
     "documentary:monitor.unmute": {
       "operation_id": "monitor.unmute",
@@ -69931,7 +69369,7 @@
       "pack": "datadog",
       "op": "monitor.unmute",
       "url": "https://docs.datadoghq.com/api/latest/monitors/unmute-a-monitor.md",
-      "sha256": "f768f54253053dfdaa28def9c4da1e9789e60bbbad62c0f0e0ee1097596462eb"
+      "sha256": "414793f6132368179a137597edc32e457a5fb56ee4af87d202946c837a9bfbe2"
     }
   }
 }

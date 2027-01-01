@@ -29,6 +29,7 @@ import type { EngagementStore } from '../storage/engagement-store.js';
 import type { RecuedPlanStore } from '@recued/storage';
 import type { RecordsReceiptRetention } from '../records/delivery-receipt-retention.js';
 import type { PreapprovalOccurrenceRetention } from '../storage/preapproval-occurrence-retention.js';
+import type { CommitSecretsPass } from '../storage/commit-secrets-pass.js';
 
 export interface StartRetentionPrunersOptions {
   readonly backgroundServices: BackgroundServiceRegistry;
@@ -98,6 +99,8 @@ export interface StartRetentionPrunersOptions {
   readonly recordsReceipts?: Pick<RecordsReceiptRetention, 'pruneBatch'> | undefined;
   /** D-403 — the schedules' and triggers' occurrence ledgers. Absent ⇒ no pass. */
   readonly occurrenceLedgers?: Pick<PreapprovalOccurrenceRetention, 'pruneBatch'> | undefined;
+  /** D-443 — the passwords and keys in the run log's older entries, once per server. Absent ⇒ no pass. */
+  readonly commitSecrets?: CommitSecretsPass | undefined;
 }
 
 export const startRetentionPruners = (

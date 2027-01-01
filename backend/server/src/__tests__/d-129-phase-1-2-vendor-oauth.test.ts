@@ -10,7 +10,7 @@
  *  shape — same pattern `collections/mail/oauth.ts` tests use. The
  *  fake captures the URL + init so each test can assert the wire shape
  *  the rpc constructs (form-encoded body, redirect-uri pass-through,
- *  encoded access token in introspect URL). */
+ *  form-encoded permission lookup). */
 
 import { describe, expect, it, vi } from 'vitest';
 import { GENERIC_OAUTH_VENDOR } from '@recued/contracts';
@@ -381,10 +381,11 @@ describe('handleConnectionCompleteVendorOAuth — happy path', () => {
       const { fetcher, calls } = makeFetcher([
         // Token exchange — HubSpot intentionally omits `scope`.
         { status: 200, body: { access_token: 'ACCESS-1', refresh_token: 'REFRESH-1', expires_in: 1800 } },
-        // Introspection — granted set surfaces here.
+        // Introspection — only an active result supplies grants.
         {
           status: 200,
           body: {
+            active: true,
             scopes: [
               'crm.objects.deals.read',
               'crm.objects.contacts.read',
@@ -431,9 +432,12 @@ describe('handleConnectionCompleteVendorOAuth — happy path', () => {
       );
       expect(body.get('grant_type')).toBe('authorization_code');
 
-      // Wire shape — introspect GET.
-      expect(calls[1].url).toBe(`${HUBSPOT_OAUTH_INTROSPECT_URL}/ACCESS-1`);
-      expect(calls[1].init?.method).toBe('GET');
+      expect(calls[1].url).toBe(HUBSPOT_OAUTH_INTROSPECT_URL);
+      expect(calls[1].init?.method).toBe('POST');
+      expect(calls[1].init?.headers?.['Content-Type']).toBe('application/x-www-form-urlencoded');
+      expect(Object.fromEntries(new URLSearchParams(calls[1].init?.body))).toEqual({
+        client_id: 'BYO-CLIENT-ID', client_secret: 'BYO-CLIENT-SECRET', token_type_hint: 'access_token', token: 'ACCESS-1',
+      });
 
       // No connection record was created — the dialog calls
       // `collection.connection.enroll` after Save.
@@ -605,6 +609,44 @@ describe('handleConnectionCompleteVendorOAuth — error mapping', () => {
     }
   });
 
+  it.each([false, undefined, 'true'])('does not grant HubSpot permissions without an active answer (%s)', async active => {
+    const { fetcher } = makeFetcher([
+      { status: 200, body: { access_token: 'sesame-access', refresh_token: 'sesame-renew' } },
+      { status: 200, body: { active, scopes: ['oauth'] } },
+    ]);
+    const result = await completeVendorOAuth({
+      provider: getVendorProvider('hubspot')!, code: 'sesame-code', redirect_uri: 'https://app.example.com/cb',
+      client_id: 'app', client_secret: 'sesame-client', fetcher,
+    });
+    expect(result.granted_scopes).toEqual([]);
+  });
+
+  it('never posts HubSpot credentials to a substituted lookup endpoint', async () => {
+    const hubspot = getVendorProvider('hubspot')!;
+    const { fetcher, calls } = makeFetcher([
+      { status: 200, body: { access_token: 'sesame-access', refresh_token: 'sesame-renew' } },
+    ]);
+    const result = await completeVendorOAuth({
+      provider: { ...hubspot, oauth: { ...hubspot.oauth, access_token_introspect_url: 'https://other.example/introspect' } },
+      code: 'sesame-code', redirect_uri: 'https://app.example.com/cb', client_id: 'app', client_secret: 'sesame-client', fetcher,
+    });
+    expect(calls.map(c => c.url)).toEqual([HUBSPOT_OAUTH_TOKEN_URL]);
+    expect(result.granted_scopes).toEqual([]);
+  });
+
+  it('shows the sign-in error code without echoing the app secret or retrying the authorization code', async () => {
+    const { fetcher, calls } = makeFetcher([
+      { status: 400, body: { error: 'invalid_client', error_description: 'Wrong client secret: sesame-client' } },
+    ]);
+    const result = await completeVendorOAuth({
+      provider: getVendorProvider('hubspot')!, code: 'sesame-code', redirect_uri: 'https://app.example.com/cb',
+      client_id: 'app', client_secret: 'sesame-client', fetcher,
+    }).catch((error: Error) => error);
+    expect(result).toBeInstanceOf(VendorOAuthError);
+    expect(result).toMatchObject({ message: 'token exchange failed (400, invalid_client)' });
+    expect(calls.map(c => c.url)).toEqual([HUBSPOT_OAUTH_TOKEN_URL]);
+  });
+
   it('soft-fails introspection — refresh_token still surfaces, granted_scopes empty', async () => {
     const { store, cleanup } = makeStore();
     try {
@@ -753,6 +795,16 @@ describe('completeVendorOAuth helper', () => {
     });
     const body = new URLSearchParams(calls[0].init?.body ?? '');
     expect(body.has('code_verifier')).toBe(false);
+  });
+
+  it('omits free text, malformed codes and overlong codes from other providers too', async () => {
+    for (const error of ['invalid client', 'Invalid_Client', 'error1', 'a'.repeat(41), ['invalid_client']]) {
+      const { fetcher } = makeFetcher([{ status: 401, body: { error, message: 'sesame-client' } }]);
+      await expect(completeVendorOAuth({
+        provider: syntheticProvider(), code: 'sesame-code', redirect_uri: 'https://example.com/cb',
+        client_id: 'app', client_secret: 'sesame-client', fetcher,
+      })).rejects.toMatchObject({ message: 'token exchange failed (401)' });
+    }
   });
 
   it('throws VendorOAuthError(token_exchange_failed) on non-2xx token endpoint response', async () => {

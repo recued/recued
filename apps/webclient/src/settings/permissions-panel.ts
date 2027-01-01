@@ -53,9 +53,10 @@ import type {
   OverridePolicyInput,
   OverrideView,
 } from '@recued/contracts';
-import { isEmptyOverridePolicy } from '@recued/contracts';
+import { actionNameOrId, isEmptyOverridePolicy, madePackTool } from '@recued/contracts';
 import { renderActionLabel, type IconName } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { actionName } from './install-names.js';
 
 // ════════════════════════════════════════════════════════════════
 // Caller seams + handle
@@ -314,12 +315,16 @@ const bareOperation = (ingredientId: string, operationId: string): string => {
     : operationId;
 };
 
-/** The operation label for a row — `All actions` for an ingredient-wide
- *  override, else the bare op. */
+/** "Void invoice (invoice.void)": what it does, with the id behind it that a rule goes by. */
+const operationNamed = (ingredientId: string, operationId: string): string => {
+  const bare = bareOperation(ingredientId, operationId);
+  const name = madePackTool(operationId) ?? (bare === operationId ? actionNameOrId(operationId) : actionName(bare));
+  return name.toLowerCase() === bare.toLowerCase() ? name : `${name} (${bare})`;
+};
+
+/** The operation label for a row — `All actions` for an ingredient-wide override. */
 const operationLabel = (v: OverrideView): string =>
-  v.operation_id === null
-    ? 'All actions'
-    : bareOperation(v.ingredient_id, v.operation_id);
+  v.operation_id === null ? 'All actions' : operationNamed(v.ingredient_id, v.operation_id);
 
 /** The non-empty policy facets, each as a short human label. Mirrors the
  *  `OverridePolicyInput` field set; an absent facet is omitted. */
@@ -1066,7 +1071,7 @@ export const mountPermissionsPanel = (
         { value: '', label: 'Everything this Ingredient does' },
         ...(selected?.operations ?? []).map((op) => ({
           value: op.operation_id,
-          label: `${bareOperation(state.draft.ingredient_id, op.operation_id)} (${op.risk_tier})`,
+          label: `${operationNamed(state.draft.ingredient_id, op.operation_id)} · ${op.risk_tier}`,
         })),
       ],
       state.draft.operation_id ?? '',

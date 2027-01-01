@@ -112,6 +112,7 @@ import { CHANNEL_SLUGS, type ConnectionHandlerCtx, type ConnectionKindHandler } 
 import { mailSendFailure } from './mail-send-failure.js';
 import { IngredientError, type ResolvedCall } from './types.js';
 import { resolveTimeoutMs, isWriteRiskTier } from './timeout.js';
+import { limitReached, vendorLimit } from './vendor-limit.js';
 import {
   discardResponseBody,
   readBoundedResponseText,
@@ -434,18 +435,19 @@ const dispatchHttp = async (
   };
 
   if (!response.ok) {
+    const limit = vendorLimit(response.status, response.headers, undefined, Date.now());
     finishResponse();
+    if (limit !== undefined) {
+      throw limitReached(
+        `${args.label} delivery via '${args.record.name}' returned ${response.status} ${response.statusText}`,
+        limit,
+        { status: response.status, name: args.record.name },
+      );
+    }
     if (response.status === 401 || response.status === 403) {
       throw new IngredientError(
         'OAUTH_EXPIRED',
         `${args.label} delivery via '${args.record.name}' returned ${response.status} ${response.statusText}`,
-        { status: response.status, name: args.record.name },
-      );
-    }
-    if (response.status === 429) {
-      throw new IngredientError(
-        'API_RATE_LIMITED',
-        `${args.label} delivery via '${args.record.name}' rate limited (429)`,
         { status: response.status, name: args.record.name },
       );
     }

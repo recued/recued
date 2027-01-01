@@ -8,8 +8,8 @@
  *       current enabled trigger set, subscribes each pattern.
  *    2. `dispose()` — called on drain (and by a pause or a maintenance
  *       window). Unsubscribes all and starts no queued event: what never
- *       started is handed back by the queue, and a mail fact's event — its
- *       fact announces once — is parked in the store so `replayParked()`
+ *       started is handed back by the queue, and an event told once
+ *       (`isToldOnce`) is parked in the store so `replayParked()`
  *       delivers it on the next start (or on the `rebuild()` that ends a
  *       pause). `drained()` then waits for running dispatches at most
  *       `STOP_GRACE_MS`; a run slower than that is the drain's to kill.
@@ -35,7 +35,7 @@ import type {
 import { createWarehouseEventBus, matchesPattern, eventPath } from '@recued/warehouse-events';
 import type { AuditLogStore } from '@recued/storage';
 import type { EventTrigger, RunNeed } from '@recued/contracts';
-import { MAIL_FACT_EVENT_PLATFORM, matchesTriggerDispatchFilter } from '@recued/contracts';
+import { MAIL_FACT_EVENT_PLATFORM, matchesTriggerDispatchFilter, PAID_ORDER_EVENT_PLATFORM } from '@recued/contracts';
 import type { EventBus } from '../events/bus.js';
 import { emitAutomationRule } from '../events/emit-sites.js';
 import { settleWithin, STOP_GRACE_MS } from '../lifecycle/settle-within.js';
@@ -43,6 +43,7 @@ import type { EventTriggersStore, ParkTriggerEventInput } from './store.js';
 import { triggerSourceReady, type BackfillStateLookup } from './backfill-state.js';
 import {
   createTriggerDispatchQueue,
+  isToldOnce,
   TRIGGER_QUEUE_PRODUCER_DEPTH,
   TRIGGER_QUEUE_PRODUCER_KEYS,
   type TriggerQueueEntry,
@@ -51,9 +52,19 @@ import type { NotificationMessage } from '@recued/notification';
 import { presentAutomationFailure } from '../automation-failure.js';
 import {
   decideAutomationFailure,
+  describeFilesNotTakenNotice,
   describeFilesUnsavedNotice,
+  doubtOf,
+  failedOverItsFile,
+  failureOfRun,
+  filesUnsavedOf,
+  runWasStopped,
+  type AlreadyOff,
   type AutomationUnitRef,
+  type FileNotTaken,
+  type TellOwnerOfAutomation,
 } from '../automation-failure-reporter.js';
+import { executeResponseAuditRunId, type ExecuteRequest, type ExecuteResponse } from '../types.js';
 import { selectTriggerEvent, triggerEventRejection, isTriggerRunOutcomeLoop } from '../automation-start-decisions.js';
 import { reportTrace, traceSkip, type AutomationTrace, type TraceProgress } from './trace.js';
 import { triggerEventContext } from './event-context.js';
@@ -87,6 +98,9 @@ export interface TriggerDispatchRuntime {
     /** D-315 §6.3 — the event came from a backfill of past mail: the run is
      *  started with `trigger_source: 'backfill'`. */
     origin?: 'backfill';
+    /** The dispatcher has stopped since: a run that waits for something is to
+     *  be refused, as a draining server refuses one, and its event is kept. */
+    stopping?: () => boolean;
   }) => Promise<void | TriggerRunOutcome>;
 }
 
@@ -95,7 +109,7 @@ export interface TriggerDispatchRuntime {
  *  `trigger_fired` can link a fire to its run for every outcome (D-315 §6.4). */
 export type TriggerRunOutcome =
   | { skipped: true; skip_reason?: 'dish_off' | 'rule_off' | 'not_admitted' }
-  | { total_refusal: true; run_id?: string }
+  | { total_refusal: true; run_id?: string; filename?: unknown }
   | { mail_paused: true; run_id?: string }
   | {
       run_id?: string;
@@ -121,9 +135,15 @@ export interface TriggerFire {
 
 /** How often a wait for a sealed vault looks again. */
 export const DISPATCHER_VAULT_POLL_MS = 1_000;
+/** D-427 §3.5 — how long the files not taken in after one the owner was told of wait for one notice. */
+export const FILES_TOLD_TOGETHER_MS = 600_000;
 
 /** Every mail fact's event: what a stopped dispatcher keeps rather than drops. */
 const MAIL_FACT_EVENTS = `data.${MAIL_FACT_EVENT_PLATFORM}.**`;
+/** And every paid order's (D-196 §4.7). */
+const PAID_ORDERS = `data.${PAID_ORDER_EVENT_PLATFORM}.**`;
+/** And every arrival of a file, for the starts that fill it in (D-427 §3.5). */
+const FILE_ARRIVALS = 'data.file.*.file.created';
 
 /** A fire the server refused to start because it is restarting. */
 const NOT_RUN: unique symbol = Symbol('not_run');
@@ -137,9 +157,9 @@ export interface EventTriggerDispatcher {
    *  `dispose()`, it also replays what that stop parked. */
   rebuild(): void;
   /** Tear down every subscription and start no queued event. Called on
-   *  drain, pause and maintenance. What never started is let go, except a
-   *  mail fact's event, which is parked for `replayParked()` — as is every
-   *  mail fact's event that arrives while disposed. */
+   *  drain, pause and maintenance. What never started is let go, except an
+   *  event told once (`isToldOnce`), which is parked for `replayParked()` —
+   *  as is every such event that arrives while disposed. */
   dispose(): void;
   /** Current subscription count (tests + observability). */
   activeSubscriptions(): number;
@@ -185,6 +205,12 @@ export interface EventTriggerDispatcher {
     event: WarehouseEvent,
     run: (trigger: EventTrigger | null) => Promise<void | TriggerRunOutcome>,
   ): Promise<void>;
+  /** D-427 §3.5 — a notice about a trigger's automation that no failure sends. */
+  tellOwner(trigger_id: string, notice: (unit: AutomationUnitRef) => NotificationMessage): void;
+  /** D-268 amendment 4 — how a run it started ended that had waited for the owner's yes or for a peer: the error count and
+   *  the row's `last_error`, as a fire's own end keeps them. The fire itself is on the books since it began to wait.
+   *  `request`: the run's, with what it was given to run and its event. */
+  waitedRunEnded(trigger_id: string, result: ExecuteResponse, request: ExecuteRequest): Promise<void>;
 }
 
 export interface EventTriggerDispatcherDeps {
@@ -202,7 +228,7 @@ export interface EventTriggerDispatcherDeps {
   /** D-268 — deliver one owner notice about a failed fire: the first failure of
    *  an episode, and the disarm. Absent ⇒ failures are recorded on the trigger
    *  row and reach nobody, which is the pre-D-268 behaviour. */
-  onAutomationFailure?: (notice: NotificationMessage, unit: AutomationUnitRef) => void;
+  onAutomationFailure?: TellOwnerOfAutomation;
   /** D-268 — the trigger's automation as the app names it (`automationNameOf`), for its notices. Absent, or
    *  undefined, ⇒ they name the recipe id. */
   automationName?: (trigger: EventTrigger) => string | undefined;
@@ -246,9 +272,9 @@ export interface EventTriggerDispatcherDeps {
    *  vault state is transient, not a trigger fault. Watch-driven
    *  triggers re-detect on the next poll once unlocked; this is a
    *  best-effort at-most-once surface, so a dropped external event is
-   *  not re-delivered. D-315: a mail fact's event queued before the vault
-   *  sealed waits for it to open instead — its fact announces once, and
-   *  nothing else delivers it — and one that comes while it is sealed, with
+   *  not re-delivered. D-315: an event told once (`isToldOnce`) queued before
+   *  the vault sealed waits for it to open instead, as nothing else delivers
+   *  it — and one that comes while it is sealed, with
    *  the preapproval driver (whose capture needs it open), is held until it
    *  opens, in order. Absent → un-gated (legacy / tests). */
   isVaultUnlocked?: () => boolean;
@@ -302,6 +328,31 @@ export const createEventTriggerDispatcher = (
   // heard it when it came.
   const late = createWarehouseEventBus();
   const errorsByTrigger = new Map<string, ErrorWindowEntry[]>();
+  /** Those Recued turned off over failures, which the owner was told, until they are on again. */
+  const turnedOff = new Set<string>();
+  /** So while this run was under way, over one that had waited: the owner knows, and its page keeps saying why. One that began
+   *  while it was off was approved in advance, and speaks for itself. */
+  const stoppedMeanwhile = ({ enabled, trigger_id }: EventTrigger): boolean => enabled && turnedOff.has(trigger_id);
+  /** Telling the owner is best-effort; a broken consumer must not turn a recorded failure into a failed dispatch. */
+  const tellOwner = (notice: (unit: AutomationUnitRef) => NotificationMessage, unit: AutomationUnitRef, run_id?: string): void => {
+    try {
+      deps.onAutomationFailure?.(notice(unit), unit, run_id);
+    } catch { /* the run's own record stands */ }
+  };
+  /** D-427 §3.5 — by trigger, the files not taken in since the owner last heard of one: told together ten minutes after it,
+   *  or as the server stops, so that a folder full of them is two notices and not one each. */
+  const untold = new Map<string, { readonly files: FileNotTaken[]; readonly tell: () => void; readonly timer: NodeJS.Timeout }>();
+  const fileNotTaken = (trigger: EventTrigger, file: FileNotTaken): void => {
+    const waiting = untold.get(trigger.trigger_id);
+    if (waiting !== undefined) { waiting.files.push(file); return; }
+    const say = (files: readonly FileNotTaken[]): void => tellOwner(
+      (unit) => describeFilesNotTakenNotice(unit, files, deps.store.get(trigger.trigger_id)?.enabled === true), unitOf(trigger), files[0]?.run_id);
+    say([file]);
+    if (disposed) return;
+    const files: FileNotTaken[] = [];
+    const tell = (): void => { untold.delete(trigger.trigger_id); if (files.length > 0) say(files); };
+    untold.set(trigger.trigger_id, { files, tell, timer: setTimeout(tell, FILES_TOLD_TOGETHER_MS).unref() });
+  };
   const feedPumps = new Map<string, Promise<void>>();
   let disposed = false;
   const draining = (): boolean => deps.isDraining?.() === true;
@@ -313,8 +364,8 @@ export const createEventTriggerDispatcher = (
   /** The stop a `dispose()` began; `drained()` and the next `rebuild()` wait
    *  on it. Null while subscribed. */
   let stopping: Promise<void> | null = null;
-  /** While disposed: the bus subscription that keeps the mail facts' events
-   *  no trigger hears now. */
+  /** While disposed: the bus subscriptions that keep the events told once
+   *  that no trigger hears now. */
   let keepingArrivals: (() => void) | null = null;
   /** Those arrivals, held until the stop has parked everything older; after
    *  that (`parkArrivalsDirectly`) they are parked as they come. */
@@ -379,12 +430,21 @@ export const createEventTriggerDispatcher = (
     needs?: readonly RunNeed[],
     // D-402 slice E4b — the failing run, so a hand-off's notice can carry it on in Chat.
     run_id?: string,
+    filename?: unknown,
+    already_off: AlreadyOff | undefined = stoppedMeanwhile(trigger) ? 'over_failures' : undefined,
   ): 'not_a_failure' | 'continue' | 'stop' => {
+    // D-427 §3.5 — before a run began, a file that cannot be used; any other failure there is the start's own.
+    const over_file = trigger.fills === undefined || (run_id === undefined && code !== 'FILE_UNAVAILABLE')
+      ? undefined : failedOverItsFile(code, total_refusal);
+    if (over_file !== undefined) {
+      fileNotTaken(trigger, { filename, reason, run_id });
+      return over_file;
+    }
     const unit = unitOf(trigger);
     // `recordError` both appends and returns the new length, so the count
     // BEFORE this failure is one less — which is the episode boundary the
     // reporter needs (`0 → 1` opens an episode and sends its one notice).
-    const count = recordError(trigger.trigger_id);
+    const count = already_off === undefined ? recordError(trigger.trigger_id) : 1;
     const report = decideAutomationFailure({
       unit,
       code,
@@ -394,28 +454,23 @@ export const createEventTriggerDispatcher = (
       threshold: errorCap,
       needs,
       run_id,
+      already_off,
     });
     if (report.not_a_failure) {
       // Undo the append: a tripped guard is not evidence the trigger is broken,
       // and leaving it counted would disarm a working trigger after `errorCap`
       // successful guard evaluations.
-      const entries = errorsByTrigger.get(trigger.trigger_id);
-      if (entries) entries.pop();
+      if (already_off === undefined) errorsByTrigger.get(trigger.trigger_id)?.pop();
       return 'not_a_failure';
     }
-    if (report.notice) {
-      try {
-        deps.onAutomationFailure?.(report.notice, unit);
-      } catch {
-        // Telling the owner is best-effort; a broken consumer must not turn a
-        // recorded failure into a failed dispatch.
-      }
-    }
+    const { notice } = report;
+    if (notice) tellOwner(() => notice, unit, run_id);
     return report.disarm ? 'stop' : 'continue';
   };
 
   const disableTrigger = async (trigger: EventTrigger, why: string): Promise<void> => {
     deps.store.update(trigger.trigger_id, { enabled: false });
+    turnedOff.add(trigger.trigger_id);
     clearErrors(trigger.trigger_id);
     await deps.auditLog?.logActivity({
       activity_id: '',
@@ -476,26 +531,24 @@ export const createEventTriggerDispatcher = (
     }
   };
 
-  /** Keep what cannot be told again. A mail fact's event is its fact's one
-   *  announcement — read again, the fact never fires again — so one that never
-   *  started is parked for the next start; anything else is let go, as an
-   *  event a stopped dispatcher never heard always was (trigger delivery is
-   *  at-most-once). A store that cannot park drops them with a warning. */
-  const park = (entries: readonly ParkTriggerEventInput[]): void => {
-    const kept = entries.filter((entry) => entry.event.platform === MAIL_FACT_EVENT_PLATFORM);
+  /** Keep what cannot be told again (`isToldOnce`) and never started, for the
+   *  next start; anything else is let go, as an event a stopped dispatcher
+   *  never heard always was (trigger delivery is at-most-once). A store that
+   *  cannot park drops them with a warning. */
+  const park = (kept: readonly ParkTriggerEventInput[]): void => {
     if (kept.length === 0) return;
     try {
       if (!deps.store.parkTriggerEvents) throw new Error('this trigger store cannot park events');
       deps.store.parkTriggerEvents(kept, now());
     } catch (error) {
       console.warn(
-        `[event-triggers] ${kept.length} mail fact event(s) could not be kept for the next start`,
+        `[event-triggers] ${kept.length} event(s) could not be kept for the next start`,
         error,
       );
     }
   };
   const parkEntries = (entries: readonly TriggerQueueEntry[]): void => {
-    park(entries.map((entry) => ({
+    park(entries.filter((entry) => isToldOnce(entry.trigger, entry.event)).map((entry) => ({
       trigger_id: entry.trigger.trigger_id,
       event: entry.event,
       ...(entry.parked_seq !== undefined ? { parked_seq: entry.parked_seq } : {}),
@@ -526,10 +579,9 @@ export const createEventTriggerDispatcher = (
     // No error bookkeeping — a sealed vault is a transient condition,
     // not a trigger fault.
     if (deps.isVaultUnlocked && !deps.isVaultUnlocked()) {
-      // D-315 — except a mail fact's: it is its fact's one announcement (read
-      // again, the fact never fires again), so nothing would deliver it
-      // later. Queued before the vault sealed, it waits for it to open.
-      if (event.platform !== MAIL_FACT_EVENT_PLATFORM) {
+      // D-315 — except one nothing would deliver later (`isToldOnce`). Queued
+      // before the vault sealed, it waits for it to open.
+      if (!isToldOnce(trigger, event)) {
         if (trace) reportTrace(trace, traceSkip('vault_locked'));
         return;
       }
@@ -562,6 +614,7 @@ export const createEventTriggerDispatcher = (
       ...(candidate ? { candidate } : {}),
       ...(trace ? { beforeRunStart: (run_id: string) => reportTrace(trace, { state: 'started', run_id }) } : {}),
       ...(event.origin === 'backfill' ? { origin: 'backfill' as const } : {}),
+      stopping: () => disposed || draining(),
     }), trace);
     return settled === NOT_RUN ? 'not_run' : undefined;
   };
@@ -597,20 +650,19 @@ export const createEventTriggerDispatcher = (
         deps.store.update(trigger.trigger_id, { last_fired_at: now() });
         await logFired(trigger, event, runId, 'total_refusal');
         const verdict = handleFailure(trigger, undefined, true,
-          'This run attempted items and every one was refused.', undefined, runId);
+          'This run attempted items and every one was refused.', undefined, runId, outcome.filename);
         if (verdict === 'stop') await disableTrigger(trigger, 'total_refusal');
         return false;
       }
-      deps.store.update(trigger.trigger_id, {
-        last_fired_at: now(),
-        last_error: null,
-      });
-      clearErrors(trigger.trigger_id);
+      // Waiting is not an end: what it comes to is on the books when it is known (`waitedRunEnded`).
+      const held = outcome !== undefined && 'held' in outcome && outcome.held === true;
+      deps.store.update(trigger.trigger_id, { last_fired_at: now(), ...(held || stoppedMeanwhile(trigger) ? {} : { last_error: null }) });
+      if (!held) clearErrors(trigger.trigger_id);
       await logFired(
         trigger,
         event,
         runId,
-        outcome !== undefined && 'held' in outcome && outcome.held === true
+        held
           ? 'held'
           : outcome !== undefined && 'declined' in outcome && outcome.declined === true
             ? 'declined'
@@ -620,12 +672,7 @@ export const createEventTriggerDispatcher = (
       // once for this run, and nothing moves toward stopping the trigger.
       const unsaved = outcome !== undefined && 'files_unsaved' in outcome ? outcome.files_unsaved ?? 0 : 0;
       if (unsaved > 0) {
-        const unit = unitOf(trigger);
-        try {
-          deps.onAutomationFailure?.(describeFilesUnsavedNotice({ unit, unsaved, run_id: runId }), unit);
-        } catch {
-          // Telling the owner is best-effort, as for a failure's notice.
-        }
+        tellOwner((unit) => describeFilesUnsavedNotice({ unit, unsaved, run_id: runId }), unitOf(trigger), runId);
       }
       return true;
     } catch (err) {
@@ -640,17 +687,21 @@ export const createEventTriggerDispatcher = (
         return true;
       }
       if (trace) reportTrace(trace, traceSkip('start_failed'));
-      const failedRunId = (err as { run_id?: unknown } | null)?.run_id;
-      // A run the restart killed: the drain stops what is still running once
-      // its grace is up. That is the server going away, not the trigger
+      const failed = err as { run_id?: unknown; filename?: unknown } | null;
+      const failedRunId = typeof failed?.run_id === 'string' ? failed.run_id : undefined;
+      const filename = failed?.filename ?? event.record?.filename;
+      const failure = presentAutomationFailure(err);
+      // A run that was stopped: by the owner, or by a restart, whose drain
+      // stops what is still running once its grace is up. Neither is the trigger
       // failing, so it counts toward no cap and sends no notice — but the run
-      // did start, so it is recorded, linked, and never replayed.
-      if (code === 'run_killed' && (disposed || draining())) {
+      // did start, so it is recorded, linked, and never replayed, and the owner
+      // hears of every file that was not taken in (D-427 §3.5).
+      if (code === 'run_killed') {
         deps.store.update(trigger.trigger_id, { last_fired_at: now() });
-        await logFired(trigger, event, typeof failedRunId === 'string' ? failedRunId : undefined, 'failed');
+        if (trigger.fills !== undefined) fileNotTaken(trigger, { filename, reason: failure.userMessage, run_id: failedRunId });
+        await logFired(trigger, event, failedRunId, 'failed');
         return false;
       }
-      const failure = presentAutomationFailure(err);
       if (failure.redacted) {
         console.error(
           `[event-triggers] trigger ${trigger.trigger_id} internal failure: ${failure.internalMessage}`,
@@ -658,14 +709,8 @@ export const createEventTriggerDispatcher = (
       }
       const needs = (err as { run_needs?: unknown } | null)?.run_needs;
       const verdict = handleFailure(trigger, code, false, failure.userMessage,
-        Array.isArray(needs) ? needs as readonly RunNeed[] : undefined,
-        typeof failedRunId === 'string' ? failedRunId : undefined);
-      await logFired(
-        trigger,
-        event,
-        typeof failedRunId === 'string' ? failedRunId : undefined,
-        verdict === 'not_a_failure' ? 'declined' : 'failed',
-      );
+        Array.isArray(needs) ? needs as readonly RunNeed[] : undefined, failedRunId, filename);
+      await logFired(trigger, event, failedRunId, verdict === 'not_a_failure' ? 'declined' : 'failed');
       // ⛔ A `conditional` code is the recipe DECIDING not to act and being right
       // to — a tripped guard, a matched fail-on, an absent prerequisite. It
       // leaves no `last_error` and touches no counter: counting those toward the
@@ -677,7 +722,7 @@ export const createEventTriggerDispatcher = (
       }
       deps.store.update(trigger.trigger_id, {
         last_fired_at: now(),
-        last_error: failure.userMessage,
+        ...(stoppedMeanwhile(trigger) ? {} : { last_error: failure.userMessage }),
       });
       if (verdict === 'stop') {
         await disableTrigger(trigger, code !== undefined ? `code=${code}` : 'errors_24h');
@@ -739,20 +784,21 @@ export const createEventTriggerDispatcher = (
     });
   };
 
-  /** A mail fact's event that came while disposed: owed to every trigger
-   *  whose pattern it matches, as the bus would have delivered it. */
+  /** An event told once that came while disposed: owed to every trigger whose
+   *  pattern it matches, as the bus would have delivered it. A file a folder's
+   *  first read meets is owed to none, as when not disposed. */
   const keepArrival = (event: WarehouseEvent): void => {
-    if (event.platform !== MAIL_FACT_EVENT_PLATFORM) return;
+    if (event.platform !== MAIL_FACT_EVENT_PLATFORM && !triggerSourceReady(event, deps.backfillState)) return;
     let rows: EventTrigger[];
     try {
       rows = deps.getPreapprovalDriver ? deps.store.list() : deps.store.listEnabled();
     } catch (error) {
-      console.warn('[event-triggers] a mail fact event that came while stopped could not be kept', error);
+      console.warn('[event-triggers] an event that came while stopped could not be kept', error);
       return;
     }
     const path = eventPath(event.platform, event.slug, event.entity_type, event.event_kind);
     const owed = rows
-      .filter((row) => matchesPattern(row.pattern, path))
+      .filter((row) => isToldOnce(row, event) && matchesPattern(row.pattern, path))
       .map((row) => ({ trigger_id: row.trigger_id, event }));
     if (parkArrivalsDirectly) park(owed);
     else arrivals.push(...owed);
@@ -827,6 +873,7 @@ export const createEventTriggerDispatcher = (
     // their next execution can arm them without an asynchronous rebuild gap.
     // Every callback still checks the live row and captures only eligible work.
     for (const subscribed of deps.getPreapprovalDriver ? deps.store.list() : deps.store.listEnabled()) {
+      if (subscribed.enabled) turnedOff.delete(subscribed.trigger_id);
       const receive = (incoming: WarehouseEvent, parked_seq?: number, live = false): void => {
         const driver = deps.getPreapprovalDriver?.();
         const trigger = deps.getPreapprovalDriver ? deps.store.get(subscribed.trigger_id) : subscribed;
@@ -922,7 +969,7 @@ export const createEventTriggerDispatcher = (
           // never fires again), so it is held, in the order it came, and
           // captured once the vault opens. One that comes while others are
           // held waits behind them, the vault open or not.
-          if (event.platform === MAIL_FACT_EVENT_PLATFORM && ((deps.isVaultUnlocked && !deps.isVaultUnlocked()) || sealed.length > 0)) {
+          if (isToldOnce(trigger, event) && ((deps.isVaultUnlocked && !deps.isVaultUnlocked()) || sealed.length > 0)) {
             holdSealed({
               receive, event, trigger_id: trigger.trigger_id,
               ...(parked_seq !== undefined ? { parked_seq } : {}),
@@ -949,6 +996,10 @@ export const createEventTriggerDispatcher = (
           }
         }
         const accepted = queue.enqueue(trigger, event, candidate, parked_seq, trace);
+        // Kept, as the queue takes only so many files at once: handed back as it has room.
+        if (!accepted && !disposed && isToldOnce(trigger, event)) {
+          void replayParked().catch((error) => { console.warn('[event-triggers] parked events not replayed', error); });
+        }
         if (trace) reportTrace(trace, accepted ? { state: 'queued' } : traceSkip('queue_full'));
       };
       const fromBus = deps.bus.subscribe(subscribed.pattern, event => receive(event, undefined, true));
@@ -981,12 +1032,14 @@ export const createEventTriggerDispatcher = (
     errorsByTrigger.clear();
     // A wait for the vault ends now: the event it held is parked instead.
     for (const wake of [...vaultWaiters]) wake();
+    for (const { timer, tell } of [...untold.values()]) { clearTimeout(timer); tell(); }
     // Start nothing queued; the queue hands back what never started.
     parkArrivalsDirectly = false;
     queue.stop();
-    // A mail fact's event that comes from now on reaches no trigger, and its
-    // fact will not announce again: keep it for the next start.
-    keepingArrivals = deps.bus.subscribe(MAIL_FACT_EVENTS, keepArrival);
+    // What comes from now on reaches no trigger: keep what nothing tells again
+    // for the next start.
+    const keeping = [MAIL_FACT_EVENTS, PAID_ORDERS, FILE_ARRIVALS].map((pattern) => deps.bus.subscribe(pattern, keepArrival));
+    keepingArrivals = () => { for (const stop of keeping) stop(); };
     stopping = finishStop();
   };
 
@@ -1093,6 +1146,44 @@ export const createEventTriggerDispatcher = (
       const handled = settled === true;
       if (!handled && entered) durable!.finishSubscriberRun(subscriber, revision as number, 'in_doubt', now());
       return handled;
+    },
+    tellOwner: (trigger_id, notice) => {
+      const trigger = deps.store.get(trigger_id);
+      if (trigger) tellOwner(notice, unitOf(trigger));
+    },
+    waitedRunEnded: async (trigger_id, result, { recipe_id, dish_id, context }) => {
+      const row = deps.store.get(trigger_id);
+      if (row === null) return;
+      // What it ran then: the owner may have given it something else to run since, which is not what this says anything of.
+      const trigger: EventTrigger = { ...row, recipe_id: recipe_id ?? row.recipe_id, dish_id };
+      const other = trigger.recipe_id !== row.recipe_id || dish_id !== row.dish_id;
+      const filename = (context?.event as { payload?: { record?: { filename?: unknown } } } | undefined)?.payload?.record?.filename;
+      const failure = failureOfRun(result);
+      if (failure !== undefined && runWasStopped(result)) {
+        // As after a run that never waited (`settle`), unless this one goes on after the restart.
+        const goes_on = (disposed || draining()) && doubtOf(result) === undefined;
+        if (trigger.fills !== undefined && !goes_on) fileNotTaken(trigger, { filename, reason: failure.reason, run_id: failure.run_id });
+        return;
+      }
+      const already_off = other ? 'otherwise' : row.enabled ? undefined : turnedOff.has(trigger_id) ? 'over_failures' : 'otherwise';
+      if (failure === undefined) {
+        const unsaved = filesUnsavedOf(result), run_id = executeResponseAuditRunId(result);
+        if (unsaved > 0) {
+          tellOwner((unit) => describeFilesUnsavedNotice({ unit, unsaved, run_id, already_off: already_off !== undefined }), unitOf(trigger), run_id);
+        }
+        // Off by now, its page keeps saying why.
+        if (already_off !== undefined) return;
+        deps.store.update(trigger_id, { last_error: null });
+        clearErrors(trigger_id);
+        emitAutomationRule(deps.eventBus, 'event_trigger');
+        return;
+      }
+      const verdict = handleFailure(trigger, failure.code, failure.total_refusal, failure.reason, failure.needs,
+        failure.run_id, filename, already_off);
+      if (verdict === 'not_a_failure' || already_off !== undefined) return;
+      if (!failure.total_refusal) deps.store.update(trigger_id, { last_error: failure.reason });
+      if (verdict === 'stop') await disableTrigger(trigger, failure.code !== undefined ? `code=${failure.code}` : 'errors_24h');
+      else emitAutomationRule(deps.eventBus, 'event_trigger');
     },
     settleFire: async (trigger_id, event, run) => {
       const trigger = deps.store.get(trigger_id);

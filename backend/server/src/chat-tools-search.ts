@@ -190,6 +190,17 @@ const turnedOffGuidance = (lookUp: boolean): string =>
   + 'what it would do, and tell the owner to turn it on where its "turn_on_under" says and to let you '
   + 'know once it is on, so you can carry on.' + (lookUp ? TOOLS_SEARCH_TURNED_OFF_LOOKUP : '')
   + ' Do NOT retry tools.search with reworded queries.';
+/** An automation runs by itself, and the owner's Chat is not given it to call. Named as switched off, every answer about one
+ *  told its owner that it was off and where to turn it on, while it ran. ⚠ Model-facing:
+ *  internal design notes. */
+const TOOLS_SEARCH_RUN_BY_THEMSELVES =
+  ' The ones in "run_by_themselves" are automations of the owner\'s. Each is switched on and starts by itself, without '
+  + 'you, as its description says: if the request is about what one of them does, say that it is on and does it. You '
+  + 'cannot call them. Only if the owner wants you to run one yourself, tell them to allow that where its '
+  + '"to_let_you_run_it" says.';
+const runByThemselvesGuidance = (lookUp: boolean): string =>
+  'No recipe or action you can call matches this request.' + TOOLS_SEARCH_RUN_BY_THEMSELVES
+  + (lookUp ? TOOLS_SEARCH_TURNED_OFF_LOOKUP : '') + ' Do NOT retry tools.search with reworded queries.';
 const TOOLS_SEARCH_TURNED_OFF_ADDENDUM =
   ' The installed ones in "turned_off" match too, but are switched off for the owner: if one fits '
   + 'better, name it and tell the owner to turn it on where its "turn_on_under" says and to let you '
@@ -254,6 +265,8 @@ export interface ToolsSearchTurnedOffEntry {
   /** Where the owner turns it on when that is not its row on the Contracts page alone: a Body's numbers'
    *  recipe is the switch on every Body page (D-339 slice 12a). Absent ⇒ its row on the Contracts page. */
   turn_on_under?: string;
+  /** It is an automation of the owner's, and whether it is on. What is off is only that their Chat may call it. */
+  automation?: 'on' | 'off';
 }
 export type ToolsSearchTurnedOffSource = (source?: ExecutionSource) => ReadonlyArray<ToolsSearchTurnedOffEntry>;
 export type ToolsSearchMcpCatalogs = (connection: string, source?: ExecutionSource) => ReadonlySet<string>;
@@ -369,10 +382,14 @@ const dispatchToolsSearch = (
     };
     const matchInBand = inBand(ranked);
     const offInBand = inBand(rankedOff);
+    const automationOf = new Map(turnedOff.map(({ entry, automation }) => [entry.name, automation] as const));
+    const running = rankedOff.filter(({ item }) => automationOf.get(item.name) === 'on');
+    const off = rankedOff.filter(({ item }) => automationOf.get(item.name) !== 'on');
     const lookUpMatch = !ranked.every(matchInBand);
     const lookUpOff = !rankedOff.every(offInBand);
     const connectionGuidance = connection === undefined ? '' : ' Pass the returned connection as the tool’s connection argument.';
     const tabOf = new Map(turnedOff.map(({ entry, tab }) => [entry.name, tab] as const));
+    const switchOf = (name: string): string => `Self (you) → ${tabOf.get(name) === 'Ops' ? 'Actions' : 'Recipes'} on the Contracts page`;
     const placeOf = new Map(turnedOff.flatMap(({ entry, turn_on_under }) => turn_on_under !== undefined ? [[entry.name, turn_on_under] as const] : []));
     // Unscoped keyword searches also include the manual. The docs answer "how does this work"
     // where the catalog answers "what can I run", and a question often wants
@@ -421,14 +438,22 @@ const dispatchToolsSearch = (
         // D-323 — what the owner is offered under the answer, said to the model
         // too so it can name the one that fits. Never an `args_schema`: none of
         // them can be called. The turn's answer carries these to the owner.
-        ...(offMatches.length > 0
+        ...(running.length > 0
           ? {
-              turned_off: rankedOff.map((scored) => offInBand(scored)
+              run_by_themselves: running.map((scored) => offInBand(scored)
+                ? { recipe_slug: scored.item.name, description: scored.item.description, to_let_you_run_it: switchOf(scored.item.name) }
+                : { recipe_slug: scored.item.name }),
+            }
+          : {}),
+        ...(off.length > 0
+          ? {
+              turned_off: off.map((scored) => offInBand(scored)
                 ? {
                   recipe_slug: scored.item.name,
                   description: scored.item.description,
                   turn_on_under: placeOf.get(scored.item.name)
-                    ?? `Self (you) → ${tabOf.get(scored.item.name) === 'Ops' ? 'Actions' : 'Recipes'} on the Contracts page`,
+                    ?? (automationOf.get(scored.item.name) === undefined ? switchOf(scored.item.name)
+                      : `Automation, so that it runs by itself; or ${switchOf(scored.item.name)}, so that you can run it here`),
                 }
                 : { recipe_slug: scored.item.name }),
             }
@@ -448,14 +473,19 @@ const dispatchToolsSearch = (
           exact && matches.length > 0
             ? (matches.length + offMatches.length > 1 ? TOOLS_SEARCH_EXACT_AMBIGUOUS_GUIDANCE : TOOLS_SEARCH_EXACT_GUIDANCE)
               + connectionGuidance
-              + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
+              + (off.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
+              + (running.length > 0 ? TOOLS_SEARCH_RUN_BY_THEMSELVES : '')
           : matches.length > 0
             ? (offers.length > 0 ? partialMatchesGuidance(lookUpMatch)
               : lookUpMatch ? TOOLS_SEARCH_BANDED_MATCHES_GUIDANCE : TOOLS_SEARCH_MATCHES_GUIDANCE)
               + connectionGuidance
-              + (offMatches.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM + (lookUpOff ? TOOLS_SEARCH_TURNED_OFF_LOOKUP : '') : '')
-            : offMatches.length > 0
-              ? turnedOffGuidance(lookUpOff)
+              + (off.length > 0 ? TOOLS_SEARCH_TURNED_OFF_ADDENDUM : '')
+              + (running.length > 0 ? TOOLS_SEARCH_RUN_BY_THEMSELVES : '')
+              + (lookUpOff ? TOOLS_SEARCH_TURNED_OFF_LOOKUP : '')
+            : off.length > 0
+              ? turnedOffGuidance(lookUpOff) + (running.length > 0 ? TOOLS_SEARCH_RUN_BY_THEMSELVES : '')
+            : running.length > 0
+              ? runByThemselvesGuidance(lookUpOff)
             : connection !== undefined
               ? 'No callable tool matching this query was found on the requested connection.'
             : docs.length > 0

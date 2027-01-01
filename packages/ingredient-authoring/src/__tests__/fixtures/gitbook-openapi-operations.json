@@ -17,12 +17,12 @@
   },
   "path_count": 266,
   "operation_count": 383,
-  "selected_operation_count": 362,
-  "excluded_operation_count": 21,
+  "selected_operation_count": 361,
+  "excluded_operation_count": 22,
   "selected_method_counts": {
     "DELETE": 41,
     "GET": 187,
-    "PATCH": 39,
+    "PATCH": 38,
     "POST": 77,
     "PUT": 18
   },
@@ -31,7 +31,7 @@
     "gitbook-change-requests": 45,
     "gitbook-organization": 85,
     "gitbook-sites": 80,
-    "gitbook-intelligence": 40,
+    "gitbook-intelligence": 39,
     "gitbook-platform": 47
   },
   "selected_primary_tag_counts": {
@@ -60,7 +60,7 @@
     "site-agent-settings": 2,
     "site-change-requests": 5,
     "site-channels": 5,
-    "site-context": 25,
+    "site-context": 24,
     "site-customization": 5,
     "site-external-links": 3,
     "site-insights": 4,
@@ -96,11 +96,12 @@
     "users": 3
   },
   "exclusion_counts": {
+    "GitBook removed the finding status PATCH. The replacement actions can change redirects and have a different approval target.": 1,
     "The official operation does not admit the documented personal user bearer token; it is internal, staff, integration, or installation-token only.": 16,
     "The operation returns an SSE stream, which the current static JSON REST composition does not represent.": 5
   },
   "pagination_counts": {
-    "none": 285,
+    "none": 284,
     "query_token": 74,
     "single_page": 3
   },
@@ -133,7 +134,7 @@
     "unpaged_collections": "Twelve items-array responses expose no page or limit parameter in the pinned contract. They remain single bounded responses and make no completeness claim.",
     "page_source_scope": "The Source projects the top-level pages array. Child pages remain nested, so the declaration is intentionally filtered and never infers tombstones.",
     "page_version": "RevisionPage requires id and title but has no mandatory version field: createdAt and updatedAt are optional. The Source therefore declares version.kind none and relies on its documented hash basis.",
-    "schema_depth": "Response schemas are compacted at a depth of 2, so an object nested three levels down ships as a bare {\"type\":\"object\"}. Measured 2026-09-24: 787 such collapses across the 362 operations, 617 of which carry real properties in the pinned document, 156 of those the row shape of a list response. A DEPTH cap is the wrong instrument for what it protects and the numbers say so: no single collapsed subtree is expensive — median 115 bytes, largest 1,122 — so it is not guarding against a deep structure, it is a positional proxy for an aggregate budget, and expanding all 617 costs 133,361 bytes, taking gitbook-sites to 240,878 against the 262,144 ceiling that forced the 2026-09-15 content split. The question is upstream: response_schema is 32% of these six compositions and 16% corpus-wide (8.4 MB of 51 MB), and nothing reads it programmatically — the server never touches it outside tests, MCP publishes inputSchema only, and its one consumer is the Kitchen editor extra-JSON box. FOUR generators were read to check this rather than inferred from byte counts, and all four HAD the schema and chose a derived representation instead: square computes result_path from it and discards it, outreach ships {status, media, data_type} plus result_path, pipedrive ships a type and the top-level property names into its fixture only, and klarna consumes it to PROVE each declared entity field exists (proven / typeProven / optionalityProven) and ships the proof. Salesloft is not evidence either way — its source is HTML docs pages and JS assets, with no machine-readable schema to ship. So the corpus already contains the better pattern: consume the vendor schema at generation time, ship the derived facts. Widening this cap would spend a real margin to enlarge the least-load-bearing third of the pack; deciding where descriptive schema lives is the fix, and it is not a per-generator call.",
+    "schema_depth": "Response schemas are compacted at a depth of 2, so an object nested three levels down ships as a bare {\"type\":\"object\"}. The 361 remaining operations have 784 such collapses. The original measurement on 2026-09-24 found 787 across 362 operations, 617 of which carry real properties in the pinned document, 156 of those the row shape of a list response. A DEPTH cap is the wrong instrument for what it protects and the numbers say so: no single collapsed subtree is expensive — median 115 bytes, largest 1,122 — so it is not guarding against a deep structure, it is a positional proxy for an aggregate budget, and expanding all 617 costs 133,361 bytes, taking gitbook-sites to 240,878 against the 262,144 ceiling that forced the 2026-09-15 content split. The question is upstream: response_schema is 32% of these six compositions and 16% corpus-wide (8.4 MB of 51 MB), and nothing reads it programmatically — the server never touches it outside tests, MCP publishes inputSchema only, and its one consumer is the Kitchen editor extra-JSON box. FOUR generators were read to check this rather than inferred from byte counts, and all four HAD the schema and chose a derived representation instead: square computes result_path from it and discards it, outreach ships {status, media, data_type} plus result_path, pipedrive ships a type and the top-level property names into its fixture only, and klarna consumes it to PROVE each declared entity field exists (proven / typeProven / optionalityProven) and ships the proof. Salesloft is not evidence either way — its source is HTML docs pages and JS assets, with no machine-readable schema to ship. So the corpus already contains the better pattern: consume the vendor schema at generation time, ship the derived facts. Widening this cap would spend a real margin to enlarge the least-load-bearing third of the pack; deciding where descriptive schema lives is the fix, and it is not a per-generator call.",
     "audit_event_impersonator": "The 2026-09-24 re-pin added actor.impersonator to the audit-event response — the GitBook staff member acting as the user, id required, present only for recorded impersonation. It REACHES CALLERS today; the depth cap above means only that the shipped schema does not describe its two fields. Left uncompacted deliberately rather than special-cased, because it is one of 617 and a per-field exception would be a rule nobody could apply to the 618th."
   },
   "source_field_contracts": {
@@ -18321,15 +18322,8 @@
           "static_owned": false
         }
       ],
-      "selected": true,
-      "pack": "gitbook-intelligence",
-      "op": "site_context.update_site_finding_by_id",
-      "result_path": null,
-      "pagination": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "idempotent",
-      "reason": ""
+      "selected": false,
+      "reason": "GitBook removed the finding status PATCH. The replacement actions can change redirects and have a different approval target."
     },
     {
       "method": "GET",

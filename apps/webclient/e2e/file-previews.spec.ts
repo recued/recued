@@ -5,6 +5,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { createFileLifecycleFixture as Factory } from './harness/file-lifecycle-backend.js';
+import { openMessageBox } from './helpers/message-box.js';
 
 let createFixture: typeof Factory;
 const target = resolve('node_modules/.cache/file-previews-' + crypto.randomUUID() + '.mjs');
@@ -56,7 +57,7 @@ const setup = async (browser: Browser, seed?: (fixture: Fixture) => Promise<void
   return { context, page, fixture, calls, input, viewer, picker, conversation,
     chips: page.locator('[data-recued-chat-route-attachments]'),
     resources: () => page.evaluate(() => (window as unknown as { previewResources(): { urls: number; terminated: number; violations: string[] } }).previewResources()),
-    pick: async () => { await page.getByRole('button', { name: 'Attach a file', exact: true }).click();
+    pick: async () => { await openMessageBox(page); await page.getByRole('button', { name: 'Attach a file', exact: true }).click();
       await page.getByRole('button', { name: 'Choose from Files', exact: true }).click(); await expect(picker).toBeVisible(); },
     openConversation: async () => { await page.locator('[data-chat-conversation-files-open]').click(); await expect(conversation).toBeVisible(); },
     fail: () => { failPreview = true; },

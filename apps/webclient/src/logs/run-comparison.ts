@@ -73,11 +73,11 @@ interface GatewayCallCount {
   count: number;
 }
 
-interface RecordedOperation {
-  ingredient: string;
-  tool: string;
-  kind: RunGatewayCallTraceEntry['kind'];
-}
+type RecordedOperation = Pick<RunGatewayCallTraceEntry, 'ingredient' | 'tool' | 'kind' | 'operation' | 'does'>;
+
+/** A call's technical name: its app, and which of its actions it was. What does one thing only goes by itself. */
+export const gatewayCallId = ({ ingredient, tool, operation = tool }: Omit<RecordedOperation, 'kind'>): string =>
+  operation === ingredient ? ingredient : `${ingredient} / ${operation}`;
 
 interface GatewayOperationDifference extends RecordedOperation {
   earlier: GatewayCallCount[];
@@ -85,22 +85,30 @@ interface GatewayOperationDifference extends RecordedOperation {
 }
 
 /** A call ID names a single dispatch. Compare recorded outcome counts per
- * operation, independent of dispatch order or IDs across different runs. */
+ * operation, independent of dispatch order or IDs across different runs.
+ * An app's call from before 2026-12-29 does not say which of its actions it was. With one of those on either side, all
+ * calls of that app stay one row, or the same action would stand there twice, once for each run. */
 export const compareGatewayOperations = (
   earlier: readonly RunGatewayCallTraceEntry[], later: readonly RunGatewayCallTraceEntry[],
 ): GatewayOperationDifference[] => {
+  const app = ({ ingredient, tool, kind }: RecordedOperation): string => JSON.stringify([ingredient, tool, kind]);
+  const unsaid = new Set([...earlier, ...later].filter(({ operation }) => operation === undefined).map(app));
   const operations = new Map<string, RecordedOperation & {
     earlier: Map<string, GatewayCallCount>;
     later: Map<string, GatewayCallCount>;
   }>();
   for (const [side, trace] of [['earlier', earlier], ['later', later]] as const) {
-    for (const { ingredient, tool, kind, decision, verdict } of trace) {
-      const id = JSON.stringify([ingredient, tool, kind]);
+    for (const call of trace) {
+      const { ingredient, tool, kind, decision, verdict, does } = call;
+      const said = unsaid.has(app(call)) ? undefined : call.operation;
+      const id = JSON.stringify([app(call), said]);
       let operation = operations.get(id);
       if (!operation) {
-        operation = { ingredient, tool, kind, earlier: new Map(), later: new Map() };
+        operation = { ingredient, tool, kind, ...(said !== undefined && { operation: said }), ...(does !== undefined && { does }),
+          earlier: new Map(), later: new Map() };
         operations.set(id, operation);
       }
+      if (operation.does !== does) delete operation.does; // Several actions in one row: none of their names is right for it.
       const key = JSON.stringify([decision, verdict]);
       const outcome = operation[side].get(key);
       if (outcome) outcome.count++;
@@ -115,5 +123,5 @@ export const compareGatewayOperations = (
     differences.push({ ...operation, earlier: counts(before), later: counts(after) });
   }
   return differences.sort((a, b) => a.ingredient.localeCompare(b.ingredient)
-    || a.tool.localeCompare(b.tool) || a.kind.localeCompare(b.kind));
+    || a.tool.localeCompare(b.tool) || a.kind.localeCompare(b.kind) || (a.operation ?? '').localeCompare(b.operation ?? ''));
 };

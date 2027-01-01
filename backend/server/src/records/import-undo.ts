@@ -117,6 +117,9 @@ export const createRecordsImportUndo = (db: Database.Database, opts: {
   const settle = db.prepare(`UPDATE core_records_import_undo SET state='applied',decision_revision=?,result=?,payload_bytes=0
     WHERE receipt_id=?`);
 
+  /** Imports under way. What such a one still writes would stay behind if it was undone now. */
+  const running = new Set<string>();
+
   const scopeOf = (row: ReceiptRow): ImportUndoScope => JSON.parse(row.scope) as ImportUndoScope;
   const project = (row: ReceiptRow): RecordsImportUndoSummary => ({
     receipt_id: row.receipt_id, entity: row.entity, started_at: row.started_at,
@@ -160,7 +163,7 @@ export const createRecordsImportUndo = (db: Database.Database, opts: {
 
   return {
     /** Capture is optional on a sealed host. Both the preimage and its latest
-     * row identity commit with their actual import write. */
+     * row identity commit with their actual import write. `end` when the import is over. */
     begin(scope: ImportUndoScope, runId: string | undefined, started: number) {
       try { codec.assertUnlocked(); }
       catch (error) { if (error instanceof RpcError && error.code === 'server_locked') return; throw error; }
@@ -168,7 +171,8 @@ export const createRecordsImportUndo = (db: Database.Database, opts: {
       const receiptId = randomUUID();
       const { owner, entity } = scope.binding;
       const bound = JSON.stringify(scope);
-      return (id: string, before: ImportUndoChange['before'], from: ImportUndoStamp | null, after: ImportUndoStamp): void => {
+      running.add(receiptId);
+      const note = (id: string, before: ImportUndoChange['before'], from: ImportUndoStamp | null, after: ImportUndoStamp): void => {
         if (!db.inTransaction) throw new Error('The import and its undo journal must commit together.');
         add.run(receiptId, owner.publisher, owner.pack_slug, entity, runId ?? null, bound, started, started + LOCAL_UPDATE_UNDO_RETENTION_MS);
         const saved = get.get(receiptId, owner.publisher, owner.pack_slug) as ReceiptRow;
@@ -190,6 +194,7 @@ export const createRecordsImportUndo = (db: Database.Database, opts: {
         addEntry.run(receiptId, id, after.incarnation, after.version, after.revision, sealed);
         bump.run(1, size, receiptId);
       };
+      return { note, end: (): void => { running.delete(receiptId); } };
     },
     latest(owner: RecordsPackRef, runId?: string): RecordsImportUndoSummary | null {
       expiry.run(now());
@@ -217,7 +222,7 @@ export const createRecordsImportUndo = (db: Database.Database, opts: {
         const row = requireReceipt(target);
         if (row.state === 'applied' && row.decision_revision === revision) return project(row);
         const scope = scopeOf(row);
-        if (row.state !== 'ready' || !opts.active(scope) || row.journal_version !== saved.row.journal_version) throw stale();
+        if (running.has(row.receipt_id) || row.state !== 'ready' || !opts.active(scope) || row.journal_version !== saved.row.journal_version) throw stale();
         codec.assertUnlocked();
         const plan = opts.plan(scope, saved.changes);
         const checked = reviewed(row, plan);

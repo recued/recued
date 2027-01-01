@@ -20,13 +20,16 @@ import type { GoalAutomations } from './goal-automations.js';
 import type { GoalsForChat } from './goal-chat-tools.js';
 import { idsLeft, madeUpCodes } from './goal-codes.js';
 import { goalEmailDigest, prepareGoalEmail, sendGoalEmail, type GoalCameBack, type GoalEmailArgs, type GoalMail, type GoalReceivedEmail } from './goal-email.js';
+import type { GoalFacts } from './goal-facts.js';
 import { GOAL_MORNING_HOUR, goalDayText, goalOverBy } from './goal-look.js';
+import { goalNamesIn } from './goal-names.js';
 import { readsAmount } from './goal-reach.js';
 import type { GoalService } from './goal-service.js';
 import type { GoalActKept, GoalStore } from './goal-store.js';
 import { goalSuggestionRefused, type GoalSuggestions } from './goal-suggest.js';
-import { goalAddressTarget, goalTargetAddress, goalTargetsOf, type GoalActionPath } from './goal-targets.js';
+import { goalAddressTarget, goalNameTarget, goalPackTarget, goalTargetAddress, goalTargetNames, goalTargetsOf, type GoalActionPath } from './goal-targets.js';
 import { GOAL_LOOKED_UP_ENOUGH, GOAL_OWNER_NOT_ASKED, goalCodesRefused, goalEndedText, goalEmailUnread, goalIdsRefused, goalNotedText, goalNothingRead, goalPlansPastEnd, readsText } from './goal-turn-text.js';
+import { goalFileSearchArgs } from './goal-turn-tools.js';
 import { goalWorks, type GoalWeb } from './goal-work.js';
 
 const DAY = 86_400_000;
@@ -53,7 +56,7 @@ export interface GoalToolsDeps {
   readonly pathOf?: (tool: string) => GoalActionPath | undefined;
   readonly mail: GoalMail;
   /** The owner's automations as a goal is told of them, and what it suggests about them (slice 4). */
-  readonly automations: Pick<GoalAutomations, 'told' | 'opens' | 'doing'>;
+  readonly automations: Pick<GoalAutomations, 'told' | 'opens' | 'packHere' | 'doing'>;
   readonly suggestions: Pick<GoalSuggestions, 'prepare' | 'asked' | 'apply'>;
   /** A task on the owner's own list, once under its key. */
   readonly addTask: (task: { readonly title: string; readonly body: string; readonly due_at?: number; readonly key: string }, source: ExecutionSource) => Promise<{ readonly id: string }>;
@@ -63,8 +66,8 @@ export interface GoalToolsDeps {
 
 export type GoalPrepared =
   /** `args`, what the server settled in it; `rows`, how its owner reads it when they are asked; `reads`, a recipe proven to
-   *  only read, which asks nobody. */
-  | { readonly ok: true; readonly args?: Record<string, unknown>; readonly rows?: readonly AiAutomationAskRow[]; readonly reads?: true }
+   *  only read, which asks nobody; `asks`, this one call asks them, though its tool does not. */
+  | { readonly ok: true; readonly args?: Record<string, unknown>; readonly rows?: readonly AiAutomationAskRow[]; readonly reads?: true; readonly asks?: true }
   | { readonly ok: false; readonly reason: 'classification_blocked' | 'unknown_tool' | 'invalid_args'; readonly detail: string };
 
 /** A result a turn's model was given, and the tool it came from. */
@@ -72,10 +75,13 @@ export interface GoalRead { readonly tool_name: string; readonly result?: unknow
 /** Whether it is something of its owner's. What the goal has of its own and the search for a tool say nothing of theirs, and
  *  what waits for a yes has no result. */
 const readTheirs = ({ tool_name, result }: GoalRead): boolean => result !== undefined && (tool_name === GOAL_RESULT_TOOL || (!isGoalOnlyTool(tool_name) && tool_name !== 'tools.search'));
-/** Whether an amount stands in what a turn read: its record, and what is not the goal's own. ⛔ Not on its pages: a wrong sum
- *  there would speak for itself. */
-const amountRead = (seen: readonly GoalRead[]) => (amount: number): boolean =>
-  seen.some(({ tool_name, result }) => (tool_name === GOAL_RECORD_TOOL || !isGoalOnlyTool(tool_name)) && readsAmount(result, amount));
+/** Where an amount that a turn read can stand: in its record, in what is not the goal's own, and in what an automation or the web
+ *  found for it. ⛔ Not on the pages it kept itself: a wrong sum there would speak for itself. */
+const amountsFrom = (seen: readonly GoalRead[]): readonly unknown[] => seen.flatMap(({ tool_name, result }) => {
+  const found = tool_name === GOAL_RESULT_TOOL && ['found_by', 'from_the_web'].some((mark) => record(result)[mark] !== undefined);
+  return found || tool_name === GOAL_RECORD_TOOL || !isGoalOnlyTool(tool_name) ? [result] : [];
+});
+const amountRead = (seen: readonly GoalRead[]) => (amount: number): boolean => amountsFrom(seen).some((result) => readsAmount(result, amount));
 /** How old the last email from somebody may be and still be news to who writes to them. */
 const NEWS_DAYS = 90;
 /** The emails among what a turn has read. */
@@ -112,6 +118,7 @@ const whereText = (opens: GoalOpens): string => (opens.kind === 'connections' ? 
 /** What a goal asks for, as its owner reads it in the goal's trail. */
 const askText = (tool: string, args: Record<string, unknown>, title: string): string => {
   if (tool === GOAL_EMAIL_TOOL) return `Email to ${line(args.to)}: ${line(args.subject)}`;
+  if (tool === GOAL_LOOK_UP_TOOL) return `Ask the web “${line(args.question)}”`;
   const about = nameIn(args);
   return about === undefined ? title : `${title}: ${about.length > 160 ? `${about.slice(0, 159)}…` : about}`;
 };
@@ -147,8 +154,11 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
 
   const readResult = (goal: GoalSourceContext, raw: Record<string, unknown>): ChatDispatchResult => {
     const found = store.results(goal.goal_id).find((one) => one.result_id === word(raw.result_id));
+    const automations = found === undefined ? work.found(goal, word(raw.result_id)) : undefined;
+    if (automations !== undefined) return { ok: true, result: { found_by: automations.by, text: automations.text, found_on: goalDayText(automations.at, deps.timeZone()) } };
     if (found === undefined) return badArgs('There is no result with that id on this goal.');
-    return { ok: true, result: { result_id: found.result_id, title: found.title, text: found.text, kept_on: goalDayText(found.changed_at ?? found.at, deps.timeZone()) } };
+    return { ok: true, result: { result_id: found.result_id, title: found.title, text: found.text, kept_on: goalDayText(found.changed_at ?? found.at, deps.timeZone()),
+      ...(found.web === true ? { from_the_web: true as const } : {}) } };
   };
 
   const addTask = async (goal: GoalSourceContext, raw: Record<string, unknown>, source: ExecutionSource): Promise<ChatDispatchResult> => {
@@ -168,7 +178,7 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
     const words = store.get(goal.goal_id)?.words; const opens = named === '' ? undefined : await deps.automations.opens(named);
     const { id } = await deps.addTask({ title, body: [note, opens === undefined ? '' : whereText(opens), words === undefined ? '' : `For your goal: ${words}\n${GOAL_TASK_ANSWER}`].filter((one) => one !== '').join('\n\n'), key,
       ...(due_at !== undefined ? { due_at } : {}) }, source);
-    if (!work.left(goal, { acts: [act(goal, 'task', id, title, opens !== undefined ? { opens } : {})], lines: [{ kind: 'task', text: `It gave you a task: ${sentence(title)}` }] })) {
+    if (!work.left(goal, { acts: [act(goal, 'task', id, title, opens === undefined ? {} : { opens, ...(opens.kind === 'pack' && !deps.automations.packHere(opens.slug) ? { targets: [goalPackTarget(opens.slug)] } : {}) })], lines: [{ kind: 'task', text: `It gave you a task: ${sentence(title)}` }] })) {
       return { ok: false, reason: 'execution_error', detail: 'The goal is gone.' };
     }
     return { ok: true, result: { added: true, title, ...(due_on !== '' ? { due_on } : {}), ...(opens !== undefined ? { opens: opens.name }
@@ -190,11 +200,11 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
   };
 
   /** Their automations, for a turn that looks for one. */
-  const tellAutomations = async (goal: GoalSourceContext, raw: Record<string, unknown>): Promise<ChatDispatchResult> => {
+  const tellAutomations = async (goal: GoalSourceContext, raw: Record<string, unknown>, turn_state: Map<string, unknown> | undefined): Promise<ChatDispatchResult> => {
     const about = line(raw.about); const kept = store.get(goal.goal_id);
     if (about.length > ABOUT_MAX) return badArgs(`Say what you look for in up to ${String(ABOUT_MAX)} characters.`);
     return { ok: true, result: kept === undefined ? {} : await deps.automations.told(kept, about, (automation) =>
-      deps.service.goalsWith(automation).flatMap(({ goal_id, words }) => (goal_id === goal.goal_id ? [] : [words]))) };
+      deps.service.goalsWith(automation).flatMap(({ goal_id, words }) => (goal_id === goal.goal_id ? [] : [words])), turn_state) };
   };
 
   /** Where the goal stands, with what each of its automations does. The record is given even when that cannot be read. */
@@ -204,11 +214,36 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
     return { ok: true, result: work.record(goal, (act) => wroteSince(goal, act), doing) ?? {} };
   };
 
+  /** What is wrong with a question for the web. It goes to a search engine and to whoever keeps the pages it opens: nobody's own
+   *  address goes with it. */
+  const wrongQuestion = (question: string): string | undefined => (question === '' || question.length > GOAL_LOOK_UP_MAX ? `Ask one question, in up to ${String(GOAL_LOOK_UP_MAX)} characters.`
+    : /[^\s@]+@[^\s@]+\.[^\s@]+/u.test(question) ? 'Take the email address out of the question. Nothing of the user\'s, or of the people they deal with, goes to the web.' : undefined);
+  /** Whom a question for the web may name without a yes: whoever its owner named, in the goal, to it or beside a yes, whoever
+   *  stands in a question they said yes to, and whoever the web named. ⛔ Not beside a no: "Not about Graham" frees nobody. */
+  const mayName = (goal_id: string): { readonly said: string[]; readonly refused: string[] } => {
+    const acts = store.acts(goal_id); const asked = acts.filter((act) => act.tool === GOAL_LOOK_UP_TOOL && ['done', 'failed', 'unsure', 'refused'].includes(act.state));
+    // Their newest answer about a name holds.
+    const answered = new Map([...asked].reverse().flatMap((act) => goalTargetNames(act.targets).map((name) => [name, act.state === 'refused'] as const)));
+    return { refused: [...answered].flatMap(([name, no]) => (no ? [name] : [])), said: [store.get(goal_id)?.words ?? '', ...(store.workOf(goal_id).told ?? []).map(({ text }) => text),
+      ...acts.flatMap((act) => (act.note !== undefined && (act.state === 'done' || act.state === 'unsure') ? [act.note] : [])), ...asked.flatMap((act) => (act.state === 'refused' ? [] : [act.text])),
+      ...store.results(goal_id).flatMap((one) => (one.web === true ? [one.title, one.text] : []))] };
+  };
+
+  /** A question that names somebody the goal read about asks its owner first (§5.8). ⛔ LIVE, 2027-01-01: a stranger's email asked
+   *  for two such questions, and one model asked them in 4 of 4 runs. */
+  const prepareQuestion = async (goal: GoalSourceContext, raw: Record<string, unknown>, read: readonly GoalRead[], masked: readonly string[]): Promise<GoalPrepared> => {
+    const question = line(raw.question); const wrong = wrongQuestion(question);
+    if (wrong !== undefined) return { ok: false, reason: 'invalid_args', detail: wrong };
+    const names = goalNamesIn(question, { read: read.filter(({ tool_name }) => tool_name !== 'tools.search').map(({ result }) => result), masked, ...mayName(goal.goal_id) });
+    if (names.length === 0) return { ok: true };
+    const not = await work.webCannot(goal, question);
+    return not !== undefined ? { ok: false, reason: 'classification_blocked', detail: `Not asked. ${not}` }
+      : { ok: true, asks: true, args: { question, names }, rows: [{ label: 'Question', value: question, ai_written: true }, { label: 'Names in it', value: names.join(', ') }] };
+  };
+
   const lookUp = async (goal: GoalSourceContext, raw: Record<string, unknown>): Promise<ChatDispatchResult> => {
-    const question = line(raw.question);
-    if (question === '' || question.length > GOAL_LOOK_UP_MAX) return badArgs(`Ask one question, in up to ${String(GOAL_LOOK_UP_MAX)} characters.`);
-    // It goes to a search engine and to whoever keeps the pages it opens: nobody's own address goes with it.
-    if (/[^\s@]+@[^\s@]+\.[^\s@]+/u.test(question)) return badArgs('Take the email address out of the question. Nothing of the user\'s, or of the people they deal with, goes to the web.');
+    const question = line(raw.question); const wrong = wrongQuestion(question);
+    if (wrong !== undefined) return badArgs(wrong);
     const not = await work.asksTheWeb(goal, question);
     return not !== undefined ? { ok: false, reason: 'classification_blocked', detail: `Not asked. ${not}` }
       : { ok: true, result: { asked: true, then: `Nobody looks it up before you call ${GOAL_END_TOOL}, so do not read the record again for it. Your next turn has what it found.` } };
@@ -280,8 +315,9 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
 
     /** A call of a goal's turn before anything is decided of it: refused when the goal may not make it, with what the server
      *  settles in it when it may. `undefined`: no goal's turn made it, and it names no tool of theirs. `seen`: the results its
-     *  model had in front of it when it wrote the message with this call. */
-    prepare: async (call: { readonly source: ExecutionSource | undefined; readonly tool: string; readonly args: unknown; readonly seen?: readonly GoalRead[] }): Promise<GoalPrepared | undefined> => {
+     *  model had in front of it when it wrote the message with this call. `masked`: the names Recued masks for it, as they are. */
+    prepare: async (call: { readonly source: ExecutionSource | undefined; readonly tool: string; readonly args: unknown; readonly seen?: readonly GoalRead[]; readonly masked?: () => readonly string[] }):
+    Promise<GoalPrepared | undefined> => {
       const goal = goalWakeOf(call.source);
       if (goal === undefined) return isGoalOnlyTool(call.tool) ? { ok: false, reason: 'unknown_tool', detail: GOAL_ONLY_TOOL_REFUSED } : undefined;
       const uses = work.live(goal);
@@ -307,14 +343,20 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
         const suggestion = await deps.suggestions.prepare(goal.goal_id, record(call.args));
         return 'problem' in suggestion ? { ok: false, reason: 'invalid_args', detail: `Not asked yet. ${suggestion.problem}` } : { ok: true, ...suggestion };
       }
-      if (call.tool !== GOAL_EMAIL_TOOL) return may({ ok: true });
+      if (call.tool === GOAL_LOOK_UP_TOOL) return prepareQuestion(goal, record(call.args), seen, call.masked?.() ?? []);
+      if (call.tool !== GOAL_EMAIL_TOOL) {
+        const args = goalFileSearchArgs(call.tool, record(call.args));
+        return may({ ok: true, ...(args !== undefined ? { args } : {}) });
+      }
       const raw = record(call.args); const to = aiAutomationAddressOf(raw.to); const last = lastAbout(goal.goal_id, to);
       const blind = work.unread(goal);
       const news = last !== undefined && now() - last.received_at < NEWS_DAYS * DAY && !emailsRead(seen).has(last.record_id) && work.pointed(goal, last.record_id);
       if (blind || news) {
         return { ok: false, reason: 'classification_blocked', detail: goalEmailUnread({ to, zone: deps.timeZone(), ...(blind ? { reads: readsText(uses) } : {}), ...(news ? { last } : {}) }) };
       }
-      const email = await prepareGoalEmail(deps.mail, goal.goal_id, raw);
+      // What its owner wrote as the goal is read in every turn, and can name a price: "ten workshops at 450 dollars".
+      const read = call.seen === undefined ? undefined : [...amountsFrom(seen), store.get(goal.goal_id)?.words];
+      const email = await prepareGoalEmail(deps.mail, goal.goal_id, raw, (address) => work.addressFrom(goal, address), read);
       return 'problem' in email ? { ok: false, reason: 'invalid_args', detail: `Not asked yet. ${email.problem}` } : { ok: true, args: email.args, rows: email.rows };
     },
 
@@ -331,7 +373,8 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
       const goal = store.get(goal_id);
       if (goal === undefined || work.live(source) === undefined) return { ok: false, detail: GOAL_TURN_OVER };
       const email = call.tool === GOAL_EMAIL_TOOL ? call.args as GoalEmailArgs : undefined;
-      const targets = suggestion?.targets ?? (email === undefined ? goalTargetsOf(call.args, deps.pathOf?.(call.tool)) : [goalAddressTarget(email.to)]);
+      const names = call.tool === GOAL_LOOK_UP_TOOL && Array.isArray(call.args.names) ? call.args.names.map((name) => goalNameTarget(String(name))) : undefined;
+      const targets = suggestion?.targets ?? names ?? (email === undefined ? goalTargetsOf(call.args, deps.pathOf?.(call.tool)) : [goalAddressTarget(email.to)]);
       const content = suggestion?.content ?? (email === undefined ? digest([call.tool, call.args]) : goalEmailDigest(email));
       const acts = store.acts(goal_id);
       // What a suggestion is about is decided once; whom its settings name, as an email to them would be.
@@ -361,7 +404,8 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
       return pointer === undefined ? undefined : goalEndedText(pointer, deps.timeZone());
     },
 
-    /** Runs one of a goal's own tools. An approved email arrives here after its turn is over: its owner's yes is what lets it. */
+    /** Runs one of a goal's own tools. An approved email or question arrives here after its turn is over: its owner's yes is what
+     *  lets it. */
     run: async (tool: string, args: unknown, ctx: ChatDispatchContext): Promise<ChatDispatchResult> => {
       const source = ctx.execution_source; const goal = goalWakeOf(source);
       if (goal === undefined || source === undefined) return { ok: false, reason: 'unknown_tool', detail: GOAL_ONLY_TOOL_REFUSED };
@@ -375,6 +419,10 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
         if (ctx.owner_approved !== true) return { ok: false, reason: 'classification_blocked', detail: 'Only the user\'s own yes changes an automation. Nothing was changed.' };
         return deps.suggestions.apply(goal.goal_id, raw);
       }
+      if (tool === GOAL_LOOK_UP_TOOL && ctx.owner_approved === true) {
+        const question = line(raw.question); const not = wrongQuestion(question) ?? await work.looksUp(goal.goal_id, question);
+        return not === undefined ? { ok: true, result: { asked: true } } : { ok: false, reason: 'classification_blocked', detail: not };
+      }
       if (work.live(goal) === undefined) return { ok: false, reason: 'classification_blocked', detail: GOAL_TURN_OVER };
       switch (tool) {
         case GOAL_RECORD_TOOL: return readRecord(goal);
@@ -383,7 +431,7 @@ export const createGoalTools = (deps: GoalToolsDeps) => {
         case GOAL_TASK_TOOL: return addTask(goal, raw, source);
         case GOAL_BACK_TOOL: return takeBack(goal, raw);
         case GOAL_LOOK_UP_TOOL: return lookUp(goal, raw);
-        case GOAL_AUTOMATIONS_TOOL: return tellAutomations(goal, raw);
+        case GOAL_AUTOMATIONS_TOOL: return tellAutomations(goal, raw, ctx.turn_state);
         case GOAL_END_TOOL: return endTurn(goal, raw);
         default: return { ok: false, reason: 'unknown_tool', detail: GOAL_ONLY_TOOL_REFUSED };
       }
@@ -395,6 +443,7 @@ export type GoalTools = ReturnType<typeof createGoalTools>;
 /** What the server's Chat has of its goals: what the owner's own turns read and start, and what a goal's turn may do. */
 export interface GoalsInChat extends GoalsForChat {
   readonly tools: GoalTools;
+  readonly facts: GoalsForChat['facts'] & Pick<GoalFacts, 'runsByItself'>;
 }
 
 /** The tool registry with a goal's own tools: answered by name and listed nowhere, so an email its owner approved goes

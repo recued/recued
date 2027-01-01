@@ -7,7 +7,9 @@
  *
  *  Mapping:
  *    SIGTERM / SIGINT  → graceful drain with intent=shutdown
- *    SIGHUP            → hot-reload runtime config (no drain)
+ *    SIGHUP            → hot-reload runtime config (no drain), or a
+ *                         graceful drain when the window the server was
+ *                         started in has been closed
  *    SIGUSR1           → dump lifecycle snapshot (debug)
  *    SIGUSR2           → graceful drain with intent=restart, so a
  *                         supervised server comes back under its
@@ -21,6 +23,8 @@
  *  calls process.exit after best-effort write).
  */
 
+import { windowClosed } from './window-closed.js';
+
 export type SignalLogger = (
   level: 'info' | 'warn' | 'error',
   msg: string,
@@ -28,13 +32,16 @@ export type SignalLogger = (
 ) => void;
 
 export interface SignalListenerDeps {
-  /** Called for SIGTERM / SIGINT. Should kick off the drain pipeline.
+  /** Called for SIGTERM / SIGINT, and for SIGHUP from a window that was
+   *  closed. Should kick off the drain pipeline.
    *  The callback returns a Promise the listener awaits before
    *  calling process.exit (with the code supplied by the callback). */
   onShutdown: (reason: string) => Promise<void>;
   /** Called for SIGHUP. Should re-read config.toml and apply live
    *  runtime deltas. Absent → SIGHUP logs only. */
   onReload?: (reason: string) => Promise<void>;
+  /** Whether SIGHUP came from closing the window. Injected for tests. */
+  windowClosed?: () => Promise<boolean>;
   /** Called for SIGUSR1. Should log the current lifecycle snapshot.
    *  Absent → SIGUSR1 logs a default "received" line. */
   onDumpSnapshot?: () => void;
@@ -88,7 +95,7 @@ export const createSignalListener = (
     registered.push({ event, handler });
   };
 
-  const handleShutdownSignal = (signal: 'SIGTERM' | 'SIGINT') => {
+  const handleShutdownSignal = (signal: 'SIGTERM' | 'SIGINT' | 'SIGHUP') => {
     log('info', 'shutdown signal received', { signal });
     void deps
       .onShutdown(signal)
@@ -100,7 +107,11 @@ export const createSignalListener = (
     // mode decides its own exit code.
   };
 
-  const handleReloadSignal = () => {
+  const handleHangUp = async (): Promise<void> => {
+    if (await (deps.windowClosed?.() ?? windowClosed(proc))) {
+      handleShutdownSignal('SIGHUP');
+      return;
+    }
     log('info', 'reload signal received', { signal: 'SIGHUP' });
     if (deps.onReload) {
       void deps
@@ -131,7 +142,12 @@ export const createSignalListener = (
     }
   };
 
+  // ⛔ What fails while it goes down starts nothing new. It was logged, the log line failed in its turn, and `exit` below
+  // never got its turn: 140,000 errors in 22 seconds once nobody read the output (2027-01-01).
+  let goingDown = false;
   const handleFatal = async (err: Error, origin: string) => {
+    if (goingDown) return;
+    goingDown = true;
     log('error', 'uncaught exception — exiting 1', {
       origin,
       err: errShape(err),
@@ -157,7 +173,7 @@ export const createSignalListener = (
 
       register('SIGTERM', () => handleShutdownSignal('SIGTERM'));
       register('SIGINT', () => handleShutdownSignal('SIGINT'));
-      register('SIGHUP', () => handleReloadSignal());
+      register('SIGHUP', () => { void handleHangUp(); });
       register('SIGUSR1', () => handleDumpSignal());
       register('SIGUSR2', () => handleRestartSignal());
 

@@ -142,7 +142,7 @@ import type {
   WorkEntityVendorWritePrepared,
   WorkEntityVendorWriteStamp,
 } from './work-entity-write-executor.js';
-import type { ProjectedWorkEntityUpsert } from './work-entity-source-projector.js';
+import { taskStateEnds, type ProjectedWorkEntityUpsert } from './work-entity-source-projector.js';
 import type { PromptDependencyAsk } from './source-dependency-resolver.js';
 
 /** Thrown when a write is attempted against a Source that has not
@@ -1953,6 +1953,13 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
         })
       : null;
     const writeInput = taskUpdateWriteInput(deps, existing, input, clears);
+    // An app without a mark for finished says it by a new state that it is given here. ⛔ Not by the one it has: an AI sends
+    // that along with a new title, and a task ticked off in Recued alone would be open again.
+    if (route !== null && input.state != null && input.state !== existing.state
+      && route.prepared.declaration.projection.canonical.done === undefined && taskStateEnds(input.state) !== existing.done) {
+      writeInput.done = !existing.done;
+      delete writeInput.completed_at;
+    }
     const task = deps.store.writeTask(writeInput, deps.now?.());
     publishTaskUpdate(deps, existing, task);
     ownerSetDue(deps, 'task', task.id, task.due_at, existing.due_at, input.origin_execution_source);

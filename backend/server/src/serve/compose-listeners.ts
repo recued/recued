@@ -1,10 +1,13 @@
 import { createMailReplacementSourceReader } from '../mail-follow-up-replacement-source.js';
 import type { AiAutomationService } from '../ai-automation/ai-automation-service.js';
+import { createAfterUpdateStore } from '../after-update/after-update.js';
 import { aiAutomationNoticeInputs, aiAutomationNotifyFirstInputs, composeAiAutomation, emailInboxReady, aiAutomationErrandsInputs, aiAutomationHiringInputs, aiAutomationStoreOrdersInputs, aiAutomationCommentsInputs, aiAutomationInvoiceRemindersInputs, aiAutomationTenantRequestsInputs, aiAutomationPaidDocumentsInputs,
   aiAutomationOwnerSettingsInput, sendAiAutomationNotice, type AiAutomationNoticeDeps,
 } from './compose-ai-automation.js';
 import { composeGoals, dishStartsReader, goalInputs, type ComposedGoals } from './compose-goals.js';
 import type { GoalService } from '../goals/goal-service.js';
+import type { Imports } from '../imports/import-service.js';
+import { composeImports } from './compose-imports.js';
 import { getMailMessageAttachments } from '../collections/mail/message-attachments.js';
 import { createMailAttachmentReader } from '../mail-attachment-evidence.js';
 import { createPayoutReadBackNotice } from '../payout-read-back-notice.js';
@@ -29,6 +32,7 @@ import { createProtectedTime } from '../ai-automation/protected-time.js';
 import { calendarInterval, readMeeting } from '../ai-automation/meeting-monitor.js';
 import { growthReception } from '../ai-automation/growth-reception.js';
 import { createGithubConversations, githubInstalled } from '../ai-automation/github-conversations.js';
+import { companyProvider } from '../ai-automation/growth-company-provider.js';
 import { createGrowth } from '../ai-automation/growth.js';
 import { growthPack } from '../ai-automation/growth-sources.js';
 import { createAutomationRequests } from '../ai-automation/automation-requests.js';
@@ -130,7 +134,7 @@ import { composeMailChatAnswers, sendAfterContinuation, type MailChatAnswers } f
 import { recipeToolTitle } from '../recipe-tool-name.js';
 import { closeMailSendOutcomeAsk, raiseMailSendOutcomeAsk } from '../mail-send-outcome-ask.js';
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
-import { linkMailFactRuns, mailFactScreensRpcDeps } from '../mail-facts/screens-wiring.js';
+import { linkMailFactRuns, mailFactScreensRpcDeps, wireMailFactOwnerAsks } from '../mail-facts/screens-wiring.js';
 import { createMailWorkService, MAIL_WORK_MANIFEST } from '../mail-work-service.js';
 import { lastChatAnswerAt } from '../chat-linked-mail.js';
 import { createMailFollowUpReplyPrepareRuntime, createMailFollowUpReplyPrepareStore, sendReplyPreparationTurn } from '../mail-follow-up-reply-prepare.js';
@@ -197,10 +201,7 @@ import {
   createBuiltinWebhookDeliveryProfileAdapters,
 } from '../webhook-delivery-profile-presets.js';
 import { BUILTIN_WEBHOOK_PROFILE_POLICIES } from '../webhook-profile-policy.js';
-import {
-  createWebhookClockHealthAuthority,
-  resolveWebhookClockAuthorityUrl,
-} from '../webhook-clock-health.js';
+import { webhookClockFor } from '../webhook-clock-health.js';
 import { createWebhookTestDeliveryService } from '../webhook-test-delivery.js';
 import { createWebhookManagedRegistrationService } from '../webhook-registration-reconciler.js';
 import { createWebhookUnsettledCreateSweepRuntime } from '../webhook-unsettled-create-sweep.js';
@@ -251,6 +252,7 @@ import { createContactStopListStore } from '../storage/contact-stop-list-store.j
 import { createReceptionInboxSubviewStore } from '../storage/reception-inbox-subview-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
+import { deskContracts } from '../ai-automation/growth-sharing.js';
 import { checkAgreementKeyGrant } from '../key-agreement.js';
 import { liveVendorRegistry } from '../connection-convention-families.js';
 import { createReceptionCalendarEventSeam } from '../ports/reception/projection/reception-calendar-event.js';
@@ -285,6 +287,7 @@ import {
   type ProductionPathListenerCoordinator,
 } from '../network/path-listener-coordinator.js';
 import { resolveLanAddress } from '../network/resolve-lan-address.js';
+import { readTrustedProxies, trustsWhoeverConnects, visitorForPrograms, visitorOfSettings } from '../network/visitor.js';
 import { readDefaultRouteGateway } from '../network/read-default-route-gateway.js';
 import { createPortMappingStore } from '../network/port-mapping-store.js';
 import {
@@ -373,6 +376,7 @@ import type { ExecutionContext } from './compose-execution-context.js';
 import type { AppContext } from './compose-app-context.js';
 import type { NotificationMessage, PendingAsk } from '@recued/notification';
 import { composeEventTriggers } from '../composition/bin/wire-event-triggers.js';
+import { folderFileStat } from '../collections/file/folder-file-settle.js';
 import { composeWatchManager } from '../composition/bin/wire-watch-manager.js';
 import {
   getDefaultWatchSourceRegistry,
@@ -521,6 +525,8 @@ export interface ComposeListenersResult {
   taskReadyReminders?: TaskReadyReminders;
   /** D-419 — the goals' hourly look, which the post-listener runtime ticks. */
   goals?: Pick<GoalService, 'tick'>;
+  /** D-437 — long imports, which the post-listener runtime works on. */
+  imports?: Imports;
   formResponseBatches?: FormResponseBatches;
   recordsRecipeBatches?: RecordsRecipeBatches;
   fileRecipeBatches?: FileRecipeBatches;
@@ -661,6 +667,7 @@ export interface ComposeListenersOptions {
     | 'annotationStoreRef'
     | 'enrichmentStoreRef'
     | 'crmRecordMirrorStoreRef'
+    | 'housekeepingStateRef'
     // D-192 Fork B — the remote-file meta-store feeds the `data.mirror.search`
     // files picker (CAS collection + vendor mirror, one resolver).
     | 'fileMetaStoreRef'
@@ -1122,6 +1129,7 @@ export const composeListeners = async (
       // D-190 — mirror records on HubSpot HTTP-webhook-accelerated changes too,
       // matching the reconciliation cycle + the Salesforce CometD funnel.
       ...(app.crmRecordMirrorStoreRef ? { crmRecordMirror: app.crmRecordMirrorStoreRef } : {}),
+      ...(app.housekeepingStateRef ? { readingState: app.housekeepingStateRef } : {}),
       warehouseBus: app.warehouseBus,
       sourceRegistry: watchSourceRegistry,
       // D-188 — close inbound webhook intake while the server is paused.
@@ -1241,7 +1249,7 @@ export const composeListeners = async (
     ? composeSessionGrantPasses({
         contractStore: app.contractStoreRef,
         broadcast: (event) => rpc.observabilityBundle.eventsDeps.bus.emit(event),
-        // `/recued passes` names what a pass lets through as the webclient does ("Send mail").
+        // `/recued passes` names what a pass lets through as the webclient does ("Send an email").
         getManifest: (slug: string) => execution.executorConfig.manifests.get(slug) ?? null,
       })
     : undefined;
@@ -1603,6 +1611,7 @@ export const composeListeners = async (
           : {}),
       },
       () => aiAutomationService,
+      app.onChatRunSettled,
     );
     // D-336 slice E — the owner's change to a held save, made on its card while approving
     // it: checked by the owner's lookups, then written onto the hold and the proposal.
@@ -1719,6 +1728,13 @@ export const composeListeners = async (
     ? createMailboxSyncAlertRuntime({ store: mailboxSyncWatch, auditLog: storage.auditLog, notifier: execution.notificationBlock,
       canRun: () => (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
       getPublicBaseUrl: () => storage.publicAddress.baseUrl('root') }) : undefined;
+  // D-444 §10.2 — an email that answers a template's question with anything but one of its words: the owner says which it is.
+  const mailFactOwnerAsks = storage.mailFactStoreRef && collection.mailFactWriter && collection.mailStack && app.cacheBlobs
+    && storage.eventBus && execution.notificationBlock
+    ? wireMailFactOwnerAsks({ store: storage.mailFactStoreRef, writer: collection.mailFactWriter, notifier: execution.notificationBlock,
+      mail: { registry: collection.collectionRegistry, blobs: app.cacheBlobs }, eventBus: storage.eventBus,
+      canRun: () => (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
+      log: (message, detail) => { console.warn(`[mail-facts] ${message}`, detail); } }) : undefined;
   // D-410 slice 8, part 3 — a payout that read back different from what Recued checked pauses the AI automation that
   // made it, saying why, and tells the owner (§3.6, §17).
   if (dishDeps && storage.auditLog && execution.notificationBlock && storage.payoutLedgerStore !== undefined) {
@@ -2539,10 +2555,6 @@ export const composeListeners = async (
   // deps), which is why the move happened rather than a lazily-captured
   // binding — a closure over a `let` assigned later would have compiled and
   // silently resolved `undefined` at every early request.
-  const askTrustForwardedProto =
-    process.env.RECUED_RECEPTION_TRUST_PROXY === 'true' ||
-    process.env.RECUED_RECEPTION_TRUST_PROXY === '1';
-
   // D-210 A.8 3d-2b — what this approval actually commits to, rendered above
   // the options. Bound only when the inbox is wired: absent ⇒ the page
   // renders exactly as it did pre-3d-2b.
@@ -2605,7 +2617,7 @@ export const composeListeners = async (
             (await execution.notificationBlock!.getNotificationSettings())
               .verification_phrase,
           nonceStore: createInMemoryAskLandingNonceStore(),
-          trustForwardedProto: askTrustForwardedProto,
+          trustForwardedProto: trustsWhoeverConnects(),
           abuse: {
             getStore: () => storage.publicEndpointRegistryStoreRef!,
             getRateLimiter: () => storage.receptionRateLimiterRef!,
@@ -2613,7 +2625,7 @@ export const composeListeners = async (
             getPepper: () => deriveReceptionPepperFromSubDek(
               app.keys!.getSubDEK('reception'),
             ),
-            trustForwardedFor: askTrustForwardedProto,
+            visitorOf: visitorOfSettings(runtimeConfig),
           },
           ...askDetailDeps,
         }
@@ -2768,6 +2780,8 @@ export const composeListeners = async (
     auditLog: storage.auditLog,
     eventBus: storage.eventBus,
     localManifestStore: storage.localManifestStore,
+    // D-427 §3.5 — a start that takes the arrived file waits until it is whole.
+    folderFiles: { stat: folderFileStat(storage.fileStack) },
     // R21.1 — reactive fan-out drops while the vault is sealed.
     isVaultUnlocked: app.isVaultUnlocked,
     // D-318 step 1 — a chat-only mailbox's mail starts no mail recipe.
@@ -3114,6 +3128,7 @@ export const composeListeners = async (
       mainDishOf: (recipe_id) => dishes.store.getDefault(recipe_id),
       groupOverlayOf: (group_id) => dishes.groupStore?.get(group_id)?.config_overlay,
       ownRowsOf: (dish_id) => dishes.automation?.ownRows?.(dish_id) ?? 0,
+      filledBy: (dish_id) => dishes.automation?.filledBy?.(dish_id) ?? [],
       // The run's own connection rules (`settleDoorConnections`, as a run on its own).
       connectionProblemOf: ({ recipe, config, dish }) => unattendedConnectionProblem(recipe, config, {
         ...execution.executeDeps,
@@ -3137,17 +3152,18 @@ export const composeListeners = async (
   }
 
   // D-201 Slice 8J — production installs one closed delivery-profile preset
-  // registry. Clock-dependent mechanism presets are omitted unless the
-  // boot-pinned HTTPS authority exists; their wrappers re-check that authority
-  // for every delivery, handshake, and profile-aware test build.
-  const webhookClockAuthorityUrl = resolveWebhookClockAuthorityUrl(
+  // registry. Clock-dependent mechanism presets go by the server's own clock,
+  // or by the outside one its operator names; their wrappers ask it again for
+  // every delivery, handshake, and profile-aware test build.
+  const webhookClockAuthority = webhookClockFor(
     process.env.RECUED_WEBHOOK_CLOCK_AUTHORITY_URL,
   );
-  const webhookClockAuthority = webhookClockAuthorityUrl === null
-    ? null
-    : createWebhookClockHealthAuthority({
-        authorityUrl: webhookClockAuthorityUrl,
-      });
+  if (webhookClockAuthority === null) {
+    console.warn(
+      '[webhooks] RECUED_WEBHOOK_CLOCK_AUTHORITY_URL is not a plain https address, '
+        + 'so webhooks that check the time (Stripe, Paddle, Slack) are off.',
+    );
+  }
   const webhookProfiles = createWebhookProfileRuntimeRegistry(
     createBuiltinWebhookDeliveryProfileAdapters(webhookClockAuthority),
   );
@@ -4458,6 +4474,9 @@ export const composeListeners = async (
       growth: createGrowth({
         db: growthDb, workspace: storage.serverInstanceId, key: app.keys.keyProvider('chat'),
         ...growthPack(app.contractStoreRef,execution.executeDeps.recipeStore),
+        companySearch:companyProvider(app.contractStoreRef,app.connectionStoreRef,execution.executeDeps),
+        deskContracts:()=>execution.contractDefinitionStore
+          ? deskContracts(execution.contractDefinitionStore,Date.now()) : [],
         ...(storage.publicEndpointRegistryStoreRef && storage.intakeFormSubmissionStoreRef &&
           {reception:growthReception(growthDb,storage.publicEndpointRegistryStoreRef)}),
         available: () => !!app.isVaultUnlocked?.() && !app.serverState?.isPaused()
@@ -4649,6 +4668,11 @@ export const composeListeners = async (
         ...ownerBatchDeps, records: storage.recordsStore, execute: executeBatchRecipe,
       })
     : undefined;
+  // D-437 — long imports. They go on only while nothing else is held either: running, unlocked, not paused, not draining.
+  const imports = ownerBatchDeps && composeImports({ storage, execution, canRun: ownerBatchDeps.canRun,
+    appLabel: (token_id) => app.chatInboundTokenStoreRef?.getTokenById(token_id)?.label,
+    ...(rpc.packInstallDeps?.packDir !== undefined ? { packDir: rpc.packInstallDeps.packDir } : {}),
+    changed: (one) => { storage.eventBus?.emit({ kind: 'import_changed', ...one }); } });
   // Slice 2 — publish the SAME calendar dispatchers the recipe step and the
   // reception booking seam use, so a chat mutation is not a third path into the
   // provider with its own mirroring behaviour.
@@ -5333,6 +5357,7 @@ export const composeListeners = async (
     ...(recipeReleaseDeps ? { recipeReleaseDeps } : {}),
     ...(automationRehearsalDeps ? { automationRehearsalDeps } : {}),
     ...(arrivalOffersRpcDeps ? { arrivalOffersRpcDeps } : {}),
+    ...(imports && app.clientTokensRef ? { importsRpcDeps: { imports, clientTokens: app.clientTokensRef } } : {}),
     ...(goals && app.clientTokensRef ? { goalsRpcDeps: { goals: goals.service, opportunities: goals.opportunities, clientTokens: app.clientTokensRef } } : {}),
     ...(arrivalSuggestionsRpcDeps ? { arrivalSuggestionsRpcDeps } : {}),
     ...(permissionRegressionDeps ? { permissionRegressionDeps } : {}),
@@ -5499,6 +5524,7 @@ export const composeListeners = async (
           updateDeps: {
             releaseCheckDeps,
             modeDeps: updateModeDeps,
+            afterUpdate: createAfterUpdateStore(storage.db),
             ...(updateApplyDeps ? { applyDeps: updateApplyDeps } : {}),
             // D-257 — `update.apply` returns `applying` and the outcome comes
             // back on the bus. WITHOUT THIS WIRE the rpc answers immediately and
@@ -5682,6 +5708,8 @@ export const composeListeners = async (
                       ...(app.crmRecordMirrorStoreRef
                         ? { crmRecordMirror: app.crmRecordMirrorStoreRef }
                         : {}),
+                      ...(app.housekeepingStateRef ? { readingState: app.housekeepingStateRef } : {}),
+                      resolveVendorRegistry: () => liveVendorRegistry(storage.localManifestStore),
                       // D-192 slice 4 — the D-138 contact store, for the messenger
                       // contact-link retract leg. Optional (dbless skips it).
                       ...(app.contactStoreRef ? { contactStore: app.contactStoreRef } : {}),
@@ -5706,6 +5734,7 @@ export const composeListeners = async (
                       ...(app.crmRecordMirrorStoreRef
                         ? { crmRecordMirror: app.crmRecordMirrorStoreRef }
                         : {}),
+                      resolveVendorRegistry: () => liveVendorRegistry(storage.localManifestStore),
                       // D-192 slice 4 — the D-138 contact store, for the messenger
                       // contact-link count leg (mirrors the purge quorum).
                       ...(app.contactStoreRef ? { contactStore: app.contactStoreRef } : {}),
@@ -7310,6 +7339,15 @@ export const composeListeners = async (
         : ''),
     );
   }
+  // A typo in there counts everybody behind that proxy as one visitor again, and nothing else would show it.
+  const sayUnreadProxies = (): void => {
+    for (const entry of readTrustedProxies(String(runtimeConfig?.get('network.trusted_proxies') ?? '')).unread) {
+      console.warn(`[network] network.trusted_proxies: passed over '${entry}'. It takes own network, this computer, cloudflare,`
+        + ' none, an address, or a range such as 203.0.113.0/24, with commas between.');
+    }
+  };
+  sayUnreadProxies();
+  runtimeConfig?.onChange?.((key) => { if (key === 'network.trusted_proxies') sayUnreadProxies(); });
 
   // Stays empty: the certificates are per name, in the TLS domain store, which
   // the public listener asks at every handshake (`tls_domain_lookup` below).
@@ -7365,6 +7403,7 @@ export const composeListeners = async (
       portFor: receptionPrograms.portFor,
       isPaused: receptionPaused,
     } } : {}),
+    program_visitor: visitorForPrograms(visitorOfSettings(runtimeConfig)),
     lan_port: port,
     // Public listener port defaults to 443 unless overridden in
     // recued.config. The persisted exposure state's `public` bits are
@@ -7675,6 +7714,7 @@ export const composeListeners = async (
       ...(mailThreadReplyPrepare ? [begin(() => mailThreadReplyPrepare.stop())] : []),
       ...(aiAutomation ? [begin(() => aiAutomation.dispose())] : []),
       ...(goals ? [begin(() => goals!.dispose())] : []),
+      ...(mailFactOwnerAsks ? [begin(() => mailFactOwnerAsks.dispose())] : []),
       ...(mailFollowUpRuntime ? [begin(() => mailFollowUpRuntime.stop())] : []),
       ...(savedDataViewAlerts ? [begin(() => savedDataViewAlerts.stop())] : []),
       ...(expectedFiles ? [begin(() => expectedFiles.stop())] : []),
@@ -7757,6 +7797,7 @@ export const composeListeners = async (
     watchManager: watchBundle?.manager,
     ...(taskReadyReminders ? { taskReadyReminders } : {}),
     ...(goals ? { goals: goals.service } : {}),
+    ...(imports ? { imports } : {}),
     ...(formResponseBatches ? { formResponseBatches } : {}),
     ...(recordsRecipeBatches ? { recordsRecipeBatches } : {}),
     ...(fileRecipeBatches ? { fileRecipeBatches } : {}),

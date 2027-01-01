@@ -33,6 +33,7 @@ import type {
   OpDurationClassifier,
   RestExecutionBinding,
   ResolvedOutputSection,
+  ResolvedImportPart,
   ResolvedRecipeMeasure,
   RecordsExecutionBinding,
   RecordsExecutionCall,
@@ -366,6 +367,23 @@ export interface ReplayedStep {
   readonly step_id: string;
   readonly skipped: boolean;
   readonly value?: unknown;
+}
+
+/** The list a place belongs to. */
+export interface ListPositionOf {
+  readonly slug: string;
+  readonly operation: string;
+  readonly connection_name: string;
+  /** What the operation was asked for, as the gateway's audit names it. */
+  readonly args_hash?: string;
+}
+
+/** ⛔ A place in a list can be an address that is called with the owner's sign-in. So a caller never sees one: it gets a name,
+ *  and the host opens that name for the list it came from and no other. */
+export interface ListPositionHost {
+  keep(place: string, of: ListPositionOf): string;
+  /** Throws for a name it did not give out, no longer has, or gave out for another list. */
+  open(name: string, of: ListPositionOf): string;
 }
 
 export interface ExecutionContext {
@@ -777,6 +795,8 @@ export interface ExecutionContext {
    *  (the engine swallows them). Omitted → no gateway audit (silent
    *  no-op); recipe execution unaffected. */
   onGatewayCall?: (event: GatewayCallAudit) => void;
+  /** D-437 §4.1 — keeps where a list was left, for a step that reads it in parts. Absent: such a step is refused. */
+  listPositions?: ListPositionHost;
   /** Optional synchronous host reservation at the catalog gate's final
    * post-approval proceed point. A throw refuses the call before CLI/API work.
    * Used by direct-MCP customer usage; ordinary recipe contexts omit it. */
@@ -1298,6 +1318,9 @@ export interface ExecutionResult {
   /** D-419 §5.2 — the numbers the recipe's `output.measures` gave, on a run that finished. The host hands them only to
    *  the goal that reads one (`InternalExecuteOverrides.on_measures`), never to the run's caller. */
   measures?: ResolvedRecipeMeasure[];
+  /** D-437 §4.2 — what the recipe's `output.import` gave, on a run that finished. For the import that runs it
+   *  (`InternalExecuteOverrides.import_part`), never for the run's caller. */
+  import_part?: ResolvedImportPart;
   /** D-232 § 19.3 — the receipt for an exchange this run FIRED. Present iff the
    *  run declared `output.exchange` and the fire succeeded (or was durably
    *  queued behind an owner's card, which is an acceptance too — the answer is

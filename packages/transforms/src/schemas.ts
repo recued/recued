@@ -245,6 +245,8 @@ export const TRANSFORM_SCHEMAS: Record<string, TransformSchema> = {
     input: REQ('string'),
     terms: REQ('array'),
     case_sensitive: OPT('boolean'),
+    /** The terms are names of companies: found as whole words, and without "GmbH" or "Inc." (`named-company.ts`). */
+    company_names: OPT('boolean'),
   },
   concat: {
     values: REQ('array'),

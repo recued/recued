@@ -112,7 +112,7 @@ export type RecipeStillAsks = 'destructive' | 'reviewed' | 'always' | 'upload' |
 
 /** Each reason in the owner's words: D-341's for a trigger's page (`recipeStepWrites`), and the rest. */
 export const RECIPE_STILL_ASKS_SAID: Readonly<Record<RecipeStillAsks, string>> = {
-  destructive: 'It deletes or can\'t be undone.',
+  destructive: 'It deletes or can\'t always be undone.',
   reviewed: 'Each one needs your review.',
   always: 'It\'s set to ask every time.',
   upload: 'It puts one of your files into a page.',

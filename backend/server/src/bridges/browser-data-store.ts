@@ -4,7 +4,7 @@ import { IngredientError, type ResolvedCall } from '@recued/ingredients';
 import { canonicalJSONStringify } from '@recued/crypto/canonical-json';
 import { BROWSER_TOOLKIT_RECIPE_SLUGS, BRIDGE_TABLE_CELL_URL_LIMITS, browserAddressesMatch, browserReadAddresses,
   isBrowserComparisonIssues, isBrowserDataName, isBrowserKeyTool, isBrowserPositionalColumns, isBrowserSourceIssues,
-  type BrowserComparisonIssue, type BrowserPositionalColumns, type BrowserSourceIssue } from '@recued/contracts';
+  type BrowserComparisonIssue, type BrowserDetailCheck, type BrowserPositionalColumns, type BrowserSourceIssue } from '@recued/contracts';
 
 export const BROWSER_DATA_LIMITS = { bytes: 4_000_000, nodes: 100_000, rows: 5_000, depth: 24,
   entries: 64, total_bytes: 32_000_000, ttl_ms: 30 * 60_000, result_chars: 16_000 } as const;
@@ -105,6 +105,9 @@ export interface BrowserDataDescriptor {
 export interface BrowserDataValue {
   value: unknown;
   descriptor: BrowserDataDescriptor;
+  /** Only a direct collection or a visit receipt can supply a detail plan.
+   * Never infer one from data rows or propagate it through transforms. */
+  details?: BrowserDetailOrigin;
   /** Column order from a captured table or a table operation. */
   tableColumns?: readonly string[];
   /** Named members serialized directly from retained position-addressed rows. */
@@ -114,6 +117,9 @@ export interface BrowserDataValue {
   /** Observed destinations aligned to these rows outside their authored fields. */
   rowLinks?: BrowserRowLinks;
 }
+export type BrowserDetailOrigin =
+  | { kind: 'listing'; bridge_id: string; urls: readonly string[] }
+  | { kind: 'visits'; listing_ref: string; verify?: BrowserDetailCheck };
 export type BrowserRowLinks = { field: string; addresses: readonly string[] };
 export type BrowserTableRowLinks = BrowserRowLinks & { fields: readonly string[] };
 type RowAddressProof = { field: string; fields?: readonly string[]; rows: ReadonlyArray<{ key: string; address: string }> };
@@ -199,7 +205,7 @@ export interface BrowserDataStore {
     tableColumns?: readonly string[], positionalColumns?: BrowserPositionalColumns,
     evidence?: { jsonRowSources?: BrowserJsonRowSources; comparisonIssues?: BrowserComparisonIssue[];
       arrayReturn?: BrowserDataArrayReturn; tableRowLinks?: BrowserTableRowLinks;
-      projectedRowLinks?: BrowserRowLinks }): BrowserDataValue;
+      projectedRowLinks?: BrowserRowLinks; details?: BrowserDetailOrigin }): BrowserDataValue;
   read(scope: BrowserDataAccess, ref: string): BrowserDataValue;
   readBounded(scope: BrowserDataAccess, ref: string, maxChars: number): BrowserDataValue | undefined;
   describe(scope: BrowserDataAccess, ref: string): BrowserDataDescriptor;
@@ -287,11 +293,12 @@ export const browserDataShape = (value: unknown, emptyTableColumns: readonly str
 export const createBrowserDataStore = (now: () => number = Date.now): BrowserDataStore => {
   type Entry = { scope: string; json: string; descriptor: BrowserDataDescriptor; at: number; bytes: number;
     tableColumns?: readonly string[]; jsonRowSources?: BrowserJsonRowSources; arrayReturn?: BrowserDataArrayReturn;
-    rowAddressProof?: RowAddressProof; recipeRun?: string; recipeRunOnly: boolean };
+    rowAddressProof?: RowAddressProof; details?: BrowserDetailOrigin; recipeRun?: string; recipeRunOnly: boolean };
   const entries = new Map<string, Entry>();
   const snapshot = (entry: Entry): BrowserDataValue => ({
     value: JSON.parse(entry.json),
     descriptor: structuredClone(entry.descriptor),
+    ...(entry.details ? { details: structuredClone(entry.details) } : {}),
     ...(entry.tableColumns ? { tableColumns: [...entry.tableColumns] } : {}),
     ...(entry.jsonRowSources ? { jsonRowSources: { ...entry.jsonRowSources } } : {}),
     ...(entry.arrayReturn ? { arrayReturn: structuredClone(entry.arrayReturn) } : {}),
@@ -322,7 +329,7 @@ export const createBrowserDataStore = (now: () => number = Date.now): BrowserDat
   };
   return {
     keep(scope, value, sources, parents = [], tableColumns, positionalColumns, evidence) {
-      const { jsonRowSources, comparisonIssues } = evidence ?? {};
+      const { jsonRowSources, comparisonIssues, details } = evidence ?? {};
       const comparisons = isBrowserComparisonIssues(comparisonIssues) ? comparisonIssues : undefined;
       for (const source of sources) if (source.issues !== undefined && (source.complete || !isBrowserSourceIssues(source.issues))) throw browserDataError('invalid source coverage issue');
       const json = browserDataJson(value);
@@ -357,6 +364,7 @@ export const createBrowserDataStore = (now: () => number = Date.now): BrowserDat
       const comparisonKey = comparisons && canonicalJSONStringify(comparisons);
       const arrayReturnKey = arrayReturn && canonicalJSONStringify(arrayReturn);
       const rowAddressKey = rowAddressProof && canonicalJSONStringify(rowAddressProof);
+      const detailKey = details && canonicalJSONStringify(details);
       const targetScope = targetScopeOf(scope);
       const recipeRun = typeof scope === 'string' ? undefined : scope.recipeRun;
       // A result derived using the recipe's cross-target access stays within
@@ -373,6 +381,7 @@ export const createBrowserDataStore = (now: () => number = Date.now): BrowserDat
         && (entry.descriptor.comparison_issues && canonicalJSONStringify(entry.descriptor.comparison_issues)) === comparisonKey
         && (entry.arrayReturn && canonicalJSONStringify(entry.arrayReturn)) === arrayReturnKey
         && (entry.rowAddressProof && canonicalJSONStringify(entry.rowAddressProof)) === rowAddressKey
+        && (entry.details && canonicalJSONStringify(entry.details)) === detailKey
         && entry.recipeRun === recipeRun && entry.recipeRunOnly === recipeRunOnly
         && canonicalJSONStringify(entry.descriptor.derived_from ?? []) === canonicalJSONStringify([...new Set(parents)].slice(0, 40))) {
         return snapshot(entry);
@@ -391,7 +400,8 @@ export const createBrowserDataStore = (now: () => number = Date.now): BrowserDat
       const entry = { scope: targetScope, json, descriptor, at: now(),
         bytes: Buffer.byteLength(json) + Buffer.byteLength(columnKey ?? '') + Buffer.byteLength(positionKey ?? '')
           + Buffer.byteLength(rowSourceKey ?? '') + Buffer.byteLength(comparisonKey ?? '') + Buffer.byteLength(arrayReturnKey ?? '')
-          + Buffer.byteLength(rowAddressKey ?? ''),
+          + Buffer.byteLength(rowAddressKey ?? '') + Buffer.byteLength(detailKey ?? ''),
+        ...(details ? { details: structuredClone(details) } : {}),
         ...(jsonRowSources ? { jsonRowSources: { ...jsonRowSources } } : {}),
         ...(arrayReturn ? { arrayReturn } : {}),
         ...(rowAddressProof ? { rowAddressProof } : {}),

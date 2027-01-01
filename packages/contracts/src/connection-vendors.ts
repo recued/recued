@@ -1245,13 +1245,10 @@ export const HUBSPOT_DEAL_PROPERTIES = [
  *  part fallback. `lifecyclestage` projects to `meta.lifecycle_stage`;
  *  `hubspot_owner_id` to `meta.owner`; `associatedcompanyid` to
  *  `meta.account_id`; `notes_last_contacted` to `meta.recent_activity_at`.
- *  `hs_lastmodifieddate` carries the cursor field — the search helper's
- *  filter + sort hard-code it, and `listUpdatedSince` reads it back to
- *  stamp `modified_at`. (Spec § Constants lists `lastmodifieddate`
- *  without the `hs_` prefix; deviating to `hs_lastmodifieddate` for
- *  symmetry with the deal reconciler — both legacy + modern names
- *  exist on contacts in HubSpot's API, but the search helper is
- *  hard-coded against `hs_lastmodifieddate`.) */
+ *  `lastmodifieddate` says when the contact was last changed. ⛔ Not
+ *  `hs_lastmodifieddate`, which every other kind of record uses: a contact
+ *  has that property too, but HubSpot leaves it empty (`hubSpotChangedAt`
+ *  in the server's `_hubspot-search.ts`). */
 export const HUBSPOT_CONTACT_PROPERTIES = [
   'email',
   'firstname',
@@ -1260,7 +1257,7 @@ export const HUBSPOT_CONTACT_PROPERTIES = [
   'hubspot_owner_id',
   'associatedcompanyid',
   'notes_last_contacted',
-  'hs_lastmodifieddate',
+  'lastmodifieddate',
   // D-138 P1 — predicate-match identity fields. Hash tuple widens
   // in lockstep so cascades fire on phone/address/company changes.
   // `company` is HubSpot's contact-level company-string property —

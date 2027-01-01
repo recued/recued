@@ -2,8 +2,8 @@
  *
  *  ⛔ It read "mail-send" under a title in the owner's words (owner,
  *  2026-10-19). The server names the held action from the id its ask prints:
- *  an ingredient's manifest name, or a catalog operation's id composed into
- *  words. `notification.pending_asks` carries it, and only when there is one. */
+ *  the switch's title of a step of Recued's own, another ingredient's manifest
+ *  name, or a catalog operation's id composed into words. `notification.pending_asks` carries it, and only when there is one. */
 
 import { describe, expect, it } from 'vitest';
 import { buildGatheredPreflightAsk, buildPreflightAsk } from '@recued/gateway';
@@ -12,27 +12,38 @@ import type { Checkpoint } from '@recued/contracts';
 import { createAskActionNamer, heldActionName } from '../ask-card-action-name.js';
 import { handlePendingAsks } from '../history-handler.js';
 import { createManifestRegistry } from '../manifest-loader.js';
+import { preapprovalCallWords } from '../preapproval-dispatch-description.js';
 
 const manifests = createManifestRegistry();
 const getManifest = (slug: string) => manifests.get(slug);
 
 describe('the held action, by name', () => {
-  it('a built-in action is named by its manifest, by slug or by op id', () => {
-    expect(heldActionName('mail-send', getManifest)).toBe('Send mail');
-    expect(heldActionName('core.mail.send', getManifest)).toBe('Send mail');
+  it('a step of Recued\'s own has its switch\'s title, by slug or by op id, not its manifest\'s name', () => {
+    expect(heldActionName('mail-send', getManifest)).toBe('Send an email');
+    expect(heldActionName('core.mail.send', getManifest)).toBe('Send an email');
+    // Its manifest: "Patch an event on a warehouse calendar collection".
+    expect(heldActionName('calendar-update', getManifest)).toBe('Change a calendar event');
+    expect(heldActionName('acme-ring', () => ({ name: ' Ring a bell ' }))).toBe('Ring a bell');
   });
 
-  it('a catalog operation is named from its id', () => {
+  it('an approval in advance says it the same way, with the switch\'s sentence below; an app\'s action by what it does', () => {
+    const words = (slug: string, operation?: string) => preapprovalCallWords({ slug, catalog: operation !== undefined,
+      input: { operation }, manifest: { slug, name: 'Ring a bell', description: 'Rings it once.' } } as never);
+    expect(words('calendar-update')).toEqual({ label: 'Change a calendar event', detail: 'Changes an event on one of your calendars.' });
+    expect(words('acme-books', 'invoice.void')).toEqual({ label: 'Void invoice · Acme Books', detail: '' });
+    expect(words('acme-ring')).toEqual({ label: 'Ring a bell', detail: 'Rings it once.' });
+  });
+
+  it('a catalog operation is named from its id, in words even where none of them is sure to be a verb', () => {
     expect(heldActionName('recued-core/hubspot.deal.update', getManifest)).toBe('Update deal · HubSpot');
+    expect(heldActionName('recued-core/reception-intake.intake.materialize', getManifest)).toBe('Intake materialize · Reception Intake');
   });
 
   it('an id that leads to no name gets none, rather than itself back', () => {
-    // A catalog id whose action is not a verb the phrase knows.
-    expect(heldActionName('recued-core/reception-intake.intake.materialize', getManifest)).toBeUndefined();
     expect(heldActionName('no-such-ingredient', getManifest)).toBeUndefined();
     expect(heldActionName('deal.update', getManifest)).toBeUndefined();
     // A manifest with a blank name names nothing.
-    expect(heldActionName('mail-send', () => ({ name: '  ' }))).toBeUndefined();
+    expect(heldActionName('acme-ring', () => ({ name: '  ' }))).toBeUndefined();
   });
 });
 
@@ -53,7 +64,7 @@ describe('naming the action an ask holds', () => {
   it('names the action the ask\'s Technical line prints', () => {
     const { ask, payload } = held('mail-send');
     expect(ask.message.text).toContain('action mail-send.');
-    expect(namer(payload)).toBe('Send mail');
+    expect(namer(payload)).toBe('Send an email');
   });
 
   it('names nothing for another kind of ask, an AI agent\'s raw op, or no action', () => {
@@ -73,13 +84,13 @@ describe('naming the action an ask holds', () => {
       item: { summary: 'mail-send', args_preview: { to: [`g${String(n)}@example.test`] } },
     });
     const ask = buildGatheredPreflightAsk([member(1), member(2)]);
-    expect(namer({ handler_kind: ask.handler.kind, handler_payload: ask.handler.payload })).toBe('Send mail');
+    expect(namer({ handler_kind: ask.handler.kind, handler_payload: ask.handler.payload })).toBe('Send an email');
     expect(namer({ handler_kind: ask.handler.kind, handler_payload: { members: [] } })).toBeNull();
   });
 
   it('a lookup that throws names nothing', () => {
     const throwing = createAskActionNamer({ getManifest: () => { throw new Error('store gone'); } });
-    expect(throwing(held('mail-send').payload)).toBeNull();
+    expect(throwing(held('acme-ring').payload)).toBeNull();
   });
 });
 
@@ -100,7 +111,7 @@ describe('notification.pending_asks carries the name', () => {
       listOpenAsks: async () => [pending('named'), pending('unnamed')],
       nameAskAction: createAskActionNamer({ getManifest }),
     } as never);
-    expect(out.asks.map((a) => [a.ask_id, a.action_name])).toEqual([['named', 'Send mail'], ['unnamed', undefined]]);
+    expect(out.asks.map((a) => [a.ask_id, a.action_name])).toEqual([['named', 'Send an email'], ['unnamed', undefined]]);
     expect(out.asks[1]).not.toHaveProperty('action_name');
   });
 

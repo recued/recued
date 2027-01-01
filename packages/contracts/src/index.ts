@@ -1,6 +1,8 @@
 export * from './automation-request.js';
 export * from './automation-monitor.js';
 export * from './automation-growth.js';
+export * from './growth-companies.js';
+export * from './growth-proposal.js';
 export * from './growth-research.js';
 export * from './growth-standout.js';
 export * from './growth-follow.js';
@@ -112,7 +114,7 @@ export type { RecipeSimulationInput, RecipeSimulationRequest, RecipeSimulationRe
 export * from './recipe-model-comparison.js';
 export * from './recipe-regression.js';
 export * from './recipe-release.js';
-export type { StepType, BaseStep, TransformStep, IngredientStep, GuardStep, CanonicalOpStep, RecipeStep, PrefetchStep, PrefetchOpStep, CacheFreshness, StepOptions, StepPages, StepMeta, StepFailureKind } from './steps.js';
+export type { StepType, BaseStep, TransformStep, IngredientStep, GuardStep, CanonicalOpStep, RecipeStep, PrefetchStep, PrefetchOpStep, CacheFreshness, StepOptions, StepPages, StepListPart, ListPart, StepMeta, StepFailureKind } from './steps.js';
 export { isPrefetchOpStep, CACHE_FRESHNESS_MODES } from './steps.js';
 
 // Connection-agnostic op dispatch — resolver I/O types + the op-step guard +
@@ -155,7 +157,7 @@ export type {
   TableEditSpec, ResolvedTableEditDescriptor, OutputTableEditInvocation,
   TableSelectSpec, ResolvedTableSelectDescriptor, OutputTableSelectInvocation,
   TableAppendedColumn, TableColumnControl,
-  OutputSection, OutputType, RecipeOutput, RecipeExchangeOutput, RecipeMeasure, ResolvedRecipeMeasure, ResolvedFilterDescriptor,
+  OutputSection, OutputType, RecipeOutput, RecipeExchangeOutput, RecipeMeasure, ResolvedRecipeMeasure, RecipeImport, ImportRecord, ResolvedImportPart, ResolvedFilterDescriptor,
   ResolvedOutputSection, OutputFilterInvocation, RecipeInvocation,
   RecipeOutputAction, RecipeDefinition,
   RecipeEventTrigger,
@@ -783,6 +785,7 @@ export {
 export type {
   HousekeepingPreset,
   HousekeepingCursor,
+  ListReadThrough,
   HousekeepingYieldReason,
   HousekeepingStepResult,
   HousekeepingTaskKind,
@@ -964,8 +967,11 @@ export {
   getSeededConnectionRequirements,
   // D-194 step 2 — endpoint match / candidate lookup (§3).
   endpointHost,
+  isAnotherServices,
+  matchesPackService,
   findEndpointCandidates,
 } from './connection-requirements.js';
+export { accountHandsOutKeys, accountKeySource } from './connection-account-keys.js';
 export type {
   ConnectionRequirement,
   ConnectionAuthDescriptor,
@@ -1293,7 +1299,7 @@ export type {
   LinkHeaderPaginationSpec, OperationPaginationSpec,
   // D-192 #8g — the four added follower styles.
   QueryTokenPaginationSpec, OffsetPaginationSpec,
-  GraphqlRelayPaginationSpec, SinglePagePaginationSpec,
+  GraphqlRelayPaginationSpec, LastIdPaginationSpec, SinglePagePaginationSpec,
   // D-187 policy-matrix retirement (slice 3) — the op-risk stage-trust ceiling enum.
   TrustCeiling,
   // D-271 — per-op "the pinned document cannot prove this" declaration.
@@ -1686,6 +1692,8 @@ export {
   isSellerOrderOriginRef,
   isSellerOrderKey,
   isSellerOrderHandle,
+  PAID_ORDER_EVENT_PLATFORM,
+  paidOrderSells,
   sellerOrderBucket,
   sellerOrderKey,
   sellerOrderKeyParts,
@@ -1910,7 +1918,7 @@ export {
   namedMomentMs,
 } from './batched-approval.js';
 // 2026-12-26 — what an approval hides by its name, one rule for one call and for several.
-export { HIDDEN_SECRET_VALUE, isSecretShapedKey, withoutSecrets, withoutSecretsOf } from './secret-fields.js';
+export { answerWithoutSecrets, approvalHides, callWithoutSecrets, HIDDEN_NOTE_REFUSAL, HIDDEN_SECRET_VALUE, hidesAValue, holdsHiddenNote, isSecretShapedKey, NEW_SECRET_SHOWN_MS, valuesAreCovered, withHiddenValuesShown, withoutSecrets, withoutSecretsOf } from './secret-fields.js';
 export { COVERED } from './address-passwords.js';
 // D-270 — how an approval's detail rows name a field, shared by the server and the cards.
 export {
@@ -3012,6 +3020,8 @@ export {
   declaredConnectionSlots,
   unionRequiredScopesForConnection,
   scopeCoverage,
+  oauthScopeDefaults,
+  xeroScopeImplies,
   UNECHOED_AUTHORIZATION_SCOPES,
 } from './connection-scope-coverage.js';
 export type { PackSignInNeeds, ScopeCoverage } from './connection-scope-coverage.js';
@@ -3209,6 +3219,8 @@ export {
 export {
   isEnrichmentScopeSupported,
 } from './enrichment-scope-support.js';
+
+export { currentConnectionAddress, previousHubSpotTokenAddress } from './connection-addresses.js';
 
 // D-129 Phase 1 — vendor provider registry. Sibling to
 // CONNECTION_VENDOR_ENTITIES — entities cover reconciliation shape per
@@ -3672,7 +3684,10 @@ export {
   calendarWeeklyDaysWords, normalizeCalendarEventRepeat, type CalendarEventMonthlyRepeat, type CalendarEventRepeat, type CalendarEventWeeklyRepeat, type CalendarMonthDay,
 } from './calendar-repeat.js';
 export { calendarEventOnFirstDate, calendarRepeatSpans, localCalendarRepeatSpans, localCalendarSeries, localCalendarWeeklySpansForWeeks, LOCAL_CALENDAR_WEEKLY_LIMIT, type LocalCalendarSeries } from './local-calendar-weekly.js';
-export { isWithinTimeWindow, wallClockAt, type TimeWindow, type WallClock } from './time-window.js';
+export {
+  dayRunDone, isWithinTimeWindow, onceADayRuns, timeWindowOpenedAt, wallClockAt,
+  type TimerDay, type TimerLastRun, type TimeWindow, type WallClock,
+} from './time-window.js';
 // A due at UTC midnight names a DAY (live drive: "due Monday" read overdue on
 // Sunday evening in Pacific time). One rule, every reader.
 export {
@@ -5202,6 +5217,8 @@ export {
   CHAT_PLAN_WITHDRAWALS,
   type ChatPlanWithdrawal,
   isChatPlanWithdrawal,
+  CHAT_CARD_KEY,
+  planGroupField,
   CHAT_MODEL_ROUTING_LAYERS,
   CHAT_MODEL_ROUTING_LAYER_SET,
   isChatModelRoutingLayer,
@@ -5495,6 +5512,7 @@ export {
   BRIDGE_INSPECT_CEILING_CHARS,
   BRIDGE_INSPECT_OUTPUT_KEYS,
   BRIDGE_FORM_DATA_OUTPUT_KEYS,
+  BRIDGE_DRAFT_FORM_OUTPUT_KEYS,
   BRIDGE_TRANSCRIPT_OUTPUT_KEYS,
   isBridgeMediaTranscript,
   type BridgeMediaTranscript,
@@ -7612,6 +7630,7 @@ export * from './account-binding.js';
 export * from './pro-convenience.js';
 // D-178 — Release & Update substrate, `update.check` rpc projection.
 export * from './release-update.js';
+export * from './after-update.js';
 // D-182 §7.2 — per-contract cli-tool reachability vocabulary (the Local-tools
 // grid + install-dialog substrate the gateway cli stage reads; F1 RESOLVED).
 export * from './cli-reachability.js';
@@ -7787,6 +7806,7 @@ export * from './commitment-data-view.js';
 export * from './preapproval.js';
 export * from './preapproval-rows.js';
 export * from './operation-phrase.js';
+export * from './action-name.js';
 export * from './permission-words.js';
 
 export * from './chat-turn-queue.js';
@@ -7827,7 +7847,13 @@ export {
   recipeRecordsUsage,
   recipeSpendsPerRun,
   stepsAreAnalysable,
+  stepsOnlyRead,
 } from './records-usage.js';
+export {
+  IMPORT_APP_LIST_DAYS, IMPORT_KEPT_DAYS, IMPORT_LIST_NAME_MAX, IMPORT_MAX_ID_BYTES, IMPORT_PAGE_MAX, IMPORT_PAGE_USUAL, importCounts, importOutcome, importRecords,
+  type ImportAct, type ImportExample, type ImportListRequest, type ImportOnChanged, type ImportPhase, type ImportReview,
+  type ImportRecordsPage, type ImportStart, type ImportView,
+} from './imports.js';
 export type {
   PackOperationIndex,
   RecipeDeclaredOps,
@@ -7868,7 +7894,9 @@ export type { ChatAssetProjectionScope, ChatSourceCitation } from './chat-source
 export * from './mail-facts.js';
 export * from './arrival-key.js';
 export * from './arrival-offer.js';
+export * from './file-start.js';
 export * from './goals.js';
+export * from './goal-mail.js';
 export * from './goal-source.js';
 export * from './goal-work.js';
 export {
@@ -8115,3 +8143,4 @@ export * from './note-task-tracking.js';
 export * from './mail-follow-up-recipient.js';
 export * from './mail-follow-up-send.js';
 export * from './mail-follow-up-task.js';
+export * from './fixed-query.js';

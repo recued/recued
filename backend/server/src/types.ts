@@ -225,6 +225,12 @@ export interface ApprovedRunFailure {
  *  type cannot carry a `run_id` override that smuggles past a wire
  *  builder — a misbehaving dispatcher cannot accidentally overwrite an
  *  unrelated run's audit row by setting these fields. */
+/** What a part of an import runs with. Every later part runs with the same. */
+export interface ImportRunSettled {
+  readonly connections: readonly import('./run-connection-choice.js').ConnectionUsed[];
+  readonly config: Readonly<Record<string, unknown>>;
+}
+
 export interface InternalExecuteOverrides {
   /** Host-side proof for a surface that offered the exact installed recipe. */
   verifyRecipe?: (recipe: import('@recued/contracts').RecipeDefinition) => void;
@@ -244,6 +250,15 @@ export interface InternalExecuteOverrides {
    *  `output.measures` came to, when the run finished. ⛔ Not on the response: what a contract withholds of a run's
    *  output (`outputForExecutionSource`) a caller would otherwise read here. */
   on_measures?: (measures: readonly import('@recued/contracts').ResolvedRecipeMeasure[]) => void;
+  /** D-437 §4.2 — set ONLY by an import, whose list this run reads one part of (`imports/import-part.ts`): where the part
+   *  begins (the name the part before gave, absent for the first), who is told the connections and settings the run settled
+   *  on, before it reads, and who is given what came. ⛔ Such a run leaves an entry in the history only when it failed: the
+   *  import has one of its own (§4.9). */
+  import_part?: {
+    readonly position?: string;
+    readonly settled: (run: ImportRunSettled) => void;
+    readonly sink: (part: import('@recued/contracts').ResolvedImportPart) => void;
+  };
   /** A recorder installed by the capture host or by a schedule with retention enabled. */
   regression_capture?: {
     input: NonNullable<import('@recued/engine').ExecutionContext['onTestCaptureInput']>;
@@ -580,6 +595,8 @@ export interface ExecuteResponse {
   }[];
   errors: unknown[];
   duration_ms: number;
+  /** D-437 — running the recipe began its import, or found it under way (`imports/run-door.ts`). */
+  import?: import('@recued/contracts').ImportView;
   /** Post-execution observability degradation. The run's side effects
    *  already happened; callers should surface that recording is
    *  incomplete without marking the recipe execution itself failed. */

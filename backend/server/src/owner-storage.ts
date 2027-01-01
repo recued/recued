@@ -60,7 +60,7 @@ const ONCE_TABLES = [
   'project_closeout_receipts',
   'calendar_event_creations', 'email_close_day_replies', 'reminder_triage_receipts', 'reminder_creation_requests',
   'reminder_follow_up_tasks',
-  'saved_data_view_creations', 'data_repairs', 'claim_link_made',
+  'saved_data_view_creations', 'data_repairs', 'after_update_points', 'claim_link_made',
   // D-410 slice 12a — the stop list: deleting an entry would let the outreach it holds back go (Purpose, §3.2).
   'contact_stop_list',
 ] as const;
@@ -319,6 +319,13 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
       ? { kind: 'kept_once', group: 'yours', label: 'Once-only records', items, item_words: 'records', hold: 'once' as const } : undefined;
   });
 
+  /** D-437 §4.8 — what imports have read and not saved yet. `octet_length` reads no long text: 9 ms for 120,000 records
+   *  of 6 kB (measured 2026-12-29). */
+  const importsKind = (): StorageKindRow | undefined => optional(() => {
+    const { items, bytes } = one<{ items: number; bytes: number }>('SELECT count(*) AS items, coalesce(sum(octet_length(body)),0) AS bytes FROM import_rows');
+    return items > 0 ? { kind: 'imports', group: 'activity', label: 'Imports under way', items, item_words: 'records', bytes, hold: 'import' as const } : undefined;
+  });
+
   const knowledgeKind = (): StorageKindRow | undefined => optional(() => ({
     kind: 'knowledge', group: 'yours', label: 'Your knowledge', items: one<{ n: number }>('SELECT count(*) AS n FROM user_memory').n,
     item_words: 'notes', hold: 'yours' as const,
@@ -428,7 +435,7 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
       ...recordsKinds(since),
       historyKind(since),
       runsKind(since), readingsKind(since), conversationsKind(since), derivedKind(since), knowledgeKind(), goalsKind(),
-      webhooksKind(since), visitsKind(since), formPostsKind(since), onceKind(),
+      webhooksKind(since), visitsKind(since), formPostsKind(since), importsKind(), onceKind(),
       ...gatedKinds(since),
     ].filter((kind): kind is StorageKindRow => kind !== undefined);
     const order = (kind: StorageKindRow) => STORAGE_KIND_GROUPS.indexOf(kind.group);

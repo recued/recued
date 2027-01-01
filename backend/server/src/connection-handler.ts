@@ -1,4 +1,5 @@
-import { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
+import { currentConnectionAuth, encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
+import { currentServiceConfig } from './connection-service-address.js';
 import { mcpConnectionFetch, normalizeMcpConnectionTrust } from './mcp-connection-trust.js';
 import { mcpProbeHealthJson, readMcpToolObservation } from './mcp-tool-observation.js';
 import { buildMcpPackChangeReview, type McpPackChangeSources } from './mcp-pack-change-review.js';
@@ -84,6 +85,8 @@ import {
   CONNECTION_CREDENTIAL_SAFE_STOP_TOKEN_REGEX,
   connectionCredentialRejectionCorrection,
   connectionCredentialRejectionTriage,
+  accountHandsOutKeys,
+  accountKeySource,
   isValidOAuthEndpointUrl,
   CONNECTION_INBOUND_SECRET_FIELDS,
   getMessengerVendorDeclaration,
@@ -181,6 +184,7 @@ import {
   connectionAuthSecrets,
   hideValues,
   resolveStdioMcpLaunchSpec,
+  vendorLimit,
   withStdioLaunchSecrets,
 } from '@recued/ingredients';
 import type { StdioSpawn, WsConnect } from '@recued/ingredients';
@@ -209,6 +213,7 @@ import {
 } from '@recued/ingredient-authoring';
 import type { McpPackReviewRow } from '@recued/contracts';
 import { resolveSharePointDriveId } from './sharepoint-drive-resolver.js';
+import { refusesSignIn } from './sign-in-refusal.js';
 import {
   generateConnectionSetupGuide,
   type ConnectionSetupGuideDeps,
@@ -1036,6 +1041,16 @@ const ensureProgramAuth = (
   );
 };
 
+/** D-443 — a key the account hands out itself comes from the account's own address, so nobody has to name
+ *  that address, and another one named here counts for nothing. Refuses an address that is not the service's. */
+const atAccountAddress = (where: string, kind: ConnectionKind, config: unknown, auth: unknown): unknown => {
+  if (kind !== 'api' || !isRecord(config) || !isRecord(auth) || auth.type !== 'oauth2_client_credentials') return auth;
+  try {
+    const source = accountKeySource(config.vendor, config.base_url);
+    return source === undefined ? auth : { ...auth, token_endpoint: source.token_endpoint };
+  } catch (error) { throw new RpcError('bad_request', `${where}: ${(error as Error).message}`); }
+};
+
 const ensureAuth = (where: string, auth: unknown, allowSavedAppOrigin = false): ConnectionAuth => {
   if (!isRecord(auth) || typeof auth.type !== 'string') {
     throw new RpcError(
@@ -1152,6 +1167,7 @@ const ensureAuth = (where: string, auth: unknown, allowSavedAppOrigin = false): 
       requireStringField(where, auth, 'client_id');
       requireStringField(where, auth, 'client_secret');
       requireOAuthEndpointField(where, auth, 'token_endpoint');
+      if (auth.token_header !== undefined) throw new RpcError('bad_request', `${where}: auth.token_header is set by Recued`);
       ensureOptionalTokenAuthStyleField(where, auth);
       ensureOptionalStringField(where, auth, 'scope');
       ensureOptionalStringField(where, auth, 'current_access_token');
@@ -1170,7 +1186,7 @@ const ensureAuth = (where: string, auth: unknown, allowSavedAppOrigin = false): 
       ensureOptionalStringField(where, auth, 'refresh_token');
       break;
   }
-  return auth as unknown as ConnectionAuth;
+  return currentConnectionAuth(auth as unknown as ConnectionAuth);
 };
 
 /** D-192 CORE #6 make-live — a chat-transport connection must carry a credential
@@ -1831,7 +1847,7 @@ export const handleConnectionEnroll = async (
   const saved = deps.store.get(kind, name);
   // The connection this save updates keeps what the save leaves out. One it replaces keeps nothing.
   const existing = ifNameTaken === 'replace' ? null : saved;
-  const requestedConfig = ensureConfig('collection.connection.enroll', a.config);
+  const requestedConfig = currentServiceConfig(kind, ensureConfig('collection.connection.enroll', a.config));
   const previousConfig = existing ? parseStoredConfig(existing.config_json) : undefined;
   const messengerConfig = normalizeMessengerIngressConfig(
     'collection.connection.enroll',
@@ -1843,7 +1859,7 @@ export const handleConnectionEnroll = async (
   ensureValidMatchPatterns('collection.connection.enroll', config);
   ensureValidPeerAdmission('collection.connection.enroll', config);
   assertEmailMailbox(deps, kind, subtype, config);
-  let auth = ensureAuth('collection.connection.enroll', a.auth);
+  let auth = ensureAuth('collection.connection.enroll', atAccountAddress('collection.connection.enroll', kind, config, a.auth));
   if (a.oauth_app_issuer !== undefined || a.oauth_app_id !== undefined) {
     if (kind !== 'api' || auth.type !== 'oauth2_refresh') throw new RpcError('bad_request','Saved OAuth apps can be used with API OAuth refresh connections.');
     const app = resolveConnectionOAuthApp({ store: deps.oauthAppConfig,issuer: a.oauth_app_issuer, app_id: a.oauth_app_id,
@@ -2080,9 +2096,11 @@ export const handleConnectionUpdate = async (
       'collection.connection.update: config must be an object when patched',
     );
   }
+  const editedConfig = patch.config ?? parseStoredConfig(existing.config_json);
   let auth =
     patch.auth !== undefined
-      ? ensureAuth('collection.connection.update', patch.auth, internal.allowCredentialCandidate === true && internal.managedSwitchCandidate === true)
+      ? ensureAuth('collection.connection.update', atAccountAddress('collection.connection.update', kind, editedConfig, patch.auth),
+        internal.allowCredentialCandidate === true && internal.managedSwitchCandidate === true)
       : undefined;
   ensureSigningAuthKind('collection.connection.update', kind, auth);
   ensureProgramAuth('collection.connection.update', kind, existing.subtype, auth);
@@ -2116,7 +2134,7 @@ export const handleConnectionUpdate = async (
     const normalized = normalizeMcpConnectionTrust(kind, existing.subtype, messengerConfig, existingConfig);
     ensureValidMatchPatterns('collection.connection.update', normalized);
     ensureValidPeerAdmission('collection.connection.update', normalized);
-    config_json = JSON.stringify(normalized);
+    config_json = JSON.stringify(currentServiceConfig(kind, normalized));
   }
   const finalConfig = parseStoredConfig(config_json);
   assertEmailMailbox(deps, kind, existing.subtype, finalConfig);
@@ -2124,6 +2142,8 @@ export const handleConnectionUpdate = async (
   const editedBase = patch.config !== undefined && finalConfig.base_url !== parseStoredConfig(existing.config_json).base_url;
   const destinationAuth = auth ?? (kind === 'api' && editedBase
     ? await decodeAuthFromStorage(existing.auth_ciphertext, { kind, name }, deps.getEncryptionKey) : undefined);
+  // D-443 — a key the account hands out itself: a mistyped address is refused here, not at the next run.
+  if (auth === undefined) atAccountAddress('collection.connection.update', kind, finalConfig, destinationAuth);
   if (destinationAuth?.type === 'managed_oauth') {
     let origin: string;
     try { origin = new URL(String(finalConfig.base_url ?? '')).origin; }
@@ -2737,10 +2757,14 @@ const probeConnection = async (
     extraSecrets: readonly string[] = [],
   ): string => hideValues(message, [...extraSecrets, ...connectionAuthSecrets(auth)]);
 
-  const classifyHttpReachability = (status: number): ConnectionHealth => {
-    // API probe table: 2xx/3xx => ok; 401/403 => auth_failed; any
-    // other HTTP response proves reachability, but not usable access.
-    if (status === 401 || status === 403) {
+  const classifyHttpReachability = async (
+    response: Awaited<ReturnType<HttpFetcher>> | Response,
+  ): Promise<ConnectionHealth> => {
+    // API probe table: 2xx/3xx => ok; 401/403 => auth_failed, unless the
+    // 403 reports a reached limit; any other HTTP response proves
+    // reachability, but not usable access.
+    const { status } = response;
+    if (await refusesSignIn(response, now)) {
       return healthOf('auth_failed', `http_status_${status}`);
     }
     if (status >= 200 && status < 400) return healthOf('ok');
@@ -2751,7 +2775,7 @@ const probeConnection = async (
     headers: Record<string, string>,
     body: Record<string, unknown>,
     timeoutMs = probeTimeoutMs,
-  ): Promise<{ httpStatus: number; envelope?: Record<string, unknown>; sessionId?: string }> => {
+  ): Promise<{ httpStatus: number; denied: boolean; envelope?: Record<string, unknown>; sessionId?: string }> => {
     const response = await fetchTimed(endpoint, {
       method: 'POST',
       headers,
@@ -2767,14 +2791,18 @@ const probeConnection = async (
       ? shaped.headers.get('mcp-session-id') ?? undefined
       : undefined;
     const session = minted !== undefined ? { sessionId: minted } : {};
+    // By the headers alone, as the MCP adapter does: the body is read below.
+    const denied = response.status === 401 || (response.status === 403
+      && vendorLimit(403, shaped.headers ?? new Headers(), undefined, now) === undefined);
     try {
-      if (typeof body.id !== 'number') return { httpStatus: response.status, ...session };
+      if (typeof body.id !== 'number') return { httpStatus: response.status, denied, ...session };
       const parsed = shaped.headers?.get !== undefined && typeof shaped.text === 'function'
         ? (await readMcpHttpEnvelope(response as unknown as Response, body.id)).envelope
         : await response.json();
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return {
           httpStatus: response.status,
+          denied,
           envelope: parsed as unknown as Record<string, unknown>,
           ...session,
         };
@@ -2782,7 +2810,17 @@ const probeConnection = async (
     } catch {
       // An unrecognized/empty 4xx response is the legacy-era fallback signal.
     }
-    return { httpStatus: response.status, ...session };
+    return { httpStatus: response.status, denied, ...session };
+  };
+  /** What an MCP server's refusal says of the connection: the sign-in was
+   *  refused, or a limit is reached (429, or a 403 that says so). */
+  const refusedHealth = (
+    { httpStatus, denied }: { httpStatus: number; denied: boolean },
+  ): ConnectionHealth | undefined => {
+    if (denied) return healthOf('auth_failed', `http_status_${httpStatus}`);
+    return httpStatus === 429 || httpStatus === 403
+      ? healthOf('unreachable', `http_status_${httpStatus}`)
+      : undefined;
   };
   const probeApi = async (
     auth: ConnectionAuth,
@@ -2817,8 +2855,8 @@ const probeConnection = async (
         const response = await requireManagedOAuth(deps).fetch(auth, url.toString(), {
           method: probePath === undefined ? 'HEAD' : 'GET', signal: AbortSignal.timeout(probeTimeoutMs),
         });
+        const classified = await classifyHttpReachability(response);
         await response.body?.cancel();
-        const classified = classifyHttpReachability(response.status);
         if (response.status >= 200 && response.status < 300 && probePath !== undefined) classified.access_verified_at = classified.last_probed_at;
         // A public API root cannot prove the credential or required permissions work.
         return classified.status === 'ok' && probePath === undefined
@@ -2829,7 +2867,7 @@ const probeConnection = async (
       // fallback for APIs without a declared health resource.
       if (probePath !== undefined) {
         const get = await fetchTimed(url.toString(), { method: 'GET', headers });
-        const classified = classifyHttpReachability(get.status);
+        const classified = await classifyHttpReachability(get);
         if (get.status >= 200 && get.status < 300) classified.access_verified_at = classified.last_probed_at;
         return classified;
       }
@@ -2837,9 +2875,9 @@ const probeConnection = async (
       if (head.status === 405 || head.status === 501) {
         apiAccessCheckKey = connectionApiAccessKey('GET', unsignedUrl);
         const get = await fetchTimed(url.toString(), { method: 'GET', headers });
-        return classifyHttpReachability(get.status);
+        return await classifyHttpReachability(get);
       }
-      return classifyHttpReachability(head.status);
+      return await classifyHttpReachability(head);
     } catch (err) {
       // ⛔ **D-218 — this catch did NOT redact, and had not since it was
       // written.** `last_error` is PERSISTED to `health_json` and rendered in
@@ -2995,12 +3033,8 @@ const probeConnection = async (
           _meta: modernMcpRequestMeta({ name: 'recued-connection-probe', version: '1' }),
         },
       }, remainingProbeMs());
-      if (discover.httpStatus === 401 || discover.httpStatus === 403) {
-        return healthOf('auth_failed', `http_status_${discover.httpStatus}`);
-      }
-      if (discover.httpStatus === 429) {
-        return healthOf('unreachable', 'http_status_429');
-      }
+      const discoverRefused = refusedHealth(discover);
+      if (discoverRefused !== undefined) return discoverRefused;
       if (discover.httpStatus >= 500) {
         return healthOf('unreachable', `http_status_${discover.httpStatus}`);
       }
@@ -3032,9 +3066,8 @@ const probeConnection = async (
             clientInfo,
           },
         }, remainingProbeMs());
-        if (initialize.httpStatus === 401 || initialize.httpStatus === 403) {
-          return healthOf('auth_failed', `http_status_${initialize.httpStatus}`);
-        }
+        const initializeRefused = refusedHealth(initialize);
+        if (initializeRefused !== undefined) return initializeRefused;
         const selectedLegacy = initialize.envelope?.error === undefined
           ? selectMcpLegacyInitializeVersion(initialize.envelope?.result)
           : undefined;
@@ -3101,9 +3134,8 @@ const probeConnection = async (
             ? withModernMcpRequestMeta(listParams, clientInfo)
             : listParams,
         }, remainingProbeMs());
-        if (toolsList.httpStatus === 401 || toolsList.httpStatus === 403) {
-          return healthOf('auth_failed', `http_status_${toolsList.httpStatus}`);
-        }
+        const toolsListRefused = refusedHealth(toolsList);
+        if (toolsListRefused !== undefined) return toolsListRefused;
         if (!toolsList.envelope) {
           return healthOf('unreachable', `http_status_${toolsList.httpStatus}`);
         }
@@ -3529,9 +3561,12 @@ const probeConnection = async (
                 // the provider-issued replacement rather than failing on a
                 // missing cached access token. The gate's persist callback
                 // restamps the rotated token pair in the row written below.
-                const liveAuth = await ensureFreshAuth(existing, auth);
+                // D-443 — an account that hands out its own keys proves the sign-in by handing out a new
+                // one. Its front page proves nothing: Zendesk's and Shopify's open without any key.
+                const own = auth.type === 'oauth2_client_credentials' && accountHandsOutKeys(resolveVendorFromConnection(existing));
+                const liveAuth = await ensureFreshAuth(existing, own ? { ...auth, current_access_token: undefined } : auth);
                 probedAuth = liveAuth;
-                health = await probeApi(liveAuth);
+                health = own ? healthOf('ok') : await probeApi(liveAuth);
               } catch (err) {
                 health = credentialExchangeFailureHealth(err, 'token_exchange_failed');
               }
@@ -4673,7 +4708,9 @@ export const handleConnectionRotateCredentials = async (
   }
   // Validate before constructing the candidate so malformed auth and unsafe
   // OAuth destinations fail without ever entering a network path.
-  const checkedAuth = ensureAuth(method, a.patch.auth, internal.authenticationSwitch?.direct !== undefined);
+  const editedConfig = a.patch.config ?? parseStoredConfig(deps.store.get(kind, name)?.config_json ?? '{}');
+  const checkedAuth = ensureAuth(method, atAccountAddress(method, kind, editedConfig, a.patch.auth),
+    internal.authenticationSwitch?.direct !== undefined);
   let auth = internal.authenticationSwitch?.direct && checkedAuth.type === 'oauth2_refresh'
     ? checkedAuth : credentialCandidateFromOwnerInput(checkedAuth);
   if (auth.type === 'managed_oauth' && !internal.authenticationSwitch) throw new RpcError('bad_request', 'Use managed OAuth reauthorization to replace this broker credential.');

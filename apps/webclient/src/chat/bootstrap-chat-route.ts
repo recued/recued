@@ -113,7 +113,8 @@ import {
 } from './browser-actions-switch.js';
 import { createHistoryMessageSearch, HISTORY_MESSAGE_RESULT_ATTR } from './history-message-search.js';
 import { appendHistoryHighlights } from './history-highlights.js';
-import { captureTranscriptPosition, restoreTranscriptPosition, transcriptAtBottom, type TranscriptPosition } from './transcript-position.js';
+import { captureTranscriptPosition, placeWaitingCard, restoreTranscriptPosition, transcriptAtBottom, type TranscriptPosition, type WaitingCard } from './transcript-position.js';
+import { foldedMessageBox } from '../automation/chat-flow-styles.js';
 import {
   browserVoiceCaptureFactory,
   createVoiceComposer,
@@ -158,6 +159,7 @@ import {
 } from '@recued/contracts';
 import { PRIMITIVE_STYLES } from '@recued/ui-shared/primitives';
 import { describeToolRow, planToolRows, readToolResult, type LateToolResult } from './tool-rows.js';
+import { SECRET_GONE_FROM_CHAT_LINE, SECRET_IN_CHAT_LINE } from '../recipes/secret-in-result.js';
 
 import {
   applyPlanResolution,
@@ -425,6 +427,9 @@ export const CHAT_ROUTE_PLAN_GROUP_ATTR =
   'data-recued-chat-route-plan-group';
 export const CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR =
   'data-recued-chat-route-plan-group-item';
+/** D-433 — on a line's own Yes and No, on the reply's one card: which of the two (`approve`, `cancel`). */
+export const CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR =
+  'data-recued-chat-route-plan-line-answer';
 /** Approved plans deliberately return through an editable Chat draft. The
  * continuation action fills the composer but never sends on Mary's behalf. */
 export const CHAT_ROUTE_PLAN_CONTINUE_ATTR =
@@ -785,6 +790,8 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
 const CHAT_SHELL_WORKSPACE = `[data-recued-webclient-content] > [${CHAT_ROUTE_HOST_ATTR}]`;
 const CHAT_HISTORY_BROWSE = '.chat-history-browse';
 const NARROW_CHAT_WORKSPACE = '(max-width: 820px)';
+/** A phone, upright or on its side: the conversation needs the height that the chat's head and its message box take. */
+const PHONE_CHAT = '(max-width: 520px), (max-height: 500px) and (pointer: coarse)';
 
 /** This route's OWN chrome. Exported for the style-scale ratchet, which must
  *  assert on exactly this and not on the combined `CHAT_ROUTE_STYLES` — that
@@ -2473,6 +2480,31 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
 .chat-plan-group-note {
   flex: 1 0 100%;
 }
+.chat-plan-line-answers {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+[${CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR}] {
+  min-width: 44px;
+  min-height: var(--wc-control-h, 38px);
+  border: 1px solid var(--border);
+  border-radius: var(--chat-radius-control);
+  background: var(--surface);
+  color: var(--fg);
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+[${CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR}="approve"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 650;
+}
+[${CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR}][aria-disabled] {
+  opacity: 0.55;
+  cursor: default;
+}
 [${CHAT_ROUTE_DATA_VERIFICATION_RETURN_ATTR}] {
   display: grid;
   gap: 4px;
@@ -2838,6 +2870,7 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
 [${CHAT_ROUTE_PLAN_APPROVE_ATTR}]:focus-visible,
 [${CHAT_ROUTE_PLAN_ALWAYS_ATTR}]:focus-visible,
 [${CHAT_ROUTE_PLAN_CANCEL_ATTR}]:focus-visible,
+[${CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR}]:focus-visible,
 [${CHAT_ROUTE_PLAN_CONTINUE_ATTR}]:focus-visible,
 [${CHAT_ROUTE_PLAN_RETRY_ATTR}]:focus-visible,
 [${CHAT_ROUTE_PLAN_RELATED_ATTR}]:focus-visible {
@@ -2926,6 +2959,7 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
     flex: 1 1 auto;
     min-height: 44px;
   }
+  [${CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR}],
   [${CHAT_ROUTE_PLAN_CONTEXT_CLEAR_ATTR}],
   [${CHAT_ROUTE_DATA_DIAGNOSIS_CONTEXT_CLEAR_ATTR}] {
     min-height: 44px;
@@ -3183,6 +3217,24 @@ button.chat-composer-attachment-name, .chat-message-file-preview {
     min-height: 44px;
   }
   [data-chat-attach-menu]:not([hidden]) { left: 0; right: auto; }
+}
+@media ${PHONE_CHAT} {
+  /* The message box is one line until it is opened. ⛔ That this chat acts in the browser without asking stays in sight. */
+  ${foldedMessageBox(`[${CHAT_ROUTE_THREAD_ATTR}]`)}
+  [${CHAT_ROUTE_THREAD_ATTR}] [data-flow-quiet=true] .chat-browser-actions:not(:has([aria-pressed="true"])) { display: none; }
+  /* The chat's name and its buttons are one row, which wraps only when their words do not fit, as with large text. */
+  [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header { padding-block: 4px; }
+  [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-title { flex-basis: 2.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header > .wc-button { padding-inline: 9px; }
+  [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-header > [data-prompt-schedules] { flex-basis: auto; }
+  [${CHAT_ROUTE_HOST_ATTR}] [data-prompt-schedule-compact]:not([open]) > summary {
+    position: relative; display: flex; align-items: center; justify-content: center; gap: 4px;
+    min-width: 44px; min-height: 44px; padding: 0;
+  }
+  [${CHAT_ROUTE_HOST_ATTR}] [data-prompt-schedule-compact]:not([open]) > summary::-webkit-details-marker { display: none; }
+  [${CHAT_ROUTE_HOST_ATTR}] [data-prompt-schedule-compact]:not([open]) > summary > svg { display: block; }
+  [${CHAT_ROUTE_HOST_ATTR}] [data-prompt-schedule-compact]:not([open]) > summary > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  [${CHAT_ROUTE_HOST_ATTR}] [data-prompt-schedule-compact]:not([open]) > summary[data-count]:not([data-count=""])::after { content: attr(data-count); }
 }
 `;
 
@@ -3913,6 +3965,11 @@ const PLAN_GROUP_ITEM_MARKS: Readonly<Record<PlanGroupItemStatus, string>> = {
 const PLAN_GROUP_ITEM_WORDS: Readonly<Record<PlanGroupItemStatus, string>> = {
   proposed: 'waiting', completed: 'done', cancelled: 'not done', running: 'running', failed: 'not sure it finished',
 };
+/** D-433 — how an answered line of a reply's card went. ⛔ Never "cancelled": the line may read "Cancel a calendar event". */
+const planLineWent = (card: PlanApprovalCard, status: PlanGroupItemStatus): string => {
+  if (status !== 'cancelled') return PLAN_GROUP_ITEM_WORDS[status];
+  return card.withdrawn !== undefined ? 'withdrawn' : card.replaced === true ? 'replaced' : card.lapsed === true ? 'expired' : 'you said no';
+};
 /** How many writes of a group its card lists before "Show all". */
 const PLAN_GROUP_SHOWN = 5;
 
@@ -3935,6 +3992,8 @@ const planGroupHint = (cards: readonly PlanApprovalCard[], statuses: readonly Pl
   }
   if (statuses.some((status) => status === 'running')) return 'Chat is doing exactly what you said yes to.';
   if (statuses.every((status) => status === 'completed')) return 'They are done. You do not need to do anything else.';
+  // D-433 — each line of a reply's card has its own answer.
+  if (!statuses.includes('failed')) return 'What you said yes to is done. Nothing else ran.';
   return 'Recued is not sure every one finished. Your yes was used. Check the other side for each one not marked done '
     + 'before you try again.';
 };
@@ -4377,6 +4436,18 @@ export const bootstrapChatRoute = (
   let composerDraftOwner: { sessionId: string | null; discarded: boolean; readOnly?: boolean; revisionOfPlanId?: string } = {
     sessionId: opts.initialSessionId?.trim() || null, discarded: false,
   };
+  /** The draft whose message box was opened where it folds to one line. Any other chat's is folded. */
+  let boxOpenFor: typeof composerDraftOwner | null = null;
+  /** Open the message box, or fold it to one line. A reader at the latest message stays there. */
+  const setBoxOpen = (box: HTMLElement, open: boolean): void => {
+    const scroller = routeRoot.querySelector?.<HTMLElement>(`[${CHAT_ROUTE_MESSAGES_ATTR}]`);
+    const height = scroller != null && transcriptAtBottom(scroller) ? scroller.clientHeight : undefined;
+    boxOpenFor = open ? composerDraftOwner : null;
+    box.setAttribute('data-flow-quiet', String(!open));
+    if (scroller != null && height !== undefined && scroller.clientHeight !== height) scroller.scrollTop = scroller.scrollHeight;
+  };
+  /** The approval a phone shows in the open chat. */
+  let waitingCard: WaitingCard | null = null;
   // DOM nodes change on every full render. Owners and row ids survive it;
   // weak keys do not keep the replaced buttons alive.
   const attachmentControlOwners = new WeakMap<HTMLElement, typeof composerDraftOwner>();
@@ -4403,6 +4474,10 @@ export const bootstrapChatRoute = (
   let mobileHistoryOpen = false;
   let historyFiltersOpen = false;
   const narrowHistory = doc.defaultView?.matchMedia?.(NARROW_CHAT_WORKSPACE);
+  const phoneChat = doc.defaultView?.matchMedia?.(PHONE_CHAT);
+  const touch = doc.defaultView?.matchMedia?.('(pointer: coarse)');
+  /** Its keyboard comes up over the page. A narrow window with a keyboard of its own keeps the cursor where it is. */
+  const keyboardOnScreen = (): boolean => phoneChat?.matches === true && touch?.matches === true;
   const historyPanelId = `recued-chat-history-${crypto.randomUUID()}`;
   let pendingRecoveryDraft =
     opts.initialRecoveryDraft !== undefined
@@ -4775,7 +4850,9 @@ export const bootstrapChatRoute = (
       // the answer landed, 3-5 s later. The snapshot that shows the turn
       // running opens it instead. `beginInFlightTurn` ignores a turn already
       // answered, so a stale snapshot cannot raise one that never resolves.
-      if (turn.status === 'running' && state.thread.session?.id === session) {
+      // ⛔ Nor for a quiet one (D-433): it ends without an answer, so its
+      // bubble stayed below the card, one more after each line answered alone.
+      if (turn.status === 'running' && turn.quiet !== true && state.thread.session?.id === session) {
         const thread = beginInFlightTurn(state.thread, turn.turn_id);
         if (thread !== state.thread) {
           state = { ...state, thread };
@@ -5734,6 +5811,11 @@ export const bootstrapChatRoute = (
     message.scrollIntoView?.({ block: 'center' });
   };
 
+  /** A change's line on the card of several it is on. */
+  const planLineElement = (planId: string): HTMLElement | undefined =>
+    Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`[${CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR}]`) ?? [])
+      .find((candidate) => candidate.getAttribute(CHAT_ROUTE_PLAN_GROUP_ITEM_ATTR) === planId);
+
   const planCardElement = (planId: string): HTMLElement | undefined => {
     const queryable = routeRoot as unknown as {
       querySelectorAll?: (
@@ -5747,11 +5829,17 @@ export const bootstrapChatRoute = (
     );
   };
 
+  /** In the middle of the view, or from its top where a phone has no room for all of it. */
+  const showPlanCard = (card: HTMLElement): void => {
+    const view = phoneChat?.matches ? card.closest?.(`[${CHAT_ROUTE_MESSAGES_ATTR}]`) : null;
+    card.scrollIntoView?.({ block: view != null && card.offsetHeight > view.clientHeight ? 'start' : 'center' });
+  };
+
   const focusPlanCard = (planId: string): void => {
-    const card = planCardElement(planId);
+    const card = planCardElement(planId) ?? planLineElement(planId);
     if (card === undefined) return;
     card.focus?.({ preventScroll: true });
-    card.scrollIntoView?.({ block: 'center' });
+    showPlanCard(card);
   };
 
   /** A cross-surface handoff focuses the safest available non-mutating next
@@ -5770,7 +5858,7 @@ export const bootstrapChatRoute = (
     if (
       verificationReturn?.getAttribute('data-run-match') === 'mismatched'
     ) {
-      card.scrollIntoView?.({ block: 'center' });
+      showPlanCard(card);
       card.focus?.({ preventScroll: true });
       return;
     }
@@ -5787,7 +5875,7 @@ export const bootstrapChatRoute = (
         return (candidate as HTMLElement & { disabled?: boolean }).disabled
           !== true;
       }) ?? null;
-    card.scrollIntoView?.({ block: 'center' });
+    showPlanCard(card);
     if (control !== null) {
       control.focus?.({ preventScroll: true });
       return;
@@ -6049,6 +6137,11 @@ export const bootstrapChatRoute = (
     summary.textContent = `What ${callName(late)} returned`;
     block.appendChild(summary);
     const readable = readToolResult(late.text);
+    if (readable.secret !== undefined) {
+      const line = doc.createElement('p');
+      line.textContent = readable.secret === 'shown' ? SECRET_IN_CHAT_LINE : SECRET_GONE_FROM_CHAT_LINE;
+      block.appendChild(line);
+    }
     if (readable.summary.length > 0) {
       const list = doc.createElement('dl');
       for (const field of readable.summary) {
@@ -6339,6 +6432,8 @@ export const bootstrapChatRoute = (
   const focusPlanResolutionTarget = (
     planId: string,
     attemptedAction: PlanAction,
+    /** D-433 — the answer was for all that wait on its card. */
+    all = false,
   ): void => {
     const queryable = routeRoot as unknown as {
       querySelectorAll?: (
@@ -6350,14 +6445,22 @@ export const bootstrapChatRoute = (
     ).find(
       (candidate) => candidate.getAttribute('data-plan-id') === planId,
     );
-    if (card === undefined) return;
     const plan = state.thread.plan_cards.find(
       (candidate) => candidate.plan_id === planId,
     );
+    // D-433 — a line of a card, answered on its own: its pressed button while it is drawn, then the line.
+    const line = all || plan?.card === undefined ? undefined : planLineElement(planId);
+    if (line !== undefined) {
+      const pressed = Array.from(line.querySelectorAll<HTMLElement>(`[${CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR}]`))
+        .find((candidate) => candidate.getAttribute(CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR) === attemptedAction);
+      (pressed ?? line).focus?.({ preventScroll: true });
+      return;
+    }
+    if (card === undefined) return;
     const controlAttr =
-      plan?.status === 'approved'
+      plan?.status === 'approved' && !all
         ? CHAT_ROUTE_PLAN_CONTINUE_ATTR
-        : plan?.status === 'proposed'
+        : plan?.status === 'proposed' || all
           ? attemptedAction === 'approve'
             ? CHAT_ROUTE_PLAN_APPROVE_ATTR
             : attemptedAction === 'always'
@@ -6426,14 +6529,20 @@ export const bootstrapChatRoute = (
   const resolvePlan = async (
     plan_id: string,
     action: PlanAction,
+    /** D-433 — the lines of its card this answers, as they were drawn. */
+    lines?: readonly string[],
   ): Promise<void> => {
-    if (pendingPlanActions.has(plan_id)) return;
+    const pendingKey = lines === undefined ? plan_id : planCardKey(plan_id);
+    if (pendingPlanActions.has(pendingKey)) return;
     if (action !== 'always') armedAlwaysPlans.delete(plan_id);
     // D-336 slice E — a held save's relationship and summary, as its card shows them, are
     // part of approving it. Left as proposed, nothing is sent and the save runs as the agent
     // wrote it.
     const card = state.thread.plan_cards.find((candidate) => candidate.plan_id === plan_id);
-    const claimDraft = action !== 'cancel' && card !== undefined && planClaimEditable(card)
+    // ⛔ D-433 — not on a card of several: it shows no field to change, so a change typed before the others joined it would
+    // run unseen.
+    const alone = card !== undefined && (card.card === undefined || planGroupOf(card) === undefined);
+    const claimDraft = action !== 'cancel' && alone && planClaimEditable(card)
       ? planClaimDrafts.get(plan_id) : undefined;
     const edit = claimDraft === undefined ? undefined : planClaimEdit(claimDraft);
     if (claimDraft !== undefined) {
@@ -6446,7 +6555,7 @@ export const bootstrapChatRoute = (
       }
     }
     // D-410 slice 4a, part 2 — and an AI automation's reply as its card shows it, the same way.
-    const replyDraft = action !== 'cancel' && card !== undefined && planReplyEditable(card)
+    const replyDraft = action !== 'cancel' && alone && planReplyEditable(card)
       ? planReplyDrafts.get(plan_id) : undefined;
     const replyEdit = replyDraft === undefined ? undefined : planReplyEdit(replyDraft);
     if (replyDraft !== undefined) {
@@ -6460,9 +6569,9 @@ export const bootstrapChatRoute = (
     }
     const edited = edit !== undefined && !('error' in edit) ? edit
       : replyEdit !== undefined && !('error' in replyEdit) ? replyEdit : undefined;
-    pendingPlanActions.set(plan_id, action);
+    pendingPlanActions.set(pendingKey, action);
     render();
-    focusPlanResolutionTarget(plan_id, action);
+    focusPlanResolutionTarget(plan_id, action, lines !== undefined);
     try {
       const { plan } = await sendAnswer(plan_id, () => opts.conn(
         action === 'cancel' ? 'chat.plan.cancel' : 'chat.plan.approve',
@@ -6470,6 +6579,7 @@ export const bootstrapChatRoute = (
           plan_id,
           ...(edited !== undefined ? { edited_args: edited } : {}),
           ...(action === 'always' ? { always_allow: true as const } : {}),
+          ...(lines !== undefined ? { card_plan_ids: lines } : {}),
         },
       ));
       if (disposed) return;
@@ -6496,19 +6606,19 @@ export const bootstrapChatRoute = (
         state = { ...state, error: classified };
       }
     } finally {
-      pendingPlanActions.delete(plan_id);
+      pendingPlanActions.delete(pendingKey);
       if (!disposed) {
         render();
-        focusPlanResolutionTarget(plan_id, action);
+        focusPlanResolutionTarget(plan_id, action, lines !== undefined);
       }
     }
   };
 
-  const answerAlways = (plan_id: string): void => {
-    if (armedAlwaysPlans.has(plan_id)) { void resolvePlan(plan_id, 'always'); return; }
+  const answerAlways = (plan_id: string, lines?: readonly string[]): void => {
+    if (armedAlwaysPlans.has(plan_id)) { void resolvePlan(plan_id, 'always', lines); return; }
     armedAlwaysPlans.add(plan_id);
     render();
-    focusPlanResolutionTarget(plan_id, 'always');
+    focusPlanResolutionTarget(plan_id, 'always', lines !== undefined);
   };
 
   /** Save an owner-confirmed safe-check closure and apply the authoritative
@@ -7425,10 +7535,13 @@ export const bootstrapChatRoute = (
   /** D-177 §N.15.9 — the cards of a round's group, in the thread's order, while there are two or
    *  more (one alone is its own card). */
   const planGroupOf = (card: PlanApprovalCard): readonly PlanApprovalCard[] | undefined => {
-    if (card.group === undefined) return undefined;
-    const members = state.thread.plan_cards.filter((candidate) => candidate.group === card.group);
+    if (card.group === undefined && card.card === undefined) return undefined;
+    const members = state.thread.plan_cards.filter((candidate) => candidate.group === card.group && candidate.card === card.card);
     return members.length > 1 ? members : undefined;
   };
+  /** D-433 — what an answer to all that wait on a card is known by while it is on its way; each line's own, by its plan. */
+  const planCardKey = (plan_id: string): string =>
+    state.thread.plan_cards.find((candidate) => candidate.plan_id === plan_id)?.card ?? plan_id;
 
   /** D-177 §N.15.9 — the one card of a round's held writes of one kind, asked once (Q7): it lists
    *  each write and offers one answer for them all, given through its first write's plan, which the
@@ -7436,24 +7549,41 @@ export const bootstrapChatRoute = (
    *  change before approving is not offered here, as on any approval of several. ⚠ Its words are
    *  the single card's, said of all of them ("Needs a look", "Say yes to all 3"): the owner reads
    *  one approval the same way wherever it shows, and the count says it is several (owner,
-   *  2026-11-10). */
+   *  2026-11-10).
+   *
+   *  D-433 — a reply's card is the same one, of any kinds: each line has its own Yes and No, names its kind where they
+   *  differ, and is never folded away; the buttons below answer all that still wait. */
   const renderPlanGroupCard = (host: HTMLElement, cards: readonly PlanApprovalCard[]): void => {
     const lead = cards[0]!;
     const count = cards.length;
+    const byLine = lead.card !== undefined;
+    const titles = cards.map((card) => planActionTitle(card.tool, card.args, card.value_labels));
+    const mixed = byLine && titles.some((title) => title !== titles[0]);
     // 2026-12-16 (D-342 §81) — with its names, as the single card's: a group of milestones' endings reads as theirs.
     // 2026-12-23 — and true of each of them: a weekly class with a visit to the dentist is "Add a calendar event".
     const known = cards.filter((card) => card.payload_available !== false);
-    const together = tier1CallsDetails(known.map((card) => ({ tool: card.tool, args: planArgsOf(card), labels: card.value_labels, conflicts: card.memory_conflicts })));
-    const actionTitle = together.title ?? planActionTitle(lead.tool, lead.args, lead.value_labels);
-    const words = cards.map((card) => card.payload_available === false ? { line: 'Recued cannot show this one', rest: [] }
-      : planGroupItemWords(card, together.each[known.indexOf(card)]!));
+    const calls = known.map((card) => ({ tool: card.tool, args: planArgsOf(card), labels: card.value_labels, conflicts: card.memory_conflicts }));
+    const together = mixed
+      ? { title: `${String(count)} changes`, each: calls.map((call) => tier1CallDetails(call.tool, call.args, call.labels, call.conflicts)) }
+      : tier1CallsDetails(calls);
+    const actionTitle = together.title ?? titles[0]!;
+    const words = cards.map((card, index): CalendarWriteLine => {
+      if (card.payload_available === false) return { line: 'Recued cannot show this one', rest: [] };
+      const said = planGroupItemWords(card, together.each[known.indexOf(card)]!);
+      return mixed ? { line: titles[index]!, rest: [said.line, ...said.rest] } : said;
+    });
     // What every one of them carries alike is said once, above the list: the new room, "New status: cancelled".
-    const alike = words[0]!.rest.filter((part) => words.every(({ rest }) => rest.includes(part)));
+    const alike = mixed ? [] : words[0]!.rest.filter((part) => words.every(({ rest }) => rest.includes(part)));
     const statuses = cards.map(planGroupItemStatus);
-    const waiting = statuses.every((status) => status === 'proposed');
+    const waiting = byLine ? statuses.includes('proposed') : statuses.every((status) => status === 'proposed');
+    const unanswered = statuses.filter((status) => status === 'proposed').length;
+    // What the buttons below answer: a line whose own answer is on its way is no longer theirs, and a yes takes no line that
+    // cannot be shown.
+    const open = byLine ? cards.filter((card) => card.status === 'proposed' && !pendingPlanActions.has(card.plan_id)) : cards;
+    const allowed = byLine ? open.filter((card) => card.payload_available !== false) : cards;
     const none = statuses.every((status) => status === 'cancelled');
     const done = statuses.filter((status) => status === 'completed').length;
-    const unavailable = cards.some((card) => card.payload_available === false);
+    const unavailable = !byLine && cards.some((card) => card.payload_available === false);
     const el = doc.createElement('div');
     el.setAttribute(CHAT_ROUTE_PLAN_CARD_ATTR, '');
     el.setAttribute(CHAT_ROUTE_PLAN_GROUP_ATTR, String(count));
@@ -7467,9 +7597,10 @@ export const bootstrapChatRoute = (
         ? withdrawn !== undefined ? 'Withdrawn' : cards.every((card) => card.lapsed === true) ? 'Expired' : 'Cancelled'
         : done === count
           ? 'Completed'
-          : statuses.some((status) => status === 'running') ? 'Running' : 'Check what happened';
+          : statuses.some((status) => status === 'running') ? 'Running' : statuses.includes('failed') ? 'Check what happened' : 'Completed';
     const scopeText = waiting
-      ? `One yes for all ${String(count)}`
+      ? unanswered < count ? `${String(unanswered)} of ${String(count)} still to answer`
+        : byLine ? `One yes for all ${String(count)}, or each on its own` : `One yes for all ${String(count)}`
       : none
         ? withdrawn !== undefined ? PLAN_WITHDRAWN_WORDS[withdrawn].scope
           : cards.every((card) => card.lapsed === true) ? 'No one answered in time' : 'You gave no permission'
@@ -7477,7 +7608,7 @@ export const bootstrapChatRoute = (
     el.setAttribute('role', 'group');
     el.setAttribute('aria-label', `${statusLabel}: ${actionTitle}, ${scopeText}`);
     el.setAttribute('tabindex', '-1');
-    const pendingAction = pendingPlanActions.get(lead.plan_id);
+    const pendingAction = pendingPlanActions.get(planCardKey(lead.plan_id));
     if (pendingAction !== undefined) el.setAttribute('aria-busy', 'true');
 
     const header = doc.createElement('div');
@@ -7500,10 +7631,14 @@ export const bootstrapChatRoute = (
     el.appendChild(header);
     const hint = doc.createElement('p');
     hint.className = 'chat-plan-card-hint';
-    hint.textContent = planGroupHint(cards, statuses);
+    hint.textContent = byLine && waiting
+      ? `${unanswered > 1 ? 'Answer each one, or all of them at once below.' : 'One still waits for your answer.'} A yes does it now, once, with `
+        + 'exactly these details. You can also answer from your phone or your messages.'
+      : planGroupHint(cards, statuses);
     el.appendChild(hint);
 
-    for (const { label, value } of gatheredEmpties(cards.map(planEmpties))) {
+    // On a reply's card, what a change empties stands on its own line.
+    for (const { label, value } of byLine ? [] : gatheredEmpties(cards.map(planEmpties))) {
       const line = doc.createElement('p');
       line.className = 'chat-plan-card-hint';
       line.textContent = `${label}: ${value}`;
@@ -7537,7 +7672,11 @@ export const bootstrapChatRoute = (
       // 2026-12-23 — what is on the calendar already at this event's time, while it can still be answered.
       const sameTime = itemStatus !== 'proposed' || card.payload_available === false ? undefined
         : planDetailEntries(card.tool, card.args, card.value_labels).find(([label]) => label === SAME_TIME_ROW)?.[1];
-      for (const beneath of [rest.filter((part) => !alike.includes(part)).join(' · '), sameTime === undefined ? '' : `${SAME_TIME_ROW}: ${sameTime}`]) {
+      const empties = byLine ? planEmpties(card).map(({ label, value }) => `${label}: ${value}`) : [];
+      // Why it was not done stands in the place of "not sure it finished".
+      const failed = byLine && itemStatus === 'failed' && card.execution !== undefined ? planExecutionDetail(card.execution) : '';
+      for (const beneath of [rest.filter((part) => !alike.includes(part)).join(' · '), sameTime === undefined ? '' : `${SAME_TIME_ROW}: ${sameTime}`,
+        ...empties, failed]) {
         if (beneath === '') continue;
         const note = doc.createElement('span');
         note.className = 'chat-plan-group-note';
@@ -7547,11 +7686,11 @@ export const bootstrapChatRoute = (
       // How it went and its run, which stay together on a narrow screen.
       const ended = doc.createElement('span');
       ended.className = 'chat-plan-group-ended';
-      if (itemStatus !== 'proposed') {
+      if (itemStatus !== 'proposed' && failed === '') {
         // For a screen reader, the word the mark stands for.
         const said = doc.createElement('span');
         said.className = 'chat-plan-group-said';
-        said.textContent = `(${PLAN_GROUP_ITEM_WORDS[itemStatus]})`;
+        said.textContent = `(${byLine ? planLineWent(card, itemStatus) : PLAN_GROUP_ITEM_WORDS[itemStatus]})`;
         ended.appendChild(said);
       }
       const runId = card.execution === undefined ? undefined : planExecutionRunId(card.execution);
@@ -7570,14 +7709,38 @@ export const bootstrapChatRoute = (
         ended.appendChild(runLink);
       }
       if (ended.children.length > 0) body.appendChild(ended);
+      if (byLine) item.setAttribute('tabindex', '-1');
+      if (byLine && itemStatus === 'proposed') item.appendChild(lineAnswers(card, [line, ...rest].join(', ')));
       return item;
+    };
+    /** D-433 — a line's own Yes and No. While its answer is on its way, or one to all of them is, neither is pressed twice. */
+    const lineAnswers = (card: PlanApprovalCard, said: string): HTMLElement => {
+      const answers = doc.createElement('span');
+      answers.className = 'chat-plan-line-answers';
+      const busy = (): boolean => pendingPlanActions.has(card.plan_id) || pendingPlanActions.has(planCardKey(card.plan_id));
+      for (const [action, label] of [['approve', 'Yes'], ['cancel', 'No']] as const) {
+        const control = doc.createElement('button');
+        control.type = 'button';
+        control.setAttribute(CHAT_ROUTE_PLAN_LINE_ANSWER_ATTR, action);
+        control.setAttribute('aria-label', `${label}: ${said}`);
+        control.textContent = label;
+        control.disabled = action === 'approve' && card.payload_available === false;
+        if (control.disabled || busy()) control.setAttribute('aria-disabled', 'true');
+        if (pendingPlanActions.get(card.plan_id) === action) control.setAttribute('aria-busy', 'true');
+        control.addEventListener('click', (event) => {
+          if (busy() || control.disabled || !answerClickCounts(card.plan_id, event)) return;
+          void resolvePlan(card.plan_id, action);
+        });
+        answers.appendChild(control);
+      }
+      return answers;
     };
     const list = doc.createElement('ul');
     list.className = 'chat-plan-group-items';
     list.setAttribute('aria-label', 'What it covers');
-    cards.slice(0, PLAN_GROUP_SHOWN).forEach((_card, index) => list.appendChild(row(index)));
+    cards.slice(0, byLine ? count : PLAN_GROUP_SHOWN).forEach((_card, index) => list.appendChild(row(index)));
     el.appendChild(list);
-    if (count > PLAN_GROUP_SHOWN) {
+    if (!byLine && count > PLAN_GROUP_SHOWN) {
       const rest = doc.createElement('details');
       rest.className = 'chat-plan-card-technical';
       const restSummary = doc.createElement('summary');
@@ -7590,7 +7753,8 @@ export const bootstrapChatRoute = (
       el.appendChild(rest);
     }
 
-    if (waiting) {
+    // One line left has its own Yes and No.
+    if (waiting && open.length > 1) {
       const actions = doc.createElement('div');
       actions.className = 'chat-plan-card-actions';
       const busy = pendingAction !== undefined;
@@ -7603,24 +7767,31 @@ export const bootstrapChatRoute = (
         if (busy || disabled) control.setAttribute('aria-disabled', 'true');
         if (pendingAction === action) control.setAttribute('aria-busy', 'true');
         control.addEventListener('click', (event) => {
-          if (pendingPlanActions.has(lead.plan_id) || disabled || !answerClickCounts(lead.plan_id, event)) return;
-          if (action === 'always') answerAlways(lead.plan_id);
-          else void resolvePlan(lead.plan_id, action);
+          if (pendingPlanActions.has(planCardKey(lead.plan_id)) || disabled || !answerClickCounts(lead.plan_id, event)) return;
+          const lines = !byLine ? undefined : (action === 'cancel' ? open : allowed).map((card) => card.plan_id);
+          if (action === 'always') answerAlways(lead.plan_id, lines);
+          else void resolvePlan(lead.plan_id, action, lines);
         });
         return control;
       };
+      const which = (some: readonly PlanApprovalCard[]): string => some.length === count ? 'all' : 'the other';
+      // Offered on a reply's card where it means the same for each line.
+      const offer = !byLine || (!mixed && allowed.every((card) => card.always_allow_note === allowed[0]?.always_allow_note)) ? allowed[0] : undefined;
       const armed = armedAlwaysPlans.has(lead.plan_id) && !unavailable;
-      actions.appendChild(button(CHAT_ROUTE_PLAN_APPROVE_ATTR,
-        pendingAction === 'approve' ? 'Approving…' : `Say yes to all ${String(count)}`, 'approve', unavailable));
-      if (lead.held === true && lead.always_allow !== undefined) {
+      if (allowed.length > 1) {
+        actions.appendChild(button(CHAT_ROUTE_PLAN_APPROVE_ATTR,
+          pendingAction === 'approve' ? 'Approving…' : `Say yes to ${which(allowed)} ${String(allowed.length)}`, 'approve', unavailable));
+      }
+      if (offer?.held === true && offer.always_allow !== undefined) {
         const always = button(CHAT_ROUTE_PLAN_ALWAYS_ATTR,
-          pendingAction === 'always' ? 'Allowing…' : armed ? askConfirmLabel(lead.always_allow) : lead.always_allow, 'always', unavailable);
-        always.setAttribute(ASKS_AGAIN_ATTR, askConfirmLabel(lead.always_allow));
+          pendingAction === 'always' ? 'Allowing…' : armed ? askConfirmLabel(offer.always_allow) : offer.always_allow, 'always', unavailable);
+        always.setAttribute(ASKS_AGAIN_ATTR, askConfirmLabel(offer.always_allow));
         if (armed) always.setAttribute(CHAT_ROUTE_PLAN_ALWAYS_CONFIRM_ATTR, '');
         actions.appendChild(always);
       }
       actions.appendChild(button(CHAT_ROUTE_PLAN_CANCEL_ATTR,
-        pendingAction === 'cancel' ? 'Cancelling…' : 'Don’t approve', 'cancel', false));
+        pendingAction === 'cancel' ? 'Cancelling…' : !byLine ? 'Don’t approve' : open.length === count ? 'No to all' : `No to the other ${String(open.length)}`,
+        'cancel', false));
       const note = doc.createElement('span');
       note.className = 'chat-plan-card-action-note';
       if (pendingAction !== undefined || armed) {
@@ -7633,7 +7804,7 @@ export const bootstrapChatRoute = (
           ? 'Saving your yes…'
           : pendingAction === 'cancel'
             ? 'Cancelling…'
-            : lead.always_allow !== undefined ? alwaysNote(armed, lead.always_allow_note) : '';
+            : offer?.always_allow !== undefined ? alwaysNote(armed, offer.always_allow_note) : '';
       if (note.textContent !== '') actions.appendChild(note);
       el.appendChild(actions);
     }
@@ -10348,10 +10519,15 @@ export const bootstrapChatRoute = (
       tools.type = 'button';
       tools.className = 'chat-flow-write';
       tools.textContent = 'Chat tools';
-      tools.onclick = () => focusComposer();
-      input.addEventListener('focus', () => composer.setAttribute('data-flow-quiet', 'false'));
+      tools.onclick = () => {
+        // The keyboard would come up over the tools.
+        if (!keyboardOnScreen()) { focusComposer(); return; }
+        setBoxOpen(composer, true);
+        toolbar.querySelector<HTMLElement>('select, button, summary')?.focus({ preventScroll: true });
+      };
+      input.addEventListener('focus', () => setBoxOpen(composer, true));
       inputRow.appendChild(tools);
-      composer.setAttribute('data-flow-quiet', 'true');
+      composer.setAttribute('data-flow-quiet', String(boxOpenFor !== composerDraftOwner));
     }
     composer.appendChild(inputRow);
     if (composerDraftOwner.readOnly === true) {
@@ -12398,6 +12574,13 @@ export const bootstrapChatRoute = (
         }
       }
       thread.appendChild(messages);
+      // Reading on folds an empty box again. A scroll never ends as a tap, so no button moves under a finger.
+      for (const moved of ['touchmove', 'wheel']) {
+        messages.addEventListener(moved, () => {
+          const box = thread.querySelector<HTMLElement>('[data-flow-quiet="false"]');
+          if (box !== null && !composerDraft && !composerHasFocus()) setBoxOpen(box, false);
+        }, { passive: true });
+      }
       // UX-review flow-09 — cold-start nudge, docked above the composer.
       if (aiNotice !== null) thread.appendChild(aiNotice);
       if (mailNotice !== null) thread.appendChild(mailNotice);
@@ -12426,6 +12609,7 @@ export const bootstrapChatRoute = (
         // follow intent when it first appears, under either ack/event order.
         scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       }
+      if (phoneChat?.matches) waitingCard = placeWaitingCard(scroller, waitingCard);
       followFirstTranscriptFor = null;
       const updateLatest = (acknowledge = true): void => {
         if (!scroller.isConnected || state.thread.session?.id !== sessionId) return;
@@ -12615,6 +12799,7 @@ export const bootstrapChatRoute = (
         scroller.scrollHeight,
         scroller.clientHeight,
       );
+      if (phoneChat?.matches) waitingCard = placeWaitingCard(scroller, waitingCard);
     }
     return true;
   };
@@ -14684,6 +14869,9 @@ export const bootstrapChatRoute = (
     );
     const composerOwnedFocus = fromComposer || activeBeforeSend === composerInputBeforeSend
       || activeBeforeSend === sendButtonBeforeSend;
+    // On a phone the keyboard goes with the message and the box folds: the answer, and what it asks, have the screen.
+    const putsBoxAway = composerOwnedFocus && keyboardOnScreen();
+    if (putsBoxAway) { boxOpenFor = null; activeBeforeSend?.blur?.(); }
     // A send click adopts even an auto-seeded prompt as the owner's work. If
     // transport fails, the retained draft must be protected on navigation.
     composerDraftProtected = true;
@@ -14727,7 +14915,7 @@ export const bootstrapChatRoute = (
     if (transcriptAtSend != null && typeof transcriptAtSend.scrollHeight === 'number') {
       transcriptAtSend.scrollTop = transcriptAtSend.scrollHeight;
     }
-    if (composerOwnedFocus) {
+    if (composerOwnedFocus && !putsBoxAway) {
       if (selectedRecordsAtSend.length && recordChecks) {
         routeRoot.querySelector<HTMLTextAreaElement>(`[${CHAT_ROUTE_INPUT_ATTR}]`)?.focus({ preventScroll: true });
         recordChecks.restoreDraft(recordDraftAtSend);
@@ -14864,7 +15052,8 @@ export const bootstrapChatRoute = (
           const checked = await recordChecks.checkAll(selectedRecordsAtSend);
           if (!checked.current) throw recordCheckBlocked;
           if (checked.issues.length) {
-            if (recordChecks.ownsFocus()) recordIssueFocus = checked.owner;
+            const nowhere = putsBoxAway && (doc.activeElement ?? doc.body) === doc.body;
+            if (nowhere || recordChecks.ownsFocus()) recordIssueFocus = checked.owner;
             throw recordCheckBlocked;
           }
         }

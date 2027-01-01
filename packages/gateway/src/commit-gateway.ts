@@ -34,6 +34,8 @@
  */
 
 import {
+  answerWithoutSecrets,
+  callWithoutSecrets,
   heldArgsPreview,
   MAX_DISPATCH_DEPTH,
   browserActCallUploads,
@@ -797,7 +799,7 @@ const mintUuid = (prefix: string): string => {
  *  uncertain-delivery path that surfaces a generic error instead would
  *  be mis-recorded as `'failed'`, and the boot sweep would not flag it.
  *  Every other thrown error is a confirmed failure → `'failed'`. */
-const isInDoubtError = (err: unknown): boolean =>
+export const isInDoubtError = (err: unknown): boolean =>
   err !== null
   && typeof err === 'object'
   && (err as { code?: unknown }).code === 'ACTION_DELIVERY_UNCERTAIN';
@@ -890,10 +892,13 @@ const sanitizeCommitOutput = (
 /** Commit evidence is best-effort and must never reverse the observed outcome
  * of an operation whose side effect already returned successfully. If a
  * pathological proxy/getter cannot be inspected safely, omit the output
- * wholesale; retaining an uninspected value could retain a temp path. */
-const projectCommitOutput = (value: unknown): unknown => {
+ * wholesale; retaining an uninspected value could retain a temp path.
+ *
+ * D-443 (2026-12-31) — and without the passwords and keys in it, by the rule that approvals have. A run's commits stay as long
+ * as the run does, and nobody reads such a value here again: an undo takes the new record's ID alone (`extractCreatedRecordId`). */
+const projectCommitOutput = (value: unknown, action: string): unknown => {
   try {
-    return sanitizeCommitOutput(value);
+    return answerWithoutSecrets(sanitizeCommitOutput(value), action);
   } catch {
     return { omitted: true, reason: 'commit_output_sanitization_failed' };
   }
@@ -1743,6 +1748,8 @@ export const wrapWithCommitGateway = (
     }
 
     const commit_id = reviewed?.commit_id ?? genCommitId();
+    // D-443 — the action by its whole id, for what the log hides of it (`projectCommitOutput`).
+    const action = surfaceDispatch ? `${slug.replace('/', '.')}.${grantOperationId}` : slug;
     // The outer logical invocation settles its own durable member after all
     // protocol adaptation/required children complete. Transport delegates
     // must not independently settle that receipt or persist private output.
@@ -1756,7 +1763,11 @@ export const wrapWithCommitGateway = (
       // identified by the same slug. When multi-tool ingredients land
       // and the executor signature gains a tool name, `tool` splits off.
       tool: slug,
-      args: authorityInput,
+      args: callWithoutSecrets(authorityInput, action),
+      sent_by: {
+        ...(stepMeta?.step_id !== undefined ? { step_id: stepMeta.step_id } : {}),
+        ...(surfaceDispatch && stepMeta?.surface_operation_key !== undefined ? { operation: stepMeta.surface_operation_key } : {}),
+      },
       ...(argHashes !== undefined
         ? {
             arg_shape_hash: argHashes.arg_shape_hash,
@@ -1971,23 +1982,22 @@ export const wrapWithCommitGateway = (
             ...(dispatchReservation !== null && typeof dispatchReservation === 'object'
               ? { authority_reservation: dispatchReservation } : {}) }, dispatch)
         : dispatch());
-      // The upstream operation may still complete after the owner abandoned
-      // the run's await. Its late value is evidence about a cancelled commit,
-      // not a value the already-killed run may publish or cache as success.
-      if (deps.runAbortSignal?.aborted) {
-        await recordOutcome({
-          status: 'cancelled',
-          completed_at: now(),
-        });
-        throw Object.assign(new Error('run killed while provider dispatch was in flight'), {
-          code: 'run_killed',
-          commitOutcomeRecorded: true,
-        });
-      }
+      // D-181 § 7c — a Stop calls nothing back, so a call that was under way may have done its work: the commit says what
+      // it did, as any other's does. It said "cancelled", also of an email that had gone out. The stopped run itself gets
+      // nothing of it.
+      const endStoppedRun = (): void => {
+        if (deps.runAbortSignal?.aborted) {
+          throw Object.assign(new Error('run killed while provider dispatch was in flight'), {
+            code: 'run_killed',
+            commitOutcomeRecorded: true,
+          });
+        }
+      };
       // D-428 § 5.3 — the app answered, and said no. Kept as made, a run that stops here would tell its owner that this
       // change "had already gone through". The answer still goes back: the catalog gateway fails the step with it.
       if (surfaceDispatch && stepMeta?.surface_refused?.(result) === true) {
         await recordOutcome({ status: 'failed', completed_at: now() });
+        endStoppedRun();
         return result;
       }
       await recordOutcome({
@@ -2002,11 +2012,12 @@ export const wrapWithCommitGateway = (
         ...(result !== undefined
           && !sensitiveSurfaceDispatch
           && !isResponseCaptureCall(input)
-          ? { output: projectCommitOutput(result) }
+          ? { output: projectCommitOutput(result, action) }
           : {}),
         completed_at: now(),
         ...(probe.cached ? { cached: true } : {}),
       });
+      endStoppedRun();
       // D-348 slice 6b — what the call returned, for the rule's host to keep what a read of Recued's
       // own found. A catalog op's dispatch is told at the catalog gate, which knows its records.
       if (!surfaceDispatch && deps.chainRules?.returned !== undefined) {
@@ -2022,9 +2033,8 @@ export const wrapWithCommitGateway = (
         err !== null
         && typeof err === 'object'
         && (err as { commitOutcomeRecorded?: unknown }).commitOutcomeRecorded === true;
-      const status = deps.runAbortSignal?.aborted
-        ? 'cancelled'
-        : isInDoubtError(err) ? 'in_doubt' : 'failed';
+      // In doubt also once the run was stopped: whether it went through is as open then, and the owner is asked.
+      const status = isInDoubtError(err) ? 'in_doubt' : deps.runAbortSignal?.aborted ? 'cancelled' : 'failed';
       if (!alreadyRecorded) {
         await recordOutcome({ status, completed_at: now() });
       }

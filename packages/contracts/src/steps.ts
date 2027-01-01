@@ -28,9 +28,11 @@ export interface StepOptions {
   /** Step-level cache freshness override. Falls through to the default
    *  policy when omitted. */
   cache?: CacheFreshness;
-  /** The step's `pages` setting (see {@link StepPages}), carried to the gateway,
-   *  which reads a Records search page by page when it is `'all'`. */
-  pages?: StepPages;
+  /** The step's `pages: "all"` (see {@link StepPages}), carried to the gateway,
+   *  which then reads a Records search page by page. */
+  pages?: 'all';
+  /** One part of a vendor's list instead of the pages the gateway follows by itself. */
+  part?: ListPart;
   /** A simple-form step's legacy `pii_fields` (bare key names). The dispatch hashes
    *  every value under a named key in the RESOLVED input before the adapter sees it,
    *  and puts the real values back in what the adapter returns.
@@ -43,6 +45,17 @@ export interface StepOptions {
    *  walk, the open-projection walk, the cache key) reads the input as authored, refs
    *  and all. Set by the engine only. */
   pii_fields?: readonly string[];
+}
+
+/** D-437 §4.1 — one part of a vendor's list: whole pages, and beside its `result` a `next_position` to go on from, which is
+ *  `null` when the list has ended. A list that says it goes on, and not where, fails: that is never read as its end. */
+export interface ListPart {
+  /** What an earlier part gave as its `next_position`. `''`: the beginning. */
+  from: string;
+  /** How many of the vendor's pages, 1 to `PAGINATION_MAX_PAGES`. */
+  pages: number;
+  /** Set by the gateway: pages of the usual size, because the largest were more than Recued takes in one answer. */
+  usual_pages?: true;
 }
 
 /** A step's `pages` setting. `'all'`: read a Records `search` page by page, up to
@@ -62,8 +75,19 @@ export interface StepOptions {
  *  rows are still left, so a step that needs all of them checks
  *  `{{step.<id>.next_cursor}} is_empty`. Honoured on sequential op steps (and the
  *  ingredient steps an install lowers them to); a step whose operation is not a
- *  Records search fails at dispatch rather than ignoring it. */
-export type StepPages = 'all';
+ *  Records search fails at dispatch rather than ignoring it.
+ *
+ *  A number goes with {@link StepListPart.from}: how many of the vendor's pages this part of the list has. */
+export type StepPages = 'all' | number;
+
+/** D-437 §4.1 — a step that reads one part of a vendor's list, on a step that runs a pack's list or a vendor-neutral search. */
+export interface StepListPart {
+  /** Where the part starts: the `next_position` an earlier one gave, by reference. Nothing there, or `""`: the beginning.
+   *  Beside its `result` the step then has a `next_position`, `null` when the list has ended. */
+  from?: string;
+  /** How many of the vendor's pages the part has, 1 to 25; 1 when it says none. See {@link StepPages}. */
+  pages?: StepPages;
+}
 
 /** D-430. A live guard for one browser upload. Only the gateway supplies
  * it, after a matching pass. Never part of a recipe, checkpoint or command. */
@@ -455,8 +479,9 @@ export interface IngredientStep extends BaseStep {
    *  (extension, Slack, Telegram, email). Defaults to a generic
    *  "{slug} requested by recipe {recipe_id}" string. */
   prompt?: string;
-  /** Read a Records search page by page. See {@link StepPages}. */
+  /** Read a Records search page by page, or one part of a vendor's list. See {@link StepPages}, {@link StepListPart}. */
   pages?: StepPages;
+  from?: string;
   /** D-320 ruling 20 — catalog-form dispatch: the step's result names, in
    *  `connection_name`, the connection its call went through. Set by the
    *  vendor-neutral lowering on a single-record op's fetch (`<id>__raw`), whose
@@ -483,7 +508,7 @@ export interface GuardStep extends BaseStep {
  *  projection step BEFORE the engine runs, so the engine never executes an
  *  op-step directly. Portable across conforming packs; the op namespace is the
  *  trust-tier discriminator (an all-entity-op recipe is pure-workflow). */
-export interface CanonicalOpStep extends BaseStep {
+export interface CanonicalOpStep extends BaseStep, StepListPart {
   /** `<canonical-entity>.<verb>` — the entity is a `crm_alias`
    *  (`deal`/`contact`/`account`), the verb a canonical CRM verb
    *  (`read`/`search`/`create`/`update`/`delete`). e.g. `deal.search`. */

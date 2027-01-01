@@ -16,7 +16,7 @@
  *  state and cannot reach the schema, so no hint can make a field appear, vanish,
  *  or lock. D-223 § 2 / § 2.1. */
 
-import { canApplyConnectionSetupGuideSuggestion, type ConnectionHint } from '@recued/contracts';
+import { canApplyConnectionSetupGuideSuggestion, currentConnectionAddress, type ConnectionHint } from '@recued/contracts';
 
 import type { ConnectionField, ConnectionSchema } from '../connection-schemas/types.js';
 
@@ -72,7 +72,9 @@ export const applyConnectionHints = (
         if (!targetable(byKey.get(key))) continue;
         if (!canApplyConnectionSetupGuideSuggestion(key, value)) continue;
         taken.add(key);
-        applied.push({ key, value, publisher: source.publisher });
+        const current = key === 'config.base_url' ? currentConnectionAddress('service', value)
+          : key === 'auth.token_endpoint' ? currentConnectionAddress('sign-in', value) : value;
+        applied.push({ key, value: current, publisher: source.publisher });
       }
     }
   }

@@ -13,8 +13,10 @@ export const PADDLE_WEBHOOK_TOLERANCE_SECONDS = 5;
 
 const MAX_PADDLE_SIGNATURE_HEADER_BYTES = 8_192;
 const MAX_PADDLE_H1_SIGNATURES = 16;
+/** ⚠ Paddle's page gives letters and digits only, but its real keys are base64: 7 of 8 made in its test account on
+ *  2026-12-31 held a `+` or a `/`. Until then Recued refused them, and with them any account that had one. */
 const PADDLE_ENDPOINT_SECRET_KEY_RE =
-  /^pdl_ntfset_[A-Za-z0-9]{26}_[A-Za-z0-9]{32}$/;
+  /^pdl_ntfset_[A-Za-z0-9]{26}_[A-Za-z0-9+/]{32}$/;
 
 interface ParsedPaddleSignature {
   timestamp: string;

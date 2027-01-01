@@ -537,6 +537,9 @@ export type RecipeErrorCode =
   | 'NOT_CONFIGURED'
   /** The server refused the step: this run may not do it. */
   | 'NOT_AUTHORIZED'
+  /** D-437 — this read asks the owner each time, and an import reads many times over. Refused before an ask is raised: a yes
+   *  would read one part, for nobody. */
+  | 'IMPORT_READ_ASKS'
   /** D-410 slice 1c — the call contradicts the record it settles (the wrong payee, more than is due, settled
    *  already, a condition the record fails), read fresh before any ask. Refused, never asked: it is fixed at the
    *  record, never at the call. `details.refusal` carries the cause, the record and the fix (`OpTermRefusal`). */
@@ -728,6 +731,7 @@ export const ERR: Record<RecipeErrorCode, ErrorSeverity> = {
   NOT_FOUND: 'error',
   NOT_CONFIGURED: 'error',
   NOT_AUTHORIZED: 'error',
+  IMPORT_READ_ASKS: 'error',
   REFUSED_BY_RECORD: 'error',
   OUTSIDE_AUTOMATION_REACH: 'error',
   CONFLICT: 'error',
@@ -917,6 +921,7 @@ export const ERROR_MESSAGES: Record<RecipeErrorCode, string> = {
   NOT_FOUND: 'A step named something that is not there, such as a record, a file or a message. It may have been removed.',
   NOT_CONFIGURED: 'Your server is not set up for something this step needs. The message says what is missing.',
   NOT_AUTHORIZED: 'Your server refused this step: this run is not allowed to do it.',
+  IMPORT_READ_ASKS: 'Reading this list asks for your approval each time, so an import cannot go on by itself. Let it read without asking, then import again.',
   REFUSED_BY_RECORD: 'Refused: this would contradict the record it is for. Fix the record, then try again.',
   OUTSIDE_AUTOMATION_REACH: 'Refused: this AI automation does not read that. The owner chooses what it may read.',
   CONFLICT: 'Something else changed what this step changes, first. Running it again reads the new state.',
@@ -1135,6 +1140,7 @@ export const ERROR_ATTRIBUTION: Record<RecipeErrorCode, ErrorAttribution> = {
   NOT_FOUND: 'environment',
   NOT_CONFIGURED: 'environment',
   NOT_AUTHORIZED: 'owner',
+  IMPORT_READ_ASKS: 'owner',
   // D-410 slice 1c — a refusal teaches nothing (§3.4, 12): the record decided it, not a choice to learn against.
   REFUSED_BY_RECORD: 'environment',
   // D-410 slice 6 — the owner's reach decided it, not a choice to learn against.

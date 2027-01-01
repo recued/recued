@@ -96,7 +96,9 @@ describe('the writes an AI decides', () => {
     const carrying = new Set(['ai']);
     expect(aiReachOfStep({ id: 's', args: { to: '{{step.ai.to}}' } }, carrying)).toEqual({ any: true, identifying: true });
     expect(aiReachOfStep({ id: 's', args: { body: '{{step.ai.text}}' } }, carrying)).toEqual({ any: true, identifying: false });
-    expect(aiReachOfStep({ id: 's', input: { record_id: '{{step.ai.pick}}' } }, carrying)).toEqual({ any: true, identifying: true });
+    for (const name of ['record_id', 'order_key', 'order_handle']) {
+      expect(aiReachOfStep({ id: 's', input: { [name]: '{{step.ai.pick}}' } }, carrying), name).toEqual({ any: true, identifying: true });
+    }
     expect(aiReachOfStep({ id: 's', args: { body: 'fixed' } }, carrying)).toEqual({ any: false, identifying: false });
   });
 
@@ -121,7 +123,8 @@ describe('the ceiling and each kernel op\'s reach', () => {
   it('only the owner sees what the registry says so; a send, an invite, a browser action and anything unknown reach others', () => {
     expect(kernelOpReach('core.mail.draft.create')).toBe('owner');
     expect(kernelOpReach('core.storage.shared.write')).toBe('owner');
-    for (const op of ['core.mail.send', 'core.mail.notify-booking-visitor', 'core.data.calendar.create', 'core.data.calendar.rsvp',
+    expect(kernelOpReach('core.seller.order.transition')).toBe('owner');
+    for (const op of ['core.mail.send', 'core.seller.customer-access.issue', 'core.seller.customer-access.close', 'core.mail.notify-booking-visitor', 'core.data.calendar.create', 'core.data.calendar.rsvp',
       'core.dom.click', 'core.peer.ask', 'core.storage.file.save-to-folder', 'core.no.such-op']) {
       expect(kernelOpReach(op), op).toBe('others');
     }

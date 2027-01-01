@@ -64,3 +64,58 @@ describe('validateStepPages', () => {
     expect(pagesIssues(reactive)).toEqual(['step_pages_not_sequential']);
   });
 });
+
+/** D-437 §4.1 — `from`: one part of a vendor's list, from a place an earlier part gave.
+ *
+ *  ⛔ AN IGNORED `from` NEVER ENDS. A step that cannot read in parts would read the beginning of its list each time, so the
+ *  validator refuses it wherever nothing would carry it to the gateway. */
+describe('validateStepPages: a list read in parts', () => {
+  const LIST = 'acme.shop.customer.list';
+  const POSITION = '{{context.import.position}}';
+  const issues = (step: Record<string, unknown>, key: 'steps' | 'prefetch_steps' | 'trigger_steps' = 'steps'): string[] =>
+    validateRecipe({ ...base(), [key]: [{ id: 'list', ...step }] }).issues
+      .filter(({ code }) => code.startsWith('step_from_') || code.startsWith('step_pages_')).map(({ code }) => code);
+
+  it.each([
+    ["a pack's own list", { op: LIST, args: {}, from: POSITION, pages: 5 }],
+    ['one that says no number of pages', { op: LIST, args: {}, from: POSITION }],
+    ['a search of any CRM', { op: 'core.crm.contact.search', args: {}, from: POSITION, pages: 25 }],
+    ['a lowered step', { ingredient: 'shop', input: { operation: 'customer.list' }, from: '{{config.place}}' }],
+    ['the beginning of the list', { op: LIST, args: {}, from: '' }],
+  ])('accepts %s', (_name, step) => {
+    expect(issues(step)).toEqual([]);
+  });
+
+  it.each([
+    ['a place written by hand', '/customers?page=7'],
+    ['a place put together', 'x{{config.place}}'],
+    ['a number', 7],
+    ['nothing at all', null],
+  ])('refuses %s', (_name, from) => {
+    expect(issues({ op: LIST, args: {}, from })).toEqual(['step_from_invalid']);
+  });
+
+  it.each([0, 26, 1.5, '5', 'all'])('refuses %j pages', (pages) => {
+    expect(issues({ op: LIST, args: {}, from: POSITION, pages })).toEqual(['step_pages_invalid']);
+  });
+
+  it('refuses a number of pages without a place, which reads as "all of these pages"', () => {
+    expect(issues({ op: LIST, args: {}, pages: 5 })).toEqual(['step_pages_invalid']);
+  });
+
+  it.each([
+    ['a step of Recued itself', { op: 'core.mail.search', args: {} }],
+    ['one record of any CRM', { op: 'core.crm.contact.read', args: {} }],
+    ['a step that runs once for each item', { op: LIST, args: {}, foreach: '{{config.shops}}' }],
+  ])('refuses %s', (_name, step) => {
+    expect(issues({ ...step, from: POSITION })).toEqual(['step_from_unsupported']);
+  });
+
+  it.each(['prefetch_steps', 'trigger_steps'] as const)('refuses it in %s', (key) => {
+    expect(issues({ op: LIST, args: {}, from: POSITION }, key)).toEqual(['step_from_unsupported']);
+  });
+
+  it("leaves a transform's own `from` alone", () => {
+    expect(issues({ transform: 'date_diff', from: '2026-01-01', to: '2026-02-01', unit: 'days' })).toEqual([]);
+  });
+});

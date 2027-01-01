@@ -9,13 +9,15 @@
  *    (`status`), from the canonical copy its reconciler keeps (the CRM mirror) or the event that changed it. A record
  *    with no copy here (an invoice, which a watch polls) is not known until its event says.
  *  - a mail fact's thing: one of the mail facts' closed states (paid, delivered, returned, refunded, cancelled), or
- *    closed from the owner's chat, which makes a closed work record for it.
+ *    closed from the owner's chat, which makes a closed work record for it. One of a kind the owner made with no states
+ *    (a colleague's yes) reaches none, ever: what it starts is over once its knots went through (`one_off`, D-444).
  *  Every final state can be undone by a later change: a workflow that ended opens again on its record's next event
  *  (`workflow-store.ts`, `join`). */
 import { workflowRecordOfEvent, type WorkEntityKind, type WorkflowRecordRef } from '@recued/contracts';
 
 export type WorkflowRecordStanding =
-  | { readonly status: 'open'; readonly title?: string }
+  /** `one_off`: its kind has no states, so nothing that comes later could say that it is over. */
+  | { readonly status: 'open'; readonly title?: string; readonly one_off?: true }
   | { readonly status: 'final'; readonly state: string; readonly title?: string }
   | { readonly status: 'gone'; readonly title?: string }
   /** Nothing here can read it (no store, a Records migration, a vendor's record with no copy). */
@@ -30,7 +32,11 @@ export interface WorkflowRecordReaders {
   readonly vendorMirror?: { list(scope: never, opts: { target_id: string; limit: number }): ReadonlyArray<{ meta: unknown }> };
   /** The mail facts' own read of a thing: its title, whether it is closed, and the work record a chat close made. */
   readonly mailFacts?: { read(thing_id: string): { title?: string; closed: boolean; record?: unknown } | null };
-  readonly mailFactThings?: { getThing(thing_id: string): { variables: Readonly<Record<string, unknown>> } | null };
+  readonly mailFactThings?: {
+    getThing(thing_id: string): { variables: Readonly<Record<string, unknown>> } | null;
+    /** A kind the owner made. */
+    getCustomType?(type_id: string): { readonly states: readonly string[] } | null;
+  };
 }
 
 const UNKNOWN: WorkflowRecordStanding = { status: 'unknown' };
@@ -98,7 +104,8 @@ export const readWorkflowRecord = (readers: WorkflowRecordReaders, ref: Workflow
         }
         // Closed from the owner's chat: a closed work record made for it, the thing itself unchanged.
         if (thing.record !== undefined && thing.record !== null) return { status: 'final', state: 'done', ...title };
-        return { status: 'open', ...title };
+        const one_off = readers.mailFactThings?.getCustomType?.(ref.type)?.states.length === 0;
+        return { status: 'open', ...title, ...(one_off ? { one_off } : {}) };
       }
       default: return UNKNOWN;
     }

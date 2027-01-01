@@ -91,7 +91,7 @@ describe('an email that waits for your yes, in Telegram', () => {
       '',
       '1. Record delivery', 'Example CRM', 'Account: owner@example.test', 'Status: scheduled', 'Note: ""',
       '',
-      '2. Remove the old order', 'Example CRM', 'This changes or deletes things for good.', 'Runs only when the condition you saw is true.',
+      '2. Remove the old order', 'Example CRM', 'This may change or delete things for good.', 'Runs only when the condition you saw is true.',
       `Connection: ${CONNECTION}`, 'Order: A-1',
       '',
       'This does not cover everything. If these need your yes, they ask when their turn comes:',

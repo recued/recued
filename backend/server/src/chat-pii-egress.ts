@@ -428,6 +428,14 @@ export const readPiiEgressPlan = (
   return raw as PiiEgressPlan;
 };
 
+const NAMES_SOMEBODY: ReadonlySet<LedgerKind> = new Set(['name', 'org', 'phone', 'address', 'account_id']);
+/** Whom Recued masks for the AI in this chat, as they really are: people, companies, and their numbers, addresses and accounts.
+ *  A call's arguments come back with these in place of the masks, so what sends one on without an ask looks here (D-419 §5.8). */
+export const maskedNamesOf = (state: TurnContext['state'] | undefined): string[] => {
+  const ledger = state === undefined ? undefined : readPiiEgressPlan(state)?.ledger;
+  return ledger === undefined ? [] : [...ledger.byKindRealValue.values()].flatMap(({ kind, real_value }) => (NAMES_SOMEBODY.has(kind) ? [real_value] : []));
+};
+
 /** The source bindings the PII bookend hooks need. Every field is optional so
  *  a harness without a PII substrate composes the two adapters as faithful
  *  no-ops (the gate falls open to comfort; the noop resolver tags nothing). */

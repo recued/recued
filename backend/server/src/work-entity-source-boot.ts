@@ -270,8 +270,8 @@ export const KERNEL_WORK_ENTITY_SOURCE_DECLARATIONS: Record<
       // `task.open.list` is a FILTERED scope (open tasks) — absence
       // from it proves nothing, so tombstones stay 'none' (fail-safe;
       // the spec fragment's illustrative 'native' assumed an
-      // authoritative walk this op does not provide). Completed /
-      // vendor-deleted tasks simply go stale — the documented posture.
+      // authoritative walk this op does not provide). A completed or
+      // deleted one is asked for by its ID (`work-entity-source-sync.ts`).
       sync: {
         mode: 'read_write', depth: 'meta', tombstones: 'none',
         list_scope: 'filtered', stale_after_ms: 21_600_000,
@@ -286,7 +286,10 @@ export const KERNEL_WORK_ENTITY_SOURCE_DECLARATIONS: Record<
         },
       },
       projection: {
-        canonical: { title: 'Subject', state: 'Status', priority: 'Priority', due_at: 'ActivityDate' },
+        // ⛔ Not `done: 'IsClosed'`: a task that its owner ticked off in Recued alone would be open again at the next reading.
+        canonical: {
+          title: 'Subject', state: 'Status', priority: 'Priority', due_at: 'ActivityDate', completed_at: 'CompletedDateTime',
+        },
         preview: { body: { field: 'Description', max_chars: 800 } },
         extension: { detail_fidelity: 'preview' },
       },
@@ -392,8 +395,8 @@ export const KERNEL_WORK_ENTITY_SOURCE_DECLARATIONS: Record<
       },
       // `task.search` lists ONE To Do list (the picked container) — a FILTERED scope,
       // never an authoritative walk of every task; absence proves nothing, so
-      // tombstones stay 'none' (fail-safe). A completed / vendor-deleted task simply
-      // goes stale — the documented posture (the Salesforce task Source's).
+      // tombstones stay 'none' (fail-safe). A completed or deleted one is asked for by
+      // its ID, as Salesforce's are.
       //
       // KNOWN LIMITATION (tracked follow-on): the `microsoft-todo` catalog's
       // `task.search` / `task_list.search` ops declare no pagination, so a list with
@@ -419,7 +422,7 @@ export const KERNEL_WORK_ENTITY_SOURCE_DECLARATIONS: Record<
       // Graph READS `title` / `status` top-level; the body rides the preview lane;
       // `due_at` reads the nested `dueDateTime.dateTime` string.
       projection: {
-        canonical: { title: 'title', state: 'status', due_at: 'dueDateTime.dateTime' },
+        canonical: { title: 'title', state: 'status', due_at: 'dueDateTime.dateTime', completed_at: 'completedDateTime.dateTime' },
         preview: { body: { field: 'body.content', max_chars: 800 } },
         extension: { detail_fidelity: 'preview' },
       },

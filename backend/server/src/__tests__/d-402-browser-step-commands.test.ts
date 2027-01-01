@@ -216,6 +216,16 @@ describe('D-402 slice H3b — what a step sends, read before the run', () => {
     }
   });
 
+  it('requires structural reads for saved multiple selections only', () => {
+    for (const selected of ['a', ['a']]) {
+      const steps = [{ do: 'read', url: 'https://example.org/7', verify_saved: { region: 'main', form: 'form#editor',
+        identity: { selector: 'h1', text: 'Note 7' }, fields: [{ selector: '#group', selected }] } }];
+      const listed = browserStepCommands('core.dom.act', { steps })!;
+      const older = { ...leastBridge(listed), structural_reads: undefined };
+      expect(listed.every(command => bridgeRunsCommand(older, command.action, command.args))).toBe(typeof selected === 'string');
+    }
+  });
+
   it('requires controlled-region support before the click is sent', () => {
     const listed = browserStepCommands('core.dom.act', { steps: [{ do: 'click', ref: 'e12', then_read_controlled: true }] })!;
     const read = listed.find(one => one.args.controlled_by !== undefined)!;

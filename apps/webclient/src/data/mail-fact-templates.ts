@@ -37,6 +37,7 @@ import {
   MAIL_FACT_STANDARDS_TYPES,
   MAIL_TEMPLATE_CONDITION_FIELDS,
   MAIL_TEMPLATE_CONDITION_OPS_BY_FIELD,
+  MAIL_TEMPLATE_LIMITS,
   type MailFactBackfillJob,
   type MailFactBackfillRequest,
   type MailFactBackfillState,
@@ -46,6 +47,7 @@ import {
   type MailFactStandardsSetting,
   type MailFactTypeSpec,
   type MailFactValue,
+  type MailFactVariableSpec,
   type MailTemplate,
   type MailTemplateCondition,
   type MailTemplateConditionField,
@@ -61,6 +63,7 @@ import {
   type MailTemplateRule,
   type MailTemplateSample,
   type MailTemplateUpdateRequest,
+  type AutomationDeskLimits,
   type Dish,
   type ServerRecipeListEntry,
 } from '@recued/contracts';
@@ -79,10 +82,14 @@ import {
   humanizeName,
   ruleFromPick,
   suggestConditions,
+  subjectSpans,
   textSpans,
   type PickTarget,
   type ValuePick,
+  type ValueSpan,
 } from './mail-fact-template-rules.js';
+import { copySentence, sentenceOf, withWordsFor, wordsFor } from './one-word-answer.js';
+import { oneWordHref } from '../automation/email-automation-entry.js';
 
 export const MAIL_FACTS_FIELD_ATTR = 'data-recued-mail-facts-field';
 export const MAIL_FACTS_TEMPLATE_ROW_ATTR = 'data-recued-mail-fact-template';
@@ -112,8 +119,8 @@ export interface MailFactTemplateCallers extends MailFactTypeCallers {
     where: Record<string, string>;
     dish_id?: string;
   }) => Promise<unknown>;
-  /** D-319 §5.5 — the dishes, to ask which one a new trigger runs as. */
-  readonly listDishes?: () => Promise<{ readonly dishes: readonly Dish[] }>;
+  /** D-319 §5.5 — the dishes, to ask which one a new trigger runs as; and what this server can do (D-444 §10). */
+  readonly listDishes?: () => Promise<{ readonly dishes: readonly Dish[]; readonly automation_limits?: AutomationDeskLimits }>;
   readonly getBackfill?: () => Promise<MailFactBackfillState>;
   readonly startBackfill?: (args: MailFactBackfillRequest) => Promise<MailFactBackfillJob>;
   readonly cancelBackfill?: (args: { job_id: string }) => Promise<MailFactBackfillJob>;
@@ -141,6 +148,8 @@ interface Draft {
   readonly rules: readonly MailTemplateRule[];
   readonly repeat: MailTemplateRepeat | null;
   readonly html: boolean;
+  /** D-444 §10.2 — the variable the owner is asked for when an email does not say it. */
+  readonly ask_owner: string | null;
   /** Kept while switched off, so switching it on again brings it back. */
   readonly ai: DraftAi;
 }
@@ -308,6 +317,7 @@ const blankDraft = (type = 'shipment'): Draft => ({
   rules: [],
   repeat: null,
   html: false,
+  ask_owner: null,
   ai: AI_OFF,
 });
 
@@ -319,6 +329,7 @@ const draftOf = (template: MailTemplate): Draft => ({
   rules: template.rules,
   repeat: template.repeat ?? null,
   html: template.html,
+  ask_owner: template.ask_owner ?? null,
   ai: template.ai.enabled
     ? { enabled: true, prompt: template.ai.prompt, slots: template.ai.slots, pool: template.ai.pool }
     : AI_OFF,
@@ -340,7 +351,7 @@ const snapshotOf = (draft: Draft, source: Source): string =>
 
 /** The enum values a rule writes, when it writes fixed ones. */
 const ruleEnumValues = (rule: MailTemplateRule): readonly string[] =>
-  rule.find.kind === 'keyword_map'
+  rule.find.kind === 'keyword_map' || rule.find.kind === 'word_alone'
     ? rule.find.cases.map((entry) => entry.value)
     : rule.find.kind === 'constant' ? [rule.find.value] : [];
 
@@ -361,13 +372,27 @@ const senderOf = (source: Source): string =>
     ? source.content?.email.from ?? ''
     : source.applied !== null ? sampleSender(source.applied.from).address : '';
 
+/** D-444 §10 — the variables with a list short enough to ask the owner which of its values an email means. */
+const answerVariables = (spec: MailFactTypeSpec): readonly (MailFactVariableSpec & { readonly values: readonly string[] })[] =>
+  editorVariables(spec).flatMap((variable) =>
+    variable.values !== undefined && variable.values.length > 0 && variable.values.length <= MAIL_TEMPLATE_LIMITS.maxOwnerChoices
+      ? [{ ...variable, values: variable.values }] : []);
+
+const valuesOf = (spec: MailFactTypeSpec | undefined, name: string): readonly string[] =>
+  spec === undefined ? [] : editorVariables(spec).find((variable) => variable.name === name)?.values ?? [];
+
+/** What the owner is asked for, where a kind of email still has it. */
+const askedIn = (ask_owner: string | null, spec: MailFactTypeSpec | undefined): string | null =>
+  spec !== undefined && answerVariables(spec).some(({ name }) => name === ask_owner) ? ask_owner : null;
+
 /** The draft's readings, over the kinds of email this server knows — the
  *  built-in ones and the owner's (§4.5). */
 const draftHelpers = (specOf: (type: string) => MailFactTypeSpec | undefined) => {
   const effectiveVariables = (draft: Draft): readonly string[] => {
+    // An email without the value the owner is asked for makes a fact all the same: it is what they are asked about.
     if (draft.variables === null) {
       const spec = specOf(draft.type);
-      return spec === undefined ? [] : defaultEntranceVariables(spec, draft.rules);
+      return spec === undefined ? [] : defaultEntranceVariables(spec, draft.rules).filter((name) => name !== draft.ask_owner);
     }
     // Only what a rule reads from the email: removing a variable's last rule
     // takes it out of the entrance too, or the template could not be saved
@@ -375,7 +400,7 @@ const draftHelpers = (specOf: (type: string) => MailFactTypeSpec | undefined) =>
     const read = new Set(draft.rules
       .filter((rule) => rule.find.kind !== 'constant' && 'variable' in rule.target)
       .map((rule) => ('variable' in rule.target ? rule.target.variable : '')));
-    return draft.variables.filter((name) => read.has(name));
+    return draft.variables.filter((name) => read.has(name) && name !== draft.ask_owner);
   };
 
   /** §4.1 — an AI-on template's entrance must be narrower than the sender's
@@ -399,6 +424,7 @@ const draftHelpers = (specOf: (type: string) => MailFactTypeSpec | undefined) =>
       rules: draft.rules,
       ...(draft.repeat !== null && draft.repeat.split.trim().length > 0 ? { repeat: draft.repeat } : {}),
       html: draft.html,
+      ...(draft.ask_owner !== null ? { ask_owner: draft.ask_owner } : {}),
       ai: draft.ai.enabled
         ? {
             enabled: true,
@@ -567,7 +593,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
   const stillOpen = (session: number): boolean => !disposed && editor !== null && editor.session === session;
 
   /** Rules and AI slots carried over to another kind of email. */
-  const carriedTo = (draft: Draft, type: string): Pick<Draft, 'rules' | 'ai'> & { readonly dropped: number } => {
+  const carriedTo = (draft: Draft, type: string): Pick<Draft, 'rules' | 'ai' | 'ask_owner'> & { readonly dropped: number } => {
     const from = specOf(draft.type);
     const to = specOf(type);
     const rules = draft.rules.filter((rule) => ruleFits(rule, from, to));
@@ -575,6 +601,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     return {
       rules,
       ai: { ...draft.ai, slots: draft.ai.slots.filter((slot) => slot.startsWith('data.') || names.has(slot)) },
+      ask_owner: askedIn(draft.ask_owner, to),
       dropped: draft.rules.length - rules.length,
     };
   };
@@ -583,7 +610,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
   const switchType = (type: string): void => {
     if (editor === null) return;
     const carried = carriedTo(editor.draft, type);
-    setDraft({ type, rules: carried.rules, variables: null, ai: carried.ai });
+    setDraft({ type, rules: carried.rules, variables: null, ai: carried.ai, ask_owner: carried.ask_owner });
     setEditor({ pick: null, typeChosen: true, pendingType: null });
   };
 
@@ -638,6 +665,15 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     } catch {
       // The picker offers the built-in kinds; the list's refresh tries again.
     }
+  };
+
+  /** D-444 §10 — whether this server reads a word that stands alone, and asks the owner about any other answer. ⛔ An older one
+   *  drops the question and still saves the template (26.12.28), so the owner would wait for it forever. Only a yes is kept: once
+   *  the server is updated, opening a form again is enough. */
+  let readsAnswers: boolean | 'unknown' | null = null;
+  const ensureAnswers = async (): Promise<void> => {
+    if (readsAnswers === true || callers.listDishes === undefined) return;
+    readsAnswers = await callers.listDishes().then(({ automation_limits }) => automation_limits?.one_word_answers === true, () => 'unknown' as const);
   };
 
   /** §4.5 — making or growing a kind of email, from the picker or the list. */
@@ -704,7 +740,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     try {
       const [found] = await Promise.all([
         callers.getTemplate?.({ template_id }).then((r) => r.template) ?? Promise.resolve(null),
-        ensureTypes(),
+        ensureTypes(), ensureAnswers(),
       ]);
       if (!stillOpen(session)) return;
       editor = found === null
@@ -735,7 +771,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     deps.onAddressChange();
     deps.render();
     try {
-      const [content] = await Promise.all([callers.readEmail!(ref), ensureTypes()]);
+      const [content] = await Promise.all([callers.readEmail!(ref), ensureTypes(), ensureAnswers()]);
       if (!stillOpen(session)) return;
       const source: Source = { kind: 'email', ref, content, error: null };
       // The email as it opens untouched: its sender the first condition. What
@@ -835,6 +871,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
         rules: drafted.rules,
         repeat: null,
         html: drafted.html,
+        ask_owner: askedIn(keep.ask_owner, draftedSpec),
         ai: { ...keep.ai, slots },
       });
       setEditor({ drafting: { ...DRAFT_IDLE, done: true, dropped: result.dropped }, pick: null });
@@ -1197,7 +1234,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     const outcome = mine && job !== null && job.status !== 'running'
       ? `<p class="mail-facts-subtle" role="status">${job.status === 'failed'
           ? `Reading past mail failed: ${e(job.error ?? 'unknown error')}.`
-          : `${job.status === 'cancelled' ? 'Stopped after reading' : 'Read'} ${job.read} of ${job.total} ${job.total === 1 ? 'email' : 'emails'} from the last ${job.days} days: ${job.facts} ${job.facts === 1 ? 'fact' : 'facts'}${job.events > 0 ? `, ${job.events} ${job.events === 1 ? 'change' : 'changes'} passed to your recipes` : ''}.${job.kept > 0
+          : `${job.status === 'cancelled' ? 'Stopped after reading' : 'Read'} ${job.read} of ${job.total} ${job.total === 1 ? 'email' : 'emails'} from the last ${backfillPeriodLabel(job.days)}: ${job.facts} ${job.facts === 1 ? 'fact' : 'facts'}${job.events > 0 ? `, ${job.events} ${job.events === 1 ? 'change' : 'changes'} passed to your recipes` : ''}.${job.kept > 0
             ? ` ${job.kept} could not be read again from your mailbox and kept what Recued had read.` : ''}`}</p>`
       : '';
     return outcome;
@@ -1351,6 +1388,9 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
           ? `<button type="button" class="data-button" ${actionAttr}="mail-facts-tpl-new" ${FOCUS}="tpl:new">New template</button>`
           : ''}
       </div>
+      ${callers.createTemplate !== undefined
+        ? `<p class="mail-facts-subtle">Do people answer you with one word, like Approved? <a href="${oneWordHref()}">Set that up on one form</a></p>`
+        : ''}
       ${list.error !== null ? `<p class="mail-facts-error" role="alert">${e(list.error)}</p>` : ''}
       ${!list.loaded
         ? '<p class="mail-facts-subtle" aria-live="polite">Loading templates…</p>'
@@ -1414,12 +1454,21 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       ${FOCUS}="pick:${index}" aria-pressed="${chosen ? 'true' : 'false'}">${e(text)}</button>`;
   };
 
-  const renderTextWithPicks = (text: string, source: 'body'): string =>
-    textSpans(text).map((spans) => spans.map((span) =>
-      span.kind === 'text'
-        ? e(span.text)
-        : pickButton({ source, text: span.text, ...(span.label !== undefined ? { label: span.label } : {}), ...(span.context !== undefined ? { context: span.context } : {}) }, span.text),
-    ).join('')).join('\n');
+  const renderSpans = (spans: readonly ValueSpan[], source: 'subject' | 'body'): string => spans.map((span) =>
+    span.kind === 'text'
+      ? e(span.text)
+      : pickButton({ source, text: span.text, ...(span.label !== undefined ? { label: span.label } : {}), ...(span.tight === true ? { tight: true } : {}),
+        ...(span.context !== undefined ? { context: span.context } : {}) }, span.text),
+  ).join('');
+
+  /** The values in the subject, and the subject as a whole. */
+  const renderSubject = (subject: string): string => {
+    const spans = subjectSpans(subject);
+    const whole: ValuePick = { source: 'subject', text: subject };
+    return spans.some((span) => span.kind === 'value')
+      ? `${renderSpans(spans, 'subject')} ${pickButton(whole, 'The whole subject')}`
+      : pickButton(whole, subject);
+  };
 
   const renderSourceEmail = (ed: Editor): string => {
     const source = ed.source;
@@ -1507,12 +1556,12 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     <p class="mail-facts-subtle" tabindex="-1" ${FOCUS}="ed:email-values">Click a value to say what it is.</p>
     <dl class="mail-facts-email-head">
       <div><dt>From</dt><dd>${sender.name.length > 0 ? `${pickButton({ source: 'from_name', text: sender.name }, sender.name)} ` : ''}${sender.address.length > 0 ? pickButton({ source: 'from_address', text: sender.address }, sender.address) : ''}</dd></div>
-      <div><dt>Subject</dt><dd>${subject.length > 0 ? pickButton({ source: 'subject', text: subject }, subject) : ''}</dd></div>
+      <div><dt>Subject</dt><dd>${subject.length > 0 ? renderSubject(subject) : ''}</dd></div>
       ${attachments.length > 0
         ? `<div><dt>Attached</dt><dd>${attachments.map((a) => pickButton({ source: 'attachment', text: a.mime_type, label: a.filename }, `${a.filename} (${a.mime_type})`)).join(' ')}</dd></div>`
         : ''}
     </dl>
-    <pre class="mail-facts-email-text">${renderTextWithPicks(body, 'body')}</pre>`;
+    <pre class="mail-facts-email-text">${textSpans(body).map((spans) => renderSpans(spans, 'body')).join('\n')}</pre>`;
 
   /** §3.2 — the data fields the kind names, offered where a data path is typed. */
   const dataFieldList = (id: string, spec: MailFactTypeSpec): { readonly attr: string; readonly html: string } => {
@@ -1557,6 +1606,48 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       </div>`;
   };
 
+  /** D-444 §10 — a one-word answer's words, and the sentence that asks for them: the owner's two things to look up here. */
+  const renderAnswerWords = (rule: MailTemplateRule, index: number, spec: MailFactTypeSpec): string => {
+    if (rule.find.kind !== 'word_alone' || !('variable' in rule.target)) return '';
+    const name = rule.target.variable;
+    const values = valuesOf(spec, name);
+    const sentence = sentenceOf(rule, values);
+    return `
+      <div class="mail-facts-words" role="group" aria-label="The words for ${e(humanizeName(name))}">
+        ${values.map((value) => `<label>${e(humanizeName(value))} <input type="text" ${MAIL_FACTS_FIELD_ATTR}="ed:word:${index}:${e(value)}"
+          ${FOCUS}="ed:word:${index}:${e(value)}" value="${e(wordsFor(rule, value))}"></label>`).join('')}
+        <p class="mail-facts-subtle">Put a comma between two words for the same answer.</p>
+        <p${sentence === null ? ' hidden' : ''}>Put this under your request: <q data-one-word-sentence>${e(sentence ?? '')}</q>
+          <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-copy-sentence" data-index="${index}" ${FOCUS}="ed:copy-sentence:${index}">Copy</button></p>
+      </div>`;
+  };
+
+  /** D-444 §10 — reading a one-word answer, for a list no rule reads that way yet; and asking the owner where an email does
+   *  not say. */
+  const renderAnswers = (ed: Editor, spec: MailFactTypeSpec): string => {
+    const lists = answerVariables(spec);
+    if (lists.length === 0) return '';
+    const alone = new Set(ed.draft.rules.flatMap((rule) => rule.find.kind === 'word_alone' && 'variable' in rule.target ? [rule.target.variable] : []));
+    // A template that has either comes from a server that knows them.
+    if (readsAnswers !== true && alone.size === 0 && ed.draft.ask_owner === null) {
+      return readsAnswers === null ? '' : `<p class="mail-facts-subtle">${readsAnswers === false
+        ? 'Your server cannot read a one-word answer yet, or ask you when an email does not say. Update Recued on it, then open this form again.'
+        : 'Recued could not check whether your server can read a one-word answer. Open this form again to try once more.'}</p>`;
+    }
+    return `
+      <div class="mail-facts-answers">
+        ${lists.filter(({ name }) => !alone.has(name)).map(({ name }) => `
+          <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-word-add" data-variable="${e(name)}" ${FOCUS}="ed:word-add:${e(name)}">Read “${e(humanizeName(name))}” from a one-word answer</button>`).join('')}
+        <label>If an email does not say, ask me for <select ${MAIL_FACTS_FIELD_ATTR}="ed:ask-owner" ${FOCUS}="ed:ask-owner">
+          ${option('', 'nothing', ed.draft.ask_owner === null)}
+          ${lists.map(({ name }) => option(name, humanizeName(name), name === ed.draft.ask_owner)).join('')}
+        </select></label>
+        ${ed.draft.ask_owner !== null
+          ? '<p class="mail-facts-subtle">You see what they wrote, with each answer as a button, and nothing starts until you choose. You are not asked about an automatic reply, a mere thank-you, or an email that answers none.</p>'
+          : ''}
+      </div>`;
+  };
+
   const renderRules = (ed: Editor, spec: MailFactTypeSpec): string => {
     const variables = editorVariables(spec).filter((variable) => variable.kind !== 'file');
     const constantVariable = variables.find((variable) => variable.name === ed.constant.variable);
@@ -1570,8 +1661,9 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
               return `<li><span class="mail-facts-rule-target">${e(words.target)}</span>
                 <span class="mail-facts-rule-how">${e(words.how)}</span>
                 <button type="button" class="data-button" ${actionAttr}="mail-facts-ed-rule-remove" data-index="${index}"
-                  ${FOCUS}="ed:rule-remove:${index}" aria-label="Remove the rule for ${e(words.target)}">Remove</button></li>`;
+                  ${FOCUS}="ed:rule-remove:${index}" aria-label="Remove the rule for ${e(words.target)}">Remove</button>${renderAnswerWords(rule, index, spec)}</li>`;
             }).join('')}</ul>`}
+        ${renderAnswers(ed, spec)}
         <div class="mail-facts-constant" role="group" aria-label="A fixed value">
           <label>Always set <select ${MAIL_FACTS_FIELD_ATTR}="ed:constant-variable" ${FOCUS}="ed:constant-variable">
             ${option('', 'a value…', ed.constant.variable === '')}
@@ -1620,7 +1712,9 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
         ${read.length > 0
           ? `<fieldset class="mail-facts-required">
               <legend>A fact exists only when it reads</legend>
-              ${read.map((name) => `
+              ${read.map((name) => name === ed.draft.ask_owner
+                ? `<label class="mail-facts-subtle"><input type="checkbox" disabled> ${e(humanizeName(name))} (you are asked when an email does not say)</label>`
+                : `
                 <label><input type="checkbox" ${MAIL_FACTS_FIELD_ATTR}="ed:entrance:${e(name)}" ${FOCUS}="ed:entrance:${e(name)}"${required.has(name) ? ' checked' : ''}>
                   ${e(humanizeName(name))}${spec.variables.find((v) => v.name === name)?.required === true ? ' <span class="mail-facts-subtle">(the type needs it)</span>' : ''}</label>`).join('')}
             </fieldset>`
@@ -1695,7 +1789,13 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       </section>`;
   };
 
-  const renderPreviewEmail = (item: MailTemplatePreviewEmail, spec: MailFactTypeSpec, ai: DraftAi): string => {
+  /** D-444 §10.2 — Preview asks nobody: say that a new email like this one would. */
+  const ownerWouldChoose = (ask_owner: string | null, fact: { readonly variables: Readonly<Record<string, unknown>> }): string =>
+    ask_owner === null || (fact.variables[ask_owner] ?? null) !== null
+      ? ''
+      : `<p class="mail-facts-subtle">It does not say: ${e(humanizeName(ask_owner))}. Recued asks you about a new answer like this.</p>`;
+
+  const renderPreviewEmail = (item: MailTemplatePreviewEmail, spec: MailFactTypeSpec, { ai, ask_owner }: Pick<Draft, 'ai' | 'ask_owner'>): string => {
     const badge = item.outcome === 'entered'
       ? '<span class="mail-facts-run-state" data-tone="ok">Read a fact</span>'
       : item.outcome === 'not_entered'
@@ -1717,7 +1817,7 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
             : '';
         }).join('')}
       </dl>
-      ${aiWouldFill(ai, fact)}`).join('');
+      ${aiWouldFill(ai, fact)}${ownerWouldChoose(ask_owner, fact)}`).join('');
     return `
       <li class="mail-facts-preview-item" data-outcome="${item.outcome}">
         <div class="mail-facts-heading">${badge} <span>${title}</span></div>
@@ -1745,11 +1845,11 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     </div>`;
     if (preview.result === null) return '<p class="mail-facts-subtle">See what this template reads from this email and your latest mail like it, before you save it.</p>';
     return `
-      ${preview.result.source !== undefined ? `<ul class="mail-facts-preview" role="list">${renderPreviewEmail(preview.result.source, spec, ed.draft.ai)}</ul>` : ''}
+      ${preview.result.source !== undefined ? `<ul class="mail-facts-preview" role="list">${renderPreviewEmail(preview.result.source, spec, ed.draft)}</ul>` : ''}
       <h4 class="mail-facts-subheading">Your latest mail that meets its conditions</h4>
       ${preview.result.recent.length === 0
         ? `<p class="mail-facts-subtle">None among the ${preview.result.scanned} newest emails.</p>`
-        : `<ul class="mail-facts-preview" role="list">${preview.result.recent.map((item) => renderPreviewEmail(item, spec, ed.draft.ai)).join('')}</ul>`}`;
+        : `<ul class="mail-facts-preview" role="list">${preview.result.recent.map((item) => renderPreviewEmail(item, spec, ed.draft)).join('')}</ul>`}`;
   };
 
   const renderPreviewButton = (ed: Editor, split: boolean): string => {
@@ -1976,6 +2076,21 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
     deps.render();
   };
 
+  /** D-444 §10 — the answer is one of the list's values, each as its own word, and the owner is asked about any other. */
+  const addAnswerWords = (name: string): void => {
+    if (editor === null) return;
+    const values = valuesOf(specOf(editor.draft.type), name);
+    if (values.length === 0) return;
+    const rules: MailTemplateRule[] = [
+      // One way to read it: a word looked for anywhere in the text would read a yes in "Not approved".
+      ...editor.draft.rules.filter((rule) => !('variable' in rule.target && rule.target.variable === name)),
+      { target: { variable: name }, source: 'body', find: { kind: 'word_alone', cases: values.map((value) => ({ word: humanizeName(value), value })) } },
+    ];
+    setDraft({ rules, ask_owner: name });
+    deps.focus(`ed:word:${rules.length - 1}:${values[0]!}`);
+    deps.render();
+  };
+
   const updateCondition = (index: number, next: Partial<MailTemplateCondition>): void => {
     if (editor === null) return;
     const conditions = editor.draft.conditions.map((condition, i) => {
@@ -2190,6 +2305,16 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
         case 'mail-facts-ed-constant-add':
           addConstant();
           return true;
+        case 'mail-facts-ed-word-add':
+          addAnswerWords(target.getAttribute('data-variable') ?? '');
+          return true;
+        case 'mail-facts-ed-copy-sentence': {
+          const rule = editor?.draft.rules[index];
+          const sentence = rule !== undefined && 'variable' in rule.target
+            ? sentenceOf(rule, valuesOf(specOf(editor!.draft.type), rule.target.variable)) : null;
+          if (sentence !== null) void copySentence(target, sentence);
+          return true;
+        }
         case 'mail-facts-ed-cond-add':
           if (editor !== null) {
             setDraft({ conditions: [...editor.draft.conditions, { field: 'subject', op: 'contains', value: '' }] });
@@ -2378,6 +2503,9 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
         case 'ed:html':
           setDraft({ html: checked });
           break;
+        case 'ed:ask-owner':
+          setDraft({ ask_owner: value === '' ? null : value });
+          break;
         case 'ed:cond-field': {
           const index = Number(field.split(':')[2]);
           updateCondition(index, { field: value as MailTemplateConditionField });
@@ -2423,6 +2551,20 @@ export const createMailFactTemplates = (deps: MailFactTemplatesDeps): MailFactTe
       else if (field === 'ed:constant-value') setEditor({ constant: { ...editor.constant, value } });
       else if (field === 'ed:repeat-split') {
         setDraft({ repeat: value.length > 0 ? { source: 'body', split: value } : null });
+      } else if (field.startsWith('ed:word:')) {
+        const [, , at, of = ''] = field.split(':');
+        const rule = editor.draft.rules[Number(at)];
+        if (rule === undefined || !('variable' in rule.target)) return false;
+        const values = valuesOf(specOf(editor.draft.type), rule.target.variable);
+        const next = withWordsFor(rule, values, of, value);
+        setDraft({ rules: editor.draft.rules.map((one, i) => (i === Number(at) ? next : one)) });
+        // The sentence follows the words as they are typed, without a repaint.
+        const said = target.closest?.('.mail-facts-words')?.querySelector('[data-one-word-sentence]');
+        const sentence = sentenceOf(next, values);
+        if (said != null) {
+          said.textContent = sentence ?? '';
+          said.parentElement!.hidden = sentence === null;
+        }
       } else if (field.startsWith('ed:cond-value:')) {
         const index = Number(field.slice('ed:cond-value:'.length));
         const conditions = editor.draft.conditions.map((c, i) => (i === index ? { ...c, value } : c));
@@ -2553,6 +2695,12 @@ export const MAIL_FACT_TEMPLATES_STYLES = (host: string): string => MAIL_FACT_TY
 [${host}] .mail-facts-conditions li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 [${host}] .mail-facts-conditions input[type="text"] { flex: 1 1 12em; min-width: 0; }
 [${host}] .mail-facts-constant { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
+[${host}] .mail-facts-words { display: grid; gap: 6px; flex: 1 1 100%; min-width: 0; }
+[${host}] .mail-facts-words label { display: grid; grid-template-columns: minmax(0, 9em) minmax(0, 1fr); align-items: center; gap: 8px; overflow-wrap: anywhere; }
+[${host}] .mail-facts-words input[type="text"] { width: 100%; min-width: 0; }
+[${host}] .mail-facts-words p { margin: 0; overflow-wrap: anywhere; }
+[${host}] .mail-facts-answers { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; font-size: 13px; }
+[${host}] .mail-facts-answers p { flex: 1 1 100%; margin: 0; }
 [${host}] .mail-facts-required { border: 0; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
 [${host}] .mail-facts-required legend { padding: 0; margin-bottom: 4px; color: var(--muted); }
 [${host}] .mail-facts-advanced { margin-top: 8px; font-size: 13px; }
@@ -2619,7 +2767,8 @@ export const MAIL_FACT_TEMPLATES_STYLES = (host: string): string => MAIL_FACT_TY
 }
 [${host}] .mail-facts-editor-definition .mail-facts-rule-how { grid-column: 1; }
 [${host}] .mail-facts-editor-definition .mail-facts-rule-target { overflow-wrap: anywhere; }
-[${host}] .mail-facts-editor-definition .mail-facts-rules .data-button { grid-area: 1 / 2 / 3; }
+[${host}] .mail-facts-editor-definition .mail-facts-rules li > .data-button { grid-area: 1 / 2 / 3; }
+[${host}] .mail-facts-editor-definition .mail-facts-words { grid-column: 1 / -1; margin-top: 6px; }
 [${host}] .mail-facts-editor-definition .mail-facts-constant {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end;
 }

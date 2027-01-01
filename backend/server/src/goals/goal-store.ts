@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 
 import {
-  RpcError, goalAutomationKey, type Goal, type GoalActState, type GoalEntry, type GoalOpens, type GoalOutOfReach, type GoalPointer, type GoalReading, type GoalResult,
+  RpcError, goalAutomationKey, type MailFactEmailRef, type Goal, type GoalActState, type GoalEntry, type GoalOpens, type GoalOutOfReach, type GoalPointer, type GoalReading, type GoalResult,
   type GoalState, type GoalTurnReason, type PromptModelIssue,
 } from '@recued/contracts';
 import type Database from 'better-sqlite3';
@@ -22,6 +22,9 @@ import type { GoalLine, GoalWatch } from './goal-look.js';
 export const GOALS_OPEN_MAX = 100;
 /** How long a wake that is over is kept: longer than any of the owner's days, which its quota counts. */
 const WAKES_KEPT_MS = 30 * 86_400_000;
+/** What is kept of each automation's runs, the newest: one that runs every day has a week's between two turns, and one that runs for
+ *  every new client as many as came. */
+export const GOAL_FINDINGS_KEPT = 20;
 
 export type GoalCodec = Pick<PreapprovalCodec, 'sealSync' | 'openSync' | 'assertUnlocked'>;
 
@@ -32,12 +35,42 @@ export interface GoalRunEnds {
   readonly last_at?: number;
 }
 
+/** What a run of one of its automations showed that no turn has read yet (§5.13). */
+export interface GoalFinding {
+  readonly finding_id: string;
+  readonly automation: string;
+  /** When a run last showed just this. */
+  readonly at: number;
+  readonly text: string;
+  /** A turn has read it, and a later run only showed the same once more. */
+  readonly again?: true;
+  /** How many before it, unread too, were let go of. */
+  readonly missing?: number;
+}
+
 /** What a goal's own work changed (slice 3). */
 export interface GoalWorkKept {
   readonly state?: GoalWorkState;
   readonly wakes?: readonly GoalWake[];
   readonly results?: readonly GoalResult[];
   readonly acts?: readonly GoalActKept[];
+  /** What a turn that came to its end was given of what its automations' runs showed, each as of then. */
+  readonly heard?: readonly Pick<GoalFinding, 'finding_id' | 'at'>[];
+}
+
+/** One thing its number counts, by the emails about it (D-444): since when, by which email, and how much where a value is added
+ *  up. ⛔ Nothing of what they say: it stays once its owner has deleted them. */
+export interface GoalCounted {
+  readonly thing_id: string;
+  readonly at: number;
+  readonly email: MailFactEmailRef;
+  readonly amount?: number;
+  /** What tells the thing from others, unreadable: the next email about it is no other thing, though this one is gone. */
+  readonly keys?: readonly string[];
+  /** Its email, unreadable, by what it keeps in whatever mailbox it is. */
+  readonly same?: string;
+  /** It has said so since before the first day that counts, or after the last: known, and not counted. */
+  readonly out?: true;
 }
 
 /** What comes with a change of a goal, or with a look at it: kept together, or not at all. */
@@ -50,12 +83,15 @@ export interface GoalKept {
   readonly drop?: readonly number[];
   readonly lines?: readonly GoalLine[];
   readonly work?: GoalWorkKept;
+  /** All that its number counts now, in place of what it counted before. */
+  readonly counted?: readonly GoalCounted[];
 }
 
 /** One wake of a goal (§5.6): why it was woken, and the turn it became. `queued` waits its turn; `running` is claimed;
- *  the others are over. `dropped`: nothing was left to do, or the goal may not work any more. `looked_up`: its turn answered
- *  a question from the web, and the goal's own turn comes after it. */
-export type GoalWakeState = 'queued' | 'running' | 'done' | 'looked_up' | 'failed' | 'interrupted' | 'dropped';
+ *  the others are over. `done`: its turn came to its end. `stopped`: its owner or a pause ended it before that. `dropped`:
+ *  nothing was left to do, or the goal may not work any more. `looked_up`: its turn answered a question from the web, and
+ *  the goal's own turn comes after it. */
+export type GoalWakeState = 'queued' | 'running' | 'done' | 'stopped' | 'looked_up' | 'failed' | 'interrupted' | 'dropped';
 export interface GoalWake {
   readonly wake_id: string;
   readonly goal_id: string;
@@ -90,6 +126,10 @@ export interface GoalWorkState {
   readonly told_on?: string;
   /** What its owner refused in its automations, by what it would have reached: it does not do that another way (§5.11). */
   readonly refused?: readonly GoalRefused[];
+  /** The answers of each scheduled prompt in it that its turns have read, by their ids: one is there before its run is over. */
+  readonly answers_read?: Readonly<Record<string, readonly string[]>>;
+  /** The emails that its last turn had read, of those read for it and those that came in while it ran: no news to the next. */
+  readonly emails_read?: readonly string[];
   /** What its owner told it, the oldest first. `call`: the approved call of theirs that passed it on, once however often it runs. */
   readonly told?: readonly { readonly at: number; readonly text: string; readonly call?: string }[];
   /** What it asked the web and waits to be looked up, the oldest first (§5.8). */
@@ -131,6 +171,8 @@ export interface GoalActKept {
   readonly ended?: 'done' | 'failed' | 'unsure';
   /** The newest that came back to an email it sent, once a look has said so. */
   readonly came_back?: GoalCameBack;
+  /** When Recued saw that. */
+  readonly came_back_at?: number;
   /** When a turn was last told that nobody has answered this email. */
   readonly silence_told_at?: number;
 }
@@ -153,6 +195,8 @@ export interface GoalStore {
   /** Its trail, the newest first; `before`, an entry of it, gives the ones before that one. */
   trail(goal_id: string, limit: number, before?: string): GoalEntry[];
   runEnds(goal_id: string): Map<string, GoalRunEnds>;
+  /** What its number counts, the newest first. */
+  counted(goal_id: string): GoalCounted[];
   /** Keep the goal as the owner changed it, one revision on. Refused when it changed since `expected`. */
   save(goal: Goal, expected: number | null, kept: GoalKept): void;
   /** Keep what a look at `goal` saw, and its end when it found one. False when the goal changed or went meanwhile:
@@ -160,12 +204,20 @@ export interface GoalStore {
   looked(goal: Goal, kept: GoalKept & { readonly ended?: Goal }): boolean;
   /** Note a run's end for each running goal it counts for; those goals. */
   runEnded(automation: string, failed: boolean, at: number): string[];
+  /** The running goals a run of this automation counts for. */
+  countedFor(automation: string): string[];
+  /** Keep what a run of one of its automations showed, for as long as the automation is in the goal. The same as the time before is
+   *  kept once, as of now. */
+  found(goal_id: string, automation: string, shown: { readonly at: number; readonly text: string }): void;
+  /** What its automations' runs showed that no turn has read, the newest first; `all`, also what turns have read and is still kept. */
+  findings(goal_id: string, all?: true): GoalFinding[];
   workOf(goal_id: string): GoalWorkState;
   /** Its wakes in one of these states, or every goal's, the first in line first. */
   wakes(states: readonly GoalWakeState[], goal_id?: string): GoalWake[];
   /** How many turns it started since `since`. */
   turnsSince(goal_id: string, since: number): number;
-  /** When its own turn before this wake's began: one that looked something up is none. */
+  /** When its last turn began that came to its end, before this wake's. ⛔ Not one that failed, was cut short or was stopped: what
+   *  came in before that one is still news to the next. Nor one that looked something up. */
   lastTurnAt(goal_id: string, before: string): number | undefined;
   /** Its results, the newest first. */
   results(goal_id: string): GoalResult[];
@@ -198,6 +250,10 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
       goal_id TEXT NOT NULL, automation TEXT NOT NULL, counts_runs INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
       failed INTEGER NOT NULL DEFAULT 0, last_at INTEGER, PRIMARY KEY (goal_id, automation));
     CREATE INDEX IF NOT EXISTS goal_runs_automation ON goal_runs (automation);
+    CREATE TABLE IF NOT EXISTS goal_findings (
+      finding_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, automation TEXT NOT NULL, at INTEGER NOT NULL,
+      read INTEGER NOT NULL DEFAULT 0, ciphertext TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS goal_findings_goal ON goal_findings (goal_id, automation);
     CREATE TABLE IF NOT EXISTS goal_work (goal_id TEXT PRIMARY KEY, ciphertext TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS goal_wakes (
       wake_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, started_at INTEGER,
@@ -209,7 +265,11 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
     CREATE INDEX IF NOT EXISTS goal_results_goal ON goal_results (goal_id, at);
     CREATE TABLE IF NOT EXISTS goal_acts (
       act_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, ciphertext TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS goal_acts_goal ON goal_acts (goal_id, at);`);
+    CREATE INDEX IF NOT EXISTS goal_acts_goal ON goal_acts (goal_id, at);
+    CREATE TABLE IF NOT EXISTS goal_counted (
+      goal_id TEXT NOT NULL, thing_id TEXT NOT NULL, at INTEGER NOT NULL, ciphertext TEXT NOT NULL, PRIMARY KEY (goal_id, thing_id));`);
+  // A release from before these tables deletes a goal without them: what was kept for it goes now.
+  for (const table of ['goal_findings', 'goal_counted']) db.prepare(`DELETE FROM ${table} WHERE goal_id NOT IN (SELECT goal_id FROM goals)`).run();
   const rowOf = db.prepare('SELECT goal_id, revision, state, ciphertext, watch FROM goals WHERE goal_id=?');
   const conflict = (): never => { throw new RpcError('conflict', 'This goal changed. Look at it again before you change it.', 409); };
   const open = <T>(ciphertext: string, right: (value: T) => boolean): T => {
@@ -245,6 +305,9 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
       // What each turn did is in the trail: one that is long over counts for nothing here.
       db.prepare("DELETE FROM goal_wakes WHERE goal_id=? AND state NOT IN ('queued','running') AND at<?").run(goal_id, at - WAKES_KEPT_MS);
     }
+    // One that was shown again since the turn read it is news of a later hour.
+    const heard = db.prepare('UPDATE goal_findings SET read=1 WHERE goal_id=? AND finding_id=? AND at=?');
+    for (const one of kept.heard ?? []) heard.run(goal_id, one.finding_id, one.at);
     const result = db.prepare(`INSERT INTO goal_results (result_id, goal_id, at, ciphertext) VALUES (?,?,?,?)
       ON CONFLICT(result_id) DO UPDATE SET ciphertext=excluded.ciphertext`);
     for (const one of kept.results ?? []) result.run(one.result_id, goal_id, one.at, codec.sealSync(one));
@@ -262,6 +325,11 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
     }
     addLines(goal_id, kept.at, kept.lines);
     if (kept.work !== undefined) keepWork(goal_id, kept.at, kept.work);
+    if (kept.counted !== undefined) {
+      db.prepare('DELETE FROM goal_counted WHERE goal_id=?').run(goal_id);
+      const one = db.prepare('INSERT INTO goal_counted (goal_id, thing_id, at, ciphertext) VALUES (?,?,?,?)');
+      for (const counted of kept.counted) one.run(goal_id, counted.thing_id, counted.at, codec.sealSync(counted));
+    }
     if (kept.watch !== undefined) db.prepare('UPDATE goals SET watch=? WHERE goal_id=?').run(kept.watch === null ? null : codec.sealSync(kept.watch), goal_id);
   };
   const write = (goal: Goal): void => {
@@ -269,10 +337,10 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
       ON CONFLICT(goal_id) DO UPDATE SET revision=excluded.revision, state=excluded.state, updated_at=excluded.updated_at,
       ciphertext=excluded.ciphertext`).run(goal.goal_id, goal.revision, goal.state, goal.updated_at, codec.sealSync(goal));
   };
-  /** Its automations' counts follow its links: one it no longer has goes, one it still has keeps its count. */
+  /** Its automations' counts follow its links, and so does what they found: one it no longer has goes, one it still has keeps its. */
   const linkRuns = (goal: Goal): void => {
-    const keys = goal.automations.map((link) => goalAutomationKey(link.ref));
-    db.prepare('DELETE FROM goal_runs WHERE goal_id=? AND automation NOT IN (SELECT value FROM json_each(?))').run(goal.goal_id, JSON.stringify(keys));
+    const keys = JSON.stringify(goal.automations.map((link) => goalAutomationKey(link.ref)));
+    for (const table of ['goal_runs', 'goal_findings']) db.prepare(`DELETE FROM ${table} WHERE goal_id=? AND automation NOT IN (SELECT value FROM json_each(?))`).run(goal.goal_id, keys);
     const link = db.prepare(`INSERT INTO goal_runs (goal_id, automation, counts_runs) VALUES (?,?,?)
       ON CONFLICT(goal_id, automation) DO UPDATE SET counts_runs=excluded.counts_runs`);
     for (const one of goal.automations) link.run(goal.goal_id, goalAutomationKey(one.ref), one.counts.kind === 'all' ? 1 : 0);
@@ -282,6 +350,10 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
     const watch = find(goal_id)?.watch;
     return typeof watch === 'string' ? open<GoalWatch>(watch, (value) => typeof value.looked_at === 'number') : undefined;
   };
+  const countedFor = (automation: string): string[] => (db.prepare(`SELECT r.goal_id FROM goal_runs r JOIN goals g ON g.goal_id=r.goal_id
+    WHERE r.automation=? AND r.counts_runs=1 AND g.state='running'`).all(automation) as { goal_id: string }[]).map((row) => row.goal_id);
+  type FindingRow = { readonly finding_id: string; readonly read: number; readonly ciphertext: string };
+  const findingOf = (row: FindingRow): GoalFinding => open<GoalFinding>(row.ciphertext, (one) => one.finding_id === row.finding_id);
   const marks = (count: number): string => Array.from({ length: count }, () => '?').join(',');
 
   return {
@@ -300,6 +372,9 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
     runEnds: (goal_id) => new Map((db.prepare('SELECT automation, ended, failed, last_at FROM goal_runs WHERE goal_id=? AND counts_runs=1')
       .all(goal_id) as { automation: string; ended: number; failed: number; last_at: number | null }[])
       .map((row) => [row.automation, { ended: row.ended, failed: row.failed, ...(row.last_at !== null ? { last_at: row.last_at } : {}) }])),
+    counted: (goal_id) => (db.prepare('SELECT thing_id, ciphertext FROM goal_counted WHERE goal_id=? ORDER BY at DESC, thing_id')
+      .all(goal_id) as { thing_id: string; ciphertext: string }[])
+      .map((row) => open<GoalCounted>(row.ciphertext, (counted) => counted.thing_id === row.thing_id)),
     save(goal, expected, kept) {
       db.transaction(() => {
         codec.assertUnlocked();
@@ -309,6 +384,8 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
           const { n } = db.prepare("SELECT count(*) AS n FROM goals WHERE state<>'ended'").get() as { n: number };
           if (n >= GOALS_OPEN_MAX) throw new RpcError('limit_exceeded', 'End or delete a goal before you set another.', 409);
         }
+        // Begun anew: what was found in its life before is no news in this one.
+        if (prior !== undefined && goalOf(prior).started_at !== goal.started_at) db.prepare('DELETE FROM goal_findings WHERE goal_id=?').run(goal.goal_id);
         write(goal); linkRuns(goal); keep(goal.goal_id, kept);
       }).immediate();
     },
@@ -320,12 +397,33 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
       return true;
     }).immediate(),
     runEnded: (automation, failed, at) => db.transaction((): string[] => {
-      const goals = (db.prepare(`SELECT r.goal_id FROM goal_runs r JOIN goals g ON g.goal_id=r.goal_id
-        WHERE r.automation=? AND r.counts_runs=1 AND g.state='running'`).all(automation) as { goal_id: string }[]).map((row) => row.goal_id);
+      const goals = countedFor(automation);
       const note = db.prepare('UPDATE goal_runs SET ended=ended+1, failed=failed+?, last_at=max(coalesce(last_at,0),?) WHERE goal_id=? AND automation=?');
       for (const goal_id of goals) note.run(failed ? 1 : 0, at, goal_id, automation);
       return goals;
     }).immediate(),
+    countedFor,
+    found: (goal_id, automation, { at, text }) => db.transaction((): void => {
+      codec.assertUnlocked();
+      // The goal may have changed, ended or gone since its run began.
+      if (!countedFor(automation).includes(goal_id)) return;
+      const put = db.prepare(`INSERT INTO goal_findings (finding_id, goal_id, automation, at, ciphertext) VALUES (?,?,?,?,?)
+        ON CONFLICT(finding_id) DO UPDATE SET at=excluded.at, read=0, ciphertext=excluded.ciphertext`);
+      const keepOne = (one: GoalFinding): void => { put.run(one.finding_id, goal_id, automation, one.at, codec.sealSync(one)); };
+      const before = db.prepare('SELECT finding_id, read, ciphertext FROM goal_findings WHERE goal_id=? AND automation=? ORDER BY rowid DESC').all(goal_id, automation) as FindingRow[];
+      const last = before[0] === undefined ? undefined : findingOf(before[0]);
+      if (last?.text === text) {
+        const { missing: _told, ...read } = last;
+        return keepOne(before[0]!.read === 1 ? { ...read, at, again: true } : { ...last, at });
+      }
+      keepOne({ finding_id: randomUUID(), automation, at, text });
+      // The oldest goes. What no turn has read of it, the next one is told is missing, or it takes what is left for all there was.
+      const [oldest, ...gone] = before.slice(GOAL_FINDINGS_KEPT - 2);
+      const unread = gone.filter((row) => row.read === 0).map(findingOf).reduce((sum, { again, missing = 0 }) => sum + missing + (again === true ? 0 : 1), 0);
+      if (oldest !== undefined && unread > 0) { const one = findingOf(oldest); keepOne({ ...one, missing: (one.missing ?? 0) + unread }); }
+      for (const { finding_id } of gone) db.prepare('DELETE FROM goal_findings WHERE finding_id=?').run(finding_id);
+    }).immediate(),
+    findings: (goal_id, all) => (db.prepare(`SELECT finding_id, read, ciphertext FROM goal_findings WHERE goal_id=? ${all === true ? '' : 'AND read=0'} ORDER BY rowid DESC`).all(goal_id) as FindingRow[]).map(findingOf),
     workOf(goal_id) {
       const row = db.prepare('SELECT ciphertext FROM goal_work WHERE goal_id=?').get(goal_id) as { ciphertext: string } | undefined;
       return row === undefined ? GOAL_WORK_BEGUN : open<GoalWorkState>(row.ciphertext, (state) => typeof state.empty === 'number');
@@ -336,7 +434,7 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
       .map((row) => open<GoalWake>(row.ciphertext, (wake) => wake.wake_id === row.wake_id && wake.state === row.state)),
     turnsSince: (goal_id, since) => (db.prepare('SELECT count(*) AS n FROM goal_wakes WHERE goal_id=? AND started_at>=?')
       .get(goal_id, since) as { n: number }).n,
-    lastTurnAt: (goal_id, before) => (db.prepare('SELECT max(started_at) AS at FROM goal_wakes WHERE goal_id=? AND wake_id<>? AND state<>\'looked_up\'')
+    lastTurnAt: (goal_id, before) => (db.prepare('SELECT max(started_at) AS at FROM goal_wakes WHERE goal_id=? AND wake_id<>? AND state=\'done\'')
       .get(goal_id, before) as { at: number | null }).at ?? undefined,
     results: (goal_id) => (db.prepare('SELECT result_id, ciphertext FROM goal_results WHERE goal_id=? ORDER BY at DESC, rowid DESC')
       .all(goal_id) as { result_id: string; ciphertext: string }[])
@@ -356,7 +454,7 @@ export const createGoalStore = (db: Database.Database, codec: GoalCodec): GoalSt
     removeResult: (goal_id, result_id) =>
       db.prepare('DELETE FROM goal_results WHERE goal_id=? AND result_id=?').run(goal_id, result_id).changes > 0,
     remove: (goal_id) => db.transaction((): boolean => {
-      for (const table of ['goal_readings', 'goal_entries', 'goal_runs', 'goal_work', 'goal_wakes', 'goal_results', 'goal_acts']) db.prepare(`DELETE FROM ${table} WHERE goal_id=?`).run(goal_id);
+      for (const table of ['goal_readings', 'goal_entries', 'goal_runs', 'goal_findings', 'goal_work', 'goal_wakes', 'goal_results', 'goal_acts', 'goal_counted']) db.prepare(`DELETE FROM ${table} WHERE goal_id=?`).run(goal_id);
       return db.prepare('DELETE FROM goals WHERE goal_id=?').run(goal_id).changes > 0;
     }).immediate(),
   };

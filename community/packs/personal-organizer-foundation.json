@@ -4,7 +4,7 @@
   "publisher": "recued-core",
   "name": "Personal Organizer Foundation",
   "description": "Use Personal Organizer Foundation in Recued for tasks, commitments, projects, notes, reminders, and saving files into folders. It includes 16 ready-to-run workflows.",
-  "version": 13,
+  "version": 14,
   "min_recued_version": "26.12.26",
   "bundled": true,
   "recipes": [],
@@ -12,7 +12,7 @@
     {
       "type": "recipe",
       "slug": "today",
-      "version": 4,
+      "version": 5,
       "visible": true
     },
     {
@@ -24,13 +24,13 @@
     {
       "type": "recipe",
       "slug": "stalled-projects",
-      "version": 2,
+      "version": 3,
       "visible": true
     },
     {
       "type": "recipe",
       "slug": "recent-notes-by-topic",
-      "version": 1,
+      "version": 2,
       "visible": true
     },
     {

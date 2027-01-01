@@ -46,7 +46,7 @@ export const createPreapprovalDriver = (deps: {
    *  hands the approval back unused (D-261 amendment 2026-10-26). */
   const handBackRefused = async (handle: object, error: unknown): Promise<void> => {
     if (refusedByRestart(error) && await deps.runtime.handBack(handle)) return;
-    await deps.runtime.finish(handle, 'failed');
+    await deps.runtime.finish(handle, 'failed', error);
   };
   const refuseWhileDraining = (): void => {
     if (draining()) {
@@ -244,7 +244,7 @@ export const createPreapprovalDriver = (deps: {
         resumed = await deps.runtime.resumeReadyParent(checkpointId);
         await resumeReviewedParent(deps.execution, resumed.parent, resumed.checkpoint);
       } catch (error) {
-        if (resumed) await deps.runtime.finish(resumed.parent.handle, 'failed');
+        if (resumed) await deps.runtime.finish(resumed.parent.handle, 'failed', error);
         if (!(error instanceof RpcError && error.code === 'preapproval_already_claimed')) {
           if (deps.onError) deps.onError(resumed?.checkpoint.preapproval_execution_ref ?? checkpointId, error);
           else console.warn('[preapproval] parent continuation failed', checkpointId, error);

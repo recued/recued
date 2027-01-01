@@ -299,7 +299,7 @@ export interface ChainCallView {
   readonly signature_hash: string;
   /** Absent when it could not be opened (the vault locked, or its row gone). */
   readonly signature?: ChainCallSignature;
-  /** The call's name as the owner knows it ("Add a task", "Send mail", "Update deal · HubSpot"),
+  /** The call's name as the owner knows it ("Add a task", "Send an email", "Update deal · HubSpot"),
    *  given by the server; absent when it has none. */
   readonly title?: string;
   /** How the owner knows the values the call names: an event by its title and when it is, a

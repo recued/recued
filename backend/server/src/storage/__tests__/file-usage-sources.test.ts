@@ -573,15 +573,15 @@ describe('⛔ what a first version missed, found against the real stores', () =>
     const ATTACHMENT = fileId('1');
     // As `raw-op-dispatch.ts` holds one: no recipe, the call's arguments frozen in `raw_op.op_args`.
     await checkpoints.write({ checkpoint_id: 'cp-raw', run_id: 'run-raw', step_state: {},
-      preflight_context: { tool_slug: 'send', connection_name: '', risk_tier: 'write' },
-      raw_op: { op_id: 'recued/mail-send.send', catalog_slug: 'recued/mail-send', operation: 'send', connection_name: '',
+      preflight_context: { tool_slug: 'core.mail.send', connection_name: '', risk_tier: 'write' },
+      raw_op: { op_id: 'core.mail.send', catalog_slug: 'mail-send', operation: 'core.mail.send', connection_name: '',
         op_args: { sender_mail_instance: 'work', to: ['client@example.test'], subject: 'Quote', body: 'Attached.', attachments: [ATTACHMENT] },
         execution_source: { channel: 'chat', actor: 'user_self', chat_session_id: 'chat-1', user_id: 'owner' }, risk_tier: 'write' },
       created_at: NOW });
     await gated.createHeld({ run_id: 'run-raw', gated_step_id: 'raw_op', checkpoint_id: 'cp-raw',
-      ingredient_slug: 'recued/mail-send', operation_id: 'send', settlement_mode: 'returned_result' });
+      ingredient_slug: 'mail-send', operation_id: 'core.mail.send', settlement_mode: 'returned_result' });
     expect(await found(pausedRunFileUses({ gated, checkpoints }))).toEqual([
-      { file_id: ATTACHMENT, use: { kind: 'paused_run', label: 'An action waiting for your approval (send)', blocks: true } },
+      { file_id: ATTACHMENT, use: { kind: 'paused_run', label: 'An action waiting for your approval (Send an email)', blocks: true } },
     ]);
   });
 

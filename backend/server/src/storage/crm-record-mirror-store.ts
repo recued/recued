@@ -185,6 +185,9 @@ export interface CrmRecordMirrorStore
   /** D-192 — count one connection's mirror rows within a vendor-shared scope
    *  (the "[N] records" preview). Same prefix cut as `deleteForConnection`. */
   countForConnection(scope: EnrichmentScope, target_id_prefix: string): number;
+  /** The kinds of record the copy holds of a vendor, whichever pack brought them and whether or not it is still
+   *  installed. */
+  scopesOfVendor(vendor: string): Array<`connection.api.${string}.${string}`>;
   /** **D-206 — the REVERSE lookup: "which records reference THIS one?"**
    *
    *  The other end of the relationship contract. `deal.contact_id → ref{contact}` (step 1)
@@ -297,6 +300,10 @@ export const createCrmRecordMirrorStore = (db: Database.Database): CrmRecordMirr
   const countForConnStmt = db.prepare(
     `SELECT COUNT(*) AS n FROM ${CRM_RECORD_MIRROR_TABLE} WHERE scope = ? AND target_id LIKE ? ESCAPE '\\'`,
   );
+  // `/` comes right after `.`, so this is every scope that starts with `connection.api.<vendor>.`.
+  const scopesOfVendorStmt = db.prepare(
+    `SELECT DISTINCT scope FROM ${CRM_RECORD_MIRROR_TABLE} WHERE scope > ? AND scope < ?`,
+  ).pluck();
   // D-192 C-2 slice 7 — the contact-import leaf's UNCAPPED per-connection read.
   // No LIMIT, deliberately: see the interface note. Ordered by target_id so a walk
   // is deterministic (the delete diff and the dedupe tiebreak both benefit from a
@@ -531,5 +538,7 @@ export const createCrmRecordMirrorStore = (db: Database.Database): CrmRecordMirr
     countForScope,
     deleteForConnection,
     countForConnection,
+    scopesOfVendor: (vendor) =>
+      scopesOfVendorStmt.all(`connection.api.${vendor}.`, `connection.api.${vendor}/`) as Array<`connection.api.${string}.${string}`>,
   };
 };

@@ -60,6 +60,7 @@ interface FakeEl {
   getAttribute(k: string): string | null;
   hasAttribute(k: string): boolean;
   appendChild(c: FakeEl): FakeEl;
+  append(...els: FakeEl[]): void;
   removeChild(c: FakeEl): FakeEl;
   addEventListener(t: string, fn: (ev: unknown) => void): void;
   removeEventListener(t: string, fn: (ev: unknown) => void): void;
@@ -97,6 +98,7 @@ const makeEl = (tag: string): FakeEl => {
       el.children.push(c);
       return c;
     },
+    append: (...els) => { for (const child of els) el.appendChild(child); },
     removeChild: (c) => {
       const i = el.children.indexOf(c);
       if (i < 0) throw new Error('removeChild: not a child');
@@ -202,6 +204,8 @@ interface MountArgs {
   preview?: PacksInstallPreviewCaller;
   uninstall?: ReturnType<typeof vi.fn>;
   recipeList?: ReturnType<typeof vi.fn>;
+  /** Delete through a reviewed plan, as the app wires it. */
+  removal?: boolean;
   /** Wiring these is what makes the owner-operation controller `enabled`. A
    *  mount WITHOUT them is not a lighter test of the same thing — it takes the
    *  `if (!enabled) return null` path, which is a branch production never has.
@@ -245,6 +249,9 @@ const mount = (args: MountArgs) => {
     ...(args.preview !== undefined ? { runInstallPreview: args.preview } : {}),
     ...(args.recipeList !== undefined
       ? { runRecipeList: args.recipeList as never }
+      : {}),
+    ...(args.removal === true
+      ? { packRemovalCaller: { review: vi.fn(), apply: vi.fn() } as never }
       : {}),
     ...(args.ownerOps === true
       ? {
@@ -430,6 +437,45 @@ describe('packs panel — detail (marketplace resolve + install/uninstall)', () 
     expect(resolve).toHaveBeenCalledTimes(1);
     // Still shows a resolving state? No — the error replaced it.
     expect(findByAttr(host, PACKS_DETAIL_RESOLVING_ATTR)).toBeNull();
+  });
+
+  it('an INSTALLED pack that left the marketplace says so and can still be deleted', async () => {
+    const withdrawn = vi.fn<PacksResolveCaller>(async () => ({
+      manifest: null,
+      failure: { code: 'unresolved', message: 'packs.resolveBySlug: pack "mkt-pack" was not found on the marketplace' },
+    }));
+    let installed = [{ slug: 'mkt-pack', version: 3 }];
+    const { host, mount: m } = mount({
+      initialSlug: 'mkt-pack',
+      roster: () => ({ packs: [], installed_versions: installed }),
+      resolve: withdrawn,
+      removal: true,
+    });
+    await m.whenLoaded();
+    await tick();
+    expect(findByAttr(host, PACKS_DETAIL_RESOLVE_ERROR_ATTR)!.textContent)
+      .toBe('This pack is no longer on the marketplace. What you installed stays until you delete it.');
+    expect(findByAttrValue(host, PACKS_ROW_DELETE_BTN_ATTR, 'mkt-pack')).not.toBeNull();
+    expect(findByAttrValue(host, PACKS_ROW_INSTALL_BTN_ATTR, 'mkt-pack')).toBeNull();
+    // Deleted: nothing of it “stays” any more.
+    installed = [];
+    m.refresh();
+    await m.whenLoaded();
+    await tick();
+    expect(findByAttr(host, PACKS_DETAIL_RESOLVE_ERROR_ATTR)!.textContent).toBe('This pack is no longer on the marketplace.');
+
+    // A marketplace that did not answer is another matter: the pack may well be there.
+    const unreachable = mount({
+      initialSlug: 'mkt-pack',
+      roster: () => ({ packs: [], installed_versions: [{ slug: 'mkt-pack', version: 3 }] }),
+      resolve: vi.fn<PacksResolveCaller>(async () => ({
+        manifest: null, failure: { code: 'fetch_error', message: 'The marketplace did not answer.' },
+      })),
+      removal: true,
+    });
+    await unreachable.mount.whenLoaded();
+    await tick();
+    expect(findByAttr(unreachable.host, PACKS_DETAIL_RESOLVE_ERROR_ATTR)!.textContent).toBe('The marketplace did not answer.');
   });
 
   it('keeps resolve Retry busy and mounted, then hands off to Install', async () => {

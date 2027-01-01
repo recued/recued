@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RpcError } from '@recued/contracts';
 import type { WarehouseEvent, WarehouseEventBus } from '@recued/warehouse-events';
 
 import {
@@ -7,8 +8,10 @@ import {
   type ComposeEventTriggersInput,
 } from '../composition/bin/wire-event-triggers.js';
 import { handleExecute } from '../execute-handler.js';
+import { FILES_TOLD_TOGETHER_MS } from '../triggers/dispatcher.js';
 import { createEventTriggersStore, type EventTriggersStore } from '../triggers/store.js';
 import { createInstanceStore } from '../collections/instance-store.js';
+import { watchedFileRecordId } from '../collections/file/watched-folder-collection.js';
 
 vi.mock('../execute-handler.js', () => ({
   handleExecute: vi.fn(),
@@ -54,6 +57,7 @@ const seedTrigger = (
     recipe_id?: string;
     pattern?: string;
     dish_id?: string | null;
+    fills?: string;
   } = {},
 ) => store.create({
   trigger_id: patch.trigger_id ?? 't-1',
@@ -63,6 +67,7 @@ const seedTrigger = (
   enabled: true,
   dish_id: patch.dish_id ?? null,
   created_at: 1,
+  ...(patch.fills !== undefined ? { fills: patch.fills } : {}),
 });
 
 describe('composeEventTriggers', () => {
@@ -315,6 +320,19 @@ describe('composeEventTriggers', () => {
     );
   });
 
+  it('D-268 amendment 5 — a run that was stopped leaves its trigger on, also where it is in doubt what it did', async () => {
+    // The step's own error comes first, and need not have a code.
+    vi.mocked(handleExecute).mockResolvedValueOnce({ ...okResult, success: false, run_terminated: 'killed',
+      errors: [{ message: 'Killed.' }, { code: 'ACTION_DELIVERY_UNCERTAIN', message: 'Check first.' }] } as never);
+    seedTrigger(store);
+    const bundle = compose()!;
+
+    handlers[0]!.handler(makeEvent());
+    await bundle.dispatcher.drained();
+
+    expect(store.get('t-1')).toMatchObject({ enabled: true, last_error: null, last_fired_at: expect.any(Number) });
+  });
+
   it('returns trigger deps carrying the live store, dispatcher, and event bus', () => {
     const bundle = compose()!;
 
@@ -334,6 +352,175 @@ describe('composeEventTriggers', () => {
         dishStore: { get: () => (dish ? { dish_id: 'dsh_x', enabled: dish.enabled } : null), list: () => [] },
       } as never,
     })!;
+
+  it('D-427 §3.5 — gives the run the file that arrived, in the setting its trigger fills in', async () => {
+    const file = { platform: 'file', slug: 'bank', entity_type: 'file', record_id: 'file:local:YmFuaw:YS5jc3Y' };
+    seedTrigger(store, { pattern: 'data.file.bank.file.created', fills: 'sheet' });
+    seedTrigger(store, { trigger_id: 't-2', recipe_id: 'r2', pattern: 'data.file.bank.file.created' });
+    const bundle = compose()!;
+
+    for (const { handler } of handlers) handler(makeEvent(file));
+    await bundle.dispatcher.drained();
+
+    const configs = vi.mocked(handleExecute).mock.calls.map(([, request]) => [request.recipe_id, request.config]);
+    expect(configs.sort()).toEqual([['r1', { sheet: file.record_id }], ['r2', undefined]]);
+  });
+
+  describe('D-427 §3.5 — a run handed a file from a connected folder', () => {
+    /** A start on the folder, whose clock moves as it waits; `meanwhile` happens at each look. */
+    const withFolder = () => {
+      const start = 1_800_000_000_000;
+      let time = start;
+      const w = { meanwhile: (): void => {}, changing: false, notices: [] as Array<{ title?: string; text: string }>, fired: vi.fn(), told: vi.fn() };
+      seedTrigger(store, { pattern: 'data.file.bank.file.created', fills: 'sheet' });
+      const bundle = compose({
+        executeDeps: { recipeStore: { listStored: () => [] }, preapprovalEnds: { told: w.told, unclear: () => false } } as never,
+        folderFiles: {
+          stat: async () => ({ exists: true, size_bytes: 5, modified_at_ms: w.changing ? time : start }),
+          now: () => time,
+          sleep: async (ms) => { time += ms; w.meanwhile(); },
+        },
+        onAutomationFailure: (notice) => { w.notices.push(notice); },
+        onFired: w.fired,
+      })!;
+      const id = (name: string): string => watchedFileRecordId('bank', name);
+      const tell = (event_kind: 'created' | 'deleted', name: string): void => {
+        const event = makeEvent({ platform: 'file', slug: 'bank', entity_type: 'file', event_kind, at: time, record_id: id(name),
+          [event_kind === 'created' ? 'record' : 'prev']: { filename: name, size: 5, mtime: 7 } });
+        for (const { pattern, handler } of handlers) if (pattern.endsWith(event_kind)) handler(event);
+      };
+      return Object.assign(w, { bundle, id, tell, arrives: async (name: string): Promise<void> => {
+        tell('created', name);
+        await bundle.dispatcher.drained();
+      } });
+    };
+
+    it('waits until it is whole before it looks whether the rule is still on, and says when it never was', async () => {
+      const w = withFolder();
+      w.changing = true;
+      await w.arrives('endless.csv');
+      expect(handleExecute).not.toHaveBeenCalled();
+      expect(w.notices).toEqual([expect.objectContaining({ text: expect.stringMatching(/^“endless.csv” was still being written after 90 seconds/) })]);
+      expect(store.get('t-1')!.enabled).toBe(true);
+
+      w.changing = false;
+      await w.arrives('whole.csv');
+      expect(handleExecute).toHaveBeenCalledOnce();
+      // Switched off while it waited: nothing runs.
+      w.meanwhile = () => { store.update('t-1', { enabled: false }); };
+      await w.arrives('later.csv');
+      expect(handleExecute).toHaveBeenCalledOnce();
+    });
+
+    it('works on it under the name it was given while it waited, once', async () => {
+      const w = withFolder();
+      w.meanwhile = () => {
+        w.meanwhile = () => {};
+        w.tell('deleted', 'download.csv');
+        w.tell('created', 'january.csv');
+      };
+      await w.arrives('download.csv');
+      expect(vi.mocked(handleExecute).mock.calls.map(([, request]) => [request.config, request.context])).toEqual([[
+        { sheet: w.id('january.csv') },
+        { event: expect.objectContaining({ payload: expect.objectContaining({ record_id: w.id('january.csv'), record: expect.objectContaining({ filename: 'january.csv' }) }) }) },
+      ]]);
+      // The arrival under its new name counts as no start at all.
+      expect(w.fired).toHaveBeenCalledOnce();
+      expect(w.notices).toEqual([]);
+    });
+
+    it('asks each time whether the recipe can still take it, with the settings it has now', async () => {
+      const w = withFolder();
+      const assertStart = vi.fn();
+      w.bundle.triggersDeps.unattendedSettings = { assertStart };
+      await w.arrives('january.csv');
+      expect(assertStart).toHaveBeenCalledWith({ recipe_id: 'r1', dish_id: null, fills: 'sheet' });
+      expect(handleExecute).toHaveBeenCalledOnce();
+      assertStart.mockImplementation(() => { throw new RpcError('dish_settings_missing', '"Import" cannot run on its own until "Account" is filled in.', 409); });
+      await w.arrives('february.csv');
+      expect(handleExecute).toHaveBeenCalledOnce();
+      expect(store.get('t-1')!.enabled).toBe(false);
+      expect(w.notices).toEqual([expect.objectContaining({ text: expect.stringContaining('until "Account" is filled in') })]);
+    });
+
+    it('tells the owner which was not taken in and why, those that follow in one notice, and stays on until no file could be', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const w = withFolder();
+      const fails = (code: string, message: string) => vi.mocked(handleExecute).mockImplementation(async (_deps, _request, run) => {
+        run?.onRunMinted?.('run-1');
+        return { ...okResult, success: false, errors: [{ code, message }] } as never;
+      });
+      try {
+        // Named as it is now, not as it was told of.
+        w.meanwhile = () => { w.meanwhile = () => {}; w.tell('deleted', 'download.csv'); w.tell('created', 'january.csv'); };
+        fails('BAD_INPUT', 'The dates are not written mm/dd/yyyy.');
+        await w.arrives('download.csv');
+        expect(w.notices).toEqual([{ title: 'r1 did not finish with a file', link_url: '#logs/run-1',
+          text: '“january.csv”: The dates are not written mm/dd/yyyy. The automation keeps running.' }]);
+        // Had the owner approved that run in advance, the approvals would now say nothing more of it.
+        expect(w.told.mock.calls).toEqual([['run-1']]);
+        expect(store.get('t-1')).toMatchObject({ enabled: true, last_error: 'The dates are not written mm/dd/yyyy.' });
+
+        // More than would turn any other start off, the recipe's own refusals among them.
+        fails('RECIPE_GUARD_TRIGGERED', 'This is not a photo.');
+        for (let n = 0; n < 12; n += 1) await w.arrives(`${n}.csv`);
+        expect(w.notices).toHaveLength(1);
+        vi.advanceTimersByTime(2 * FILES_TOLD_TOGETHER_MS);
+        expect(w.notices.slice(1)).toEqual([{ title: 'r1 did not finish with 12 files', link_url: '#logs/run-1',
+          text: '“0.csv”, “1.csv”, “2.csv” and 9 more. About the first: This is not a photo. The automation keeps running.' }]);
+
+        // What no file could get past stops it as before. What still waits then is told as the server stops.
+        for (const name of ['a.csv', 'b.csv']) await w.arrives(name);
+        fails('OAUTH_REVOKED', 'Sign in again.');
+        await w.arrives('c.csv');
+        expect(store.get('t-1')!.enabled).toBe(false);
+        w.bundle.dispatcher.dispose();
+        expect(w.notices.slice(2)).toEqual([expect.objectContaining({ text: '“a.csv”: This is not a photo. The automation keeps running.' }),
+          expect.objectContaining({ title: 'r1 has stopped' }), expect.objectContaining({ text: '“b.csv”: This is not a photo.' })]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('tells the owner what an import left out of it, and stays on; a start that takes no file says nothing', async () => {
+      const executeDeps = { recipeStore: { listStored: () => [] } } as unknown as ComposeEventTriggersInput['executeDeps'];
+      seedTrigger(store, { pattern: 'data.file.bank.file.created', fills: 'sheet' });
+      seedTrigger(store, { trigger_id: 't-plain' });
+      const notices: unknown[] = [];
+      const { dispatcher } = compose({ executeDeps, onAutomationFailure: (notice) => { notices.push(notice); } })!;
+      const none = { rows: 9, not_recorded: 0, unreadable: 0, columns_missing: [] };
+      for (const [name, left_out, enabled, went_through] of [
+        ['january.csv', { ...none, not_recorded: 2, unreadable: 1, columns_missing: ['Date', 'Amount'] }, true, true],
+        ['february.csv', { ...none, not_recorded: 1, unreadable: 3 }, false, true], ['march.csv', { ...none, not_recorded: 9, columns_missing: ['Date'] }, true, false]] as const) {
+        store.update('t-1', { enabled });
+        for (const id of ['t-1', 't-plain']) executeDeps.onImportShortfall!(id, name, left_out, went_through);
+      }
+      expect(notices).toEqual([{
+        title: 'r1 did not take in all of a file',
+        text: '“january.csv”: 2 of its 9 lines were not recorded. One value in it could not be read, and stayed empty. '
+          + 'It has no column named “Date” or “Amount”, so those values are missing in what was recorded. The automation keeps running.',
+        link_url: '#automation/r1',
+      },
+      // Switched off by then, or its run failed after that: it does not say that the automation keeps running.
+      expect.objectContaining({ text: '“february.csv”: 1 of its 9 lines was not recorded. 3 values in it could not be read, and stayed empty.' }),
+      expect.objectContaining({ text: '“march.csv”: None of its lines was recorded. It has no column named “Date”.' })]);
+      expect(store.get('t-1')).toMatchObject({ enabled: true, last_error: null });
+      // D-268 amendment 4 — one that fails after the owner's yes is told by the name its file had when it came.
+      const ended = (id: string, filename: string, code: string, message: string, more: object = {}) => executeDeps.waitedRunEnded!.trigger!(id,
+        { success: false, steps: [], errors: [{ code, message }], ...more } as never, { context: { event: { payload: { record: { filename } } } } } as never);
+      await ended('t-1', 'april.csv', 'FILE_UNAVAILABLE', 'It is empty.');
+      // So is one whose run the owner stopped, and one that the server's own stop left in doubt: neither says anything of a
+      // start that takes no file (amendment 5). One that goes on after the restart is not told yet.
+      for (const id of ['t-1', 't-plain']) await ended(id, 'stopped.csv', 'LOCAL_PROGRAM_FAILED', 'Killed.', { run_terminated: 'killed' });
+      executeDeps.isDraining = () => true;
+      await ended('t-1', 'goes-on.csv', 'LOCAL_PROGRAM_FAILED', 'Killed.', { run_terminated: 'killed' });
+      for (const id of ['t-1', 't-plain']) await ended(id, 'may.csv', 'ACTION_DELIVERY_UNCERTAIN', 'The server restarted.', { run_terminated: 'killed' });
+      dispatcher.dispose();
+      expect(notices.slice(3)).toEqual([
+        expect.objectContaining({ title: 'r1 did not finish with a file', text: '“april.csv”: It is empty. The automation keeps running.' }),
+        expect.objectContaining({ title: 'r1 did not finish with 2 files',
+          text: '“stopped.csv”, “may.csv”. About the first: The run was stopped before it finished. The automation keeps running.' })]);
+      for (const [id, last_error] of [['t-1', 'It is empty.'], ['t-plain', null]] as const) expect(store.get(id)).toMatchObject({ enabled: true, last_error });
+    });
+  });
 
   it('threads the trigger dish_id onto the handleExecute request (overlay resolves inside)', async () => {
     seedTrigger(store, { dish_id: 'dsh_x' });

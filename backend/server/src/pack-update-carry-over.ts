@@ -38,6 +38,7 @@ import {
   type IngredientManifest,
   type InstallAccessTier,
   type InstallAudienceSelection,
+  type PackListEntry,
 } from '@recued/contracts';
 
 import { gateGrantGoverningContractId } from './grant-governing-contract.js';
@@ -51,26 +52,28 @@ import { createContractDefinitionStore } from './storage/contract-definition-sto
 import { packsSharing, type GrantEntryRow } from './storage/contract-grant-entry-store.js';
 import type { ContractStore } from './storage/contract-store.js';
 import type { LocalManifestStore } from './ingredient-authoring/local-manifest-store.js';
-import { getInstalledPack } from './pack-inventory.js';
+import { getInstalledPack, pickedPackAccess } from './pack-inventory.js';
 import {
   compositionPackCurrentAccess,
   currentPackAccess,
   installedCompositionCatalogs,
   recordsPackCurrentAccess,
 } from './pack-operation-update-diff.js';
-import { currentPackRecipeAccess } from './recipe-grant-seed.js';
+import { packRecipeAccess } from './recipe-grant-seed.js';
 import type { RecipeStore } from './recipe-store.js';
 
+interface PackAccessDeps {
+  readonly contractStore: ContractStore;
+  readonly localManifestStore?: Pick<LocalManifestStore, 'getManifest'> | undefined;
+  readonly recipeStore: RecipeStore;
+  readonly getManifest?: ((slug: string) => IngredientManifest | undefined) | undefined;
+}
+
 /** The Access level a pack holds NOW, where an update's choice starts and what an update nobody picked a level for keeps:
- *  what its granted actions tell (`currentPackAccess`, D-293), else its recipes' own switches (`currentPackRecipeAccess`,
- *  D-247 D15.1). `records` is a Records pack's catalog, whose id its grants and its recipes are kept under. */
+ *  what its granted actions tell (`currentPackAccess`, D-293), else its recipes ({@link currentRecipeAccess}).
+ *  `records` is a Records pack's catalog, whose id its grants and its recipes are kept under. */
 export const packCurrentAccess = (
-  deps: {
-    readonly contractStore: ContractStore;
-    readonly localManifestStore?: Pick<LocalManifestStore, 'getManifest'> | undefined;
-    readonly recipeStore: RecipeStore;
-    readonly getManifest?: ((slug: string) => IngredientManifest | undefined) | undefined;
-  },
+  deps: PackAccessDeps,
   manifest: BulkPackManifest,
   records?: Parameters<typeof recordsPackCurrentAccess>[2],
 ): InstallAccessTier | undefined => {
@@ -81,10 +84,19 @@ export const packCurrentAccess = (
       ? compositionPackCurrentAccess(contractStore, installed, manifest)
       : recordsPackCurrentAccess(contractStore, installed, records);
   // A pack of actions alone has no recipe to ask.
-  const includes = normalizeBulkPackInstallPlan(manifest).recipes.map(({ slug }) => slug);
-  if (byActions !== undefined || includes.length === 0) return byActions;
+  return byActions !== undefined || normalizeBulkPackInstallPlan(manifest).recipes.length === 0
+    ? byActions
+    : currentRecipeAccess(deps, manifest, records).startsAt;
+};
+
+/** What is known of the level its recipes are at (`packRecipeAccess`, D-247 D15.1). */
+export const currentRecipeAccess = (
+  { contractStore, localManifestStore: installed, ...deps }: PackAccessDeps,
+  manifest: BulkPackManifest,
+  records?: Parameters<typeof recordsPackCurrentAccess>[2],
+): ReturnType<typeof packRecipeAccess> => {
   const name = records?.catalog.slug ?? manifest.slug;
-  return currentPackRecipeAccess({
+  return packRecipeAccess({
     store: deps.recipeStore,
     contractStore,
     isInstalled: (other) => getInstalledPack(contractStore, other) !== null,
@@ -92,7 +104,8 @@ export const packCurrentAccess = (
   }, {
     name,
     filedUnder: [...new Set([manifest.slug, name])],
-    includes,
+    includes: normalizeBulkPackInstallPlan(manifest).recipes.map(({ slug }) => slug),
+    picked: pickedPackAccess(contractStore, name),
     // No recipe listed leaves the actions its level grants: none, for a pack of recipes alone.
     onlyRecipes: installGrantableOps(manifest, new Map()).length === 0,
   });
@@ -157,6 +170,19 @@ export const currentPackAudience = (input: {
   };
 };
 
+/** A list with no default still belongs to the pack. A deleted account's
+ *  dormant binding does not make a list usable. */
+export const setUpPackConnections = (
+  contractStore: ContractStore,
+  packSlug: string,
+  isSetUp?: (connection_name: string) => boolean,
+): Set<string> => new Set(
+  createConnectionCatalogBindingStore(contractStore).list()
+    .filter(binding => binding.installed_pack_id === packSlug
+      && (isSetUp === undefined || isSetUp(binding.connection_name)))
+    .map(binding => binding.connection_name),
+);
+
 /** The account a composition pack is bound to NOW — where an update's Connect
  *  choice STARTS.
  *
@@ -168,10 +194,9 @@ export const currentPackAudience = (input: {
  *
  *  With more than one connection on the pack's list (D-320), it is the pack's
  *  stored default, which an update keeps the whole list around
- *  (`writeConnectionBinding`). `undefined` when the pack binds no connection, or
- *  several with no stored default among them: the dialog picks ONE connection, and
- *  guessing which binding it means would be exactly the silent move this exists to
- *  stop.
+ *  (`writeConnectionBinding`). With several and no default, give the dialog
+ *  their names: otherwise it treats the update as a first install and picks
+ *  the first matching account, even one outside the list.
  *
  *  With `isSetUp`, it is the run's own rule (`execute-handler.ts`,
  *  `packConnectionFor`): only connections that are set up count. ⛔ A deleted
@@ -180,23 +205,27 @@ export const currentPackAudience = (input: {
  *  run went to the other, and an update then fell back to the pack's authored name
  *  and replaced the list with it. Without `isSetUp` every binding counts, for a
  *  caller that cannot tell. */
+export const packUpdateConnections = (
+  contractStore: ContractStore,
+  packSlug: string,
+  isSetUp?: (connection_name: string) => boolean,
+): Pick<PackListEntry, 'current_connection' | 'current_connections'> => {
+  const bound = setUpPackConnections(contractStore, packSlug, isSetUp);
+  if (bound.size === 0) return {};
+  if (bound.size === 1) return { current_connection: [...bound][0]! };
+  const defaults = createPackConnectionDefaultStore(contractStore).forPack(packSlug)
+    .map((row) => row.connection_name)
+    .filter((name) => bound.has(name));
+  return defaults.length === 1
+    ? { current_connection: defaults[0]! }
+    : { current_connections: [...bound].sort() };
+};
+
 export const currentPackConnection = (
   contractStore: ContractStore,
   packSlug: string,
   isSetUp?: (connection_name: string) => boolean,
-): string | undefined => {
-  const bound = new Set(
-    createConnectionCatalogBindingStore(contractStore).list()
-      .filter((binding) => binding.installed_pack_id === packSlug
-        && (isSetUp === undefined || isSetUp(binding.connection_name)))
-      .map((binding) => binding.connection_name),
-  );
-  if (bound.size === 1) return [...bound][0];
-  const defaults = createPackConnectionDefaultStore(contractStore).forPack(packSlug)
-    .map((row) => row.connection_name)
-    .filter((name) => bound.has(name));
-  return defaults.length === 1 ? defaults[0] : undefined;
-};
+): string | undefined => packUpdateConnections(contractStore, packSlug, isSetUp).current_connection;
 
 /** D-294 — where a generated MCP pack's RE-review starts: the Access it holds now and who may
  *  use it now, read back the way `packs.list` reads any other pack's. `null` when the pack is

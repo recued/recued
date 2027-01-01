@@ -44,18 +44,18 @@ const amountsIn = (sentence: string): number[] =>
   [...sentence.matchAll(/(?<![\p{L}\d.,-])(\d{1,3}(?:[.,'’\s]\d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d)/gu)]
     .map(([, whole = '', cents = '0']) => Number(`${whole.replace(/\D/gu, '')}.${cents}`));
 /** Whether a sentence has an amount beside the parts that add up to it: "625, 640 and 320, which is 1,585 in all". */
-const addsUp = (sentence: string, value: number): boolean => {
+export const addsUp = (sentence: string, value: number): boolean => {
   const parts = amountsIn(sentence).filter((one) => one < value);
   return parts.some((_part, from) => {
     let total = 0;
     return parts.slice(from).some((one) => { total = exact(total + one); return total === value; });
   });
 };
-const sentencesOf = (text: string): string[] => text.split(/(?<=[.!?…。！？][)\]*_"”’»]*)\s+|\n+/u);
+export const sentencesOf = (text: string): string[] => text.split(/(?<=[.!?…。！？][)\]*_"”’»]*)\s+|\n+/u);
 
 /** What a goal's record has of its own earlier pages and notes: an amount there is one it wrote, not one it read. One in a task
  *  it gave counts, since its owner was sent to look for it. */
-const OWN_WORDS: ReadonlySet<string> = new Set(['note_from_your_last_turn', 'results_you_kept', 'lately']);
+export const OWN_WORDS: ReadonlySet<string> = new Set(['note_from_your_last_turn', 'results_you_kept', 'lately']);
 /** Whether an amount stands in something a turn read, as a number, as a book writes one ("1250.5000") or in words: what is left
  *  of one invoice, what a client writes that they paid. */
 export const readsAmount = (read: unknown, value: number): boolean => {

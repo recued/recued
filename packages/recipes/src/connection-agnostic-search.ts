@@ -99,12 +99,10 @@ import {
 
 /** Default per-PAGE size hint when a canonical `search` omits `limit` (walk-all —
  *  the gateway follows the vendor cursor across pages, so this sizes a page, not the
- *  total; see the module header). 100 = HubSpot's hard per-request max, so the
- *  default already fetches the largest page HubSpot allows (fewest round-trips);
- *  Salesforce ignores it (no page-size knob — it caps at `PAGINATION_MAX_RECORDS`).
- *  (HubSpot's own `/search` default is 10 — too small to be a useful canonical
- *  default.) */
-export const DEFAULT_SEARCH_LIMIT = 100;
+ *  total; see the module header). Every builder cuts it to its vendor's largest page, so
+ *  a list takes as few requests as it can. Salesforce ignores it (no page-size knob — it
+ *  caps at `PAGINATION_MAX_RECORDS`), and so does Zoho CRM (the page size is its pack's). */
+export const DEFAULT_SEARCH_LIMIT = 500;
 
 /** HubSpot's hard per-request page maximum on `POST …/search` (`body.limit` ≤ 100;
  *  the API rejects a larger value). The HubSpot builder clamps the canonical per-page
@@ -114,9 +112,10 @@ export const DEFAULT_SEARCH_LIMIT = 100;
  *  HubSpot-only. */
 export const HUBSPOT_SEARCH_PAGE_MAX = 100;
 
-/** Conservative Pipedrive v2 page size for list endpoints. The gateway walks
- *  `additional_data.next_cursor`, so this is a per-page hint, not a total cap. */
-export const PIPEDRIVE_SEARCH_PAGE_MAX = 50;
+/** Pipedrive's largest page for a list ("a maximum value of 500 is allowed"). Each request costs the account 10 of its daily
+ *  tokens, whatever it brings, so a small page costs more. The gateway walks `additional_data.next_cursor`, so this is a
+ *  per-page hint, not a total cap. */
+export const PIPEDRIVE_SEARCH_PAGE_MAX = 500;
 
 const FILTER_OPERATOR_SET: ReadonlySet<string> = new Set(CANONICAL_FILTER_OPERATORS);
 const UNARY_OPERATOR_SET: ReadonlySet<string> = new Set(CANONICAL_UNARY_FILTER_OPERATORS);
@@ -224,6 +223,8 @@ interface VendorSearchInput {
   conditionGroups: ReadonlyArray<ReadonlyArray<ResolvedCondition>>;
   sort: ResolvedSort | undefined;
   limit: number;
+  /** D-437 — the list is read in parts, to its end. */
+  inParts: boolean;
 }
 
 // A dialect builder may FAIL CLOSED (returns `SearchArgsResult`, not bare args):
@@ -884,7 +885,7 @@ const soqlPredicate = (condition: ResolvedCondition): string => {
   return `${field} ${SOQL_BINARY_OPERATORS[condition.operator]} ${soqlScalar(condition.values[0], type, granularity)}`;
 };
 
-const buildSalesforceSearch: VendorSearchBuilder = ({ vendorEntity, rows, conditionGroups, sort }) => {
+const buildSalesforceSearch: VendorSearchBuilder = ({ vendorEntity, rows, conditionGroups, sort, inParts }) => {
   const sObject = salesforceSObject(vendorEntity);
   const nonEmptyGroups = conditionGroups.filter((g) => g.length > 0);
   // IDENTIFIER-injection guard (SECURITY) — validate every field / object name this
@@ -935,7 +936,8 @@ const buildSalesforceSearch: VendorSearchBuilder = ({ vendorEntity, rows, condit
   // gateway's `soql_query_locator` follower walks `nextRecordsUrl`, bounded by the
   // same `PAGINATION_MAX_RECORDS` (belt-and-suspenders), so the recipe sees every
   // matching record up to the ceiling.
-  clauses.push(`LIMIT ${PAGINATION_MAX_RECORDS}`);
+  // ⛔ Not for a list read in parts: it would end at the 1,000th record, and say that it was the last.
+  if (!inParts) clauses.push(`LIMIT ${PAGINATION_MAX_RECORDS}`);
   return { ok: true, args: { 'query.q': clauses.join(' ') } };
 };
 
@@ -1082,6 +1084,36 @@ const buildPipedriveSearch: VendorSearchBuilder = ({ vendorEntity, conditionGrou
 };
 
 // ────────────────────────────────────────────────────────────────
+// Zoho CRM — GET /{module}  →  query.* wire-key args
+// ────────────────────────────────────────────────────────────────
+
+const ZOHO_SORT_FIELDS: ReadonlySet<string> = new Set(['id', 'Created_Time', 'Modified_Time']);
+
+/** Zoho CRM v8 "Get Records" (https://www.zoho.com/crm/developer/docs/api/v8/get-records.html). It refuses a list without
+ *  `fields`, which names whole fields: `Account_Name` for `Account_Name.id`. The page size is the pack's. */
+const buildZohoSearch: VendorSearchBuilder = ({ rows, conditionGroups, sort }) => {
+  const out: Record<string, unknown> = {
+    'query.fields': dedupe(rows.flatMap(rowSelectPaths).map((path) => path.split('.')[0]!)).join(','),
+  };
+  const conditions = conditionGroups.flat();
+  const [condition] = conditions;
+  if (condition !== undefined) {
+    if (conditions.length > 1 || condition.field_path !== 'id' || !['equal', 'in'].includes(condition.operator)) {
+      return { ok: false, reason: 'Zoho CRM\'s list picks out records by ID only; read the list and filter the records in a step' };
+    }
+    out['query.ids'] = condition.values.map(String).join(',');
+  }
+  if (sort !== undefined) {
+    if (!ZOHO_SORT_FIELDS.has(sort.field_path)) {
+      return { ok: false, reason: `Zoho CRM sorts a list by ${[...ZOHO_SORT_FIELDS].join(', ')} only, not by '${sort.field_path}'` };
+    }
+    out['query.sort_by'] = sort.field_path;
+    out['query.sort_order'] = sort.direction;
+  }
+  return { ok: true, args: out };
+};
+
+// ────────────────────────────────────────────────────────────────
 // D-190 Slice 4 — per-connection server-filterable set (the queryability rule)
 // ────────────────────────────────────────────────────────────────
 
@@ -1123,6 +1155,8 @@ const isFieldServerFilterable = (
       return isSafeSoqlIdentifier(row.field_path);
     case 'pipedrive_filter':
       return pipedriveFilterableFieldPaths(vendorEntity).has(row.field_path);
+    case 'zoho_records':
+      return row.field_path === 'id';
     default:
       return false;
   }
@@ -1181,6 +1215,7 @@ const SEARCH_BUILDERS: Record<SearchStyle, VendorSearchBuilder> = {
   hubspot_search: buildHubspotSearch,
   soql: buildSalesforceSearch,
   pipedrive_filter: buildPipedriveSearch,
+  zoho_records: buildZohoSearch,
 };
 
 /** Derive the vendor connection-api wire-key args for a canonical `search` op
@@ -1201,6 +1236,8 @@ export const deriveVendorSearchArgs = (
   vendorEntity: string,
   rows: ReadonlyArray<EntityFieldRow>,
   rawArgs: Record<string, unknown>,
+  /** D-437 — for a step that reads the list in parts (`from`). */
+  inParts = false,
 ): SearchArgsResult => {
   // Selected by the catalog-declared dialect, not the vendor — a runtime-bogus
   // value (the reader narrows JSON via `isSearchStyle`, but defend in depth) +
@@ -1273,5 +1310,6 @@ export const deriveVendorSearchArgs = (
     conditionGroups: resolvedFilter.resolved,
     sort,
     limit: parsed.args.limit ?? DEFAULT_SEARCH_LIMIT,
+    inParts,
   });
 };

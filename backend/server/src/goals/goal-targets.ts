@@ -11,11 +11,22 @@ const ADDRESS = /[^\s<>"'()[\]{},;:|\\/]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu;
 const TARGETS_MAX = 60;
 const PERSON = 'to:';
 const RECORD = 'id:';
+const NAME = 'name:';
 
 /** One address as a target. */
 export const goalAddressTarget = (address: string): string => `${PERSON}${address.trim().toLowerCase()}`;
+/** One name in a question for the web as a target: a no to it is one to the same name in other words. */
+export const goalNameTarget = (name: string): string => `${NAME}${name.normalize('NFKC').replace(/\s+/gu, ' ').trim().toLowerCase()}`;
+/** The names among them. */
+export const goalTargetNames = (targets: readonly string[]): string[] => targets.flatMap((one) => (one.startsWith(NAME) ? [one.slice(NAME.length)] : []));
 /** The address among what a step works on. */
 export const goalTargetAddress = (targets: readonly string[]): string | undefined => targets.find((one) => one.startsWith(PERSON))?.slice(PERSON.length);
+
+const PACK = 'adds:';
+/** The pack that a task asks its owner to add (§5.14). ⛔ Never one that is there: a task may open that one's page for something
+ *  else to do in it. */
+export const goalPackTarget = (slug: string): string => `${PACK}${slug}`;
+export const goalTargetPack = (targets: readonly string[]): string | undefined => targets.find((one) => one.startsWith(PACK))?.slice(PACK.length);
 
 /** Where things are kept. The id of one of these says where a step works, not on what, unless the step is about the place
  *  itself. A word that is missing here is taken for the thing: then the goal asks for less, never for more. */

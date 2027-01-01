@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   getMailFactBuiltinType,
+  type MailFactTypeSpec,
   type MailTemplateDefinition,
 } from '@recued/contracts';
 
@@ -60,6 +61,91 @@ const upsTemplate = (over: Partial<MailTemplateDefinition> = {}): MailTemplateDe
   html: false,
   ai: { enabled: false },
   ...over,
+});
+
+describe('words that mean a value (§4.2)', () => {
+  const stateOf = (cases: readonly { readonly contains: string; readonly value: string }[], body_text: string): unknown => {
+    const rules = [...upsTemplate().rules.filter((rule) => !('variable' in rule.target && rule.target.variable === 'state')),
+      { target: { variable: 'state' }, source: 'body' as const, find: { kind: 'keyword_map' as const, cases } }];
+    const outcome = runRulesPass(upsTemplate({ rules }), shipment, email({ body_text: `Tracking Number: 1Z01\n${body_text}\n` }));
+    return outcome.kind === 'facts' ? outcome.facts[0]!.variables.state ?? null : outcome.kind;
+  };
+  it('are not said by longer words of the list, whichever the owner showed first', () => {
+    const cases = [{ contains: 'Delivered', value: 'delivered' }, { contains: 'Not delivered', value: 'exception' }];
+    for (const list of [cases, [...cases].reverse()]) {
+      expect(stateOf(list, 'Status: Not delivered')).toBe('exception');
+      expect(stateOf(list, 'Status: Delivered')).toBe('delivered');
+    }
+    // Said by themselves too: the first of the list, as ever.
+    expect(stateOf(cases, 'Delivered today. Not delivered yesterday.')).toBe('delivered');
+    expect(stateOf([{ contains: 'delivered', value: 'delivered' }, { contains: 'not delivered', value: 'exception' }, { contains: 'could not delivered', value: 'returned' }], 'We could not delivered it')).toBe('returned');
+  });
+  it('are the same however the email spaces them', () => {
+    const cases = [{ contains: 'Status: Delivered', value: 'delivered' }];
+    for (const said of ['Status: Delivered', 'STATUS:\u00a0 delivered', 'Status:\n\nDelivered']) expect(stateOf(cases, said)).toBe('delivered');
+    expect(stateOf(cases, 'Status: Not delivered')).toBeNull(); expect(stateOf([{ contains: ' ', value: 'delivered' }], 'Status: x')).toBeNull();
+  });
+});
+
+describe('an answer in a reply (§4.2)', () => {
+  const ORDER: MailFactTypeSpec = { id: 'custom_order_answer', name: 'Answer to an order', description: '', states: [], notices: [], identity: [['number']], variables: [
+    { name: 'number', kind: 'id', required: true, description: '' }, { name: 'answer', kind: 'enum', values: ['yes', 'no'], required: true, description: '' },
+    { name: 'total', kind: 'money', required: false, description: '' }] };
+  const WORDS = [{ contains: 'APPROVED', value: 'yes' }, { contains: 'REJECTED', value: 'no' }];
+  type Find = MailTemplateDefinition['rules'][number]['find'];
+  const template = (find: Find): MailTemplateDefinition => ({ name: 'Answers', type: ORDER.id, entrance: { conditions: [{ field: 'subject', op: 'contains', value: 'Order' }], variables: ['number'] },
+    rules: [{ target: { variable: 'number' }, source: 'subject', find: { kind: 'pattern', pattern: '(OR-[0-9]+)' } }, { target: { variable: 'answer' }, source: 'body', find },
+      { target: { variable: 'total' }, source: 'body', find: { kind: 'after_label', label: 'Total:' } }], html: false, ai: { enabled: false } });
+  const read = (body_text: string, find: Find = { kind: 'keyword_map', cases: WORDS }, subject = 'Re: Order OR-7') => {
+    const outcome = runRulesPass(template(find), ORDER, email({ subject, body_text }));
+    return outcome.kind === 'facts' ? outcome.facts[0]!.variables : {};
+  };
+  const ASKED = ['May I order two chairs?', 'Total: 420.00 EUR', '', 'Reply with one word: APPROVED or REJECTED.', '', 'Tom'];
+  const quoted = ASKED.map((line) => `> ${line}`);
+  /** The reply as each mail app sends it, the question below or above the answer. */
+  const SHAPES: Readonly<Record<string, readonly [subject: string, body: (said: string) => readonly string[]]>> = {
+    alone: ['Re: Order OR-7', (said) => [said]],
+    Gmail: ['Re: Order OR-7', (said) => [said, '', 'On Wed, 30 Dec 2026 at 09:12, Tom <tom@company.example> wrote:', '', ...quoted]],
+    iPhone: ['Re: Order OR-7', (said) => [said, '', 'Sent from my iPhone', '', '> On Dec 30, 2026, at 9:12 AM, Tom <tom@company.example> wrote:', '> ', ...quoted]],
+    'below the quote': ['Re: Order OR-7', (said) => ['On Wed, 30 Dec 2026 at 09:12, Tom <tom@company.example> wrote:', '', ...quoted, '', said]],
+    'Outlook on the web': ['Re: Order OR-7', (said) => [said, '', '________________________________', 'From: Tom <tom@company.example>', 'Sent: Wednesday, December 30, 2026 9:12 AM', 'To: Ana <ana@company.example>', 'Subject: Order OR-7', '', ...ASKED]],
+    'German Outlook': ['AW: Order OR-7', (said) => [said, '', 'Von: Tom <tom@company.example>', 'Gesendet: Mittwoch, 30. Dezember 2026 09:12', 'An: Ana <ana@company.example>', 'Betreff: Order OR-7', '', ...ASKED]],
+    'Chinese Outlook': ['答复: Order OR-7', (said) => [said, '', '发件人: Tom <tom@company.example>', '发送时间: 2026年12月30日 9:12', '收件人: Ana <ana@company.example>', '主题: Order OR-7', '', ...ASKED]],
+    QQ: ['回复：Order OR-7', (said) => [said, '', '------------------ 原始邮件 ------------------', '发件人: "Tom" <tom@company.example>;', '发送时间: 2026年12月30日(星期三) 上午9:12', '收件人: "Ana" <ana@company.example>;', '主题: Order OR-7', '', ...ASKED]],
+    'Japanese Outlook': ['RE: Order OR-7', (said) => [said, '', '差出人: Tom <tom@company.example>', '送信日時: 2026年12月30日 9:12', '宛先: Ana <ana@company.example>', '件名: Order OR-7', '', ...ASKED]],
+    'Polish Outlook, a second time': ['Odp: Order OR-7', (said) => [said, '', 'Od: Tom <tom@company.example>', 'Wysłane: środa, 30 grudnia 2026 09:12', 'Do: Ana <ana@company.example>;', ' Bob <bob@company.example>', 'Temat: RE: Order OR-7', '', ...ASKED]],
+  };
+  it.each(Object.entries(SHAPES))('is what the person wrote, not the question below it: %s', (_name, [subject, body]) => {
+    const said = (words: string) => read(body(words).join('\n'), undefined, subject).answer ?? null;
+    for (const cases of [WORDS, [...WORDS].reverse()]) {
+      expect(read(body('Rejected, too expensive.').join('\n'), { kind: 'keyword_map', cases }, subject)).toMatchObject({ number: 'OR-7', answer: 'no' });
+    }
+    expect([said('APPROVED'), said('Hello Tom,\n\napproved.\n\nThanks, Ana'), said('Hello Tom,\n\nChairs: 2\nAbout: Order OR-7\nApproved')]).toEqual(['yes', 'yes', 'yes']);
+    // Neither word, or both of them, is no answer, whatever the question says.
+    expect([said('Let me check first.'), said('Not rejected: approved!'), said('')]).toEqual([null, null, null]);
+  });
+  it('is not taken from the question by a label or a pattern either', () => {
+    const asked = ['', 'On Wed, 30 Dec 2026 at 09:12, Tom <tom@company.example> wrote:', '> Answer with one of these lines:', '> Answer: yes', '> Answer: no'];
+    for (const find of [{ kind: 'after_label', label: 'Answer:' }, { kind: 'pattern', pattern: 'Answer: (\\w+)', flags: 'i' }] as const) {
+      expect([read(['Answer: no', ...asked].join('\n'), find).answer, read(['Let me check.', ...asked].join('\n'), find).answer]).toEqual(['no', null]);
+    }
+  });
+  it('leaves any other value to be found in the question, after what the person wrote', () => {
+    const [, gmail] = SHAPES.Gmail!; const [, below] = SHAPES['below the quote']!;
+    expect(read(gmail('APPROVED').join('\n'))).toMatchObject({ answer: 'yes', total: { amount: '420.00', currency: 'EUR' } });
+    expect(read(below('APPROVED\nTotal: 380.00 EUR').join('\n'))).toMatchObject({ answer: 'yes', total: { amount: '380.00', currency: 'EUR' } });
+  });
+  it('is said in words of its own, where an alphabet has them', () => {
+    const said = (body: string, yes: string, no: string) => read(body, { kind: 'keyword_map', cases: [{ contains: no, value: 'no' }, { contains: yes, value: 'yes' }] }).answer;
+    expect([said('Yes, let me know when they arrive.', 'yes', 'no'), said('Go ahead now', 'yes', 'no'), said('Nо.', 'да', 'nо'), said('我同意', '同意', '不同意'), said('不同意', '同意', '不同意')])
+      .toEqual(['yes', null, 'no', 'yes', 'no']);
+  });
+  it('changes nothing in an email that is no reply: an app that quotes, a forward, a longer word', () => {
+    const app = 'Ana commented:\n> APPROVED\n\nREJECTED before.';
+    expect([read(app, undefined, 'Order OR-7 has news').answer, read('Preapproved', undefined, 'Order OR-7').answer]).toEqual(['yes', 'yes']);
+    const forwarded = ['---------- Forwarded message ---------', 'From: Shop <shop@company.example>', 'Date: Wed, 30 Dec 2026 at 09:12', 'Subject: Order OR-7', '', 'Status: APPROVED'];
+    expect(read(forwarded.join('\n'), undefined, 'Fwd: Order OR-7').answer).toBe('yes');
+  });
 });
 
 describe('conditions (§4.1)', () => {

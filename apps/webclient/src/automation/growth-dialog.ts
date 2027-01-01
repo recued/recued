@@ -14,6 +14,10 @@ import * as research from './growth-research.js';
 import * as standout from './growth-standout.js';
 import * as follow from './growth-follow.js';
 import * as story from './growth-story.js';
+import { mountProposal } from './growth-proposal.js';
+import * as companies from './growth-companies.js';
+import * as sharing from './growth-sharing.js';
+import { bindFinds, inspect } from './growth-discovery.js';
 import { button, explainModel, readSetup, setupForm } from './growth-setup.js';
 import { bindDiscovery, validDiscovery } from './growth-criteria.js';
 import { capture, caseDetail, handoff, history, review, samples, schedule, type GrowthDestinations } from './growth-review.js';
@@ -68,6 +72,24 @@ const styles = `
 .growth-dialog details>*+* {margin-top:10px}
 .growth-dialog .growth-case {display:grid;gap:5px;text-align:start;font-weight:400;width:100%;padding:14px}
 .growth-dialog .growth-case b {font-size:1.1em}
+.growth-dialog .growth-counts {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.growth-dialog .growth-counts :is(th,td) {text-align:end;padding:8px 6px}
+.growth-dialog .growth-counts tbody th,.growth-dialog .growth-counts thead th:first-child {text-align:start}
+.growth-dialog .growth-counts tbody th {width:38%}
+.growth-dialog .growth-counts tr:not(.growth-count-note)>* {border-bottom:1px solid var(--border)}
+.growth-dialog .growth-counts td:nth-child(4) {font-weight:650;background:color-mix(in srgb,var(--accent) 8%,var(--surface))}
+.growth-dialog .growth-count-note td {text-align:start;font-size:13px;color:var(--fg);padding-top:5px}
+.growth-dialog [data-find-list] {display:grid;gap:8px}
+.growth-dialog .growth-find {scroll-margin-top:72px}
+.growth-dialog .growth-find summary small {font-weight:450}
+.growth-dialog .growth-find summary b {display:block;font-size:1.05em;margin-top:4px}
+@media (max-width:560px) {
+  .growth-dialog .growth-counts thead {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .growth-dialog .growth-counts :is(tbody,tr) {display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+  .growth-dialog .growth-counts tr,.growth-dialog .growth-counts tbody th,.growth-dialog .growth-count-note td {grid-column:1/-1;width:auto}
+  .growth-dialog .growth-counts td[data-label] {text-align:center;padding:5px 0}
+  .growth-dialog .growth-counts td[data-label]::before {content:attr(data-label);display:block;font-size:12px;font-weight:450}
+}
 .growth-dialog .growth-pre {white-space:pre-wrap}
 .growth-dialog [role=alert]:empty,.growth-dialog [role=status]:empty {display:none}
 .growth-dialog :is([role=alert],[role=status]) {padding:12px;margin:10px;border-inline-start:3px solid var(--accent)}
@@ -104,6 +126,7 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
   let previousCampaign:string|undefined;
   let v: GrowthView;
   let preview: GrowthView | undefined;
+  let pendingShare: ReturnType<typeof sharing.propose> | undefined;
   let file: ReturnType<typeof readIdeaFile>|undefined;
   let formProfile: GrowthProfile | undefined;
   let screen = 'review';
@@ -132,20 +155,30 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
     const now = Date.now()+offset;
     const item = currentCase();
     const navigation = p && v.state!=='changed' ? `<nav aria-label="Audience growth">
-      ${button('review','Review · '+v.ready,screen==='review')}${v.daily?button('ideas','Ideas',screen==='ideas'):''}${button('history','History',screen==='history')}
+      ${button('review','Review · '+v.ready,screen==='review')}${v.daily?button('ideas','Ideas',screen==='ideas'):''}${v.companies?button('companies','Companies',screen==='companies'):''}${button('history','History',screen==='history')}
       ${button('setup','Setup',screen==='setup')}${button('schedule','Schedule',screen==='schedule')}
     </nav>` : '';
     let body: string;
-    if (v.state==='unavailable') body = `<section><h3>Saved growth data</h3>
+    if (screen!=='share') pendingShare=undefined;
+    if (pendingShare) body=sharing.confirmation(v,pendingShare);
+    else if (v.state==='unavailable') body = sharing.render(v)+sharing.render(v,true)+`<section><h3>Saved growth data</h3>
       <p>The pack is unavailable. Checks have stopped. Reinstall the full pack to review your setup and drafts.</p>
       <p>Clearing removes the setup, cases, drafts and history here. Copies in Mail and elsewhere remain.</p>
       ${button('clear',(v.campaigns?.length??0)>1?'Delete this campaign':'Clear all growth data')}</section>`;
     else if (screen==='import' && file && v.daily) body=importPreview(file,v.daily);
     else if (screen==='ideas' && v.daily && p) body=ideas(v,p);
-    else if (screen==='sample' && preview?.profile) body = samples(preview,preview.profile);
+    else if (screen==='sample' && preview?.profile) body = sharing.resetNotice(v)+samples(preview,preview.profile);
     else if (!p || screen==='setup' || v.state==='changed')
-      body = (v.state==='changed' ? '<p>Pack changed. Review the setup before saving again.</p>' : '')
+      body = (v.state==='changed' ? '<p>Pack changed. Review the setup before saving again.</p>'+sharing.render(v)+sharing.render(v,true) : '')
+        + sharing.resetNotice(v)
         + setupForm(v,models,zone,formProfile)+(v.daily&&p?formSetup(v,p)+sourcePicker()+filters(v.daily,v.cases):'');
+    else if (screen==='companies' && v.companies) {
+      const temporary=v.companies.preview || v.companies.sample;
+      body=(temporary && v.companySharing?.grants.length
+        ? '<p>Replacing this sample also removes company access for all apps.</p>'
+        : temporary?'':sharing.render(v,true))+companies.render(v);
+    }
+    else if (screen==='finds') body=inspect(v,p.zone,selected==='saved');
     else if (screen==='research' && v.daily?.researchView) body=research.render(v,selected);
     else if (screen==='standout' && v.daily?.standoutView) body=standout.render(v,selected);
     else if (screen==='follow' && v.daily?.followView) body=follow.render(v,selected);
@@ -160,17 +193,24 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
       (v.daily?.replyReporting && currentDraft()!.channel==='reply'?recorded(v.daily,currentWork()):'');
     else if (screen==='case' && item) body = caseDetail(item,p,channel,now,v);
     else if (screen==='handoff' && item && currentDraft()) body = button('back-case','Back to draft') + handoff(item,currentDraft()!,destinations,p);
-    else body = review(v,p,now);
+    else body = sharing.render(v)+review(v,p,now);
     unsaved=false;
     content.innerHTML = campaignPicker(v)+navigation+body;
+    if(p && content.querySelector('[data-inspect]')) bindFinds(content,v,p.zone,selected==='saved');
     if (form()) {
       explainModel(form(),models);
       bindDiscovery(form());
+      if (v.can_propose) mountProposal(form(),async change=>{
+        const result=await command({action:'propose',revision:v.revision,change});
+        if(!result.proposal) throw new Error('Reload Setup to try again.');
+        return result.proposal;
+      },v.can_read);
     }
     dialog.scrollTop=0;
     const idea=focusIdea && [...content.querySelectorAll<HTMLElement>('[data-idea]')].find(el=>el.dataset.idea===focusIdea);
     focusIdea=undefined;
-    if(idea) {
+    if(pendingShare) content.querySelector('h3')!.focus({preventScroll:true});
+    else if(idea) {
       idea.focus({preventScroll:true});
       idea.scrollIntoView({block:'center'});
     } else dialog.querySelector('h2')!.focus();
@@ -227,13 +267,49 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
       screen='review';
     };
     switch (kind) {
+      case 'companies': {
+        if (form() && unsaved && !doc.defaultView?.confirm('Discard unsaved Setup edits to review companies?')) return false;
+        v=await command({action:'get'});
+        screen='companies'; break;
+      }
+      case 'company': {
+        if (arg==='back') {
+          v=await command({action:'get'});
+        } else {
+          const change=companies.read(content,v,arg!,extra);
+          v=await command({action:'company',revision,change});
+          if (change.kind==='save') announce('Company sample saved for this campaign.');
+          if (change.kind==='clear') announce('Company sample and its app access removed.');
+        }
+        screen='companies'; break;
+      }
+      case 'share-companies': case 'share': {
+        if (form() && unsaved && !doc.defaultView?.confirm('Discard unsaved Setup edits to review access?')) return false;
+        const company=kind==='share-companies';
+        const access=company?v.companySharing:v.sharing;
+        const contract=extra===undefined ? value(company?'company-contract':'desk-contract') : access!.grants[Number(extra)]!.contract_id;
+        pendingShare=sharing.propose(v,arg!,contract,company);
+        screen='share'; break;
+      }
+      case 'confirm-share': {
+        if (!pendingShare) return false;
+        if (pendingShare.access!=='remove') {
+          const fresh=await command({action:'get'});
+          if (!dialog.open) return false;
+          sharing.check(v,pendingShare,fresh);
+        }
+        v=await command(pendingShare);
+        screen=pendingShare.scope==='companies' && v.companies?'companies':'review';
+        announce(pendingShare.access==='remove'?'Marketing Desk access removed.':'Marketing Desk access saved for this campaign.');
+        break;
+      }
       case 'story': {
         // Recheck the private book. The claim, proof or permissions may have changed in another tab.
         const fresh=await command({action:'get'});
         requireCurrent(fresh);
         v=fresh; selected=arg!; screen=kind; break;
       }
-      case 'research': case 'standout': case 'follow':
+      case 'finds': case 'research': case 'standout': case 'follow':
         selected=arg??''; screen=kind; break;
       case 'save-research': {
         const change=research.read(arg!,content,v,id);
@@ -381,10 +457,13 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
         formProfile=readSetup(form());
         preview=await command({action:'rehearse',revision,profile:formProfile});
         screen='sample'; break;
-      case 'save': case 'save-sample':
+      case 'save': case 'save-sample': {
+        const shared=v.sharing?.grants.length || v.companySharing?.grants.length;
+        if (shared && !doc.defaultView?.confirm('Save Setup and remove all Marketing Desk access to this campaign?')) return false;
         v=await command({action:'save',revision,profile:kind==='save' ? readSetup(form()) : preview!.profile!});
         screen='review'; formProfile=undefined; preview=undefined;
-        announce('Saved for manual use. Preview the schedule to switch on recurring checks.'); break;
+        announce('Saved for manual use. '+(shared?'Marketing Desk access removed. ':'')+'Preview the schedule to switch on recurring checks.'); break;
+      }
       case 'clear': {
         const name=v.campaigns?.find(c=>c.id===v.campaign)?.name;
         if (!doc.defaultView?.confirm('Remove '+(name?'“'+name+'”':'this review')+' and its schedule, settings, contact blocks, drafts and history?')) return false;
@@ -489,9 +568,10 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
   async function perform(name:string) {
     if (busy || !dialog.open) return;
     if ((name==='save' || name==='rehearse') && !validDiscovery(form())) return;
+    if ((name==='share/read' || name==='share/decide') && !content.querySelector<HTMLSelectElement>('[name=desk-contract]')!.reportValidity()) return;
     busy=true;
     alert.textContent='';
-    status.textContent=name.startsWith('run/') || name.startsWith('draft/') ? 'Checking…' : '';
+    status.textContent=name==='company/search' || name.startsWith('run/') || name.startsWith('draft/') ? 'Checking…' : '';
     content.setAttribute('inert','');
     content.setAttribute('aria-busy','true');
     try {
@@ -512,7 +592,8 @@ export function openGrowth(doc: Document, call: FlowCall, zone: string, at: numb
   }
   dialog.addEventListener('submit',event=>event.preventDefault());
   dialog.addEventListener('input',event=>{
-    if(!(event.target as Element).matches('[name=campaign],[name=coverage],[name=filter-ideas]')) unsaved=true;
+    if((event.target as Element).closest('[data-inspect]')) return;
+    if(!(event.target as Element).matches('[name=campaign],[name=desk-contract],[name=company-contract],[name=coverage],[name=filter-ideas]')) unsaved=true;
     if((event.target as Element).matches('[name=entry]')) {
       const selected=content.querySelector<HTMLInputElement>('[name=entry]:checked');
       const question=content.querySelector<HTMLInputElement>('[name=question]')!;

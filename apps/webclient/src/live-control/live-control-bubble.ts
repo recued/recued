@@ -249,7 +249,7 @@ const formatExpiresIn = (grant: SessionGrantView, now: number): string => {
  *  ingredient(s); append the bound connection as "via <conn>". */
 const passPermitsSummary = (grant: SessionGrantView): string => {
   const parts: string[] = [];
-  // By the names the server gave them ("Send mail"), where it printed "send-email".
+  // By the names the server gave them ("Send an email"), where it printed "send-email".
   const actions = passActionNames(grant);
   if (actions.length > 0) parts.push(actions.join(', '));
   const conns = shownPassPermits(grant).connection_names ?? [];

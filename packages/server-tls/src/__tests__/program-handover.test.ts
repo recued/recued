@@ -39,7 +39,7 @@ const text = async (from: AsyncIterable<unknown>): Promise<string> => {
  *  visitor from the internet, unless it is `nearby` (on this computer). */
 const door = async (port: number, options: {
   nearby?: boolean; own?: number[]; reception?: ProgramHandoverOptions['reception'];
-  limits?: ProgramHandoverOptions['limits'];
+  limits?: ProgramHandoverOptions['limits']; visitorOf?: ProgramHandoverOptions['visitorOf'];
 } = {}) => {
   const log = vi.fn();
   const own = vi.fn<PortRequestHandler>((_req, res) => { res.end('Recued'); });
@@ -47,6 +47,7 @@ const door = async (port: number, options: {
     programs: { portFor: (name) => (name === NAME ? port : null), any: () => true },
     ...(options.reception ? { reception: options.reception } : {}),
     ...(options.limits ? { limits: options.limits } : {}),
+    ...(options.visitorOf ? { visitorOf: options.visitorOf } : {}),
     isOwnPort: (asked) => options.own?.includes(asked) === true,
     log,
   });
@@ -363,6 +364,20 @@ describe('D-426 — when a path fills up', () => {
     expect(seen).toHaveLength(3);
   });
 
+  it('counts for whom a proxy in front of Recued names, wherever it is', async () => {
+    const { port } = await program();
+    const { at } = await door(port, {
+      reception: reception(port), limits: { address: { ...one, burst: 1 }, waiting: 0, now: () => 0 },
+      visitorOf: (req) => String(req.headers['x-test-named']),
+    });
+    const ask = async (named: string) => (await visit(at, { name, path, headers: { 'x-test-named': named } })).status;
+    expect(await ask('192.0.2.1')).toBe(200);
+    expect(await ask('192.0.2.1')).toBe(503);
+    expect(await ask('192.0.2.2')).toBe(200);
+    expect(await ask('2001:db8::1')).toBe(200);
+    expect(await ask('2001:db8::2')).toBe(503);
+  });
+
   it('waits once across hostnames, leaves other words and local answers alone and logs only a refusal', async () => {
     const { port, seen } = await program();
     const { at, server, log } = await door(port, { reception: reception(port), limits: exhaust });
@@ -616,6 +631,23 @@ describe('who visits', () => {
     await visit(at);
     expect(seen[1]!.headers).toMatchObject({ 'x-forwarded-for': '127.0.0.1', 'x-forwarded-proto': 'http' });
   });
+
+  it('is whom a proxy in front of Recued names, and what else it wrote still comes only from this computer', async () => {
+    for (const nearby of [false, true]) {
+      const { port, seen } = await program();
+      const { at } = await door(port, { nearby, visitorOf: () => '198.51.100.9' });
+      await visit(at, { headers: SAID });
+      expect(seen[0]!.headers['x-forwarded-for']).toBe('198.51.100.9');
+      expect(seen[0]!.headers['x-real-ip']).toBe(nearby ? SAID['x-real-ip'] : undefined);
+    }
+  });
+
+  it('is whoever the connection is from, when the proxy names nobody', async () => {
+    const { port, seen } = await program();
+    const { at } = await door(port, { visitorOf: () => null });
+    await visit(at, { headers: SAID });
+    expect(seen[0]!.headers['x-forwarded-for']).toBe(VISITOR);
+  });
 });
 
 describe('one request stays one request', () => {
@@ -828,6 +860,13 @@ describe('a WebSocket', () => {
       headers: { host: NAME, upgrade: 'websocket', 'sec-websocket-key': 'abc', 'x-forwarded-for': VISITOR },
     });
     expect(ownUpgrade).not.toHaveBeenCalled();
+  });
+
+  it('knows whom a proxy in front of Recued names', async () => {
+    const { port, seen } = await liveProgram();
+    const { at } = await door(port, { visitorOf: () => '198.51.100.9' });
+    await (await talk(at, HELLO())).has('welcome');
+    expect(seen[0]!.headers['x-forwarded-for']).toBe('198.51.100.9');
   });
 
   it('ends on both sides, with the last words said', async () => {

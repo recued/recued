@@ -68,6 +68,16 @@ describe('the form as a type', () => {
     });
   });
 
+  it('D-444 §10.5 — keeps the values of a list in the owner’s alphabet, and sends one that cannot be a value as it is', () => {
+    const of = (values: string) => specFromTypeForm({
+      original: null, name: 'Answers', description: '', states: '', notices: '', dataFields: [],
+      variables: [{ name: 'answer', kind: 'enum', required: true, values, description: '', identity: false, locked: false }],
+    }).variables[0]!.values;
+    expect(of('Approved, Not now!, zurückgestellt, Approved')).toEqual(['approved', 'not_now', 'zurückgestellt']);
+    expect(of('同意，拒绝')).toEqual(['同意', '拒绝']);
+    expect(of('approved, 42')).toEqual(['approved', '42']);
+  });
+
   it('keeps what a saved kind tells things apart by, whatever its rows say', () => {
     const form = { original: wine, name: wine.name, description: '', states: '', notices: '', dataFields: [] };
     const variables = wine.variables.map((variable) => ({

@@ -60,7 +60,7 @@ export const OWNER_REQUEST_TEXT_MAX = 16_000;
 
 /** `M.e+Remind@GoogleMail.com` → `{ local: 'me', tag: 'remind', domain: 'gmail.com' }`.
  *  Gmail ignores dots in the local part and treats googlemail.com as gmail.com. */
-const splitAddress = (address: string): { local: string; tag: string | null; domain: string } | null => {
+export const splitAddress = (address: string): { local: string; tag: string | null; domain: string } | null => {
   const angled = /<([^<>]+)>/.exec(address);
   const bare = (angled?.[1] ?? address).trim().toLowerCase();
   const at = bare.lastIndexOf('@');

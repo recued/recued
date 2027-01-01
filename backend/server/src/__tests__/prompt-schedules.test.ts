@@ -126,6 +126,8 @@ describe('calendar follow-up prompts', () => {
     const input = f.inputs[0]!;
     expect(input).toMatchObject({ message: create.prompt, calendar_refs: [{ slug: event.slug, record_id: event.record_id }],
       scheduled_prompt: { due_at: NOW + 120 * minute } });
+    // Where the turn after an approval reads the clock from (D-337 §3.2).
+    expect((await f.queue.commandOf(input.queue_turn_id!))?.input.time_zone).toBe(create.time_zone);
     const executionSource = (await f.store.listMessages(saved.session_id))[0]!.execution_source!;
     expect(pickedCalendarReads({ picker_target: 'self', execution_source: executionSource, calendar_refs: input.calendar_refs }))
       .toEqual([{ slug: event.slug, record_id: event.record_id }]);
@@ -188,6 +190,16 @@ describe('scheduled prompts use durable conversations', () => {
       next_run_at: null, last_turn_id: second.turn_id, last_outcome: { status: 'finished' } });
     expect(f.inputs.map(i => i.message)).toEqual([recurring.prompt, recurring.prompt]);
     expect(await f.store.listMessages(schedule.session_id)).toHaveLength(4);
+  });
+
+  it('keeps the schedule\'s clock with each run, by hand and by the clock, for the turn after an approval', async () => {
+    const f = fixture(); const time_zone = 'Asia/Kathmandu';
+    const schedule = (await f.service.create({ ...recurring, time_zone }, 'its-clock'))!;
+    await f.service.runNow({ schedule_id: schedule.schedule_id, expected_revision: 1, submission_id: 'by-hand' });
+    await f.settled(schedule.session_id);
+    f.clock(NOW + 300000); await f.service.tick(); await f.settled(schedule.session_id);
+    expect(await Promise.all(f.inputs.map(async (input) => (await f.queue.commandOf(input.queue_turn_id!))?.input.time_zone)))
+      .toEqual([time_zone, time_zone]);
   });
 
   it('runs a finished one-off again without rearming it or replaying its occurrence through Chat retry', async () => {

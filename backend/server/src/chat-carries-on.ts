@@ -91,6 +91,15 @@ const WAITING_IN_TURN = 'd337.waiting_in_turn';
  *  it): named here so the rule below reads them without the two modules importing each other. */
 export const ROUND_GATHER_STATE = 'd177.round_gather';
 
+/** D-433 — the turn's card, in `turn_state` (`chat-gather.ts` reads and writes it): the changes kept for the one approval
+ *  that goes out when the reply is finished. Named here as the round's is. */
+export const CHAT_CARD_STATE = 'd433.card';
+
+/** The holds kept for an approval that is not out yet: the round's (D-177 §N.15.9), and the card's (D-433). */
+const keptIn = (turn_state: Map<string, unknown> | undefined): ReadonlyArray<{ readonly tool_name?: unknown; readonly args?: unknown }> =>
+  [ROUND_GATHER_STATE, CHAT_CARD_STATE].flatMap((key) =>
+    (turn_state?.get(key) as { members?: ReadonlyArray<{ tool_name?: unknown; args?: unknown }> } | undefined)?.members ?? []);
+
 interface WaitingCall {
   readonly tool: string;
   readonly run?: string;
@@ -161,9 +170,8 @@ export const askAfterWaiting = (
   if (!conversationCarriesOn(source)) return undefined;
   const [first] = waitingIn(turn_state);
   if (first !== undefined) return first.tool;
-  // D-177 §N.15.9 — a call this round keeps for its gathered approval waits as a held one does.
-  const round = turn_state?.get(ROUND_GATHER_STATE) as { members?: ReadonlyArray<{ tool_name?: unknown }> } | undefined;
-  const kept = round?.members?.[0]?.tool_name;
+  // D-177 §N.15.9 — a call this round keeps for its gathered approval waits as a held one does; so does one on the card.
+  const kept = keptIn(turn_state)[0]?.tool_name;
   return typeof kept === 'string' ? kept : undefined;
 };
 
@@ -215,10 +223,9 @@ export const checkableWhileWaiting = (
   tool_name: string,
   args: unknown,
 ): boolean => {
-  const round = turn_state?.get(ROUND_GATHER_STATE) as { members?: ReadonlyArray<{ tool_name?: unknown; args?: unknown }> } | undefined;
   const waiting: ReadonlyArray<{ readonly tool: unknown; readonly args?: unknown }> = [
     ...waitingIn(turn_state),
-    ...(round?.members ?? []).map((member) => ({ tool: member.tool_name, args: member.args })),
+    ...keptIn(turn_state).map((member) => ({ tool: member.tool_name, args: member.args })),
   ];
   const reads = tool_name === 'episode.record'
     ? new Set([...recordsNamed(args), ...dayRecordKeys(args, false)])
@@ -235,11 +242,19 @@ export const checkableWhileWaiting = (
 export const earlierCallWaits = (turn_state: Map<string, unknown> | undefined): boolean =>
   waitingIn(turn_state).length > 0;
 
+const COMES_AFTER = 'this conversation carries on by itself with its outcome, and you can make this call then, if it should still '
+  + 'happen. It is not waiting for their approval: tell them it comes after.';
 /** What the model reads for a call not asked (`not_asked_yet`), naming the call it waits on.
  *  Nothing was proposed, held or run, and nothing is waiting for the owner on its account.
  *  ⚠ Model-facing string — see `chat-prompt-optimization-log.md`. */
 export const notAskedYetMessage = (waiting: string): string =>
   `Not asked: an earlier call in this turn (${waiting}) is waiting for the user's approval, and `
-  + 'nothing more is put to them until they answer it. Once they do, this conversation carries on '
-  + 'by itself with its outcome, and you can make this call then, if it should still happen. It is '
-  + 'not waiting for their approval: tell them it comes after.';
+  + `nothing more is put to them until they answer it. Once they do, ${COMES_AFTER}`;
+
+/** D-433 §4 — what it reads for a call held back by its own `after`: the change `name` waits (`waits`), it was made and failed or
+ *  was refused (`failed`), or no call of the answer has that name. ⚠ Model-facing strings, as above. */
+export const goesAfterMessage = (name: string, how: 'waits' | 'failed' | 'unknown'): string => (how === 'waits'
+  ? `Not asked: it goes after “${name}”, which waits for the user's approval. Once they answer it, ${COMES_AFTER}`
+  : how === 'failed' ? `Not made: it goes after “${name}”, which did not go through. Correct that one first; without it, this one falls away.`
+    : `Not made: no change before it in this answer has the name “${name}”. Send it again with "after" as the "name" of the change it `
+      + 'must wait for, word for word, or without "after" if it is good on its own.');

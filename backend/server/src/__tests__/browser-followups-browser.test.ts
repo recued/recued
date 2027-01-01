@@ -148,7 +148,7 @@ describe('PDF handoff and collector guidance through the real Chrome Bridge', ()
     const t = harness();
     const { page } = await t.run('dom-inspect', { form: 'outline' });
     const result = await t.run('dom-act', { page, steps: [
-      { do: 'click', text: 'Save order', role: 'button', success_when: { text: 'Order saved', seconds: 4 } },
+      { do: 'click', text: 'Save order', role: 'button', success_when: { text: 'Order saved', fresh: true, seconds: 4 } },
       { do: 'wait', selector: '#next', seconds: 0.2 },
     ] });
     expect(result).toMatchObject({ done: 2, page, url: `${base}/workspace`,

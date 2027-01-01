@@ -23,6 +23,7 @@ import {
   type ReceptionRateLimitConfig,
   type ReceptionRateLimitDecision,
 } from '@recued/contracts';
+import { ROOM_FOR_MANY } from '../../network/visitor.js';
 
 interface BucketState {
   count: number;
@@ -69,6 +70,8 @@ export interface ReceptionRateLimiter {
   consumePreVerify(input: {
     source_ip_hash: string | null;
     endpoint_kind: ReceptionEndpointKind;
+    /** This address stands for many visitors (`network/visitor.ts`). */
+    many?: boolean;
     /** Several file requests may share a single visitor link. */
     fileTransfer?: 'checklist' | 'completion-files';
     now: number;
@@ -211,7 +214,8 @@ export const createReceptionRateLimiter = (input: {
   };
 
   return {
-    consumePreVerify({ source_ip_hash, endpoint_kind, fileTransfer, now }) {
+    consumePreVerify({ source_ip_hash, endpoint_kind, many, fileTransfer, now }) {
+      const room = many ? ROOM_FOR_MANY : 1;
       // Global bucket first — broader gate; deny here protects every
       // endpoint kind in one go.
       const globalKey = buildBucketKey({
@@ -222,7 +226,7 @@ export const createReceptionRateLimiter = (input: {
         bucket_key: globalKey,
         bucket_kind: 'per_ip_global',
         window_ms: config.per_ip_global.window_ms,
-        max_requests: config.per_ip_global.max_requests,
+        max_requests: config.per_ip_global.max_requests * room,
         now,
       });
       if (!globalDecision.ok) return globalDecision;
@@ -237,7 +241,7 @@ export const createReceptionRateLimiter = (input: {
         bucket_key: fileTransfer ? `${perKindKey}:${fileTransfer}` : perKindKey,
         bucket_kind: 'per_ip_per_endpoint',
         window_ms: perKind.window_ms,
-        max_requests: perKind.max_requests,
+        max_requests: perKind.max_requests * room,
         now,
       });
     },

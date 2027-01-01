@@ -355,7 +355,7 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
   installed_pack_info: {
     fields: [
       'pack_slug', 'publisher', 'version', 'installed_at', 'ingredient_ids',
-      'authored_pack_slug', 'dependency_snapshot', 'sign_in', 'paid_operations',
+      'authored_pack_slug', 'dependency_snapshot', 'sign_in', 'paid_operations', 'picked_access',
     ],
     types: {
       pack_slug: 'string',
@@ -384,6 +384,9 @@ const VALUE_SHAPES: Readonly<Record<string, ValueShape>> = {
        *  app's catalog, which is what a server keeps of it, does not say. Missing on a row written before it, until the
        *  pack's next install, and on a pack that brings no app or keeps the owner's own records. */
       paid_operations: 'string[]?',
+      /** D-247 D15.1 — the Access level (`InstallAccessTier`) its last install picked. An update nobody picks one for keeps its
+       *  recipes at it, and the update's sheet starts there. Missing on a row written before it, until an install picks one. */
+      picked_access: 'string?',
     },
     required: ['pack_slug', 'version', 'installed_at'],
   },

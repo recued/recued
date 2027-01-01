@@ -5,7 +5,8 @@
  * text after a label on its line (`Tracking Number: 1Z…`), which becomes an
  * `after_label` rule, or a value-shaped token inside a line (a long number, a
  * code, an amount, a date), which becomes a `pattern` rule anchored on the
- * words before it. The subject and the sender can be taken whole. An enum
+ * words before it. The subject offers the same, and can be taken whole, as the
+ * sender can. An enum
  * variable (a state, a notice) is read from words: the owner says what the
  * clicked words mean, and the rule is a `keyword_map`.
  *
@@ -25,21 +26,24 @@ import {
 /** One piece of a line as the editor shows it. */
 export type ValueSpan =
   | { readonly kind: 'text'; readonly text: string }
-  /** Clickable. `label` when it is the text after a label; `context` (the
-   *  words before it on its line) when it is a token inside the line. */
-  | { readonly kind: 'value'; readonly text: string; readonly label?: string; readonly context?: string };
+  /** Clickable. `label` when it is the text after a label, `tight` when no
+   *  space parts the two; `context` (the words before it on its line) when it
+   *  is a token inside the line. */
+  | { readonly kind: 'value'; readonly text: string; readonly label?: string; readonly tight?: true; readonly context?: string };
 
-const LABEL_LINE = /^(\s*)([^:#\n]{1,60}?[:#])(\s*)(\S.*?)\s*$/;
+const LABEL_LINE = /^(\s*)([^:#\n]{1,60}?(?:#\s?:|[:#]))(\s*)(\S.*?)\s*$/;
 /** Tokens worth offering inside a line: amounts, dates, long numbers, codes. */
-const TOKEN = /(?:[$€£¥]\s?\d[\d.,]*\d|\d[\d.,]*\d\s?(?:[$€£¥]|[A-Z]{3})\b|\d{1,4}[./-]\d{1,2}[./-]\d{1,4}|\b(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{5,}\b|\b\d{4,}\b)/g;
+const TOKEN = /(?:[$€£¥]\s?\d[\d.,]*\d|\d[\d.,]*\d\s?(?:[$€£¥]|[A-Z]{3})\b|\d{1,4}[./-]\d{1,2}[./-]\d{1,4}|\b(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{5,}\b|\b[A-Z]{2,}-\d{2,}\b|\b\d{4,}\b)/g;
 
 /** The words right before a token, as its anchor — only those since the
  *  value before it: an anchor holding another value breaks when that value
- *  changes in the next email. */
+ *  changes in the next email. So does one that reaches past a colon: the next
+ *  `Approved: PO 88123` is `Refused: PO 88124`. */
 const contextBefore = (segment: string): string =>
   segment
     .replace(/^[^\p{L}\p{N}]+/u, '')
     .trimEnd()
+    .replace(/^.*:\s+(?=\S)/u, '')
     .split(/\s+/)
     .filter((word) => word.length > 0)
     .slice(-3)
@@ -66,15 +70,31 @@ export const lineSpans = (line: string): ValueSpan[] => {
   if (labelled !== null) {
     const [, lead = '', label = '', gap = '', value = ''] = labelled;
     const cleanLabel = label.trim();
-    // A time (`10:30`) or a link is not a label.
-    if (!/^\d{1,2}[:]$/.test(cleanLabel) && !/^https?:$/i.test(cleanLabel)) {
+    // A time (`10:30`, `Tuesday at 10:30`) or a link is not a label.
+    const isTime = /(?:^|\s)\d{1,2}:$/.test(cleanLabel) && gap === '' && /^\d{2}(?!\d)/.test(value);
+    if (!isTime && !/^https?:$/i.test(cleanLabel)) {
       return [
         { kind: 'text', text: `${lead}${label}${gap}` },
-        { kind: 'value', text: value, label: cleanLabel },
+        { kind: 'value', text: value, label: cleanLabel, ...(gap === '' ? { tight: true as const } : {}) },
       ];
     }
   }
   return tokenSpans(line);
+};
+
+/** What mail apps put before a subject when it is answered or forwarded, and a
+ *  company's mark on mail from outside: other words in the next email. */
+const SUBJECT_LEAD = /^(?:\s*(?:\[[^\]\d\n]{1,40}\]|(?:re|aw|sv|antw|res|fwd?|wg|tr|rv|enc|vs|doorst|vb)\s*(?:\[\d+\])?\s*:))+\s*/iu;
+
+/** A subject's spans, in what it says behind that. It is a sentence before it
+ *  is a label and its value (`Your order #4471 has shipped`), so its numbers
+ *  come first: the one a request went out with ties the answer to it. */
+export const subjectSpans = (subject: string): ValueSpan[] => {
+  const lead = SUBJECT_LEAD.exec(subject)?.[0] ?? '';
+  const said = subject.slice(lead.length);
+  const tokens = tokenSpans(said);
+  const spans = tokens.some(({ kind }) => kind === 'value') ? tokens : lineSpans(said);
+  return lead === '' ? spans : [{ kind: 'text', text: lead }, ...spans];
 };
 
 /** Every line's spans, capped: a template is taught on the part of an email
@@ -102,8 +122,15 @@ export interface ValuePick {
   readonly source: MailTemplateSource;
   readonly text: string;
   readonly label?: string;
+  readonly tight?: true;
   readonly context?: string;
 }
+
+/** What an email says where a word was picked: with its label, since "Status:
+ *  Approved" is not in "Status: Not approved" and "Approved" is. Not with one
+ *  that has a number in it: the next email's is another. */
+const wordsOf = ({ text, label, tight }: ValuePick): string =>
+  (label === undefined || /\d/.test(label) ? text : `${label}${tight === true ? '' : ' '}${text}`).trim();
 
 /** Where a picked value goes. */
 export type PickTarget =
@@ -122,7 +149,7 @@ export const ruleFromPick = (
   rules: readonly MailTemplateRule[],
 ): MailTemplateRule[] => {
   if ('variable' in target && target.means !== undefined) {
-    const words = pick.text.trim();
+    const words = wordsOf(pick);
     const existing = rules.findIndex((rule) =>
       'variable' in rule.target
       && rule.target.variable === target.variable
@@ -193,7 +220,15 @@ export const describeRule = (rule: MailTemplateRule): { readonly target: string;
     case 'keyword_map':
       return {
         target,
-        how: find.cases.map((c) => `“${c.contains}” means ${humanizeName(c.value)}`).join('; ') + ` (in ${where})`,
+        // In a reply the question stands below, with every word one could answer: the server reads none of it (§4.2).
+        how: find.cases.map((c) => `“${c.contains}” means ${humanizeName(c.value)}`).join('; ')
+          + ` (in ${where}${rule.source === 'body' ? '; in a reply, only in what the sender wrote' : ''})`,
+      };
+    case 'word_alone':
+      return {
+        target,
+        // The words stand in fields of their own on this page.
+        how: 'one of these words, when it is all the sender wrote. A greeting, a thank-you and a known signature don’t count against it',
       };
     case 'attachment':
       return { target, how: find.by === 'type' ? `the attached ${find.match} file` : `the attachment named like “${find.match}”` };

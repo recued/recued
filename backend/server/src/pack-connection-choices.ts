@@ -25,10 +25,12 @@ export type PackConnectionChoices = (manifest: {
 export const carriesPack = (profile: ConnectionOperationProfile | null | undefined, catalog_slug: string): boolean =>
   !!profile && (profileCatalogSlugs(profile).length === 0 || profileServesCatalog(profile, catalog_slug));
 
-/** ⛔ Never by name alone: a deleted API connection stayed on the list for as long as an MCP server's had the same name. */
+/** The connections that can carry every one of these catalogs. ⛔ Never by name alone: a deleted API connection stayed on the
+ *  list for as long as an MCP server's had the same name. */
 export const carriersOf = (
-  profiles: ReadonlyArray<readonly [string, ConnectionOperationProfile]>, catalog_slug: string,
-): ReadonlySet<string> => new Set(profiles.filter(([, profile]) => carriesPack(profile, catalog_slug)).map(([name]) => name));
+  profiles: ReadonlyArray<readonly [string, ConnectionOperationProfile]>, ...catalog_slugs: readonly string[]
+): ReadonlySet<string> => new Set(profiles
+  .filter(([, profile]) => catalog_slugs.every((slug) => carriesPack(profile, slug))).map(([name]) => name));
 
 /** Reads the stores once, for one listing or one call. */
 export const packConnectionChoices = (

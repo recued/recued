@@ -40,13 +40,13 @@ export const createGoalTurns = (deps: GoalTurnsDeps): GoalTurns => {
       await queue.cancel(command.session_id, turn_id);
       return { turn_id };
     }
-    const { goal, source, session_id, message, shown } = mine.turn;
+    const { goal, source, session_id, message, shown, opens } = mine.turn;
     const model_pref = chosenModelPref(goal.work?.model, deps.modelPrefFor);
     mine.turn.begun(turn_id);
     mine.ran = deps.runTurn({
       session_id, message: shown, model_message: message, picker_state: { current: 'self' }, model_routing_snapshot: queue.routing(session_id), time_zone: deps.timeZone(),
       ...(model_pref !== undefined ? { model_pref } : {}),
-      goal_turn: source, queue_turn_id: turn_id, assert_active: assertActive, complete_turn: complete,
+      goal_turn: source, ...(opens.length > 0 ? { goal_opens: opens } : {}), queue_turn_id: turn_id, assert_active: assertActive, complete_turn: complete,
     });
     return mine.ran;
   });
@@ -72,6 +72,8 @@ export const createGoalTurns = (deps: GoalTurnsDeps): GoalTurns => {
         if (how === 'cancelled' || how === 'gone') return { kind: 'stopped' };
         if (how !== 'completed' || answered !== true) return { kind: 'failed' };
         const text = await deps.said(session_id, turn_id).catch(() => undefined);
+        // ⛔ Chat takes an answer of notes alone (`AIOutput.events`) for one. Without a word, and with no end of its own, it did nothing here.
+        if (text?.trim() === '') return { kind: 'failed' };
         // Out of rounds with work left, it said nothing itself: those are Recued's words, for a chat its owner writes in.
         return { kind: 'answered', ...(text !== undefined && !isToolBudgetExhaustedAnswer(text) ? { text } : {}) };
       } finally { waited.delete(wake_id); }

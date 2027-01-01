@@ -36,7 +36,7 @@ test('a webhook\'s card grants what its recipe may do without asking, and ends i
   await expect(panel).toContainText('Let these happen without asking when this webhook runs it:');
   const save = panel.getByLabel('Save up to 100 daily readings in one transaction, all or none');
   await expect(save).toBeChecked();
-  await expect(panel).toContainText('Always asks: Delete one daily reading. It deletes or can\'t be undone.');
+  await expect(panel).toContainText('Always asks: Delete one daily reading. It deletes or can\'t always be undone.');
   expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   // Its own styles, over the webhooks panel's every-`input` and every-`label` rules.
   expect(await widthOf(save)).toBeLessThan(40);

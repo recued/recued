@@ -20,6 +20,9 @@ export interface TimeWindow {
    *  midnight when start > end. Absent: from midnight / until midnight. */
   readonly start_hour?: number;
   readonly end_hour?: number;
+  /** The timer runs the recipe once on each day the window opens, not at every check
+   *  in it ({@link onceADayRuns}). */
+  readonly once_a_day?: boolean;
 }
 
 /** A wall clock reading: the day of the week (0 = Sunday), the hour and the
@@ -86,4 +89,74 @@ export const isWithinTimeWindow = (window: TimeWindow, at: Pick<WallClock, 'day'
     if (!inside) return false;
   }
   return true;
+};
+
+const HOUR_MS = 3_600_000;
+
+/** When the window that is open at `at` opened, or the one that opened earlier the same
+ *  day and is shut again; `null` when none did. A window with no hours opens at midnight. */
+export const timeWindowOpenedAt = (window: TimeWindow, at: number, timeZone?: string): number | null => {
+  const now = wallClockAt(at, timeZone);
+  const open = isWithinTimeWindow(window, now);
+  const allDay = (window.start_hour ?? 0) === 0 && (window.end_hour ?? 24) === 24;
+  let here: WallClock = now;
+  // Back over the zone's own hours: a day has 25 when its clock is set back.
+  for (let hour = at - now.minute * 60_000 - (at % 60_000), back = 0; back < 25; hour -= HOUR_MS, back += 1) {
+    const before = wallClockAt(hour - HOUR_MS, timeZone);
+    if (isWithinTimeWindow(window, here)
+      && (!isWithinTimeWindow(window, before) || (allDay && before.day !== here.day))) return hour;
+    if (!open && before.day !== now.day) return null;
+    here = before;
+  }
+  return null;
+};
+
+/** A dish's newest run, as its record has it. */
+export interface TimerLastRun {
+  readonly started_at: number;
+  readonly commit_status: string;
+}
+
+/** A run that took place. Waiting for the owner's answer counts: a second one would ask again. */
+const RAN: ReadonlySet<string> = new Set(['succeeded', 'awaiting_approval', 'awaiting_peer']);
+
+/** Whether `last` was the day's run, of the window that is open at `at` or was open earlier that day. */
+export const dayRunDone = (
+  window: TimeWindow,
+  at: number,
+  last: TimerLastRun | null | undefined,
+  timeZone?: string,
+): boolean =>
+  last != null && RAN.has(last.commit_status)
+  && last.started_at >= (timeWindowOpenedAt(window, at, timeZone) ?? Number.POSITIVE_INFINITY);
+
+/** What a check of a `once_a_day` window asks of its dish: the newest run since the window
+ *  opened, and since when the dish's timer is on. */
+export interface TimerDay {
+  readonly last: TimerLastRun | null;
+  readonly on_since: number;
+}
+
+/** Whether a check at `at` runs a `once_a_day` recipe.
+ *
+ *  ⛔ Hourly checks in an 8-10 window ran the recipe twice, so 98 shipped recipes sent their
+ *  message twice every morning, and not at all when the computer slept through those hours
+ *  (measured 2027-01-01).
+ *  - Window open: yes, until a run took place. One that failed is tried again at the next check.
+ *  - Window shut: only when it opened earlier the same day and NOTHING ran since, with the
+ *    timer on all that time: the computer slept, or Recued was off. A run that failed is
+ *    not tried again after the window, or an account that is down all day would fail every hour
+ *    and switch its automation off. */
+export const onceADayRuns = (
+  window: TimeWindow,
+  at: number,
+  dayOf: (opened_at: number) => TimerDay,
+  timeZone?: string,
+): boolean => {
+  const opened = timeWindowOpenedAt(window, at, timeZone);
+  if (opened === null) return false;
+  const { last, on_since } = dayOf(opened);
+  return isWithinTimeWindow(window, wallClockAt(at, timeZone))
+    ? last === null || !RAN.has(last.commit_status)
+    : last === null && on_since <= opened;
 };

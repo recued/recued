@@ -34,10 +34,13 @@
  *  popular), and a wrong record looks right. None or several matching stops the sequence, listing
  *  the suggestions, so the model picks one by name. */
 
-import { BRIDGE_SCROLL_TO, BRIDGE_TEXT_MAX_CHARS, BRIDGE_UPLOAD_MAX_FILES, BRIDGE_WHEEL_MAX_PIXELS,
+import { BRIDGE_INSPECT_MAX_VALUE_CHARS, BRIDGE_SCROLL_TO, BRIDGE_TEXT_MAX_CHARS, BRIDGE_UPLOAD_MAX_FILES, BRIDGE_WHEEL_MAX_PIXELS,
   isBridgeVideoFrame, parseBridgeKey, readBridgeScrollAmount, readBrowserAuxiliaryButton, readBrowserClickPoint, readBrowserClickModifiers, readBrowserWheelGesture,
   type BridgeScrollTo, type BrowserAuxiliaryButton, type BrowserClickPoint, type BrowserClickModifier, type BrowserWheelGesture } from './bridge.js';
-import { BROWSER_COLLECT_KEYS, parseBrowserCollectSpec, type BrowserCollectSpec, type BrowserCollectViolation } from './browser-collect.js';
+import { BROWSER_COLLECT_KEYS, BROWSER_DRAFT_MARKER, browserControlId, parseBrowserCollectSpec, parseBrowserDetailCheck, parseBrowserDraftSource,
+  distinctRecordStates, parseBrowserRecordCheck, parseBrowserRecordFields, type BrowserRecordCheck,
+  parseBrowserFormTarget, parseBrowserSavedCheck, parseBrowserSavedFormCheck, type BrowserFormTarget, type BrowserDetailCheck, type BrowserDraftSource, type BrowserSavedCheck,
+  type BrowserSavedFormCheck, type BrowserCollectSpec, type BrowserCollectViolation } from './browser-collect.js';
 import { BROWSER_DATA_LATEST_REF, BROWSER_DATA_REF, BROWSER_DATA_TRANSFORMS, browserDataOutputName, browserDataReferenceName, isBrowserDataName, namespacedDataAlias, parseBrowserDataStep, type BrowserDataSchemaStep, type BrowserDataStep, type BrowserDataTransform } from './browser-data.js';
 import { isBrowserNumberFormat, type BrowserNumberFormat } from './browser-numeric.js';
 import { BROWSER_PLAYBACK_MAX_PLAYERS, readBrowserPlaybackPlayers, type BrowserPlaybackTarget } from './browser-field-evidence.js';
@@ -55,6 +58,8 @@ export interface BrowserActSuccess {
   readonly gone?: string;
   /** This text shows: inside `shows` when given, else anywhere on the page. */
   readonly text?: string;
+  /** Require a new visible confirmation from this form submission before continuing. */
+  readonly fresh?: true;
   readonly seconds?: number;
 }
 
@@ -174,6 +179,19 @@ export type BrowserActScrollTo = BridgeScrollTo;
 export type BrowserDragTarget = ({ readonly ref: string; readonly selector?: never }
   | { readonly selector: string; readonly ref?: never }) & { readonly point?: BrowserClickPoint };
 
+/** Preconditions for one click. The record identifier belongs to the nearest
+ *  matching ancestor of the control. These checks never select another target. */
+export type BrowserClickTarget = ({ readonly url?: string; readonly form?: never; readonly fields?: never }
+  | ({ readonly url: string } & BrowserFormTarget)) & {
+  readonly record?: { readonly container: string; readonly selector: string; readonly text: string };
+};
+
+export interface BrowserDetailOptions {
+  readonly verify?: BrowserDetailCheck;
+  readonly limit: number;
+  readonly exclude?: { readonly field: string; readonly equals: string };
+}
+
 export type BrowserActStep = BrowserActTab & (
   /** Types `value` into the element, as Type into a web page does (a list takes an option, a
    *  checkbox or radio button `true` or `false`). With `submit`, then sends its form. */
@@ -191,6 +209,7 @@ export type BrowserActStep = BrowserActTab & (
       readonly value?: undefined; readonly value_from?: undefined; readonly value_path?: undefined;
       readonly submit?: boolean; readonly pick?: undefined; readonly delivery?: undefined })
   | (BrowserActElement & BrowserActChecks & BrowserActThenRead & { readonly do: 'click'; readonly then_read_controlled?: true;
+      readonly require_target?: BrowserClickTarget;
       readonly count?: 2 | 3; readonly button?: BrowserAuxiliaryButton;
       readonly point?: BrowserClickPoint; readonly modifiers?: readonly BrowserClickModifier[]; readonly download_wait?: number;
       readonly page_from?: string; readonly page_path?: readonly (string | number)[];
@@ -215,7 +234,10 @@ export type BrowserActStep = BrowserActTab & (
    *  lines within the element. Changes nothing. */
   | { readonly do: 'read'; readonly form?: 'outline' | 'text' | 'transcript'; readonly data_format?: 'lines' | 'entries' | 'form_data'; readonly find?: string; readonly from?: number;
       readonly chars?: number; readonly ready_seconds?: number; readonly ref?: string; readonly selector?: string; readonly as?: string;
-      readonly urls?: readonly string[]; readonly urls_from?: string; readonly url_field?: string }
+      readonly urls?: readonly string[]; readonly urls_from?: string; readonly url_field?: string;
+      readonly track_details?: BrowserDetailOptions; readonly check_record?: BrowserRecordCheck;
+      readonly capture_before?: true | Pick<BrowserSavedCheck, 'fields'>; readonly verify_saved?: BrowserSavedCheck | BrowserSavedFormCheck;
+      readonly draft_source?: BrowserDraftSource; readonly verify_draft?: true }
   /** A collection ends browser steps unless it is followed only by other
    *  single-page collections without Next. Data steps may follow either. */
   | (BrowserCollectSpec & { readonly do: 'collect'; readonly as?: string })
@@ -302,11 +324,11 @@ const TAB_KEYS = ['page', 'url'];
 const ELEMENT_KEYS = ['ref', 'selector', 'text', 'role', 'exact'];
 const STEP_KEYS: Readonly<Record<BrowserActStep['do'], readonly string[]>> = {
   type: ['do', ...ELEMENT_KEYS, 'within', 'value', 'value_from', 'value_path', 'secret', 'delivery', 'submit', 'pick', 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
-  click: ['do', ...ELEMENT_KEYS, 'within', 'page_from', 'page_path', 'value_from', 'value_path', 'count', 'button', 'point', 'modifiers', 'download_wait', 'success_when', 'fail_when', 'then_read', 'then_read_controlled', 'then_read_form', ...TAB_KEYS],
+  click: ['do', ...ELEMENT_KEYS, 'within', 'require_target', 'page_from', 'page_path', 'value_from', 'value_path', 'count', 'button', 'point', 'modifiers', 'download_wait', 'success_when', 'fail_when', 'then_read', 'then_read_controlled', 'then_read_form', ...TAB_KEYS],
   press: ['do', ...ELEMENT_KEYS, 'key', 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
   submit: ['do', ...ELEMENT_KEYS, 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
   wait: ['do', 'seconds', 'ref', 'selector', 'playback_seconds', 'playback_players', 'until', 'text', 'url_includes', 'fail_when', ...TAB_KEYS],
-  read: ['do', 'form', 'data_format', 'find', 'from', 'chars', 'ready_seconds', 'ref', 'selector', 'as', 'urls', 'urls_from', 'url_field', ...TAB_KEYS],
+  read: ['do', 'form', 'data_format', 'find', 'from', 'chars', 'ready_seconds', 'ref', 'selector', 'as', 'urls', 'urls_from', 'url_field', 'track_details', 'check_record', 'capture_before', 'verify_saved', 'draft_source', 'verify_draft', ...TAB_KEYS],
   collect: ['do', ...BROWSER_COLLECT_KEYS, 'as', ...TAB_KEYS],
   data: ['do', 'source', 'pipeline', 'classify', 'describe', 'return', 'select', 'as', 'retain'],
   table: ['do', 'ref', 'selector', 'from', 'choices', 'choose', 'link_column', 'expected_unique_headers', 'as', ...TAB_KEYS],
@@ -338,7 +360,7 @@ const KINDS_SAID = 'type, click, press, submit, wait, read, collect, data, table
 const KIND_ALIASES = ['type', 'action'] as const;
 const isKind = (value: unknown): value is BrowserActStep['do'] =>
   typeof value === 'string' && Object.hasOwn(STEP_KEYS, value);
-const SUCCESS_KEYS = ['page_changes', 'url_includes', 'shows', 'gone', 'text', 'seconds'];
+const SUCCESS_KEYS = ['page_changes', 'url_includes', 'shows', 'gone', 'text', 'fresh', 'seconds'];
 const FAILURE_KEYS = ['shows', 'text', 'url_includes', 'seconds'];
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -347,6 +369,69 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isWebAddress = (value: unknown): boolean => typeof value === 'string' && /^https?:\/\//i.test(value.trim());
 const text = (value: unknown, max: number): value is string =>
   typeof value === 'string' && value.trim() !== '' && value.length <= max;
+
+/** Parse again at the Bridge boundary. In particular a misspelled or invalid
+ *  condition must never turn a guarded click into an ordinary click. */
+export function readBrowserClickTarget(value: unknown): BrowserClickTarget | undefined {
+  if (!isRecord(value) || Object.keys(value).some(k => !['url', 'record', 'form', 'fields'].includes(k))) return;
+  let url: string | undefined;
+  if (value.url !== undefined) {
+    if (!text(value.url, MAX_ADDRESS) || !/^https?:\/\//iu.test(value.url) || /[\s\\]/u.test(value.url)) return;
+    try {
+      const parsed = new URL(value.url);
+      if (parsed.username || parsed.password || parsed.href.length > MAX_ADDRESS) return;
+      url = parsed.href;
+    } catch { return; }
+  }
+  let target: BrowserClickTarget = url ? { url } : {};
+  if ('form' in value || 'fields' in value) {
+    const form = parseBrowserFormTarget(value.form, value.fields);
+    if (!url || !form) return;
+    target = { url, ...form };
+  }
+  const record = value.record;
+  if (record === undefined) return url ? target : undefined;
+  if (!isRecord(record) || Object.keys(record).some(k => !['container', 'selector', 'text'].includes(k))
+    || !text(record.container, MAX_SELECTOR) || !text(record.selector, MAX_SELECTOR) || !text(record.text, MAX_SELECTOR)) return;
+  return { ...target, record: { container: record.container.trim(), selector: record.selector.trim(), text: record.text.trim() } };
+}
+
+/** A draft is one closed sequence. Check the submitted steps before alias
+ * normalization or wait folding so no additional action can disappear. */
+function parseBrowserDraft(raw: unknown[]): BrowserActStep[] | undefined {
+  const first = raw[0], last = raw.at(-1);
+  if (!isRecord(last) || last.do !== 'read' || last.verify_draft !== true
+    || Object.keys(last).some(k => !['do', 'selector', 'verify_draft'].includes(k))
+    || typeof last.selector !== 'string' || !last.selector.startsWith('form#') || !browserControlId(last.selector.slice(4))) return;
+  const steps: BrowserActStep[] = [];
+  if (isRecord(first) && first.draft_source !== undefined) {
+    const url = readBrowserClickTarget({ url: first.url })?.url;
+    if (!url || first.do !== 'read' || !isRecord(first.draft_source)
+      || Object.keys(first).some(k => !['do', 'url', 'draft_source'].includes(k))) return;
+    const spec = parseBrowserDraftSource(first.draft_source);
+    if (!spec || !browserControlId(spec.into)) return;
+    steps.push({ do: 'read', url, draft_source: spec });
+  }
+  const fills = raw.slice(steps.length, -1);
+  if (!fills.length) return;
+  const editor = isRecord(fills[0]) && readBrowserClickTarget({ url: fills[0].url })?.url;
+  const source = steps[0];
+  if (!editor || source?.url && (source.url === editor || new URL(source.url).origin !== new URL(editor).origin)) return;
+  const draft = source?.do === 'read' ? source.draft_source : undefined;
+  const seen = new Set<string>();
+  for (const [index, fill] of fills.entries()) {
+    if (!isRecord(fill) || fill.do !== 'type' || !browserControlId(fill.selector) || seen.has(fill.selector)
+      || !text(fill.value, BRIDGE_INSPECT_MAX_VALUE_CHARS)
+      || Object.keys(fill).some(k => !['do', 'selector', 'value'].includes(k) && !(index === 0 && k === 'url'))) return;
+    const slots = fill.value.split(BROWSER_DRAFT_MARKER).length - 1;
+    if (slots !== (draft?.copy && fill.selector === draft.into ? 1 : 0)) return;
+    seen.add(fill.selector);
+    steps.push({ do: 'type', selector: fill.selector, value: fill.value, ...(index ? {} : { url: editor }) });
+  }
+  if (draft && !seen.has(draft.into)) return;
+  steps.push({ do: 'read', selector: last.selector, verify_draft: true });
+  return steps;
+}
 
 /** A source tab supplied on the step or batch lets a lone go.url name the destination. */
 export function normalizeBrowserGoDestination(step: Record<string, unknown>, batchPage?: unknown): Record<string, unknown> {
@@ -678,6 +763,10 @@ const parseBrowserActStepsInner = (
   const fail = (error: string) => ({ ok: false as const, error });
   if (!Array.isArray(raw) || raw.length === 0) return fail('steps must be a list of at least one step');
   if (raw.length > BROWSER_ACT_MAX_STEPS) return fail(`at most ${BROWSER_ACT_MAX_STEPS} steps, and this has ${raw.length}`);
+  if (raw.some(item => isRecord(item) && (Object.hasOwn(item, 'verify_draft') || Object.hasOwn(item, 'draft_source')))) {
+    const draft = parseBrowserDraft(raw);
+    return draft ? { ok: true, steps: draft } : fail('verify_draft needs only an optional first draft_source read, plain type steps with distinct #ids and literal values (exact url on the first), then a final read with selector form#id and verify_draft:true. Only draft_source.copy uses one [[source]] in the named field. No submit, click, pick or key is allowed.');
+  }
   const steps: BrowserActStep[] = [];
   let waiting = 0;
   for (const [index, item] of raw.entries()) {
@@ -838,6 +927,9 @@ const parseBrowserActStepsInner = (
       if (!collection.ok) return { ...fail(`${at}: ${collection.error}`),
         violations: collection.violations.map(violation => ({ ...violation, path: `steps[${index}].${violation.path}` })),
         ...(collection.violations_truncated ? { violations_truncated: true } : {}) };
+      if (collection.spec.checkpoint && (raw.length !== 1 || value.as !== undefined || collection.spec.resume_from && !tab.url)) {
+        return fail(`${at}: checkpoint needs a standalone collect without as. Resume at the returned next_url. Use data_ref only after completion.`);
+      }
       steps.push({ ...tab, do: 'collect', ...collection.spec, ...retainedName });
       continue;
     }
@@ -975,6 +1067,91 @@ const parseBrowserActStepsInner = (
     }
 
     if (kind === 'read') {
+      if (value.check_record !== undefined) {
+        const url = readBrowserClickTarget({ url: value.url })?.url;
+        const check_record = parseBrowserRecordCheck(value.check_record);
+        if (raw.length !== 1 || !url || !check_record || Object.keys(value).some(k => !['do', 'url', 'check_record'].includes(k))) {
+          return fail(`${at}: check_record needs a standalone read with an exact url, region, identity and 1 to 4 displayed fields. Optional pending must give different text for every field in the same order`);
+        }
+        steps.push({ do: 'read', url, check_record });
+        continue;
+      }
+      if (value.capture_before !== undefined) {
+        const address = readBrowserClickTarget({ url: value.url })?.url;
+        const expected = value.capture_before;
+        const fields = isRecord(expected) && Object.keys(expected).length === 1 && parseBrowserRecordFields(expected.fields);
+        if (index !== 0 || expected !== true && !fields || !address || Object.keys(value).some(k => !['do', 'url', 'capture_before'].includes(k))) {
+          return fail(`${at}: capture_before requires a first read with an exact record url and true or an object giving the expected original fields`);
+        }
+        steps.push({ do: 'read', url: address, capture_before: fields ? { fields } : true });
+        continue;
+      }
+      if (value.verify_saved !== undefined) {
+        const previous = steps.at(-1);
+        const editor = previous?.do === 'click' && previous.success_when?.fresh && previous.require_target?.url;
+        const url = readBrowserClickTarget({ url: value.url })?.url;
+        const check = parseBrowserSavedCheck(value.verify_saved) ?? parseBrowserSavedFormCheck(value.verify_saved);
+        const start = steps[0];
+        const comparing = start?.do === 'read' && start.capture_before;
+        if (!editor || !url || index !== raw.length - 1 || Object.keys(value).some(k => !['do', 'url', 'verify_saved'].includes(k))
+          || new URL(editor).origin !== new URL(url).origin
+          || !comparing && editor.split('#')[0] === url.split('#')[0] && !(check?.form && editor === url)) {
+          return fail(`${at}: verify_saved needs a final same-origin read immediately after a click with require_target.url and success_when.fresh. Only a form check or capture_before can reopen the exact editor URL`);
+        }
+        if (!check) return fail(`${at}: verify_saved needs a region, an identity and 1 to 4 exact text fields or form#id and 1 to 8 distinct #id fields with value, checked or selected. For multiple selects give 1 to 16 distinct selected values in document order`);
+        if (check.form && comparing) return fail(`${at}: capture_before requires displayed text, not form controls`);
+        if (check.append_to && !comparing) return fail(`${at}: append_to needs a first capture_before read`);
+        if (comparing) {
+          if (comparing !== true && (check.form !== undefined || check.append_to || !distinctRecordStates(check.fields, comparing.fields))) {
+            return fail(`${at}: capture_before.fields requires replacements of the same fields in the same order, each with different text`);
+          }
+          const edits = steps.slice(1, -1);
+          const open = editor === url ? undefined : edits.shift();
+          if (start.url !== url || check.from_navigation || previous?.do !== 'click' || previous.page || previous.url || previous.page_from
+            || editor !== url && !(open?.do === 'read' && open.url === editor && Object.keys(open).length === 2)
+            || edits.some(edit => edit.do !== 'type' || edit.submit || edit.pick || edit.page || edit.url)) {
+            return fail(`${at}: capture_before and verify_saved must read the same record, with only a plain read of a separate editor when needed, field fills and one target-checked submit click between them`);
+          }
+        }
+        if (check.from_navigation) {
+          const base = new URL(url);
+          if (url !== value.url || base.origin + base.pathname !== url
+            || !/^\/(?:[a-z0-9_~-][a-z0-9._~-]{0,127}\/)+$/i.test(base.pathname)) {
+            return fail(`${at}: verify_saved.from_navigation needs a literal same-origin directory URL ending in / without a query or fragment`);
+          }
+        }
+        steps.push({ do: 'read', url, verify_saved: check });
+        continue;
+      }
+      if (value.track_details !== undefined) {
+        // One bounded operation. Further steps can consume the receipt
+        // in a separate Act call, including when there was nothing to open.
+        const options = value.track_details;
+        if (raw.length !== 1 || value.form !== 'text' || typeof value.urls_from !== 'string' || !BROWSER_DATA_REF.test(value.urls_from)
+          || Object.keys(value).some(key => !['do', 'form', 'urls_from', 'track_details'].includes(key))) {
+          return fail(`${at}: track_details needs a standalone text read with urls_from set to the collection or progress data_ref`);
+        }
+        if (!isRecord(options) || Object.keys(options).some(key => key !== 'limit' && key !== 'exclude' && key !== 'verify')
+          || typeof options.limit !== 'number' || !Number.isInteger(options.limit) || options.limit < 1 || options.limit > BROWSER_ACT_MAX_STEPS) {
+          return fail(`${at}: track_details takes a limit from 1 to ${BROWSER_ACT_MAX_STEPS} and optional exclude and verify rules`);
+        }
+        const verify = parseBrowserDetailCheck(options.verify);
+        if (options.verify !== undefined && !verify) {
+          return fail(`${at}: track_details.verify needs a region, an identity selector and listing field, and 1–4 named field selectors without positions`);
+        }
+        let exclude: BrowserDetailOptions['exclude'];
+        if (options.exclude !== undefined) {
+          const rule = options.exclude;
+          if (!isRecord(rule) || Object.keys(rule).some(key => key !== 'field' && key !== 'equals')
+            || !text(rule.field, 160) || !text(rule.equals, 256)) {
+            return fail(`${at}: exclude requires a field and an exact nonempty text value in equals`);
+          }
+          exclude = { field: rule.field, equals: rule.equals };
+        }
+        steps.push({ do: 'read', form: 'text', urls_from: value.urls_from, track_details: { limit: options.limit,
+          ...(exclude && { exclude }), ...(verify && { verify }) } });
+        continue;
+      }
       const urlSource = namespacedDataAlias(value.urls_from) ?? value.urls_from;
       const multiple = value.urls !== undefined || urlSource !== undefined;
       const addresses = value.urls === undefined ? undefined : browserReadAddresses(value.urls);
@@ -1299,6 +1476,10 @@ const parseBrowserActStepsInner = (
       if (raw.shows !== undefined && raw.gone !== undefined) {
         return fail(`${at}: success_when takes one of shows and gone, not both`);
       }
+      if (raw.fresh !== undefined && (raw.fresh !== true || raw.gone !== undefined
+        || raw.shows === undefined && raw.text === undefined || kind === 'type' && value.submit !== true)) {
+        return fail(`${at}: success_when.fresh requires true and a shows or text check on an action that submits a form`);
+      }
       if (raw.page_changes === undefined && raw.url_includes === undefined && raw.shows === undefined
         && raw.gone === undefined && raw.text === undefined) {
         return fail(`${at}: success_when names a check: page_changes, url_includes, shows, gone or text`);
@@ -1385,6 +1566,13 @@ const parseBrowserActStepsInner = (
       const button = readBrowserAuxiliaryButton(value.button);
       if (value.button !== undefined && button === undefined) return fail(`${at}: click button takes "middle" or "right"`);
       const downloadWait = value.download_wait;
+      const requiredTarget = readBrowserClickTarget(value.require_target);
+      if (value.require_target !== undefined && !requiredTarget) {
+        return fail(`${at}: require_target needs an exact HTTP(S) url or a record with container, selector and text, or both. A form check needs url, form#id and 1 to 8 distinct #id fields with value, checked or selected`);
+      }
+      if (requiredTarget && (value.count === 2 || value.count === 3 || button || point || modifiers || downloadWait !== undefined)) {
+        return fail(`${at}: require_target needs a single primary click without a point, modifiers or download_wait`);
+      }
       if (button !== undefined && (value.count === 2 || value.count === 3 || modifiers !== undefined || downloadWait !== undefined)) {
         return fail(`${at}: a ${button}-click is a single unmodified click without a download wait`);
       }
@@ -1395,6 +1583,7 @@ const parseBrowserActStepsInner = (
         role: (value.role as string).trim(), exact: true as const, ...(within ? { within } : {}),
         ...(valuePath !== undefined ? { value_path: valuePath } : {}) };
       step = { ...tab, do: 'click', ...target, ...checks, ...thenRead,
+        ...(requiredTarget ? { require_target: requiredTarget } : {}),
         ...(readControlled ? { then_read_controlled: true as const } : {}),
         ...(typeof pageSource === 'string' ? { page_from: pageSource, ...(pagePath !== undefined ? { page_path: pagePath } : {}),
           ...(hasText ? { exact: true } : {}) } : {}),
@@ -1407,6 +1596,10 @@ const parseBrowserActStepsInner = (
     }
     waiting += browserActStepWaitSeconds(step);
     steps.push(step);
+  }
+  if (steps[0]?.do === 'read' && steps[0].capture_before) {
+    const end = steps.at(-1);
+    if (end?.do !== 'read' || !end.verify_saved) return fail('capture_before needs a final verify_saved read of the same record');
   }
   if (waiting > BROWSER_ACT_MAX_TOTAL_WAIT_SECONDS) {
     const related = steps.flatMap((step, index) => step.do === 'wait' && step.playback_seconds !== undefined

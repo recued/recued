@@ -45,7 +45,9 @@ import {
   type RecuedServerSignature,
 } from '@recued/contracts';
 import {
+  afterItsOtherAnswer,
   HELD_BATCH_HOLD_OPTION_ID,
+  isCardAsk,
   isHeldBatchAsk,
   isPreflightApprovalKind,
   PREFLIGHT_GATHERED_HANDLER_KIND,
@@ -53,9 +55,11 @@ import {
   preflightAskHolds,
   type planApproval,
 } from '@recued/gateway';
-import type { NotificationBlock, SubmitAnswerOutcome } from '@recued/notification';
+import type { NotificationBlock, PendingAsk, SubmitAnswerOutcome } from '@recued/notification';
 import type { AuditEntry, CheckpointStore } from '@recued/storage';
 
+import { createHeldBatchHold, type HeldBatchHoldDeps } from './ai-automation/held-batch-hold.js';
+import { closeSettledCard, createOwnAsk } from './chat-card.js';
 import type { ChatBroadcastEmitter, ChatOrchestratorDeps } from './chat-orchestrator.js';
 import type { ExecuteHandlerDeps } from './execute-handler.js';
 import { holdTier1Call, type RawOpDispatchDeps } from './raw-op-dispatch.js';
@@ -281,6 +285,7 @@ export const createHeldChatWrites = (deps: HeldChatWritesDeps): HeldChatWrites =
         ...(title !== undefined ? { title } : {}),
         // D-410 slice 10 — nobody stopped it: its conversation is told so, never that it was approved.
         ...(heldCallUnstopped(settled.result) ? { unstopped: true as const } : {}),
+        ...(plan.hold?.card !== undefined ? { card: plan.hold.card } : {}),
         called_at: plan.created_at,
         settled_at: settled.ts,
       }).catch(() => false);
@@ -471,6 +476,9 @@ export const createHeldPlanAskAnswerer = (
    *  stamped only once its run settles, so until then a card's Stop would find no ask and cancel a card whose call runs:
    *  the answer finds it closed instead, and the card says what went. */
   goneUnstopped?: (run_id: string) => boolean,
+  /** D-433 — give a held change an approval of its own, listed only (`createOwnAsk`): for a line of a card, which is answered
+   *  alone, and for one answered before its round or its reply has asked. False when nothing of it waits. */
+  ownAsk?: (run_id: string) => Promise<boolean>,
 ) => {
   const answering = new Map<string, Promise<void>>();
   const answered = new Set<string>();
@@ -481,17 +489,22 @@ export const createHeldPlanAskAnswerer = (
     opts?: HeldPlanAnswerOptions,
   ): Promise<SubmitAnswerOutcome | 'no_ask' | 'expired'> => {
     if (answered.has(run_id)) return 'closed';
-    // Its own ask, or (D-177 §N.15.9) its round's one approval, which lists every hold it answers.
-    const askOf = async () => (await block.listUnresolvedAsks()).find((candidate) =>
-      isPreflightApprovalKind(candidate.handler_kind)
-      && preflightAskHolds(candidate).some((hold) => hold.run_id === run_id));
+    // Its own ask, or (D-177 §N.15.9) its round's one approval, which lists every hold it answers; its own before a card's.
+    const askOf = async (): Promise<PendingAsk | undefined> => {
+      const asks = (await block.listUnresolvedAsks()).filter((candidate) =>
+        isPreflightApprovalKind(candidate.handler_kind)
+        && preflightAskHolds(candidate).some((hold) => hold.run_id === run_id));
+      return asks.find((candidate) => !isCardAsk(candidate)) ?? asks[0];
+    };
     let ask = await askOf();
     if (ask === undefined && raiseKept !== undefined && await raiseKept(run_id).catch(() => false)) ask = await askOf();
-    if (ask === undefined) {
-      if (goneUnstopped?.(run_id) === true) return 'closed';
-      return holdExpired !== undefined && await holdExpired(run_id) ? 'expired' : 'no_ask';
+    if (ask === undefined && goneUnstopped?.(run_id) === true) return 'closed';
+    // ⛔ D-433 — never a card's shared approval, which would answer every line of it.
+    if (ownAsk !== undefined && (ask === undefined || (ask.status === 'open' && isCardAsk(ask))) && await ownAsk(run_id)) {
+      ask = await askOf();
     }
-    if (ask.status !== 'open') return 'closed';
+    if (ask === undefined) return holdExpired !== undefined && await holdExpired(run_id) ? 'expired' : 'no_ask';
+    if (ask.status !== 'open' || isCardAsk(ask)) return 'closed';
     if (isHeldBatchAsk(ask)) {
       await block.submitAnswer({ ask_id: ask.ask_id, option: HELD_BATCH_HOLD_OPTION_ID, via: 'ui' });
       ask = (await block.listUnresolvedAsks()).find((candidate) => candidate.handler_kind === PREFLIGHT_HANDLER_KIND
@@ -652,21 +665,37 @@ export const createHoldExpiredReader = (deps: {
  *  had a copy until 2026-12-08, which lacked slice 10's `goneUnstopped`: its composed test ran the copy, not the root.
  *  `automation`: the AI automation service, read at each answer, since it is composed after the chat. */
 export const createChatCardAnswerer = (
-  block: Pick<NotificationBlock, 'listUnresolvedAsks' | 'submitAnswer'>,
-  holds: Parameters<typeof createHoldExpiredReader>[0],
+  block: HeldBatchHoldDeps['block'] & Pick<NotificationBlock, 'submitAnswer' | 'cancelAsk'>,
+  holds: {
+    readonly checkpointStore?: Pick<CheckpointStore, 'get' | 'listByRun'>;
+    readonly gatedActionStore?: Pick<GatedActionStore, 'getBySubject' | 'getByCheckpoint' | 'linkApproval'>;
+  },
   automation: () => {
     readonly raiseKeptNow: (run_id: string) => Promise<boolean>;
     readonly goneUnstopped: (run_id: string) => boolean;
   } | undefined,
-): ReturnType<typeof createHeldPlanAskAnswerer> => createHeldPlanAskAnswerer(
-  block,
-  createHoldExpiredReader(holds),
-  // D-410 slice 10 — a call an AI automation keeps past its limits, answered on its card before its batch is asked
-  // about: its own ask goes out first.
-  (run_id) => automation()?.raiseKeptNow(run_id) ?? Promise.resolve(false),
-  // A call held for its time that is going, or went, nobody having stopped it: its card's answer finds it closed.
-  (run_id) => automation()?.goneUnstopped(run_id) ?? false,
-);
+  /** D-433 — told of each settled run (`onRunSettled`), so the approval a card was sent as closes with its last line. */
+  onSettled?: (listener: (settled: PreflightRunSettled) => void) => unknown,
+): ReturnType<typeof createHeldPlanAskAnswerer> => {
+  onSettled?.(({ run_id }) => {
+    void closeSettledCard(block, holds.gatedActionStore, run_id).catch((error: unknown) => {
+      console.warn(`[chat] the card of run ${run_id} was not closed`, error);
+    });
+  });
+  const { checkpointStore, gatedActionStore } = holds;
+  return createHeldPlanAskAnswerer(
+    block,
+    createHoldExpiredReader(holds),
+    // D-410 slice 10 — a call an AI automation keeps past its limits, answered on its card before its batch is asked
+    // about: its own ask goes out first.
+    (run_id) => automation()?.raiseKeptNow(run_id) ?? Promise.resolve(false),
+    // A call held for its time that is going, or went, nobody having stopped it: its card's answer finds it closed.
+    (run_id) => automation()?.goneUnstopped(run_id) ?? false,
+    checkpointStore === undefined ? undefined : createOwnAsk(checkpointStore, createHeldBatchHold({
+      checkpointStore, block, ...(gatedActionStore !== undefined ? { gatedActionStore } : {}),
+    })),
+  );
+};
 
 /** D-343 (the owner, 2026-11-14: "a way for model to ... chat more about it tuning the content
  *  before settling") — what a withdrawn approval says beneath what it asked, where its message can
@@ -732,10 +761,22 @@ export const createHeldWriteWithdrawal = (deps: {
 }) => async (plan: ChatPlanProposal, withdrawn?: ChatPlanWithdrawal): Promise<'withdrawn' | 'raced'> => {
   const run_id = plan.hold?.run_id;
   if (run_id === undefined || plan.status !== 'proposed' || plan.hold?.group !== undefined) return 'raced';
-  const ask = (await deps.block.listUnresolvedAsks()).find((candidate) =>
+  const asks = (await deps.block.listUnresolvedAsks()).filter((candidate) =>
     isPreflightApprovalKind(candidate.handler_kind) && preflightAskHolds(candidate).some((hold) => hold.run_id === run_id));
-  if (ask !== undefined && (ask.status !== 'open' || preflightAskHolds(ask).length > 1)) return 'raced';
-  if (!await cancelHeldWrite(deps, run_id, ask?.ask_id, withdrawn)) return 'raced';
+  const ask = asks.find((candidate) => !isCardAsk(candidate));
+  if (asks.some((candidate) => candidate.status !== 'open') || (ask !== undefined && preflightAskHolds(ask).length > 1)) return 'raced';
+  if (plan.hold?.card !== undefined) {
+    // D-433 — a line goes alone, and its card's approval passes over it: unless an answer to the card has reached it first.
+    const [held] = await deps.checkpointStore.listByRun(run_id);
+    let taken = false;
+    if (held !== undefined) await afterItsOtherAnswer(deps.checkpointStore, held.checkpoint_id, async () => {
+      if ((await deps.checkpointStore.listByRun(run_id)).length === 0) return;
+      taken = await cancelHeldWrite(deps, run_id, ask?.ask_id, withdrawn);
+      if (taken) await deps.checkpointStore.delete(held.checkpoint_id);
+    });
+    if (!taken) return 'raced';
+    await closeSettledCard(deps.block, deps.gatedActionStore, run_id, HELD_WRITE_REPLACED_NOTE).catch(() => { /* its lines are done */ });
+  } else if (!await cancelHeldWrite(deps, run_id, ask?.ask_id, withdrawn)) return 'raced';
   const replaced = await deps.plans.replaceHold?.(plan.plan_id, run_id, (deps.now ?? Date.now)(), withdrawn);
   if (replaced !== undefined && replaced.status !== plan.status) {
     try { deps.emit?.({ kind: 'chat.plan_resolved', session_id: plan.session_id, turn_id: plan.turn_id, plan: replaced }); }

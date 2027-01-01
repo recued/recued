@@ -25,7 +25,7 @@ describe('on a contract’s page', () => {
     expect(approvalAheadDoes(question('Move a car'))).toBe('Change a car’s visit; write down who did it.');
     expect(approvalAheadNotes(question('Move a car'))).toEqual([]);
     expect(approvalAheadNotes(question('Close the month', {
-      runs_also: ['Send the reminders', 'File the bills'], still: [{ label: 'Delete a draft', reason: 'It deletes or can\'t be undone.' }],
+      runs_also: ['Send the reminders', 'File the bills'], still: [{ label: 'Delete a draft', reason: 'It deletes or can\'t always be undone.' }],
       secrets: ['password', 'sign-in code'], ai: true, saves_files: 2,
     }))).toEqual([
       'It also runs “Send the reminders” and “File the bills”.',

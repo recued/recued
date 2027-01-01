@@ -76,6 +76,10 @@
 import {
   CONNECTION_API_TIMEOUT_MS,
   OAUTH2_REFRESH_LEAD_MS,
+  accountHandsOutKeys,
+  accountKeySource,
+  currentConnectionAddress,
+  previousHubSpotTokenAddress,
   getVendorProvider,
   isValidOAuthEndpointUrl,
   resolveVendorOAuthRuntimeBase,
@@ -88,6 +92,9 @@ import {
   HTTP_UPLOAD_MAX_BYTES_CEILING,
   HTTP_UPLOAD_WIRE_FIELD_KEY,
   HTTP_UPLOAD_WIRE_KIND_KEY,
+  HTTP_UPLOAD_WIRE_TUS_KEY,
+  TUS_METADATA_MAX,
+  TUS_METADATA_NAME,
   HTTP_UPLOAD_WIRE_MAX_BYTES_KEY,
   CHUNKED_UPLOAD_WIRE_TOKEN_KEY,
   CHUNKED_UPLOAD_WIRE_OFFSET_KEY,
@@ -122,6 +129,7 @@ import { parseChunkedWalkInput, runChunkedUpload } from './chunked-upload-runner
 import { connectionAuthSecrets } from './connection-auth-secrets.js';
 import { hideValues } from './hide-values.js';
 import { graphqlRefusal } from './graphql-refusal.js';
+import { callsLeft, limitReached, vendorLimit, waitAsked, waitWords, type CallsLeft } from './vendor-limit.js';
 import {
   discardResponseBody,
   readBoundedResponseBytes,
@@ -151,6 +159,8 @@ export interface ConnectionApiHandlerDeps {
   observeAccess?: (row: ConnectionRow, auth: ConnectionAuth, observation: {
     status: 'ok' | 'auth_failed' | 'unreachable'; at: number; base_url: string; check_key?: string;
   }) => Promise<void>;
+  /** What an answer said of the calls that are left of the vendor's day (D-437 §4.7). */
+  onCallsLeft?: (connection_name: string, calls: CallsLeft) => void;
   withAuthRenewal?<T>(row: ConnectionRow, run: () => Promise<T>): Promise<T>;
   /** D-322 — raw vendor HTTP through the owner-selected OAuth broker. */
   managedOAuthFetch?: (auth: Extract<ConnectionAuth, { type: 'managed_oauth' }>, url: string, init: RequestInit) => Promise<Response>;
@@ -266,6 +276,8 @@ export interface ConnectionApiHandlerDeps {
    *  deterministic stub to assert OAuth2 expiry-window math. */
   now?: () => number;
 }
+
+type ClientCredentialsAuth = Extract<ConnectionAuth, { type: 'oauth2_client_credentials' }>;
 
 type RenewableOAuth2Auth = Extract<
   ConnectionAuth,
@@ -577,10 +589,27 @@ export const describeConnectionApiUpload = (params: Record<string, unknown>, hea
       `connection.api: ${ref.field === null ? 'body_binary' : `body_file.${ref.field}`} must be a non-empty file_ref string`, {});
     return { field: ref.field, record_id: ref.record_id };
   });
-  return { kind: hasChunk ? 'chunked' as const : hasBinary ? 'binary' as const : 'multipart' as const,
+  const tus = tusMetadata(own(params, HTTP_UPLOAD_WIRE_TUS_KEY));
+  if (tus !== undefined && (!hasBinary || hasChunk)) {
+    throw new IngredientError('BAD_INPUT', 'connection.api: only a binary upload can go by tus', {});
+  }
+  return { kind: hasChunk ? 'chunked' as const : hasBinary ? 'binary' as const : 'multipart' as const, tus,
     files, max_bytes: hasChunk ? null : resolveUploadMaxBytes(own(params, HTTP_UPLOAD_WIRE_MAX_BYTES_KEY)),
     text_parts: Object.entries(extractDotPrefix(params, 'body')).map(([name, value]) => ({ name, value: value == null ? '' : String(value) })),
     fileFields, hasBinary, hasChunk, chunkTextFields, chunkIsMultipart };
+};
+
+/** The engine's marker for an upload by tus (`HttpOneShotUploadSpec.tus`): what to say about the file besides its name. */
+const tusMetadata = (marker: unknown): Record<string, string> | undefined => {
+  if (marker === undefined) return undefined;
+  let metadata: unknown;
+  try { metadata = JSON.parse(String(marker)); } catch { /* refused below */ }
+  const entries = metadata !== null && typeof metadata === 'object' && !Array.isArray(metadata) ? Object.entries(metadata) : undefined;
+  if (entries === undefined || entries.length > TUS_METADATA_MAX
+    || entries.some(([name, value]) => !TUS_METADATA_NAME.test(name) || typeof value !== 'string')) {
+    throw new IngredientError('BAD_INPUT', 'connection.api: the upload\'s tus metadata must be a few plain names with text values', {});
+  }
+  return Object.fromEntries(entries) as Record<string, string>;
 };
 
 const buildUploadBody = async (
@@ -679,9 +708,15 @@ const buildUploadBody = async (
 
   if (hasBinary) {
     const file = await resolveRef(own(params, 'body_binary'), 'body_binary');
+    if (description.tus !== undefined) {
+      const metadata = Object.entries({ ...description.tus, filename: file.filename });
+      headers.set('Tus-Resumable', '1.0.0');
+      headers.set('Upload-Length', String(file.bytes.length));
+      headers.set('Upload-Metadata', metadata.map(([name, value]) => `${name} ${bytesToBase64(new TextEncoder().encode(value))}`).join(','));
+    }
     return {
       body: new Uint8Array(file.bytes),
-      contentType: file.mime_type,
+      contentType: description.tus !== undefined ? 'application/offset+octet-stream' : file.mime_type,
       contentSha256: file.contentSha256,
     };
   }
@@ -884,7 +919,7 @@ const requireOAuthTokenEndpoint = (
       { cause: 'unsafe_token_endpoint' },
     );
   }
-  return endpoint.trim();
+  return currentConnectionAddress('sign-in', endpoint.trim());
 };
 
 const requireAuthNameString = (
@@ -1102,7 +1137,11 @@ export const injectConnectionApiAuth = (
           { auth_type: auth.type },
         );
       }
-      headers.set('Authorization', `Bearer ${auth.current_access_token}`);
+      if (auth.type === 'oauth2_client_credentials' && auth.token_header !== undefined) {
+        headers.set(auth.token_header, auth.current_access_token);
+      } else {
+        headers.set('Authorization', `Bearer ${auth.current_access_token}`);
+      }
       return { body: req.body };
     // D-218 — the `accessJwt` an AT Protocol session exchange produced. Sent as
     // an ordinary bearer, because that is what the protocol asks for.
@@ -1199,6 +1238,11 @@ const refusalWords = (body: unknown): string | undefined => {
   if (typeof body === 'string') return body;
   if (Array.isArray(body)) return refusalWords(body[0]);
   if (!isRecord(body)) return undefined;
+  // Help Scout gives the reason under the outer message, sometimes with the field it refused.
+  const first = within(body, '_embedded', 'errors', 0);
+  if (isRecord(first) && typeof first.message === 'string' && first.message.trim()) {
+    return [body.message, first.path, first.message].filter(part => typeof part === 'string' && part.trim()).join(': ');
+  }
   const { error, errors } = body;
   const [field, wrong] = isRecord(errors) ? Object.entries(errors)[0] ?? [] : [];
   const fieldWords = refusalWords(wrong);
@@ -1206,34 +1250,40 @@ const refusalWords = (body: unknown): string | undefined => {
   const detail = within(body, 'Fault', 'Error', 0, 'Detail');
   const found = [typeof detail === 'string' ? detail.replace(/\s*:\s*null$/u, '') : undefined, within(body, 'Fault', 'Error', 0, 'Message'),
     within(body, 'Elements', 0, 'ValidationErrors', 0, 'Message'),
-    isRecord(error) ? error.message : undefined, body.message, body.error_description, body.description, body.detail,
+    within(body, 'error_details', 'message'),
+    isRecord(error) ? error.message : within(error, 0, 'message'), body.message, body.error_description, body.description, body.detail,
     fieldWords !== undefined ? `${field}: ${fieldWords}` : isRecord(errors) ? undefined : refusalWords(errors),
     body.title, body.msg, error, body.Detail, body.Message];
   return found.find((text): text is string => typeof text === 'string' && text.trim().length > 0);
+};
+
+/** What an app answered with a refusal, parsed, or undefined for a web page and for what cannot be read. Read inside the
+ *  call's own time limit. */
+const refusalBody = async (response: Response): Promise<unknown> => {
+  const type = response.headers.get('content-type') ?? '';
+  if (!/json|text\/plain/iu.test(type)) return undefined;
+  try {
+    const { text } = await readBoundedResponseText(response, REFUSAL_BODY_MAX_BYTES);
+    return /json/iu.test(type) ? JSON.parse(text) as unknown : text;
+  } catch {
+    return undefined;
+  }
 };
 
 /** The app's own reason for refusing a call, on one line, or undefined when it gave none a person could use.
  *
  *  ⛔ WITHOUT IT NOBODY CAN ACT ON A REFUSAL. n8n answers *"Cannot delete a published workflow. Unpublish it before
  *  deleting."*; the owner and their AI read "n8n returned 409 Conflict". Never a web page, and never the call's own
- *  credentials. Read inside the call's own time limit; a body that cannot be read leaves the refusal as it was.
+ *  credentials. A body that cannot be read leaves the refusal as it was.
  *  ⚠ Model-facing (chat-prompt log): the app's words, as any result of its is. */
-const refusalReason = async (response: Response, auth: ConnectionAuth): Promise<string | undefined> => {
-  const type = response.headers.get('content-type') ?? '';
-  if (!/json|text\/plain/iu.test(type)) return undefined;
-  let words: string | undefined;
-  try {
-    const { text } = await readBoundedResponseText(response, REFUSAL_BODY_MAX_BYTES);
-    words = refusalWords(/json/iu.test(type) ? JSON.parse(text) as unknown : text);
-  } catch {
-    return undefined;
-  }
+const refusalReason = (body: unknown, statusText: string, auth: ConnectionAuth): string | undefined => {
+  const words = refusalWords(body);
   if (words === undefined) return undefined;
   // Blanked before the cut, or a credential across the cut would leave its first half.
   const line = hideValues(words, connectionAuthSecrets(auth)).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim();
   const chars = [...line];
   // "404 Not Found: Not Found" says it twice.
-  return line === '' || line.toLowerCase() === response.statusText.toLowerCase() ? undefined
+  return line === '' || line.toLowerCase() === statusText.toLowerCase() ? undefined
     : chars.length <= REFUSAL_REASON_MAX_CHARS ? line : `${chars.slice(0, REFUSAL_REASON_MAX_CHARS - 1).join('')}…`;
 };
 
@@ -1248,26 +1298,24 @@ const classifyHttpError = async (
   isWrite: boolean,
   auth: ConnectionAuth,
   redirected: boolean,
+  now: number,
 ): Promise<void> => {
   if (response.ok) return;
   const status = response.status;
   // `refused`: the app answered this request and said no, so nothing was done. Not a 408 (the request did not arrive
   // whole), nor an answer behind a redirect (a POST may have done its work and sent the reader to a page that is gone).
   const refused = status >= 400 && status < 500 && status !== 408 && !redirected ? { refused: true } : {};
-  const said = status < 500 && status !== 429 ? await refusalReason(response, auth) : undefined;
+  const body = status < 500 ? await refusalBody(response) : undefined;
+  const said = refusalReason(body, response.statusText, auth);
   const returned = `${slug} returned ${[status, response.statusText].filter(Boolean).join(' ')}${said !== undefined ? `: ${said}` : ''}`;
+  // Before the sign-in is blamed: a reached limit is a 403 at Google, Salesforce and GitHub.
+  const limit = status < 500 ? vendorLimit(status, response.headers, body, now) : undefined;
+  if (limit !== undefined) throw limitReached(returned, limit, { status, ...refused });
   if (status === 401 || status === 403) {
     throw new IngredientError('OAUTH_EXPIRED', returned, { status, ...refused });
   }
   if (status === 404) {
     throw new IngredientError('API_NOT_FOUND', returned, { status, ...refused });
-  }
-  if (status === 429) {
-    throw new IngredientError(
-      'API_RATE_LIMITED',
-      `${slug} rate limited (429)`,
-      { status, ...refused },
-    );
   }
   if (status >= 500) {
     if (isWrite) {
@@ -1277,10 +1325,11 @@ const classifyHttpError = async (
         { status, cause: 'server_5xx' },
       );
     }
+    const wait = waitAsked(response.headers, undefined, now);
     throw new IngredientError(
       'NETWORK_ERROR',
-      `${slug} server error: ${status} ${response.statusText}`,
-      { status },
+      `${slug} server error: ${status} ${response.statusText}${wait === undefined ? '' : `. It asks to try again in ${waitWords(wait)}.`}`,
+      { status, ...(wait === undefined ? {} : { retry_after_ms: wait }) },
     );
   }
   throw new IngredientError('NETWORK_ERROR', returned, { status, ...refused });
@@ -1456,7 +1505,7 @@ const fetchCredentialJson = async <T>({
       'TOKEN_REFRESH_FAILED',
       isAbort
         ? `${label} timed out after ${CONNECTION_API_TIMEOUT_MS}ms`
-        : `${label} failed: ${(e as Error).message}`,
+        : `${label} failed while contacting the service`,
       { ...details, cause: isAbort ? 'timeout' : 'network' },
     );
   }
@@ -1476,7 +1525,7 @@ const fetchCredentialJson = async <T>({
       } catch { /* HTTP status remains useful when the bounded body is unavailable. */ }
       throw new IngredientError(
         'TOKEN_REFRESH_FAILED',
-        `${label} returned ${response.status} ${response.statusText}`,
+        `${label} returned ${response.status}`,
         { ...details, status: response.status, ...(oauthError ? { oauth_error: oauthError } : {}) },
       );
     }
@@ -1497,17 +1546,17 @@ const fetchCredentialJson = async <T>({
         'TOKEN_REFRESH_FAILED',
         isAbort
           ? `${label} timed out after ${CONNECTION_API_TIMEOUT_MS}ms while reading the response`
-          : `${label} response failed: ${(e as Error).message}`,
+          : `${label} response failed while reading the response`,
         { ...details, cause: isAbort ? 'timeout' : 'response_body' },
       );
     }
 
     try {
       return JSON.parse(text) as T;
-    } catch (e) {
+    } catch {
       throw new IngredientError(
         'TOKEN_REFRESH_FAILED',
-        `${label} returned malformed JSON: ${(e as Error).message}`,
+        `${label} returned malformed JSON`,
         { ...details, cause: 'malformed_json' },
       );
     }
@@ -1594,7 +1643,7 @@ const readBaseUrl = (row: ConnectionRow): string => {
       { name: row.name },
     );
   }
-  return base;
+  return currentConnectionAddress('service', base);
 };
 
 interface OAuth2TokenResponse {
@@ -1605,6 +1654,22 @@ interface OAuth2TokenResponse {
   instance_url?: unknown;
   api_domain?: unknown;
   scope?: unknown;
+}
+
+// Keep both attempts in the same flight. A lost answer could mean the issuer
+// already rotated the credential. Only an explicit refusal permits a retry.
+async function refreshGrant(request: CredentialJsonRequest, now: () => number): Promise<OAuth2TokenResponse> {
+  try {
+    return await fetchCredentialJson<OAuth2TokenResponse>(request);
+  } catch (error) {
+    const details = error instanceof IngredientError ? error.details : undefined;
+    if ((details?.status !== 400 && details?.status !== 401) || !details.oauth_error
+      || details.oauth_error === 'server_error' || details.oauth_error === 'temporarily_unavailable') throw error;
+    const endpoint = previousHubSpotTokenAddress(request.endpoint, now());
+    if (!endpoint) throw error;
+    return fetchCredentialJson<OAuth2TokenResponse>({ ...request, endpoint, origin: new URL(endpoint).origin,
+      details: { token_endpoint: endpoint } });
+  }
 }
 // Untagged credentials share an exchange only within their transport. A
 // server-issued native family also shares across transports in this process.
@@ -1620,11 +1685,12 @@ export const exchangeOAuth2ClientCredentials = async (
   auth: Extract<ConnectionAuth, { type: 'oauth2_client_credentials' }>,
   fetchImpl: typeof fetch,
   now: () => number,
+  ask: Readonly<Record<string, string>> = {},
 ): Promise<ConnectionAuth> => {
   const clientId = requireAuthString(auth, 'client_id');
   const clientSecret = requireAuthString(auth, 'client_secret');
   const tokenEndpoint = requireOAuthTokenEndpoint(auth, 'OAuth2 client-credentials exchange');
-  const body = new URLSearchParams({ grant_type: 'client_credentials' });
+  const body = new URLSearchParams({ grant_type: 'client_credentials', ...ask });
   const headers: Record<string, string> = {
     'Content-Type': 'application/x-www-form-urlencoded',
   };
@@ -1690,6 +1756,7 @@ export const exchangeOAuth2ClientCredentials = async (
     token_endpoint: tokenEndpoint,
     ...(auth.token_auth_style !== undefined ? { token_auth_style: auth.token_auth_style } : {}),
     ...(auth.scope !== undefined ? { scope: auth.scope } : {}),
+    ...(auth.token_header !== undefined ? { token_header: auth.token_header } : {}),
     current_access_token: data.access_token,
     ...(hasUsableExpiry ? { expires_at: now() + expiresIn * 1_000 } : {}),
   };
@@ -1755,7 +1822,7 @@ export const refreshOAuth2WithMetadata = async (
     auth.native_credential_id ? ['family', auth.native_credential_id] : refreshToken]);
   let flight = flights.get(flightKey);
   if (!flight) {
-    flight = fetchCredentialJson<OAuth2TokenResponse>({
+    flight = refreshGrant({
       label: 'OAuth2 refresh',
       endpoint: tokenEndpoint,
       origin: tokenOrigin,
@@ -1766,12 +1833,12 @@ export const refreshOAuth2WithMetadata = async (
         body: body.toString(),
       },
       details: { token_endpoint: tokenEndpoint },
-    });
+    }, now);
     flights.set(flightKey, flight);
     void flight.finally(() => flights!.delete(flightKey)).catch(() => {});
   }
   const data = await flight;
-  if (typeof data.access_token !== 'string' || data.access_token === '') {
+  if (!data || typeof data.access_token !== 'string' || data.access_token === '') {
     throw new IngredientError(
       'TOKEN_REFRESH_FAILED',
       `OAuth2 refresh response missing access_token`,
@@ -2026,17 +2093,38 @@ export interface FreshConnectionAuth {
 }
 const nativeFamilyFlights = new Map<string, Promise<FreshConnectionAuth>>();
 
+const vendorOfRow = (row: ConnectionRow): string | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(row.config_json);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const vendor = (parsed as Record<string, unknown>).vendor;
+    return typeof vendor === 'string' ? vendor : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 const registeredProviderForRow = (
   row: ConnectionRow,
 ): ConnectionVendorProvider | null => {
-  try {
-    const parsed: unknown = JSON.parse(row.config_json);
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const vendor = (parsed as Record<string, unknown>).vendor;
-    return typeof vendor === 'string' ? getVendorProvider(vendor) : null;
-  } catch {
-    return null;
-  }
+  const vendor = vendorOfRow(row);
+  return vendor === undefined ? null : getVendorProvider(vendor);
+};
+
+/** D-443 — a key the account hands out itself comes from the account's own address, whatever address
+ *  is stored. ⛔ One from another address is dropped: the connection was moved to another account
+ *  since, and must not carry the first one's key there. */
+const atOwnAccount = (row: ConnectionRow, auth: ClientCredentialsAuth): {
+  readonly auth: ClientCredentialsAuth; readonly ask?: Readonly<Record<string, string>>;
+} => {
+  const vendor = row.kind === 'api' ? vendorOfRow(row) : undefined;
+  if (!accountHandsOutKeys(vendor)) return { auth };
+  let source: ReturnType<typeof accountKeySource>;
+  try { source = accountKeySource(vendor, readBaseUrl(row)); }
+  catch (e) { throw new IngredientError('TOKEN_REFRESH_FAILED', (e as Error).message, { name: row.name }); }
+  const { ask, ...own } = source!;
+  const { current_access_token: _key, expires_at: _ends, ...signIn } = auth;
+  return { auth: { ...(auth.token_endpoint === own.token_endpoint ? auth : signIn), ...own }, ask };
 };
 
 /** Build the "refresh the OAuth2 access token if it's missing or within the
@@ -2126,7 +2214,9 @@ export const createEnsureFreshAuthDetailed = (
     return flight;
   };
 
-  return async (row: ConnectionRow, auth: ConnectionAuth): Promise<FreshConnectionAuth> => {
+  return async (row: ConnectionRow, stored: ConnectionAuth): Promise<FreshConnectionAuth> => {
+    const { auth, ask }: { auth: ConnectionAuth; ask?: Readonly<Record<string, string>> } =
+      stored.type === 'oauth2_client_credentials' ? atOwnAccount(row, stored) : { auth: stored };
     if (auth.type === 'oauth2_refresh' && auth.permission_cleanup_pending) {
       throw new Error('Finish the saved permission cleanup before using this connection.');
     }
@@ -2209,7 +2299,7 @@ export const createEnsureFreshAuthDetailed = (
 
     const flight = exchangeInFlight(row, async () => {
       if (auth.type !== 'oauth2_refresh') {
-        return { auth: await exchangeOAuth2ClientCredentials(auth, fetchImpl, now) };
+        return { auth: await exchangeOAuth2ClientCredentials(auth, fetchImpl, now, ask) };
       }
       const refreshed = await refreshOAuth2WithMetadata(
         auth,
@@ -2598,9 +2688,11 @@ export const createConnectionApiHandler = (
     //      single `OAUTH_EXPIRED` throw, so the retry reads the STATUS, not the
     //      error code. A 403 is *authenticated but forbidden* — refreshing
     //      changes nothing and re-sending is pure amplification.
-    //   2. **An auth type that can exchange.** `atproto_session` only; OAuth2
-    //      has a working expiry gate and widening to it would change a shipped
-    //      path with no ruling behind it.
+    //   2. **An auth type that can exchange.** `atproto_session`, and a key the
+    //      account hands out itself (D-443): Shopify's lasts a day, and one that
+    //      was withdrawn meanwhile would fail every call until then. The rest of
+    //      OAuth2 has a working expiry gate and widening to it would change a
+    //      shipped path with no ruling behind it.
     //   3. **ONCE.** No loop, no ladder. A second 401 is the answer.
     //   4. **Only if the exchange actually CHANGED the token** — otherwise the
     //      retry is byte-identical to the call that just failed.
@@ -2608,7 +2700,8 @@ export const createConnectionApiHandler = (
     // ⚠ A re-exchange that THROWS propagates instead of the 401. That is the
     // more actionable error: "your app password no longer works" tells the
     // owner what to do, where a bare 401 on the op does not.
-    if (response.status === 401 && liveAuth.type === 'atproto_session') {
+    if (response.status === 401 && (liveAuth.type === 'atproto_session'
+      || liveAuth.type === 'oauth2_client_credentials' && accountHandsOutKeys(vendorOfRow(record)))) {
       const staleToken = liveAuth.current_access_token;
       // Clearing the cached token is how the existing gate is asked to exchange
       // — it then refreshes or logs in by its own rule, and the single-flight
@@ -2625,7 +2718,7 @@ export const createConnectionApiHandler = (
       // `liveAuth.type` above. A mutation sweep confirmed it: casting past this
       // changes nothing, while deleting the outer check lets an
       // `oauth2_refresh` row retry. Do not "simplify" by trusting this one.
-      const freshToken = reauthed.type === 'atproto_session'
+      const freshToken = reauthed.type === 'atproto_session' || reauthed.type === 'oauth2_client_credentials'
         ? reauthed.current_access_token
         : undefined;
       if (freshToken !== undefined && freshToken !== staleToken) {
@@ -2637,8 +2730,8 @@ export const createConnectionApiHandler = (
         // ⚠ The second call on an already-mutated `headers`/`url`. Harmless for
         // a static credential, and NOT harmless for a signature — which is why
         // `applyRequestSignature` strips prior signing material before it
-        // recomputes. This path is currently gated to `atproto_session` above,
-        // so a signing row never reaches it; the pin in the tests is what keeps
+        // recomputes. This path is gated to the two exchanging types above, so a
+        // signing row never reaches it; the pin in the tests is what keeps
         // that true if the gate is ever widened.
         //
         // ⚠ Body-field auth is idempotent for the same reason — it re-parses
@@ -2660,10 +2753,17 @@ export const createConnectionApiHandler = (
       }
     }
 
+    const calls = callsLeft(response.headers);
+    if (calls !== undefined) deps.onCallsLeft?.(record.name, calls);
+
     // ────────────── status classification + body parse ──────────────
-    if (response.status === 401 || response.status === 403) await observe('auth_failed', liveAuth);
-    else if (response.status === 429 || response.status >= 500) await observe('unreachable', liveAuth);
-    await classifyHttpError(response, call.slug, isWrite, liveAuth, pending.redirected);
+    try { await classifyHttpError(response, call.slug, isWrite, liveAuth, pending.redirected, now()); }
+    catch (error) {
+      // A reached limit says nothing about the sign-in, nor that the service cannot be reached: what was known stays.
+      if (error instanceof IngredientError && error.code === 'OAUTH_EXPIRED') await observe('auth_failed', liveAuth);
+      else if (response.status >= 500) await observe('unreachable', liveAuth);
+      throw error;
+    }
 
     // SMB-finance slice 3 — response_capture (storage-gdrive `file.download`):
     // read the raw response BODY rather than JSON/text-parsing it, and return
@@ -2726,6 +2826,14 @@ export const createConnectionApiHandler = (
       ? Number(declaredLen)
       : parsed.byteLength;
     ctx?.setBytes(bytesIn, bytesOut);
+    // GraphQL reports a reached limit inside an answer of 200 (Shopify). Without `data` nothing was read or changed.
+    if (typeof query === 'string' && isRecord(result) && (result.data === undefined || result.data === null)) {
+      const limit = vendorLimit(response.status, response.headers, result, now());
+      if (limit !== undefined) {
+        const said = refusalReason(result, response.statusText, liveAuth);
+        throw limitReached(`${call.slug} answered${said === undefined ? '' : `: ${said}`}`, limit, { status: response.status, refused: true });
+      }
+    }
 
     // ────────────── shape + output mapping ──────────────
     // Spec § 4.1: response shape `{ status, headers, result }`.

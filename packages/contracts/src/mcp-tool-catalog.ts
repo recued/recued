@@ -172,6 +172,7 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   'automation.deal_pauses.', // Owner controls for a particular CRM deal.
   'automation.arrival_offers.', // D-348 §8 slice 2: the owner's offers to arm a recipe on what arrives.
   'goals.', // D-419: the owner's goals. An AI app reads and drafts them in a later slice, through a contract.
+  'imports.', // D-437: the owner's long imports, and their yes to what one saves. An app starts one by running its recipe.
   // D-348 §8.8 slice 4c: the owner's answers to path 2's suggestions. An AI that could reach them would approve its
   // own suggestion.
   'automation.arrival_suggestions.',

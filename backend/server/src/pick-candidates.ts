@@ -10,14 +10,13 @@
  *  the execute-handler — one module would be an import cycle.
  *
  *  Candidate predicate (tier-1, mirror-of-resolve): a connection
- *  qualifies for a slot iff its enrolled profile is stamped with a
- *  catalog whose operations can serve EVERY canonical op the slot's
- *  op-steps declare — `<crm_alias>.<verb>` → the catalog vendor's
- *  registry entity → `<entity>.<verb> ∈ manifest.operations`. This is
- *  deliberately the OP-SET check only: a candidate that later fails
- *  field projection / query derivation fails closed at the re-run's
- *  full resolve with the precise reason (disambiguation never weakens
- *  fail-closed). */
+ *  qualifies for a slot iff ONE of its profile's catalogs can serve
+ *  EVERY canonical op the slot's op-steps declare — `<crm_alias>.<verb>`
+ *  → the catalog vendor's registry entity → `<entity>.<verb> ∈
+ *  manifest.operations`, in a dialect it names (`catalogServing`, which
+ *  the resolve asks too). A candidate that later fails field projection /
+ *  query derivation fails closed at the re-run's full resolve with the
+ *  precise reason (disambiguation never weakens fail-closed). */
 
 import { randomUUID } from 'node:crypto';
 
@@ -29,10 +28,12 @@ import {
   getVendorEntityByAcctAlias,
   getVendorEntityByCrmAlias,
   isCanonicalOpStep,
+  profileCatalogSlugs,
   profileForCatalog,
 } from '@recued/contracts';
 import type {
   AcctAlias,
+  ConnectionOperationProfile,
   CrmAlias,
   IngredientManifest,
   RecipeDefinition,
@@ -143,6 +144,45 @@ const entityForAlias = (
 const vendorOfCatalog = (catalogSlug: string, vendors: LiveCatalogVendors | undefined): string | undefined =>
   vendors?.vendorForCatalog(catalogSlug) ?? VENDOR_BY_CATALOG.get(catalogSlug);
 
+/** A CRM's catalog searches and writes records for any recipe only when it names the dialect. One that does not (a pack
+ *  from before its vendor had one) is left out: a search over every CRM would fail on it for all of them. */
+const speaks = (manifest: IngredientManifest, alias: string, verb: string): boolean => {
+  if (!CRM_ALIAS_SET.has(alias)) return true;
+  const api = manifest.surfaces?.api;
+  if (verb === 'search') return api?.search_style !== undefined;
+  return !['create', 'update'].includes(verb) || api?.write_style !== undefined;
+};
+
+/** `deal.search` → its alias and verb; empty parts when it is no such op. */
+export const parseCanonicalOp = (op: string): { alias: string; verb: string } => {
+  const dot = op.indexOf('.');
+  return dot > 0 ? { alias: op.slice(0, dot), verb: op.slice(dot + 1) } : { alias: '', verb: '' };
+};
+
+/** The first of a connection's catalogs that serves every one of `ops`, and its vendor. A connection can serve several
+ *  packs (D-320 ruling 10), and its first may hold none of them: Zoho's sales pack installs three others before itself. */
+export const catalogServing = (
+  profile: ConnectionOperationProfile,
+  ops: ReadonlyArray<{ alias: string; verb: string }>,
+  deps: Pick<PickCandidateDeps, 'manifests' | 'vendors'>,
+): { catalog_slug: string; vendor: string } | undefined => {
+  const registry = deps.vendors?.registry ?? CONNECTION_VENDOR_ENTITIES;
+  for (const catalog_slug of profileCatalogSlugs(profile)) {
+    const vendor = vendorOfCatalog(catalog_slug, deps.vendors);
+    const manifest = vendor === undefined ? null : deps.manifests.get(catalog_slug);
+    const opsTable = manifest?.operations;
+    if (vendor === undefined || manifest === null || opsTable === undefined) continue;
+    const servesAll = ops.every(({ alias, verb }) => {
+      const entity = entityForAlias(vendor, alias, registry);
+      return entity !== undefined
+        && Object.prototype.hasOwnProperty.call(opsTable, `${entity}.${verb}`)
+        && speaks(manifest, alias, verb);
+    });
+    if (servesAll) return { catalog_slug, vendor };
+  }
+  return undefined;
+};
+
 /** Derive the capable candidates for one unbound slot. Empty when the
  *  slot's ops parse to no known crm_alias or acct_alias, the slot walk fails, or no
  *  enrolled profile's catalog serves the full op set. Sorted by
@@ -172,9 +212,7 @@ export const derivePickCandidates = (
 
   const parsed: { alias: string; verb: string }[] = [];
   for (const op of operations) {
-    const dot = op.indexOf('.');
-    const alias = dot > 0 ? op.slice(0, dot) : '';
-    const verb = dot > 0 ? op.slice(dot + 1) : '';
+    const { alias, verb } = parseCanonicalOp(op);
     if (verb.length === 0 || !(CRM_ALIAS_SET.has(alias) || ACCT_ALIAS_SET.has(alias))) {
       // Not a well-formed canonical op — no catalog can serve it; the
       // re-run's resolve owns the precise error.
@@ -183,24 +221,10 @@ export const derivePickCandidates = (
     parsed.push({ alias, verb });
   }
 
-  const registry = deps.vendors?.registry ?? CONNECTION_VENDOR_ENTITIES;
   const candidates: PickCandidate[] = [];
   for (const [name, profile] of deps.profiles.list()) {
-    const catalogSlug = profile.catalog_slug;
-    if (catalogSlug === undefined) continue;
-    const vendor = vendorOfCatalog(catalogSlug, deps.vendors);
-    if (vendor === undefined) continue;
-    const manifest = deps.manifests.get(catalogSlug);
-    const opsTable = manifest?.operations;
-    if (opsTable === undefined) continue;
-    const servesAll = parsed.every(({ alias, verb }) => {
-      const entity = entityForAlias(vendor, alias, registry);
-      return entity !== undefined
-        && Object.prototype.hasOwnProperty.call(opsTable, `${entity}.${verb}`);
-    });
-    if (servesAll) {
-      candidates.push({ connection_name: name, catalog_slug: catalogSlug, vendor });
-    }
+    const serving = catalogServing(profile, parsed, deps);
+    if (serving !== undefined) candidates.push({ connection_name: name, ...serving });
   }
   candidates.sort((a, b) => a.connection_name.localeCompare(b.connection_name));
   return { candidates, operations };
@@ -218,20 +242,10 @@ export const connectionsServingCanonicalOp = (
   deps: Pick<PickCandidateDeps, 'profiles' | 'manifests' | 'vendors'>,
 ): Array<PickCandidate & { vendor: string }> => {
   if (!(CRM_ALIAS_SET.has(alias) || ACCT_ALIAS_SET.has(alias)) || verb.length === 0) return [];
-  const registry = deps.vendors?.registry ?? CONNECTION_VENDOR_ENTITIES;
   const out: Array<PickCandidate & { vendor: string }> = [];
   for (const [name, profile] of deps.profiles.list()) {
-    const catalogSlug = profile.catalog_slug;
-    if (catalogSlug === undefined) continue;
-    const vendor = vendorOfCatalog(catalogSlug, deps.vendors);
-    if (vendor === undefined) continue;
-    const opsTable = deps.manifests.get(catalogSlug)?.operations;
-    if (opsTable === undefined) continue;
-    const entity = entityForAlias(vendor, alias, registry);
-    if (entity === undefined) continue;
-    if (Object.prototype.hasOwnProperty.call(opsTable, `${entity}.${verb}`)) {
-      out.push({ connection_name: name, catalog_slug: catalogSlug, vendor });
-    }
+    const serving = catalogServing(profile, [{ alias, verb }], deps);
+    if (serving !== undefined) out.push({ connection_name: name, ...serving });
   }
   return out.sort((a, b) => a.connection_name.localeCompare(b.connection_name));
 };

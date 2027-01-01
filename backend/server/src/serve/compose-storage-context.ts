@@ -947,7 +947,8 @@ export const composeStorageContext = async (
     heldReads: createHeldReadStore(db) });
   const browserLoginStore = createBrowserLoginStore(db, { key: () => getVaultKey?.() ?? null });
   const preapprovalStorage = createPreapprovalStorage(db, gatedActionChangeClock, () => getVaultKey?.() ?? null,
-    { limits: preapprovalLimitsFromEnvironment(process.env) });
+    { limits: preapprovalLimitsFromEnvironment(process.env),
+      onChanged: (proposal_id) => { eventBus.emit({ kind: 'reviewed_run_changed', proposal_id }); } });
   const mailFollowUpStore = createMailFollowUpStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null, 'Unlock Recued to use reply watches.'));
   const mailFollowUpSendStore = createMailFollowUpSendStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null, 'Unlock Recued to use reply watches.'));
   const mailWorkStore = createMailWorkStore(db, createPreapprovalCodec(() => getVaultKey?.() ?? null));

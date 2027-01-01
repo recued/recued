@@ -14,9 +14,10 @@
  *                     one-shot side effect may fire on this branch.**
  *
  *  `core.seller.customer-access.issue` is the reference implementation:
- *  `findCustomerBySource(...)` → found ⇒ extend `current_period_end`; not found
+ *  the access of this purchase is found ⇒ extend `current_period_end`; not found
  *  ⇒ stamp the customer-instance contract from the tier template, mint the bound
- *  inbound token, issue the one-time claim.
+ *  inbound token, issue the one-time claim. (One exception to the rule above: a
+ *  paid order whose buyer never opened their last claim gets a new one, D-443.)
  *
  *  ── Why it exists: continuity without a continuity store ──────────────
  *  This is what lets a pair of recipes carry a cycle across its boundary with

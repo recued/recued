@@ -195,6 +195,7 @@ import {
   formatLlmRetryTime,
   goalAddressRefused,
   GOAL_LOOK_UP_TOOL,
+  GOAL_TASK_TOOL,
   goalCallGoesUnseen,
   goalWakeOf,
   tier1CallTitle,
@@ -220,11 +221,14 @@ import { withCopiedIds } from './chat-copied-ids.js';
 import { MADE_UP_CODE_REPAIR, madeUpCodes, withoutMadeUpCodes } from './goals/goal-codes.js';
 import { estimateConservativeMessagesTokens, isContextOverflowRejection, LLMError, stoppedAtOutputLimit } from '@recued/llm';
 import type { LLMMessageRole, UnavailableModel } from '@recued/llm';
+import { createChangeOrder } from './chat-change-order.js';
 import { AUTOMATION_REPLY_OUTPUT_SHAPE, CHAT_OUTPUT_SHAPE, browserActionContext, chatThinkingOffPrompt, longestChatSystemPrompt }
   from './chat-output-policy.js';
 import { BROWSER_COMPLETION_GUIDANCE, BROWSER_COMPLETION_INCOMPLETE, BROWSER_COMPLETION_REPAIR,
   browserComparisonCoverageReview, createBrowserTaskCompletion, nextListingComparisonRead, requestedListingComparison,
   type BrowserTaskContext } from './browser-task-completion.js';
+import { browserActionAnswer } from './browser-action-answer.js';
+import { browserListAnswer } from './browser-list-answer.js';
 import { browserDocumentComparison, nextBrowserDocumentAssessment, preparedBrowserDocumentAssessment } from './browser-document-comparison.js';
 import type {
   BroadcastChatEvent,
@@ -254,9 +258,11 @@ import { browserCurrentContext, compactBrowserPassiveViews, compactBrowserReadFi
 import { BROWSER_MEDIA_EVIDENCE_GUIDANCE, browserMediaContext, hasVideoFrameReader, projectBrowserMediaReceipt,
   reconcileBrowserPlaybackVerification } from './browser-media-context.js';
 import { browserActArgumentError, browserActBindingRefusal, browserActMapInputRefusal, browserActPreflightGuidance, browserInspectArgumentError,
-  browserInspectArgumentGuidance, browserSubmissionActions, browserTableCaptureAfterRefusal, requestedBrowserReportDate,
-  resolveBrowserActInput, stoppedBrowserSubmission } from './browser-tool-arguments.js';
-import { submissionStop } from './bridges/browser-submission.js';
+  browserInspectArgumentGuidance, browserCalculationStop, browserDraftOutcome, browserSubmissionActions, browserTableCaptureAfterRefusal, requestedBrowserReportDate,
+  directBrowserAction, resolveBrowserActInput, stoppedBrowserAction } from './browser-tool-arguments.js';
+import { BROWSER_TARGET_MISMATCH } from '@recued/contracts';
+import { beforeChangeStop, submissionStop, withBrowserSubmissionGuard } from './bridges/browser-submission.js';
+import { BrowserClickLoop } from './bridges/browser-click-loop.js';
 import { requestedBrowserCents } from './browser-observed-currency-report.js';
 import { requestedBrowserCurrencyOrder } from './browser-ordered-currency-report.js';
 
@@ -496,11 +502,13 @@ const WAITING_FOR_ITS_TIME_MESSAGE =
  *  recorded your day…"), and replacing it dropped the true half with the false: the owner was never told the move ran,
  *  and no later turn's messages said so. One that failed is not named: the answer already opens with the host's notice
  *  that an attempt returned an error (`presentAnswer`), which says no more than is known. */
-export const heldRoundReply = (titles: readonly string[], going: readonly string[] = [], done: readonly string[] = []): string => {
+export const heldRoundReply = (titles: readonly string[], going: readonly string[] = [], done: readonly string[] = [], after: readonly string[] = []): string => {
   const asked = [...new Set(titles)];
   const goes = [...new Set(going)];
   const before = done.length > 0 ? `Done: ${[...new Set(done)].join('; ')}. ` : '';
-  if (goes.length === 0) return `${before}Waiting for your approval: ${asked.join('; ')}. Once you answer it, this conversation carries on by itself.`;
+  // D-433 §4 — what waits for one of them, asked for once that one is answered.
+  const then = after.length > 0 ? ` with what comes after it: ${[...new Set(after)].join('; ')}` : '';
+  if (goes.length === 0) return `${before}Waiting for your approval: ${asked.join('; ')}. Once you answer it, this conversation carries on by itself${then}.`;
   // D-410 slice 10 — a call its AI automation's Notify first holds for its time (§4.1, §3.6): nobody approves it.
   const told = `Goes unless you stop it: ${goes.join('; ')}.`;
   return asked.length === 0
@@ -593,6 +601,10 @@ export class ChatServerPausedError extends Error {
  *  reads that this answer ended there (internal design notes, 2026-11-09). */
 export const SERVER_PAUSED_TURN_RESPONSE =
   'The server was paused, so this answer stopped. Resume the server, then ask again.';
+/** 2026-12-31 (D-419 §5.13) — whether a stored answer is only what the chat says where its model gave none. Its turn may still
+ *  read as finished: a goal took "I could not verify the model's reply" for what its daily search had found. */
+export const isUnansweredText = (content: string): boolean => UNANSWERED_AFTER_CALLS.has(content)
+  || [EMPTY_CORRECTION_MESSAGE, UNVERIFIED_CORRECTION_MESSAGE, SERVER_PAUSED_TURN_RESPONSE].includes(content);
 // Re-exported from `chat-eviction-briefing` so the notice and the briefing that
 // replaces it cannot drift apart.
 const LLM_GATEWAY_CONTEXT_OMISSION_NOTICE = CONTEXT_OMISSION_NOTICE;
@@ -855,12 +867,11 @@ export const modelUnavailableMessage = (model: UnavailableModel | undefined): st
     ? 'The AI provider does not have the model chosen for this chat. Choose another model in Settings → AI / Models.'
     : `${providerLabel(model)} does not have the model "${model.model}" (${sourceLabel(model)}). `
       + 'It may have been retired or renamed, or the name may be mistyped. Choose another model in Settings → AI / Models.';
-/** Said when the model spent its whole output allowance before it wrote an answer. A model that
- *  thinks can do that on thinking alone, and only turning its thinking off, or down, stops it: the
- *  allowance is Recued's. Before (2026-11-16) it read "The AI provider failed before answering.". */
+/** The owner or the final fallback may already have requested thinking off.
+ *  A length stop alone cannot establish what used up the output budget. */
 export const OUTPUT_LIMIT_NO_ANSWER_MESSAGE =
-  'The AI model used its whole output allowance before it wrote an answer, most likely on thinking. '
-  + 'If this keeps happening, turn its thinking off in Settings → AI / Models.';
+  'The AI model reached its output limit before it could answer. '
+  + 'If this keeps happening, try another model in Settings → AI / Models.';
 /** D-342 §70 — said when the watch stopped the turn's model call (`chat-model-call-watch.ts`): it had run 10 minutes
  *  with no answer while a newer message of the owner's, or another conversation's turn, waited on it. A turn the owner
  *  cancelled is not answered at all; the words are there for one that is. */
@@ -2708,6 +2719,12 @@ export interface RunChatTurnDeps {
   /** 2026-12-16 (D-342 §81) — the names a work call's record is given for its title (a pursuit's, a milestone's: "Mark a
    *  milestone reached"), read off the record, so the turn's line names it as its card does. Display only. */
   readonly titleLabels?: (tool: string, args: unknown) => ApprovalValueLabels | undefined;
+  /** D-433 — the card this reply's changes may go on (`openCard`): opened with the prompt that tells its AI of it, and those
+   *  on it that still wait for the owner. */
+  readonly card?: {
+    readonly open: (prompt: string) => string | undefined;
+    readonly waits: () => Promise<ReadonlyArray<{ readonly tool_name: string; readonly args?: unknown }>>;
+  };
   /** D-402 slice A4 — whether an installed recipe acts in a web page: a call that ran one is
    *  marked (`ChatToolCall.browser`), so its answer offers "Make a recipe". */
   readonly recipeActsInBrowser?: (recipe_ref: string) => boolean;
@@ -2920,6 +2937,41 @@ export interface RunChatTurnDeps {
    *  restored real values; this only asks a yes/no about one of them. */
   readonly wasValueIssuedToModel?: (value: string) => boolean;
 }
+
+/** The model a turn runs on, as each of its model calls names it, a small one beside the answer too. ⛔ A call that names none
+ *  goes to whichever source the server finds for it, the free pool first: until 2026-12-29 the running note of a Chat pinned to
+ *  a model on its owner's own computer was written there. And no other speed than the answer's: the matcher takes a pinned slot
+ *  only at a speed it has. */
+export const chatTurnModelInput = (turn: Pick<RunChatTurnInputs, 'model_layer' | 'model_hint' | 'model_source_id'>): Readonly<Record<string, string>> => {
+  const forceLayer = chatModelLayerToForceLayer(turn.model_layer);
+  // § A.14 slot-aware chat routing — honor the user-selected slot hint
+  // (fast=slot_1 / quality|thinking=slot_2) when present; else fall back
+  // to the channel default tier. This is what makes slot_2 reachable from
+  // chat (the layer alone collapsed both BYOK slots onto `'fast'`).
+  const hint: ChatModelHint =
+    turn.model_hint ?? modelTierToModelHint(CHAT_CHANNEL_DEFAULT_TIER);
+  // D-191 Phase 6 — a manual pick of a configured SLOT pins that EXACT slot at
+  // the matcher (fail-closed: a rejected/unavailable pinned slot never cascades
+  // to the other slot or the free pool, closing the same-speed local+remote
+  // leak — INV3). `free_pool` is not a slot pin; absent → normal routing.
+  // A slot pin only exists WITHIN the byok force-layer: under `'free'` the
+  // matcher excludes slots by layer AND excludes the pool on any pin
+  // (match.ts INV3 clause) — a provably-empty intersection. The layer and the
+  // slot resolve independently (per-turn override vs session state), so a
+  // per-turn `free_pool` layer crossing a session-inherited slot pin would
+  // otherwise mint that unsatisfiable request; the resolved layer is the
+  // turn's explicit routing axis, so it wins and the cross-layer pin is
+  // dropped here at the single site where both are known. INV3 is untouched
+  // where the pin is meaningful (`byok` force-layer, incl. the `local`
+  // display layer which maps to `'byok'`).
+  const pinSlot: 'slot_1' | 'slot_2' | undefined =
+    forceLayer === 'byok'
+    && (turn.model_source_id === 'slot_1'
+      || turn.model_source_id === 'slot_2')
+      ? turn.model_source_id
+      : undefined;
+  return { 'llm.model_hint': hint, 'llm.force_layer': forceLayer, ...(pinSlot ? { 'llm.pin_slot': pinSlot } : {}) };
+};
 
 /** What the turn produced. Chat-SHAPED (Stage 1b); maps cleanly onto
  *  the framework `TurnOutput` (`{ text, tool_calls?, tokens? }`) in
@@ -3350,6 +3402,7 @@ export const runChatTurn = async (
    *  model call per brief and whether that pays for itself is UNMEASURED.
    *  Shipping it on by default would repeat the eviction-briefing mistake — a
    *  mechanism built on an inferred failure and never exercised. */
+  const turnModel = chatTurnModelInput(inputs);
   let briefCallIndex = 0;
   /** The reader's request records (Consolidated), estimated as the last reader packet carried them: they ride in
    *  every reader packet, so the mid-turn and closing folds count them with the system prompt. */
@@ -3367,7 +3420,7 @@ export const runChatTurn = async (
       tell({ phase: 'started' });
       try {
         const result = await deps.executeAiCall(buildChatMainTurnManifest(), { 'llm.system_prompt': call.instruction,
-          'llm.system_role': inputs.system_role ?? 'system', 'llm.prompt': call.prompt, 'llm.output_format': 'json' },
+          'llm.system_role': inputs.system_role ?? 'system', 'llm.prompt': call.prompt, 'llm.output_format': 'json', ...turnModel },
         { timeout_ms: BRIEF_CALL_TIMEOUT_MS, ...(call.signal !== undefined ? { signal: call.signal } : {}) });
         const read = call.parse(result?.body) ?? call.parse((result?.body as { response?: unknown } | undefined)?.response);
         tell({ phase: 'finished', outcome: 'returned', parsed: read !== null, elapsed_ms: Math.max(0, now() - started_at), usage: result?.usage ?? null });
@@ -3571,6 +3624,7 @@ export const runChatTurn = async (
             'llm.system_role': inputs.system_role ?? 'system',
             'llm.prompt': prompt,
             'llm.output_format': 'json',
+            ...turnModel,
           }, { timeout_ms: BRIEF_CALL_TIMEOUT_MS, ...(opts?.signal !== undefined ? { signal: opts.signal } : {}) });
           // JSON mode returns the object as body; response is a compatibility fallback.
           const body = result?.body;
@@ -3833,7 +3887,7 @@ export const runChatTurn = async (
       && inputs.mail_work === undefined && mailEvidence === null && !sourceFactDemand
       && browserActionContext(inputs.named_pages, prior_tool_calls);
     const classify=describeReply && !sourceFactDemand && !browserCompletionActive;
-    const prompt=!classify ? mainSystemPrompt
+    const prompt=!classify ? deps.card?.open(mainSystemPrompt) ?? mainSystemPrompt
       : mainSystemPrompt.replace(CHAT_OUTPUT_SHAPE,AUTOMATION_REPLY_OUTPUT_SHAPE)
         .replace(FEATURE_TEXT_TOOLS,'Reply in text only. No tools are available on this turn. Leave events and tool_calls empty.');
     // For a short Automation choice ask for the result fields alone. This
@@ -4332,34 +4386,6 @@ export const runChatTurn = async (
       // Stop before spending a model call on a packet that lost the rereads.
       return { kind: 'failed', detail: 'context_trim_livelock', context_trim_livelock: true };
     }
-    const layer: ChatModelRoutingLayer = inputs.model_layer;
-    const forceLayer = chatModelLayerToForceLayer(layer);
-    // § A.14 slot-aware chat routing — honor the user-selected slot hint
-    // (fast=slot_1 / quality|thinking=slot_2) when present; else fall back
-    // to the channel default tier. This is what makes slot_2 reachable from
-    // chat (the layer alone collapsed both BYOK slots onto `'fast'`).
-    const hint: ChatModelHint =
-      inputs.model_hint ?? modelTierToModelHint(CHAT_CHANNEL_DEFAULT_TIER);
-    // D-191 Phase 6 — a manual pick of a configured SLOT pins that EXACT slot at
-    // the matcher (fail-closed: a rejected/unavailable pinned slot never cascades
-    // to the other slot or the free pool, closing the same-speed local+remote
-    // leak — INV3). `free_pool` is not a slot pin; absent → normal routing.
-    // A slot pin only exists WITHIN the byok force-layer: under `'free'` the
-    // matcher excludes slots by layer AND excludes the pool on any pin
-    // (match.ts INV3 clause) — a provably-empty intersection. The layer and the
-    // slot resolve independently (per-turn override vs session state), so a
-    // per-turn `free_pool` layer crossing a session-inherited slot pin would
-    // otherwise mint that unsatisfiable request; the resolved layer is the
-    // turn's explicit routing axis, so it wins and the cross-layer pin is
-    // dropped here at the single site where both are known. INV3 is untouched
-    // where the pin is meaningful (`byok` force-layer, incl. the `local`
-    // display layer which maps to `'byok'`).
-    const pinSlot: 'slot_1' | 'slot_2' | undefined =
-      forceLayer === 'byok'
-      && (inputs.model_source_id === 'slot_1'
-        || inputs.model_source_id === 'slot_2')
-        ? inputs.model_source_id
-        : undefined;
     // ⛔ THE GROUNDING CORPUS, captured at the ONE place that knows it. This is
     // what the model can read for the calls it is about to emit: the
     // conversation, the prefetch block, and every completed step's result — the
@@ -4401,9 +4427,7 @@ export const runChatTurn = async (
       ...(sourceFacts?.active ? { 'llm.output_schema': sourceFactOutputSchema(sourceFacts) } : {}),
       ...(mailEvidence ? { 'llm.output_schema': mailWorkChatOutputSchema(mailEvidence.planSnapshot(), inputs.mail_work !== undefined,
         activeEditTarget ? mailWorkEditSchema(activeEditTarget, mailEvidence.planSnapshot()) : undefined, inputs.mail_reply_draft_offer) } : {}),
-      'llm.model_hint': hint,
-      'llm.force_layer': forceLayer,
-      ...(pinSlot ? { 'llm.pin_slot': pinSlot } : {}),
+      ...turnModel,
     };
     // D-191 — routing is honest to slot_1/slot_2/free_pool (no force-local); the
     // PII-egress guard (`chat-pii-egress.ts`) wraps this `executeAiCall` and
@@ -4543,9 +4567,7 @@ export const runChatTurn = async (
             'llm.prompt': valueReview.prompt,
             'llm.output_format': 'json',
             ...(valueReview.output_schema ? { 'llm.output_schema': valueReview.output_schema } : {}),
-            'llm.model_hint': hint,
-            'llm.force_layer': forceLayer,
-            ...(pinSlot ? { 'llm.pin_slot': pinSlot } : {}),
+            ...turnModel,
           }, { ...callOptions, timeout_ms: valueReview.timeout_ms ?? 15_000 });
           usage = aggregateTokenUsageReports(usage, reviewed.usage);
           if (reviewed.finish_reason !== 'length') {
@@ -4804,6 +4826,9 @@ export const runChatTurn = async (
   // D-419 slice 3 — nor what a goal's turn is told: Recued wrote it, and its next turn is told anew.
   const goalTurn = goalWakeOf(inputs.execution_source) !== undefined;
   const goalEnd = createGoalTurnEnd(goalTurn);
+  // D-433 §4 — a change that must wait for another of the reply is not asked beside it.
+  const { card } = deps;
+  const changeOrder = createChangeOrder(card && (async () => (await card.waits()).length > 0));
   if (briefEnabled && inputs.host_message !== true && inputs.execution_source?.channel !== 'schedule' && !goalTurn) {
     const before = statementMark(session_id);
     // 2026-12-11 (D-343 §10.47) — with when it was said: an evening close's record takes what was said on its days.
@@ -5106,6 +5131,15 @@ export const runChatTurn = async (
         }
         result = { ...result, output: { ...result.output, response: withoutMadeUpCodes(result.output.response, lastSourcePacket) } };
       }
+      // D-419 §5.14 — a goal's turn that would end in words alone, with no task given. ⛔ Not one that can give none: with no
+      // round left, or one that asks the web, whose words are its answer.
+      const inWords = result.kind === 'ok' && chargedRounds < roundCapNow() && !outputLengthStops.has(result.output)
+        && inputs.available_tools.some((tool) => tool.recipe_slug === GOAL_TASK_TOOL) ? goalEnd.inWords(result.output) : undefined;
+      if (inWords !== undefined) {
+        deps.assertActive?.();
+        repairFeedback = [feedback, inWords].filter(Boolean).join('\n\n');
+        continue;
+      }
       if (result.kind !== 'ok' || outputLengthStops.has(result.output) || !projectionDemand) return { ...result, ...(usage ? { usage } : {}) };
       const before = freshCalls.length;
       const proof = projectionSources();
@@ -5261,8 +5295,18 @@ export const runChatTurn = async (
         ...(failure.scheduled_model_issue ? { scheduled_model_issue: failure.scheduled_model_issue } : {}),
         ...(failure.retry_at !== undefined ? { retry_at: failure.retry_at } : {}) } });
   };
-  let initialResult: Awaited<ReturnType<typeof tryMainTurn>> = sourceReadFailure
-    ? { kind: 'ok', output: { response: sourceReadFailure, events: [], tool_calls: [] } }
+  // A single explicitly requested list can be answered from the fresh named
+  // page and ordinary browser reads, without asking a model to advance each page.
+  const opening = freshCalls.length === 1 ? freshCalls[0] : undefined;
+  const list = !sourceReadFailure && picker_target === 'self' && dispatchPeerName === null && !continuing && !goalTurn
+    && !heldResults.length && !inputs.mail_work && !inputs.browser_task_completion && !inputs.llm_gateway_tool_usage
+    && inputs.named_pages?.length === 1 && opening && successfulAnswerCalls.has(opening)
+    ? browserListAnswer(inputs.content.user_message, opening, roundCap) : undefined;
+  let listRead = list && 'call' in list && inputs.available_tools.some(tool => tool.recipe_slug === list.call.tool)
+    && directBrowserAction(deps.registry.getByName(list.call.tool)) ? list : undefined;
+  const openingReply = sourceReadFailure ?? (list && 'response' in list ? list.response : undefined);
+  let initialResult: Awaited<ReturnType<typeof tryMainTurn>> = openingReply || listRead
+    ? { kind: 'ok', output: { response: openingReply ?? '', events: [], tool_calls: listRead ? [listRead.call] : [] } }
     : await tryMainTurn(openingPriorToolCalls());
   totalUsage = aggregateTokenUsageReports(totalUsage, initialResult.usage);
 
@@ -5421,7 +5465,7 @@ export const runChatTurn = async (
     // probed FIRST because it is the more harmful half — an absence claim wastes
     // the user's time, an invented identifier is acted on.
     if (
-      !sourceReadFailure
+      !openingReply && !listRead
       && !initialReplyStopped
       && !isEmptyChatAiOutput(currentAiOutput)
       && inventedValueInReply(currentAiOutput, lastPacketBody)
@@ -5436,7 +5480,7 @@ export const runChatTurn = async (
       totalUsage = aggregateTokenUsageReports(totalUsage, inventedRetry.usage);
       adoptInitialCorrection(inventedRetry);
     } else if (
-      !sourceReadFailure
+      !openingReply && !listRead
       && !initialReplyStopped
       && !isEmptyChatAiOutput(currentAiOutput)
       && couldLook
@@ -5490,7 +5534,7 @@ export const runChatTurn = async (
     // A text answer with no calls has no receipt for an automation change.
     // Apply the same correction to the displayed reply and after-turn events.
     if (!initialReplyStopped && prepared && !currentAiOutput.tool_calls.length && !heldResults.length
-      && !mailEvidence && !sourceReadFailure) {
+      && !mailEvidence && !openingReply) {
       const question=prepared.unverifiedAnswer(currentAiOutput.response) ??
         (!couldLook && prepared.question && assertedAbsenceWithoutLooking(currentAiOutput) ? prepared.question : undefined);
       if (question) {
@@ -5609,6 +5653,11 @@ export const runChatTurn = async (
       const refusedCallCounts = new Map<string, number>();
       const browserExecutionRefusals = new Map<string, string>();
       const stoppedSubmissions = new Map<string, string>();
+      const stoppedForms = new Set<string>();
+      const refusedBeforeDispatch = new WeakSet<ChatPriorToolCall>();
+      const clickLoop = new BrowserClickLoop();
+      let targetStop: string | undefined;
+      let draftReady: string | undefined;
       const rejectedBrowserTables = new Map<string, ToolCall['args']>();
       const attemptedBrowserTableCaptures = new Set<string>();
       const groundingRefusalCounts = new Map<string, number>();
@@ -5639,7 +5688,7 @@ export const runChatTurn = async (
       // the turn; a long turn can meet more than one that is (see the limit).
       let invalidRecoveries = 0;
       let loopReplyStopped = outputLengthStops.has(currentAiOutput);
-      let terminationReason: MultiTurnTerminationReason = 'completed';
+      let terminationReason: MultiTurnTerminationReason = list && 'outcome' in list ? list.outcome : 'completed';
       let startedRounds = 0;
       let openRound: { round_index: number; tool_calls_executed: number } | undefined;
       const completeRound = (outcome: TransparencyMultiTurnRoundOutcome): void => {
@@ -5688,6 +5737,7 @@ export const runChatTurn = async (
             // Quality observation must never become an availability gate.
           }
           if (proposalCritique === null) break;
+          listRead = undefined;
           const critiqueAt = now();
           priorToolCalls.push({
             tool_name: 'execution.case.critique',
@@ -5967,7 +6017,7 @@ export const runChatTurn = async (
             }
           }
         }
-        nextToolCalls = goalEnd.last(nextToolCalls);
+        nextToolCalls = changeOrder.last(goalEnd.last(nextToolCalls));
         const sourceReadBatch = nextToolCalls.every(tc => nativeRead(tc.tool)
           && ['work.read', 'document.read', 'situation.query'].includes(tc.tool));
         if (!nextToolCalls.every(tc => nativeRead(tc.tool))) sourceFactReadOnly = false;
@@ -5983,10 +6033,12 @@ export const runChatTurn = async (
           && deps.registry.getByName(call.tool_name)?.classification === 'read');
         const dispatchOutput = await dispatchToolCalls<ToolCall, ToolCallExecution>({
           calls: nextToolCalls.map((tc) => ({
-            concurrency_safe: resolveConcurrencySafe(tc.tool),
+            // D-433 — with a card, changes go one after another: its lines stand in the order the AI wrote them.
+            concurrency_safe: resolveConcurrencySafe(tc.tool) && (card === undefined
+              || (deps.registry.getByName(tc.tool)?.classification === 'read' && !changeOrder.follows(tc))),
             payload: tc,
           })),
-          executeOne: goalEnd.afterTheRest(async (tc: ToolCall): Promise<ToolCallExecution> => {
+          executeOne: changeOrder.inTurn(goalEnd.afterTheRest(async (tc: ToolCall): Promise<ToolCallExecution> => {
             const started_at = now();
             // ⛔⛔ ANSWERED BY THE TURN, NEVER DISPATCHED. The value lives in
             //   this executor's memory and nowhere else — there is no store to
@@ -6210,14 +6262,31 @@ export const runChatTurn = async (
                 ? { dispatch_depth: inputs.dispatch_depth }
                 : {}),
             })));
-            const result = settleSend ? await settleSend(execute) : await execute();
+            const watchClick = nextToolCalls.length === 1 && submissionActions.length === 1 && submissionActions[0]?.action.do === 'click';
+            const result = await clickLoop.dispatch(watchClick, () =>
+              withBrowserSubmissionGuard(stoppedForms, () => settleSend ? settleSend(execute) : execute()));
             const completed_at = now();
-            const post = submissionActions.length ? stoppedBrowserSubmission(result) : undefined;
+            const stoppedAction = submissionActions.length ? stoppedBrowserAction(result) : undefined;
+            const post = stoppedAction?.post;
+            if (nextToolCalls.length === 1 && stoppedAction?.beforeChange && submissionActions.some(a => a.captureBefore && a.verifySaved)) {
+              targetStop = beforeChangeStop(stoppedAction.beforeChange);
+            }
+            if (nextToolCalls.length === 1 && stoppedAction?.mismatch) {
+              const failed = submissionActions.find(item => item.step === stoppedAction.post.after_step);
+              if (failed?.action.do === 'click' && failed.action.require_target) {
+                targetStop = `I stopped before clicking at step ${failed.step}. ` + BROWSER_TARGET_MISMATCH[stoppedAction.mismatch]
+                  + (failed.step > 1 ? ' Earlier steps may have taken effect.' : '');
+              }
+            }
             if (post?.submission) {
               const warning = submissionStop(post.submission);
               stoppedSubmissions.set(identity, warning);
               const prior = submissionActions.find(item => item.step === post.after_step);
               if (prior && post.submission.status === 'unverified') {
+                if (nextToolCalls.length === 1 && prior.verifySaved) {
+                  targetStop = post.submission.reason === 'saved_state_unverified' ? warning
+                    : 'I could not confirm the submission, so I stopped before checking the saved record. Check the record before trying again.';
+                }
                 for (const page of [prior.page, post.before_page]) {
                   if (typeof page === 'string') stoppedSubmissions.set(toolCallIdentity(tc.tool, { page, action: prior.action }), warning);
                 }
@@ -6230,6 +6299,11 @@ export const runChatTurn = async (
             // upstream outage — are NOT counted: those can genuinely succeed on a
             // retry, and blocking them would turn a transient fault into a refusal.
             const tool = deps.registry.getByName(tc.tool);
+            if (nextToolCalls.length === 1) {
+              const draft = browserDraftOutcome(tool, tc.args, result);
+              draftReady = draft?.ready;
+              targetStop ??= draft?.stopped ?? browserCalculationStop(tool, tc.args, result);
+            }
             const mapRefusal = browserActMapInputRefusal(tool, tc.args, result);
             if (mapRefusal) browserExecutionRefusals.set(identity, mapRefusal);
             if ((result.ok === false && result.reason === 'invalid_args')
@@ -6243,6 +6317,7 @@ export const runChatTurn = async (
             return pdfRead === undefined ? { result, started_at, completed_at }
               : { result: pdfRead.answer, started_at, completed_at, pdf_reads: pdfRead.reads };
           }, (detail) => ({ result: { ok: false, reason: 'classification_blocked', detail }, started_at: now(), completed_at: now(), preflight: true })),
+          (result) => ({ result, started_at: now(), completed_at: now(), preflight: true })),
         });
         // D-177 §N.15.9 — the round's held calls kept for one gathered approval are asked now; where
         // the owner waits, the round waits for it, and reads on with what they settled to.
@@ -6259,7 +6334,7 @@ export const runChatTurn = async (
         let toolCallsExecuted = 0;
         let notAskedThisRound = false;
         // D-343 — the round's calls that wait for the owner's approval, by title, and its others.
-        const heldThisRound: string[] = []; const goingThisRound: string[] = []; let otherThisRound = 0;
+        const heldThisRound: string[] = []; const goingThisRound: string[] = []; const afterThisRound: string[] = []; let otherThisRound = 0;
         let reusedAssetRead = false;
         let repeatedBrowserArgumentsOnly = nextToolCalls.length > 0;
         const mailSearchResults: ChatDispatchResult[] = [];
@@ -6291,18 +6366,21 @@ export const runChatTurn = async (
           // A validation probe is not another executed Chat tool. Keep the
           // original durable result, provenance and read time.
           if (execution.reused) { reusedAssetRead = true; continue; }
-          if (!execution.result.ok && execution.result.reason === 'not_asked_yet') notAskedThisRound = true;
+          const notAsked = !execution.result.ok && execution.result.reason === 'not_asked_yet';
+          if (notAsked) notAskedThisRound = true;
+          const title = (): string => tier1CallTitle(tc.tool, tc.args, deps.titleLabels?.(tc.tool, tc.args)) ?? deps.recipeTitle?.(tc.tool) ?? 'an action';
           // A write held for the owner's yes. ⚠ Not a held RUN (`run_held`): the email door, the held-run
           // watch and a round's gathered ask read the model's answer after it (11 tests red with it).
           if (!execution.result.ok && execution.result.reason === 'awaiting_approval') {
             // A built-in tool by its title, a recipe by its own ("Send the weekly digest"); one held for its time
             // apart, since nobody is asked to approve it (D-410 slice 10).
-            (execution.result.held_for_its_time === true ? goingThisRound : heldThisRound)
-              .push(tier1CallTitle(tc.tool, tc.args, deps.titleLabels?.(tc.tool, tc.args)) ?? deps.recipeTitle?.(tc.tool) ?? 'an action');
+            (execution.result.held_for_its_time === true ? goingThisRound : heldThisRound).push(title());
             if (execution.result.held_for_its_time === true) heldForItsTimeInTurn = true; else heldForApprovalInTurn = true;
           // The model's note of how it read the request is no step of its own: a round of it and a
           // held write still waits for the owner alone (the owner's day, 2026-11-14: 33 s more).
-          } else if (tc.tool !== 'request.dissection') otherThisRound += 1;
+          // D-433 §4 — nor is a change that waits for one of them: the closing line names it.
+          } else if (notAsked && changeOrder.follows(tc)) afterThisRound.push(title());
+          else if (tc.tool !== 'request.dissection') otherThisRound += 1;
           if (tc.tool === 'mail.search') mailSearchResults.push(execution.result);
           collectProvenance(tc.tool, execution.result);
           toolCallsAccum.push(provenanceEntry(
@@ -6394,6 +6472,9 @@ export const runChatTurn = async (
             browser_document_resolution: { resolved: resolvedPages, preflight: execution.preflight === true },
           } } : observedBase;
           if (resolvedPages && successfulAnswerCalls.has(observedBase)) successfulAnswerCalls.add(observed);
+          if (execution.preflight && observed.reason === 'invalid_args' && /^(recued-core|kitchen)\/act-on-web-page$/u.test(tc.tool)) {
+            refusedBeforeDispatch.add(observed);
+          }
           // A successful reread is only a candidate until a settled prompt
           // loses its answer. Failures and holds have not recovered an answer.
           changesBefore.set(observed, changesMade);
@@ -6521,6 +6602,23 @@ export const runChatTurn = async (
           }
         }
         openRound.tool_calls_executed = toolCallsExecuted;
+        // The attempted call and its refusal are recorded above. This is
+        // a server decision, never inferred from page text or model output.
+        if (clickLoop.stop || targetStop) {
+          assistantContent = clickLoop.stop ?? targetStop!;
+          currentAiOutput = { response: assistantContent, events: [], tool_calls: [] };
+          terminationReason = 'aborted';
+          // The gateway reserves toolLoopFailure for failed model calls.
+          proposalDeclined = true;
+          completeRound('aborted');
+          break toolLoop;
+        }
+        if (draftReady) {
+          assistantContent = draftReady;
+          currentAiOutput = { response: assistantContent, events: [], tool_calls: [] };
+          completeRound('completed');
+          break toolLoop;
+        }
         // D-419 slice 3 — the turn said it is over: nobody waits for more words of it, so its model is not called again.
         const endedWith = deps.endedByTool?.();
         if (endedWith !== undefined) {
@@ -6550,6 +6648,22 @@ export const runChatTurn = async (
           if (heldThisRound.length || goingThisRound.length) terminationReason = 'waiting_for_approval';
           completeRound('completed');
           break toolLoop;
+        }
+        // A complete answer can precede the next model call. Only ignore
+        // argument errors known locally to have sent nothing to the site.
+        if (nextToolCalls.length === 1 && /^(recued-core|kitchen)\/(?:act-on-web-page|click-web-element)$/u.test(browserTool ?? '')
+          && picker_target === 'self' && dispatchPeerName === null && !goalTurn && !continuing && !browserCompletionActive
+          && !inputs.mail_work && !heldResults.length && !currentAiOutput.events?.length && !currentAiOutput.output_files?.length
+          && freshCalls.length === 1 && priorToolCalls[turnCallsFrom] === freshCalls[0]
+          && priorToolCalls.length === roundStart + 1 && successfulAnswerCalls.has(priorToolCalls[roundStart]!)) {
+          const calls = priorToolCalls.slice(turnCallsFrom).filter(call => !refusedBeforeDispatch.has(call));
+          const answer = calls.every(call => successfulAnswerCalls.has(call)) && browserActionAnswer(inputs.content.user_message, calls);
+          if (answer) {
+            assistantContent = answer;
+            currentAiOutput = { response: answer, events: [], tool_calls: [] };
+            completeRound('completed');
+            break toolLoop;
+          }
         }
         // Read before a fold rebuilds the calls: this round's own results.
         const roundReachedNew = earns && reachedSomethingNew(priorToolCalls.slice(roundStart), reached);
@@ -6589,10 +6703,35 @@ export const runChatTurn = async (
               ?? deps.recipeTitle?.(call.tool_name) ?? 'an action');
           // 2026-12-22 (D-343 §10.49 amended) — and after it, what the round's own reply asked the owner.
           const asks = heldRoundQuestions(currentAiOutput.response);
-          assistantContent = [heldRoundReply(heldThisRound, goingThisRound, done), ...asks].join('\n\n');
+          // D-433 — on a card with the changes of earlier rounds, all that still wait.
+          const onCard = (await card?.waits() ?? []).map(({ tool_name, args }) =>
+            tier1CallTitle(tool_name, args, deps.titleLabels?.(tool_name, args)) ?? 'an action');
+          assistantContent = [heldRoundReply(onCard.length > 0 ? onCard : heldThisRound, goingThisRound, done, afterThisRound), ...asks].join('\n\n');
           completeRound('continue');
           break toolLoop;
         }
+        // Only a terminal, single successful read can advance the list. Keep
+        // dispatch, approval and provenance above, and charge the usual round.
+        if (listRead && !notAskedThisRound && !heldThisRound.length && !goingThisRound.length) {
+          const observed = priorToolCalls[roundStart];
+          const next = listRead.after(observed && priorToolCalls.length === roundStart + 1
+            && successfulAnswerCalls.has(observed) ? observed : undefined);
+          chargedRounds += 1;
+          if ('response' in next) {
+            assistantContent = next.response;
+            currentAiOutput = { response: next.response, events: [], tool_calls: [] };
+            terminationReason = next.outcome;
+            completeRound(next.outcome === 'completed' ? 'completed' : 'aborted');
+            break toolLoop;
+          }
+          listRead = next;
+          nextToolCalls = [next.call];
+          currentAiOutput = { response: '', events: [], tool_calls: nextToolCalls };
+          completeRound('continue');
+          roundIndex += 1;
+          continue toolLoop;
+        }
+        listRead = undefined;
         // ⛔ THE ROLLING BRIEF, flag-gated. Compress this turn's accumulated
         //   results into a carry-forward BEFORE they force a trim, then drop
         //   them. Runs here — at the round boundary, after the batch has landed

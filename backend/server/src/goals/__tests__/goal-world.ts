@@ -14,6 +14,7 @@ import { createGoalAutomations } from '../goal-automations.js';
 import type { GoalCameBack, GoalMail, GoalReceivedEmail, GoalStoredEmail } from '../goal-email.js';
 import { goalOwnKey, type GoalAutomationNow, type GoalWaitNow } from '../goal-facts.js';
 import type { GoalWaitOutcome } from '../goal-look.js';
+import { createGoalMailNumbers } from '../goal-mail-number.js';
 import type { GoalNumberRead } from '../goal-number.js';
 import { createGoalService, type GoalServiceDeps } from '../goal-service.js';
 import { createGoalStore } from '../goal-store.js';
@@ -84,6 +85,8 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
   const state = {
     now: at('2027-01-01', '08:00'), read: { state: 'read', value: 3_000, unit: 'EUR', by: 'recipe' } as GoalNumberRead,
     reads: [] as string[], unlocked: true, runs: true, quiet: false, problem: undefined as string | undefined,
+    /** The setting of its number that says from which day it counts. */
+    first_day: undefined as string | undefined,
     automations: { 'dish:dsh_remind': { name: 'Remind clients', on: true, stuck: [], waiting: [] } } as Record<string, Omit<GoalAutomationNow, 'key'>>,
     outcomes: {} as Record<string, GoalWaitOutcome>, asked: [] as { readonly id: string; readonly ask_id: string }[], told: [] as string[], questions: [] as string[], closed: 0, changed: 0, log: [] as string[],
     onRead: undefined as (() => Promise<void> | void) | undefined,
@@ -104,11 +107,17 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
     web: undefined as GoalWeb | undefined,
     /** The results its turn's model has in front of it when it writes the message with its next call. */
     seen: [] as GoalRead[],
+    /** The names Recued masks for it. */
+    masked: [] as string[],
     /** Each turn of its own reads something its owner let it read before what `turn` does. */
     looks_first: true,
     /** What its owner read of each thing it asked, a row at a time. */
     shown: [] as Record<string, string>[],
     list: [] as { readonly title: string; readonly body: string; readonly key: string; readonly due_at?: number }[], runs_held: 0,
+    /** What the last runs of each scheduled prompt answered, the newest first. */
+    answers: {} as Record<string, { readonly id: string; readonly at: number; readonly text: string }[]>,
+    /** Those whose runs cannot be listed: gone, or its Chat is away. */
+    unread: new Set<string>(),
   };
   const reads = async ({ packs }: GoalUses): Promise<string[]> => packs.flatMap((pack) => state.recipes[pack] ?? []);
   const web = async (): Promise<GoalWeb | undefined> => state.web;
@@ -117,10 +126,15 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
   const automations = createGoalAutomations({ ...owned.reads, facts: owned.facts, timeZone: () => TZ });
   const held = new Map<string, { readonly source: ExecutionSource; readonly tool: string; readonly args: Record<string, unknown> }>();
   const deps: GoalServiceDeps = {
-    store, cameBack: mail.cameBack, answers: mail.answers, switchOff: (ref) => suggestions.switchOff(ref),
+    store, promptAnswers: async (schedule_id) => {
+      if (state.unread.has(schedule_id)) throw new Error('Scheduled prompt not found.');
+      const all = state.answers[schedule_id] ?? [];
+      return { last: all.slice(0, 10).map(({ id, ...answer }) => ({ id, read: async () => answer })), more: all.length > 10, chat_session_id: `chat_${schedule_id}` };
+    },
+     cameBack: mail.cameBack, answers: mail.answers, switchOff: (ref) => suggestions.switchOff(ref),
     facts: {
       choices: async () => Object.entries(state.automations).map(([key, one]) => ({
-        ref: { kind: 'dish', dish_id: key.slice('dish:'.length) }, name: one.name ?? '', on: one.on })),
+        ref: key.startsWith('prompt:') ? { kind: 'prompt', schedule_id: key.slice('prompt:'.length) } : { kind: 'dish', dish_id: key.slice('dish:'.length) }, name: one.name ?? '', on: one.on })),
       now: async () => ({ of: async (link) => {
         const key = link.ref.kind === 'dish' ? `dish:${link.ref.dish_id}` : `prompt:${link.ref.schedule_id}`;
         return { key, ...state.automations[key] ?? { on: false, stuck: [], waiting: [] } };
@@ -128,10 +142,12 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
       outcomes: async (gone) => { state.asked.push(...gone); return Object.fromEntries(gone.map(({ id }) => [id, state.outcomes[id] ?? { outcome: 'unknown' }])); },
     },
     numbers: {
-      list: async () => [], problem: async () => state.problem,
+      list: async () => [], problem: async () => state.problem, firstDay: () => state.first_day,
       read: async (input) => { state.reads.push(`${input.target_on} ${JSON.stringify(input.config)}`); await state.onRead?.(); return state.read; },
       records: () => ({ ...state.records }),
     },
+    // No kind of email here: a test of goals that count them brings its own (`goal-inbox.ts`).
+    mail: createGoalMailNumbers({ facts: () => undefined, mailboxes: () => [], timeZone: () => TZ, now: () => state.now }),
     timeZone: () => TZ, unlocked: () => state.unlocked, mayRun: () => state.runs, quiet: () => state.quiet,
     tell: async (_goal_id, message) => { state.told.push(`${message.title} — ${message.text}`); },
     question: {
@@ -156,24 +172,24 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
       },
       takeTask: async (id) => { if (state.back === 'withdrawn') { state.taken.push(id); state.tasks[id] = 'gone'; } return state.back; },
     },
-    tasks: (ids) => new Map(ids.map((id) => [id, state.tasks[id] ?? 'open'])), packs: async () => state.packs,
+    tasks: (ids) => new Map(ids.map((id) => [id, state.tasks[id] ?? 'open'])), packHere: (slug) => automations.packHere(slug), packs: async () => state.packs,
     packNames: async (packs) => packs.map((pack) => state.packs.find((one) => one.pack === pack)?.name ?? pack), models: () => state.models,
     forgetChat: async (chat_session_id) => { state.forgot.push(chat_session_id); },
     changed: () => { state.changed += 1; }, now: () => state.now, soonMs: 1, log: (message) => { state.log.push(message); }, ...over,
   };
   const service: ReturnType<typeof createGoalService> = createGoalService(deps); services.add(service);
-  const suggestions = createGoalSuggestions({ store, service, automations, host: owned.host, timeZone: () => TZ, now: () => state.now });
+  const suggestions = createGoalSuggestions({ store, service, automations, host: owned.host, timeZone: () => TZ, now: () => state.now, ...(deps.log !== undefined ? { log: deps.log } : {}) });
   const tools = createGoalTools({ store, service, reads, web, mail, automations, suggestions, timeZone: () => TZ, now: () => state.now,
     // The owner's own list: the same task under the same key is one task.
     addTask: async (task) => { if (!state.list.some((one) => one.key === task.key)) state.list.push(task); return { id: `task:${task.key}` }; } });
   /** A call as the server takes it from a goal's turn: settled, put to the owner when it sends or changes something, else run. */
   const callOne = async (turn: GoalTurn, turn_id: string, tool: string, args: Record<string, unknown>): Promise<Called> => {
     const source = goalTurnSource(turn.source, { chat_session_id: turn.session_id, turn_id });
-    const ready = await tools.prepare({ source, tool, args, seen: state.seen });
+    const ready = await tools.prepare({ source, tool, args, seen: state.seen, masked: () => state.masked });
     if (ready?.ok === false) return { refused: ready.detail };
     const settled = ready?.args ?? args;
     if (ready?.reads === true) { state.ran.push(tool); return { result: { read: tool } }; }
-    if (goalCallAsks(tool, 'write') && !tool.startsWith('recued_op_read')) {
+    if (ready?.asks === true || (goalCallAsks(tool, 'write') && !tool.startsWith('recued_op_read'))) {
       const run_id = `run_goal_${String(state.runs_held + 1)}`;
       const asked = await tools.ask({ source, tool, args: settled, title: tier1CallTitle(tool, settled) ?? 'Change something', run_id });
       if (!asked.ok) return { refused: asked.detail };
@@ -221,7 +237,7 @@ export const world = (over: Partial<GoalServiceDeps> = {}, file: Database.Databa
     const goal = await service.save({ goal_id, revision: null, draft }); revision = goal.revision; return goal;
   };
   const started = async (draft: GoalDraft = DRAFT, value?: number): Promise<Goal> => {
-    await set(draft); const goal = await service.start('goal_00001', revision, value); revision = goal.revision; return goal;
+    await set(draft); const goal = await service.start('goal_00001', revision, value === undefined ? {} : { value }); revision = goal.revision; return goal;
   };
   /** Move the clock on and look, as the minute tick does once the hour is up. */
   const look = async (now: number): Promise<string[]> => {

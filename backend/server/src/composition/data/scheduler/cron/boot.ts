@@ -59,6 +59,8 @@ export const bootCronScheduler = (
   };
 
   executeDeps.refreshReviewedScheduleWake = () => handle?.refreshReviewedWake?.();
+  // D-268 amendment 4 — through `handle`, so that it survives a rebuild.
+  (executeDeps.waitedRunEnded ??= {}).schedule = (id, result, request) => handle?.waitedRunEnded?.(id, result, request);
   start();
 
   ctx.registry.register({

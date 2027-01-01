@@ -360,7 +360,7 @@ export const mountConnectionsGrantPanel = (
     if (group.operations.length > 0) {
       const ops = doc.createElement('span');
       ops.className = 'conn-grant-group-ops';
-      ops.textContent = `Unlocks: ${group.operations.map(operationInWords).join(', ')}`;
+      ops.textContent = `Unlocks: ${[...new Set(group.operations.map(operationInWords))].join(', ')}`;
       info.appendChild(ops);
     }
 

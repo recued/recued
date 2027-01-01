@@ -892,9 +892,11 @@ export const mountFormResponseRecipeSeedRoute = (
       const name = doc.createElement('strong');
       name.textContent = templateName;
       row.appendChild(name);
-      const bundle = doc.createElement('code');
-      bundle.textContent = template.bundle_key;
-      row.appendChild(bundle);
+      if (template.bundle_key !== null) {
+        const bundle = doc.createElement('code');
+        bundle.textContent = template.bundle_key;
+        row.appendChild(bundle);
+      }
       const use = doc.createElement('button');
       use.type = 'button';
       use.className = 'rx-btn rx-btn-primary rx-btn-sm';

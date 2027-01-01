@@ -32,10 +32,16 @@ const field = (row: CollectionRecord, name: string): string => {
   return typeof value === 'string' ? value : '';
 };
 const addressOf = (raw: string): string => raw.trim().toLowerCase();
+/** Whether the owner's side sent it, by the mailbox's own record of it. ⛔ Never by its sender line alone: one that came in may say so. */
+const isOurs = (row: CollectionRecord): boolean => field(row, 'direction') === 'outbound' && row.hot_fields.came_in !== true;
+/** Whether somebody else wrote it. `own`: the owner's addresses, since what they send from one of their mailboxes to another comes in there. */
+export const isFromOthers = (row: CollectionRecord, own: ReadonlySet<string>): boolean =>
+  field(row, 'direction') !== 'draft' && !isOurs(row) && !own.has(addressOf(field(row, 'from')));
+export const ownAddresses = (boxes: readonly Pick<MailCollection, 'accountEmail'>[]): ReadonlySet<string> => new Set(boxes.map((box) => addressOf(box.accountEmail)));
 
 /** Where an email it sent is, and what came back to it. */
 const conversationOf = (deps: GoalRepliesDeps, sent: GoalSentEmail) => {
-  const boxes = deps.mailboxes(); const own = new Set(boxes.map((box) => addressOf(box.accountEmail)));
+  const boxes = deps.mailboxes(); const own = ownAddresses(boxes);
   const claim = deps.claimOf(sent.reconciliation_id); const since = claim?.sent_at ?? sent.at;
   const box = boxes.find((one) => one.slug === claim?.sender_slug); const id = normalizeRfcMessageId(claim?.provider_message_id);
   // By the provider's own id at Gmail, by its Message-ID elsewhere. Its copy may not be here yet: over IMAP the first
@@ -44,9 +50,8 @@ const conversationOf = (deps: GoalRepliesDeps, sent: GoalSentEmail) => {
   const message_id = copy === null ? id : normalizeRfcMessageId(field(copy, 'rfc_message_id')) ?? id;
   const threads = [copy === null ? '' : field(copy, 'thread_id'), message_id ?? ''].filter((thread) => thread !== '');
   const names = (row: CollectionRecord): boolean => message_id !== undefined && [field(row, 'delivery_report_original_id'), field(row, 'in_reply_to')].includes(message_id);
-  const ours = (row: CollectionRecord): boolean => field(row, 'direction') === 'outbound' && row.hot_fields.came_in !== true;
-  const theirs = (row: CollectionRecord): boolean => (names(row) || row.received_at > since) && field(row, 'direction') !== 'draft'
-    && !ours(row) && !own.has(addressOf(field(row, 'from')));
+  const ours = isOurs;
+  const theirs = (row: CollectionRecord): boolean => (names(row) || row.received_at > since) && isFromOthers(row, own);
   const kind = (row: CollectionRecord): ReturnType<typeof storedReplyAutomation> => storedReplyAutomation(row.hot_fields.reply_automation);
   /** A report on this email, not on another one there. Where its own copy is not here yet, the conversation has to do. */
   const reported = (row: CollectionRecord): boolean => {

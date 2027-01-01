@@ -30,7 +30,7 @@ function pass(c:GrowthCase,v:GrowthView) {
       ${Object.entries(growthRejections).filter(([reason])=>reason!=='audience').map(([reason,label])=>button(reject+reason,label)).join('')}
     </div></details>`;
 }
-const feedbackLabel = (f:NonNullable<GrowthCase['feedback']>) =>
+export const feedbackLabel = (f:NonNullable<GrowthCase['feedback']>) =>
   f.kind==='covered'?'Already covered':growthRejections[f.reason??'audience'];
 
 function suggestions(d:GrowthDaily) {

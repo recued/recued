@@ -2,6 +2,7 @@
 import type Database from 'better-sqlite3';
 import { RpcError, isStandingContractDefinition, isContractActive, isMcpInboundTokenActive, isReadableCollection,
   isEnrichmentTopic, isExternallyExposableIngredient, parseGrantEntry, kernelOpForBackingSlug, parsePreapprovalJson, isGrantableKernelOp, READABLE_COLLECTIONS, ENRICHMENT_REGISTRY, OWNER_CONTRACT_ID, PUBLIC_CONTRACT_ID,
+  collectionGrantEntry, describeCatalogOperation, grantSwitchText, ownStepName,
   type ExecutionSource, type PermissionDocument, type PermissionGrantChange, type PermissionDecision,
   type PermissionComparison, type PermissionGrant, type PermissionCatalogEntry, type RecipeDefinition } from '@recued/contracts';
 import { mergeManifestStepInput } from '@recued/ingredients';
@@ -28,19 +29,28 @@ export interface PermissionRegressionHostDeps {
 export const createPermissionRegressionHost = (deps: PermissionRegressionHostDeps) => {
   if (deps.contracts.realmDatabase !== deps.db || deps.grants.realmDatabase !== deps.db) throw new Error('Permission grants must share the workbench realm database.');
   const now = deps.now ?? Date.now, manifests = deps.execution.executorConfig.manifests;
+  /** What the pickers offer, each by the name its switch has on the same page: the data and the topics, Recued's own steps, then
+   *  the apps' actions, app by app. */
   const catalog = (): PermissionCatalogEntry[] => {
     const entries: PermissionCatalogEntry[] = [];
     for (const slug of manifests.slugs().sort()) {
       const manifest = manifests.get(slug); if (!manifest) continue;
       const kernel = kernelOpForBackingSlug(slug);
-      if (kernel && isGrantableKernelOp(kernel)) entries.push({ kind: 'operation', entry_key: kernel, ingredient: slug, label: manifest.name });
+      if (kernel && isGrantableKernelOp(kernel)) entries.push({ kind: 'operation', entry_key: kernel, ingredient: slug, label: ownStepName(slug) ?? manifest.name });
       for (const [key, operation] of Object.entries(manifest.operations ?? {})) entries.push({ kind: 'operation', entry_key: operation.operation_id,
-        ingredient: slug, operation: key, label: manifest.name + ' · ' + key });
+        ingredient: slug, operation: key, label: describeCatalogOperation({ operation_key: key, catalog_slug: slug }) });
     }
-    entries.push(...READABLE_COLLECTIONS.map(collection => ({ kind: 'collection' as const, entry_key: 'data.' + collection, label: collection + ' collection' })),
-      ...Object.keys(ENRICHMENT_REGISTRY).map(topic => ({ kind: 'topic' as const, entry_key: 'enrichment.' + topic, label: topic + ' topic' })));
+    entries.push(...READABLE_COLLECTIONS.map(collection => ({ kind: 'collection' as const, entry_key: 'data.' + collection,
+      label: grantSwitchText(collectionGrantEntry(collection))?.title ?? collection })),
+      ...Object.entries(ENRICHMENT_REGISTRY).map(([topic, { name }]) => ({ kind: 'topic' as const, entry_key: 'enrichment.' + topic, label: name })));
+    // Two actions of one app can share their words, mostly two versions of one (228 times in the packs of 2026-12-30): in a list
+    // that holds both, each has its id behind it.
+    const times = new Map<string, number>();
+    for (const { label } of entries) times.set(label, (times.get(label) ?? 0) + 1);
+    for (const entry of entries) if (times.get(entry.label)! > 1) entry.label += ` (${entry.operation ?? entry.entry_key})`;
     const rank = (entry: PermissionCatalogEntry) => entry.kind === 'collection' ? 0 : entry.kind === 'topic' ? 1 : entry.entry_key.startsWith('core.') ? 2 : 3;
-    return entries.sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
+    const app = (entry: PermissionCatalogEntry) => entry.operation === undefined ? '' : entry.ingredient!;
+    return entries.sort((a, b) => rank(a) - rank(b) || app(a).localeCompare(app(b)) || a.label.localeCompare(b.label));
   };
   const context = (contractId: string) => {
     const definition = deps.definitions.get(contractId), grants = deps.grants.listForContract(contractId);

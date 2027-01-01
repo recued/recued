@@ -199,24 +199,24 @@ describe('cron stop() during a restart drain', () => {
     }
   });
 
-  it('a run the restart killed moves no failure counter and sends no notice; an ordinary kill still does', async () => {
+  it('a run that was stopped, by a restart or by the owner, moves no failure counter and sends no notice', async () => {
     const killed = {
       ...ok('recipe-a'),
       success: false,
       run_terminated: 'killed' as const,
       errors: [{ code: 'run_killed', message: 'The run was stopped before this step finished.' }],
     };
-    const run = async (drainBegins: boolean) => {
+    const run = async (drainBegins: boolean, ends: () => unknown = () => killed) => {
       const db = new Database(':memory:');
       try {
         const store = createScheduleStore(db);
-        store.set(schedule('a'));
+        store.set({ ...schedule('a'), consecutive_failures: 2 });
         let isDraining = false;
         const onAutomationFailure = vi.fn();
         const execute = (async () => {
           // The drain begins while the run is in flight and kills it.
           if (drainBegins) isDraining = true;
-          return killed;
+          return ends();
         }) as unknown as typeof handleExecute;
         const sched = createScheduler({
           store, executeDeps: deps({ isDraining: () => isDraining }), execute, now: () => NINE,
@@ -229,16 +229,16 @@ describe('cron stop() during a restart drain', () => {
       }
     };
 
-    const restart = await run(true);
-    expect(restart.row.last_run_at).toBe(NINE);
-    expect(restart.row.last_status).toBe('error');
-    expect(restart.row.consecutive_failures ?? 0).toBe(0);
-    expect(restart.notices).toBe(0);
-
-    // Mutate only the drain: the same killed response outside a restart is
-    // the owner's kill, booked as it always was.
-    const ordinary = await run(false);
-    expect(ordinary.row.consecutive_failures).toBe(1);
-    expect(ordinary.notices).toBe(1);
+    // Outside a restart the same response is the owner's Stop (D-268 amendment 5).
+    for (const restarts of [true, false]) {
+      const { row, notices } = await run(restarts);
+      expect(row).toMatchObject({ enabled: true, last_run_at: NINE, last_status: 'error', last_error: 'The run was stopped before it finished.', consecutive_failures: 2 });
+      expect(notices).toBe(0);
+      const thrown = await run(restarts, () => { throw Object.assign(new Error('Stopped.'), { code: 'run_killed' }); });
+      expect(thrown).toMatchObject({ row: { enabled: true, consecutive_failures: 2 }, notices: 0 });
+    }
+    // The permitting case: a run that failed by itself.
+    expect(await run(false, () => ({ ...killed, run_terminated: undefined, errors: [{ code: 'NETWORK_ERROR', message: 'No answer.' }] })))
+      .toMatchObject({ row: { consecutive_failures: 3 } });
   });
 });

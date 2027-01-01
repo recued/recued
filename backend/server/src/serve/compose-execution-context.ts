@@ -79,6 +79,8 @@ import {
   noticeWorkEntityTextDatesRepairAtBoot,
   type WorkEntityTextDatesNoticeResult,
 } from '../work-entity-date-repair-notice.js';
+import { createAfterUpdateStore, tellAfterUpdateAtBoot } from '../after-update/after-update.js';
+import { readOwnerSetup } from '../after-update/owner-setup.js';
 import {
   noticeAutoRunSwitchOnAtBoot,
   type AutoRunSwitchOnNoticeResult,
@@ -102,6 +104,7 @@ import { createFormResponsePromotion } from '../ports/reception/form-response-pr
 import { resolveReceptionInboxFanoutModeFromStore } from '../ports/reception/handlers/trust-footer.js';
 import { createPaidDocumentDirectCheckoutReviewAdmission } from '../paid-document-direct-checkout-review-admission.js';
 import { emitFormResponseCreatedEvents } from '../form-response-events.js';
+import { emitPaidOrderEvent } from '../seller/paid-order-events.js';
 import { createScopedWebhookEventReader } from '../webhook-recipe-consumer.js';
 import { createWorkflowStates } from '../workflow-states.js';
 import {
@@ -209,6 +212,7 @@ export interface ComposeExecutionContextOptions {
     | 'checkpointStore'
     | 'mcpActionStore'
     | 'gatedActionStore'
+    | 'goalStore'
     | 'writeRuleStore'
     | 'chainEvidenceStore'
     | 'chainRuleStore'
@@ -384,6 +388,9 @@ export interface ExecutionContext {
    *  left switched off. Absent without the audit log it writes to or the dish
    *  store it reads; bound without a notifier, it waits and records nothing. */
   autoRunSwitchOnNotice?: () => Promise<AutoRunSwitchOnNoticeResult>;
+  /** D-446 — tells the owner once what an update asks of them. Absent without the audit log or the dish store; without a
+   *  notifier it waits. */
+  afterUpdate?: () => Promise<number>;
   /** D-319 — the one-shot repair giving each recipe's auto-run timer back to
    *  the dish it ran as (`auto-run-timer-rearm.ts`). Bound whenever the notice
    *  is, which reads what it did; boot recovery runs it first. */
@@ -980,6 +987,8 @@ export const composeExecutionContext = async (
       ? { quietAfterHours: () => options.runtimeConfig!.get(WORKFLOW_QUIET_SETTING) as number } : {}),
   });
   app.warehouseBus?.subscribe('data.**', (event) => { void workflowStates.recordChanged(event); });
+  // D-196 §4.7 — a paid order starts the recipe that gives what was bought.
+  app.sellerOrderStoreRef?.onPaid((order) => emitPaidOrderEvent(app.warehouseBus, order));
   // D-410 ruling 19 — the AI's advice on the owner's asks, published by the listeners (`publishAskAdvisor`).
   let askAdvisorRef: import('../owner-ask-advice.js').OwnerAskAdvisor | undefined;
   // D-410 §15.5 (2026-12-17) — the line a messenger's ask carries, published by the listeners
@@ -1468,6 +1477,30 @@ export const composeExecutionContext = async (
             // Runs before the listener: the server's last published answer.
             publicBaseUrl: storage.publicAddress.baseUrl('root'),
             now: () => Date.now(),
+          });
+        })(),
+      }
+      : {}),
+    // D-446 — what this version asks of an owner who has set something up. Bound without a notifier, as the notice above.
+    ...(storage.auditLog && executeDeps.dishStore
+      ? {
+        afterUpdate: (() => {
+          const auditLog = storage.auditLog;
+          const dishStore = executeDeps.dishStore;
+          const notifier = executeDepsBundle.notificationBlock;
+          return () => tellAfterUpdateAtBoot({
+            store: createAfterUpdateStore(storage.db),
+            owner: () => readOwnerSetup({
+              db: storage.db, recipeStore: storage.recipeStore, dishStore, goalStore: storage.goalStore,
+              connectionStore: app.connectionStoreRef, contractStore: app.contractStoreRef, sellerStore: app.sellerStoreRef,
+              mailFactStore: storage.mailFactStoreRef,
+              llmConfig: () => app.llmManager?.getConfig() ?? app.llmConfig,
+            }),
+            auditLog,
+            notifier,
+            publicBaseUrl: storage.publicAddress.baseUrl('root'),
+            now: () => Date.now(),
+            warn: (line) => console.warn(line),
           });
         })(),
       }

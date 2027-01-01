@@ -59,6 +59,7 @@ import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
 import { createMailFactWriter, sweepGoneEmails, type MailFactWriter } from '../mail-facts/fact-writer.js';
 import { createHeldMailFactEvents, type HeldMailFactEvents } from '../mail-facts/held-events.js';
 import { createInstanceStore } from '../collections/instance-store.js';
+import { forgetUnusedSignIns } from '../collections/oauth-cursor-cleanup.js';
 import { createCalendarEventCreationStore } from '../storage/calendar-event-creations.js';
 import type { CalendarCollection } from '../collections/calendar/calendar-collection.js';
 import { createOccasionCalendarSync, occasionEventFacts, openBookingsByInvite, ownerCalendarWriter, type OccasionCalendarSync, type OccasionEventFacts } from '../situations/occasion-calendar-sync.js';
@@ -116,6 +117,7 @@ import type { WorkEntityStore } from '../storage/work-entity-store.js';
 import type { WorkEntitySourceWriteExecutor } from '../work-entity-write-executor.js';
 import type { GateRegistry } from '../storage-gates.js';
 import { createWatcherDispatcher } from '../watchers/index.js';
+import { readTimerDay } from '../watchers/timer-day.js';
 import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
 import { createCalendarReminderReader } from '../reminders/calendar-event-reminders.js';
 import { readCalendarFollowUp } from '../collections/calendar/meeting-follow-ups.js';
@@ -837,7 +839,7 @@ export const composeCollectionContext = (
   const watcherDispatcher = createWatcherDispatcher({
     collectionRegistry,
     serverTimeZone,
-    ...(db ? { db } : {}),
+    ...(db ? { db, timerDay: (dish_id: string, opened_at: number) => readTimerDay(db, dish_id, opened_at) } : {}),
     ...(workEntityStore ? { workEntityStore } : {}),
   });
 
@@ -1263,6 +1265,10 @@ export const composeCollectionContext = (
     // the dispatcher subscribes, and the dispatcher hears the rest
     // (`triggers/boot-events.ts`).
     if (calendarStack) {
+      if (accountStore) {
+        await forgetUnusedSignIns(calendarStack.instances.list(), accountStore)
+          .catch((error: unknown) => console.warn('[calendar-stack] sign-ins that no account uses could not be forgotten; the next start tries again', error));
+      }
       await calendarStack.startAll('background');
       registerCalendarCollections(calendarStack, collectionRegistry);
     }

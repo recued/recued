@@ -10,7 +10,10 @@
  *    - **per_endpoint_kind** — per-kind window. `intake_form` uses a
  *      60/hour pre-verification envelope so the form-local 1..60/hour
  *      per-IP setting remains authoritative; `drop_link` / `approval_link`
- *      are tighter (5 / 5 per hour);
+ *      have 60/hour too, each for all links of its kind together. Opening a
+ *      page counts one, and so does the answer or the file: with the 5 they
+ *      had until 2026-12-31, a customer could answer two offers an hour, or
+ *      send two files;
  *      `reception_page` / `scheduling_link` / `status_link` are looser
  *      (60 / 30 / 60 per minute) since the surfaces are read-mostly +
  *      `status_link` accommodates 60s auto-refresh.
@@ -18,7 +21,11 @@
  *      `reception_page` is uncapped (Number.POSITIVE_INFINITY); link-style
  *      kinds carry 50-5,000 daily ceilings sized to the kind's threat
  *      model (drop_link 50/day; status_link 5,000/day to accommodate
- *      polling visitors).
+ *      polling visitors). A `scheduling_link` is for every customer who
+ *      books, and opening it counts as well as sending: the 100 it had
+ *      until 2027-01-01 allowed 50 bookings at most. An `approval_link`
+ *      is for one customer, and its 100 also bound guesses at the email
+ *      address that the request was sent to.
  *
  *  Per Must Hold I-10 (rate-limit BEFORE HMAC compute): the listener's
  *  request-path runs `per_ip_global` + `per_endpoint_kind` checks BEFORE
@@ -86,13 +93,13 @@ export const RECEPTION_RATE_LIMIT_DEFAULTS: ReceptionRateLimitConfig = {
     reception_page: { window_ms: 60_000, max_requests: 60 },
     scheduling_link: { window_ms: 60_000, max_requests: 30 },
     intake_form: { window_ms: 3_600_000, max_requests: 60 },
-    drop_link: { window_ms: 3_600_000, max_requests: 5 },
-    approval_link: { window_ms: 3_600_000, max_requests: 5 },
+    drop_link: { window_ms: 3_600_000, max_requests: 60 },
+    approval_link: { window_ms: 3_600_000, max_requests: 60 },
     status_link: { window_ms: 60_000, max_requests: 60 },
   },
   per_endpoint_daily_cap: {
     reception_page: Number.POSITIVE_INFINITY,
-    scheduling_link: 100,
+    scheduling_link: 1_000,
     intake_form: 1_000,
     drop_link: 50,
     approval_link: 100,

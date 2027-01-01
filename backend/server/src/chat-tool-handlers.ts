@@ -233,8 +233,8 @@ import { isMentionOnlyEmail, type ContactStore } from './storage/contact-store.j
 import type { EnrichmentStore } from './storage/enrichment-store.js';
 import type { CrmRecordMirrorStore, MirrorListOptions } from './storage/crm-record-mirror-store.js';
 import type { CollectionRegistry } from './collections/registry.js';
-import { deriveChannelSessionId } from '@recued/gateway';
 import type { InFlightRegistry } from './execution/in-flight-registry.js';
+import { stopOwn } from './imports/app-answers.js';
 import { DATA_FILE_RECEIVED_SLUG } from './collections/file/file-read-handler.js';
 import { scoreFileNeedle, type FileViewResolver, type DataFileView } from './file-view-resolver.js';
 import { isWatchedFolderCollection } from './collections/file/watched-folder-collection.js';
@@ -413,7 +413,7 @@ import { eventWhenOnTurnClock, withWeekdays } from './chat-clock.js';
 import { isServersOwnCalendar, SERVER_CALENDAR_ONLY_NOTE } from './situations/calendars-read.js';
 import { emptiesRow } from './approval-empties.js';
 import { createRecordNowReader } from './changed-since-written.js';
-import { calendarEventApprovalLabel, calendarEventNow, sameTimeLines, type SameTimeEvent } from './held-calendar-labels.js';
+import { calendarEventApprovalLabel, calendarEventNow, calendarEventOfRecordId, sameTimeLines, type SameTimeEvent } from './held-calendar-labels.js';
 
 /** Executor closure shape. `chat-tool-handlers` calls this rather than
  *  importing `handleExecute` directly so tests can substitute a fake
@@ -474,6 +474,8 @@ export interface ChatToolHandlerDeps {
    *  registry exists. Absent ⇒ `recipe.stop` reports the registry unavailable
    *  rather than silently reporting nothing to stop. */
   getInFlightRegistry?: () => InFlightRegistry | undefined;
+  /** D-437 — the imports the same `recipe.stop` ends. */
+  getImports?: () => import('./execute-handler.js').ExecuteHandlerDeps['imports'];
   /** D-320 §3.5 — for one catalog listing, the slots each recipe signs in through
    *  where the owner has a choice of connection (`recipe-connection-choices.ts`).
    *  Called once per listing, so the stores are read once. Absent ⇒ no recipe
@@ -744,7 +746,7 @@ export interface ChatToolHandlerDeps {
     origin?: EscalationOrigin;
   }) => Promise<Map<string, Record<string, unknown>> | null>;
   /** D-192 CRM escalation parity — resolve a bound connection's catalog binding
-   *  (operation profile `catalog_slug` → installed manifest) so the S3 admission
+   *  (the catalog that lists `entity` → installed manifest) so the S3 admission
    *  seam can judge the BACKING catalog tool + the `${entity}.search` op before
    *  any live fetch. Null = unresolvable (not enrolled / no binding / manifest
    *  missing — the poll's own config guards would refuse the same key). Absent
@@ -753,6 +755,7 @@ export interface ChatToolHandlerDeps {
    *  fail-closed (admission that cannot run never admits). */
   getCrmEscalationBinding?: (
     connection_name: string,
+    entity: string,
   ) => { catalogSlug: string; manifest: IngredientManifest } | null;
   /** D-190 (generic reconciler MS3) — the dedicated CRM record mirror
    *  (`crm_record_mirror`) that `deal.search` reads. The reconciler + webhook
@@ -2306,23 +2309,6 @@ const createMailSearchHandler =
  *  table on a `table` property. Codex review P2 fold (2026-05-12). */
 const isCalendarCollection = (c: Collection): c is CalendarCollection =>
   'table' in c && (c as Partial<CalendarCollection>).table !== undefined;
-
-/** D-336 (spec §56) — an event named by the `record_id` calendar.search shows first
- *  (`cal:<hash>`), where `calendar.update` takes its `source_id`: that id names one event on
- *  one calendar, so it is taken as that event, on its own calendar. Live, the model passed it as
- *  `source_id` in each of two runs (§54, §56), refused each time as not found, and once told the
- *  user the event was still waiting for approval. Undefined for any other id. */
-const calendarEventOfRecordId = (
-  deps: Pick<ChatToolHandlerDeps, 'getCollectionRegistry'>,
-  id: string,
-): { slug: string; source_id: string } | undefined => {
-  if (!id.startsWith('cal:')) return undefined;
-  for (const c of deps.getCollectionRegistry()?.list().filter(isCalendarCollection) ?? []) {
-    const row = c.table.getByRecordId(id);
-    if (row !== null) return { slug: c.slug, source_id: row.source_id };
-  }
-  return undefined;
-};
 
 /** D-407 Q8 — an event its own calendar marks private says so beside its fields, as a situation item
  *  does (`private: true`, `model-projection.ts`): a model writing for the owner's notifications calls
@@ -4729,7 +4715,7 @@ const applyCrmLiveEscalation = async <
   const external = ctx.channel === 'mcp_wire';
   const origin = escalationOrigin(ctx);
   const admitUnit = (f: CrmConnectionFreshness): boolean => {
-    const binding = deps.getCrmEscalationBinding?.(f.connection_name) ?? null;
+    const binding = deps.getCrmEscalationBinding?.(f.connection_name, f.entity) ?? null;
     if (binding === null) return !external; // see the module note: fail-closed for doors
     const overlay = deps.getContractOverlay?.();
     return admitSourceCatalogEscalation(deps.getOpAdmissionGate?.(), ctx, {
@@ -6737,7 +6723,7 @@ const usualAlertSaid = (minutes: number): string =>
  *  calendar. Throws the refusal of a call that names no event or no change. */
 const calendarUpdateCall = (deps: Pick<ChatToolHandlerDeps, 'getCollectionRegistry'>, args: Record<string, unknown>) => {
   const call = calendarChatUpdateInput(args);
-  return { ...call, ...calendarEventOfRecordId(deps, call.source_id) };
+  return { ...call, ...calendarEventOfRecordId(() => deps.getCollectionRegistry(), call.source_id) };
 };
 
 /** The most dates of a repeat that are looked at: every day for two years. */
@@ -8205,7 +8191,7 @@ export const calendarAskLabels = async (
   const id = typeof args?.source_id === 'string' ? args.source_id : undefined;
   if (args === null || id === undefined) return undefined;
   // D-336 (spec §56) — named by the search's `record_id`, it is that event, on its own calendar.
-  const named = calendarEventOfRecordId(deps, id);
+  const named = calendarEventOfRecordId(() => deps.getCollectionRegistry(), id);
   const slug = named?.slug
     ?? (typeof args.calendar_id === 'string' && args.calendar_id.trim() ? args.calendar_id.trim() : DEFAULT_LOCAL_CALENDAR_SLUG);
   // The same label a recipe's held change of the event has (spec §52).
@@ -8606,9 +8592,8 @@ export const wrapCollectionFence = (
  *  is by definition to something else.
  *
  *  🔑 ONE MECHANISM, ANOTHER DOOR. This does not re-implement the arity rule —
- *  it calls the SAME `stopOwnRun` the MCP tool calls, scoped by the SAME
- *  `deriveChannelSessionId`. Re-implementing "one match stops, more than one
- *  refuses" per channel is how the two ends drift.
+ *  it calls the SAME `stopOwn` the MCP tool calls. Re-implementing "one match
+ *  stops, more than one refuses" per channel is how the two ends drift.
  *
  *  Authority is derived, never supplied: the wire carries INTENT (a recipe id)
  *  and the server resolves ownership from the stored source. */
@@ -8632,9 +8617,10 @@ const createRecipeStopHandler =
     // D-329 — a check stops here. A run that is not there is told after the yes, as
     // `not_found`, which is an answer rather than a refusal.
     if (check) return WOULD_RUN;
-    const result = registry.stopOwnRun(
-      deriveChannelSessionId(ctx.execution_source),
+    const result = stopOwn(
+      { imports: deps.getImports?.(), registry },
       runId !== '' ? { run_id: runId } : { recipe_id: recipeId },
+      ctx.execution_source,
     );
     // ⚠ `not_yours` is collapsed to `not_found` on the wire (§ 7.4.4): a model
     // that can tell them apart can probe for the owner's run ids. The registry

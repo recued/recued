@@ -1,4 +1,5 @@
-import { buildPackVendorPermissionReview, preparePackVendorPermissionReview } from './pack-vendor-permissions.js';
+import { preparePackVendorPermissionReview } from './pack-vendor-permissions.js';
+import { setsSharedDefault, sharedHolder, updateAccounts, usesSelection, type AccountLookup } from './pack-install-accounts.js';
 import { createPackReconnectWorklist } from './pack-reconnect-worklist.js';
 import { closedByOwner } from './mint-door-contract.js';
 /** D-145 PA10 follow-on — `packs.install` rpc handler.
@@ -110,12 +111,13 @@ import type { ContractGrantEntryStore } from './storage/contract-grant-entry-sto
 import { assessRecipePiiPosture } from './auto-pii-apply.js';
 import { isCoreFeaturePack, resolveBundledPackManifest } from './bundled-pack-source.js';
 import { buildPackInstallPreview, RISK_RANK, type PackInstallPreviewDeps, type RecipeRiskLookups } from './pack-install-preview.js';
-import { copyRecipeSwitch, followPackLevel, ownerSwitchesBefore, seedPackRecipeGrants, turnOnPackRecipesForApps, type InstalledAs, type PackRecipe } from './recipe-grant-seed.js';
+import { copyRecipeSwitch, followPackLevel, ownerSwitchesBefore, recipesForCustomers, seedPackRecipeGrants, turnOnPackRecipesForApps, type InstalledAs, type PackRecipe } from './recipe-grant-seed.js';
 import { createContractDefinitionStore } from './storage/contract-definition-store.js';
 import {
   applyInstallAudienceGrantIds,
   installAudienceContracts,
   provisionPackCompositionForBulkInstall,
+  selectSuiteAccount,
   resolveInstallAudience,
   resolvePackOpStepRecipes,
   type SellerInstallAudienceStore,
@@ -127,6 +129,7 @@ import {
   buildPackOpResolution,
   findInstalledPackByAuthoredSlug,
   getInstalledPack,
+  keepPickedPackAccess,
   recordPackInventory,
 } from './pack-inventory.js';
 // D-220 Slice B — pack-shipped intake templates persist on the install
@@ -142,7 +145,7 @@ import {
   diffRecordsPackForUpdate,
 } from './pack-operation-update-diff.js';
 import { toolVersionReviewForPackUpdate } from './pack-tool-version-update-review.js';
-import { currentPackAudience, currentPackConnection, packCurrentAccess } from './pack-update-carry-over.js';
+import { currentPackAudience, currentRecipeAccess, packCurrentAccess } from './pack-update-carry-over.js';
 import {
   newerServerMessage,
   packFloorRefusal,
@@ -241,13 +244,9 @@ export interface PackInstallRpcDeps {
    *  connections change (`packs.connections.*`), returning what moved. Wired where
    *  the webhook consumer store is (`compose-listeners.ts`). */
   packConnectionWebhookDoors?: () => readonly DishWebhookDoorChange[];
-  /** D-320 audit — whether a connection is set up. Where an update starts is the
-   *  connection the pack's runs use, and a deleted connection's binding stays, dormant
-   *  (slice 2h): counted, a list of it and one other named no connection, and an update
-   *  with none chosen fell back to the pack's authored name and replaced the list with
-   *  it (`currentPackConnection`). Wired with the pack connections
-   *  (`withSharedSignInConnections`). */
-  isConnectionSetUp?: (connection_name: string) => boolean;
+  /** A stored name can belong to a different service after re-enrollment.
+   *  Check the pack's requirement as well as the name before reusing it. */
+  isConnectionSetUp?: AccountLookup;
   sharedSignInConnections?: (manifest: BulkPackManifest) => Promise<Array<{ connection_name: string; display_name: string }>>;
   /** The connection a first install puts a pack on when nobody chose one, for a service that asks for no key: one the
    *  owner has, or one it sets up (`pack-keyless-connection.ts`). Absent ⇒ none, and the owner sets it up. */
@@ -496,6 +495,10 @@ export interface PackInstallWrite {
 }
 
 type InternalInstallContext = {
+  root: BulkPackManifest;
+  choice: string | undefined;
+  holder: BulkPackManifest | undefined;
+  setsDefault: boolean;
   visiting: Set<string>;
   installed: Set<string>;
   recipeKeysByPack: Map<string, ReadonlySet<string>>;
@@ -825,11 +828,8 @@ const dependencyPreflightFailure = (
  *  deliberately lenient about that so a corrupt row stays removable, and lenient
  *  is the wrong posture for a satisfaction check.
  *
- *  ⚠ RESIDUAL, STATED: a dependency installed BELOW `min_version` is still
- *  reinstalled — that is a genuine upgrade — and the owner's scope choice is
- *  still replaced on that path. Narrower than what this fixes, and arguably a
- *  different decision (an upgrade changes the op set the scope was chosen for),
- *  but it is not fixed here. */
+ *  Below `min_version` it needs a real update. That keeps the pack's own
+ *  Access, audience and accounts (D-294 and D-320). */
 const dependencyAlreadySatisfied = (
   store: ContractStore | undefined,
   dependency: { slug: string; min_version?: number },
@@ -1238,52 +1238,29 @@ export const resolvePackRecipeBodies = async (
   return resolved;
 };
 
-/** ⛔ D-294 — AN UPDATE THAT BRINGS NO CHOICE KEEPS THE PACK'S CURRENT ONES.
- *
- *  Every install path writes the pack's authority from what the call carries:
- *  its Access tier and audience (`install_scope`) and its account
- *  (`chosen_connection`). A call that carries none — a dependency re-installed
- *  below its `min_version`, a generated-pack re-commit, any rpc caller, or the
- *  dialog before its account list loaded — fell back to a FRESH install's
- *  answers on a pack the owner already has: authored grants only, the share
- *  withdrawn from every customer and agreement, the pack re-bound to its
- *  authored connection name.
- *
- *  So a missing choice on an update is filled from the pack as it is now
- *  (`current_access` / `current_audience` / `current_connection`, the same
- *  read-backs the update dialog starts from). A choice the caller made always
- *  wins. The Access tier is filled only when it can be told, or when the pack
- *  is shared beyond the owner (a share needs a tier to write; the install that
- *  shared it granted at least Read). A Records pack is left alone: its update
- *  requires the review, which the dialog fills, and one that would arrive as a
- *  dependency is refused instead (`recordsDependencyUpdateRefusal`). */
+/** D-294 — carry over an omitted access tier and audience. A pack shared
+ *  beyond the owner granted at least Read. Records packs require a review.
+ *  Leave a missing account choice missing. The provisioner keeps the whole
+ *  list, even if empty, and the default exactly as the owner left it. */
 const carryOverUpdateChoices = (
   deps: PackInstallRpcDeps,
   args: PacksInstallArgs,
   manifest: BulkPackManifest,
 ): PacksInstallArgs => {
-  if (deps.contractStore === undefined || carriesRecords(manifest)) return args;
-  if (args.install_scope !== undefined && args.chosen_connection !== undefined) return args;
+  if (args.install_scope !== undefined || deps.contractStore === undefined || carriesRecords(manifest)) return args;
   if (getInstalledPack(deps.contractStore, manifest.slug) === null) return args;
-  let installScope = args.install_scope;
-  if (installScope === undefined) {
-    const access = packCurrentAccess({ ...deps, contractStore: deps.contractStore }, manifest);
-    const audience = currentPackAudience({
-      contractStore: deps.contractStore,
-      ...(deps.sellerStore !== undefined ? { sellerStore: deps.sellerStore } : {}),
-      sourcePack: manifest.slug,
-      now: deps.now ?? Date.now,
-    });
-    const sharedBeyondOwner = !audience.owner || audience.all_customers || audience.all_other_contracts
-      || (audience.customer_tier_ids?.length ?? 0) > 0 || (audience.contract_ids?.length ?? 0) > 0;
-    if (access !== undefined || sharedBeyondOwner) installScope = { access: access ?? 'read', audience };
-  }
-  const connection = args.chosen_connection ?? currentPackConnection(deps.contractStore, manifest.slug, deps.isConnectionSetUp);
-  return {
-    ...args,
-    ...(installScope !== undefined ? { install_scope: installScope } : {}),
-    ...(connection !== undefined ? { chosen_connection: connection } : {}),
-  };
+  const access = packCurrentAccess({ ...deps, contractStore: deps.contractStore }, manifest);
+  const audience = currentPackAudience({
+    contractStore: deps.contractStore,
+    ...(deps.sellerStore !== undefined ? { sellerStore: deps.sellerStore } : {}),
+    sourcePack: manifest.slug,
+    now: deps.now ?? Date.now,
+  });
+  const sharedBeyondOwner = !audience.owner || audience.all_customers || audience.all_other_contracts
+    || (audience.customer_tier_ids?.length ?? 0) > 0 || (audience.contract_ids?.length ?? 0) > 0;
+  return access !== undefined || sharedBeyondOwner
+    ? { ...args, install_scope: { access: access ?? 'read', audience } }
+    : args;
 };
 
 /** D-182 Slice 4 — the Tier-P `pack_ref → catalog` map an install of `manifest`
@@ -1968,6 +1945,11 @@ const installSinglePack = async (
         [...packRecipes, ...recipesOfPacksBroughtIn],
       );
   const pickedLevel = ownerPackLevel(requestArgs.install_scope);
+  // Where nobody picks one, the last one picked, which the apps and a seller's customers keep its recipes at. Read before
+  // anything is written.
+  const before = requestArgs.install_scope !== undefined || deps.contractStore === undefined ? undefined
+    : currentRecipeAccess({ ...deps, contractStore: deps.contractStore }, manifest);
+  const recipeLevel = requestArgs.install_scope?.access ?? before?.picked;
   // Resolve shared accounts before the fence too; this lookup can await IO.
   const alsoConnections = canProvisionComposition && !recordsComposition
     ? await sharedAlsoConnections(deps, args, manifest) : [];
@@ -2174,7 +2156,7 @@ const installSinglePack = async (
       // derived read-tier auto-grant is gone.
       args.install_scope,
       // D-194 2b — forward the owner's chosen connection so the grant + binding
-      // re-source to it (step 3a). Absent ⇒ the authored `auth.connection` literal.
+      // re-source to it. Only a first install defaults to the authored name.
       args.chosen_connection ?? keyless?.connection_name,
       // D-320 slice 2j — and the connections its sign-in shares, the ones still shared.
       alsoConnections.length > 0 ? { alsoConnections } : {},
@@ -2338,11 +2320,19 @@ const installSinglePack = async (
         manifest.slug,
         args.install_scope,
         !compositionProvisioned,
+        recipesForCustomers(packRecipes, recipeLevel ?? before?.customers ?? args.install_scope.access, riskLookups),
       );
     } catch (e) {
       console.warn(
         `[d-196.r6] failed to apply install audience for pack ${JSON.stringify(manifest.slug)}: ${(e as Error).message ?? String(e)}`,
       );
+    }
+  }
+  if (result.ok && deps.contractStore && recipeLevel !== undefined) {
+    try {
+      keepPickedPackAccess(deps.contractStore, pack.name, recipeLevel);
+    } catch (e) {
+      console.warn(`[d-247] the level picked for ${JSON.stringify(manifest.slug)} could not be kept: ${(e as Error).message ?? String(e)}`);
     }
   }
   const saved = new Set(result.installed.map((entry) => entry.slug));
@@ -2379,7 +2369,7 @@ const installSinglePack = async (
         installAudienceContracts(args.install_scope, createContractDefinitionStore(deps.contractStore),
           deps.sellerStore?.listCustomers() ?? [], now),
         itsRecipes,
-        args.install_scope.access,
+        recipeLevel ?? args.install_scope.access,
         sharedAs,
       );
       if (refused.length > 0) {
@@ -2543,24 +2533,6 @@ const installSinglePack = async (
   return { result: { ...result, ...bornDisclosure } };
 };
 
-/** D-320 ruling 10 — whether two packs talk to the same API: their first connection
- *  requirements' `api_base` share an origin. That requirement is the one the install
- *  dialog's "Will connect" line chooses for. Either side without a parseable
- *  `api_base` is no match. */
-const signsInToSameApi = (a: BulkPackManifest, b: BulkPackManifest): boolean => {
-  const origin = (m: BulkPackManifest): string | undefined => {
-    const base = m.connection_requirements?.[0]?.api_base;
-    if (typeof base !== 'string' || base.length === 0) return undefined;
-    try {
-      return new URL(base).origin;
-    } catch {
-      return undefined;
-    }
-  };
-  const left = origin(a);
-  return left !== undefined && left === origin(b);
-};
-
 const handlePacksInstallInternal = async (
   deps: PackInstallRpcDeps,
   args: PacksInstallArgs,
@@ -2635,7 +2607,7 @@ const handlePacksInstallInternal = async (
 
     // ⛔⛔⛔ A SATISFIED REQUIREMENT IS NOT RE-INSTALLED — the clobber fix. See
     // `dependencyAlreadySatisfied`: the recursion below forwards the parent's
-    // `chosen_connection` only to a pack on the same API (D-320), and an
+    // `chosen_connection` only to a pack on the same API with no account (D-320), and an
     // `install_scope` only for a pack the dialog asked about (D-310 asks only for
     // one not yet installed), so reinstalling a pack the owner already has would
     // REPLACE the `install_scope` and `chosen_connection` they picked at its own
@@ -2656,19 +2628,17 @@ const handlePacksInstallInternal = async (
     // The whole list travels down, so a dependency's own dependencies find theirs.
     const dependencyScope = args.dependency_install_scopes
       ?.find((entry) => entry.pack_slug === dependency.slug)?.install_scope;
-    // D-320 ruling 10 — the connection the owner picked signs in the packs this
-    // install brings in too, when they talk to the same API. Without it they bound
-    // their authored connection name: installing the Wise suite on "Wise Business"
-    // left all seven Wise packs on a connection named `wise`, which the owner may not
-    // have, and none of them ran. A dependency that is already installed keeps its own
-    // choice (skipped above).
-    // ⛔ Not one whose service asks for no key: Airbyte's public health check got the
-    // suite's connection, and its key would have gone to an address that wants none.
-    const dependencyConnection = args.chosen_connection !== undefined
-      && signsInToSameApi(manifest, dependencyManifest)
-      && keylessRequirement(dependencyManifest) === undefined
-      ? args.chosen_connection
-      : undefined;
+    // A choice travels from the root, even through a pack keeping its
+    // own account. Apply a shared pick only once, after the other packs
+    // pass review. A new holder needs the choice at first install.
+    // ⛔ Hand on a pick that has just been deleted too: the run then asks.
+    // Dropped, the pack fell back to its authored name, another account.
+    const signIn = dependencyManifest.connection_requirements?.[0]?.from_pack ?? dependency.slug;
+    const deferred = signIn === context.holder?.slug && (dependency.slug !== signIn
+      || (deps.contractStore && getInstalledPack(deps.contractStore, signIn) !== null));
+    const dependencyConnection = !deferred && context.choice !== undefined
+      && usesSelection(deps, context.root, dependencyManifest, context.holder, context.setsDefault)
+      ? context.choice : undefined;
     const dependencyOutcome = await handlePacksInstallInternal(
       deps,
       {
@@ -2712,6 +2682,14 @@ const handlePacksInstallInternal = async (
     ...(context.checkVendorPermissions ? { checkVendorPermissions: context.checkVendorPermissions } : {}),
   });
   context.visiting.delete(manifest.slug);
+  // The shared default belongs to the suite. A member on its own
+  // may add an account but cannot silently move the family's runs.
+  if (ownInstall.result.ok && !broughtIn && !context.planned && context.choice && context.holder && context.setsDefault
+    && deps.contractStore && deps.registry && deps.localManifestStore
+    && (deps.isConnectionSetUp?.(context.choice, manifest.connection_requirements?.[0]) ?? true)) {
+    selectSuiteAccount({ ...deps, contractStore: deps.contractStore, registry: deps.registry, localManifestStore: deps.localManifestStore },
+      context.holder, context.choice);
+  }
   if (!ownInstall.result.ok) {
     const prior = mergeSuccessResults(dependencyResults);
     const failure = ownInstall.result.failure ?? {
@@ -2773,6 +2751,10 @@ export const installTouchedManifests = (
   );
   return failure === null ? [...manifestsBySlug.values()] : null;
 };
+
+const installVendorPermissions = (deps: PackInstallRpcDeps, manifest: BulkPackManifest) =>
+  preparePackVendorPermissionReview(deps, installTouchedManifests(deps, manifest), manifest,
+    sharedHolder(manifest, dependencyManifestResolver(deps)));
 
 /** D-296 — every recipe an install of `manifest` writes, as it will be: the
  *  pack's and those of each dependency it installs (the same walk), each under
@@ -3264,7 +3246,7 @@ export const handlePacksInstall = async (
   if (missingPacks !== undefined && missingPacks.length > 0) {
     return { result: missingPacksRefusal(missingPacks) };
   }
-  const preparedVendorPermissions = await preparePackVendorPermissionReview(deps, installTouchedManifests(deps, manifest), manifest);
+  const preparedVendorPermissions = await installVendorPermissions(deps, manifest);
   const vendorPermissions = preparedVendorPermissions?.review;
   if (vendorPermissions && (vendorPermissions.changes.length > 0 || !vendorPermissions.resolved)) {
     const consent = args.vendor_permission_consent;
@@ -3280,10 +3262,12 @@ export const handlePacksInstall = async (
   if (own.length > 0) return { result: ownRecipesRefusal(own) };
   // Preflight awaits may have changed dependency inventory or the saved proof.
   checkReviewedUpdate();
+  const holder = sharedHolder(manifest, dependencyManifestResolver(deps));
   const write = () => handlePacksInstallInternal(
     deps,
     args,
-    { visiting: new Set(), installed: new Set(), recipeKeysByPack: new Map(), ...(planned !== undefined ? { planned } : {}),
+    { root: manifest, choice: args.chosen_connection, holder, setsDefault: setsSharedDefault(deps, manifest, holder),
+      visiting: new Set(), installed: new Set(), recipeKeysByPack: new Map(), ...(planned !== undefined ? { planned } : {}),
       ...(preparedVendorPermissions ? { checkVendorPermissions: preparedVendorPermissions.checkBeforeWrite } : {}) },
     effectiveVerifiedPublisher,
     recordsReviewFence,
@@ -4330,9 +4314,9 @@ export const resolvePackBySlug = async (
       now: deps.now ?? Date.now,
     });
   // …and Connect at the account it uses now (a Records pack connects nothing).
-  const currentConnection = !isUpdate || deps.contractStore === undefined || carriesRecords(manifest)
-    ? undefined
-    : currentPackConnection(deps.contractStore, manifest.slug, deps.isConnectionSetUp);
+  const connections = !isUpdate || deps.contractStore === undefined || carriesRecords(manifest)
+    ? {}
+    : updateAccounts(deps.contractStore, manifest, deps.isConnectionSetUp);
   return {
     manifest,
     ...(kept !== null ? { kitchen_editable: true as const } : {}),
@@ -4345,7 +4329,7 @@ export const resolvePackBySlug = async (
     ...(operationDiff !== undefined ? { operation_diff: operationDiff } : {}),
     ...(currentAccess !== undefined ? { current_access: currentAccess } : {}),
     ...(currentAudience !== undefined ? { current_audience: currentAudience } : {}),
-    ...(currentConnection !== undefined ? { current_connection: currentConnection } : {}),
+    ...connections,
     ...(preparedRecords?.transition !== null && preparedRecords !== null
       ? { records_review: preparedRecords.transition.review }
       : {}),
@@ -4728,7 +4712,7 @@ export const makePackInstallHandlers = (
           : deps;
         // D-320 slice 2j — the connections its sign-in shares, offered ticked.
         const sharedConnections = await deps.sharedSignInConnections?.(manifest).catch(() => []) ?? [];
-        const vendorPermissions = await buildPackVendorPermissionReview(previewDeps, installTouchedManifests(previewDeps, manifest), manifest);
+        const vendorPermissions = (await installVendorPermissions(previewDeps, manifest))?.review;
         const lookups = installRiskLookups(previewDeps, manifest);
         const ownerSwitch = await ownerSwitchesFor(previewDeps, manifest, lookups);
         const preview = await buildPackInstallPreview(manifest, {

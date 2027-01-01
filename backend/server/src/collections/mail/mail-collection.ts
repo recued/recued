@@ -867,8 +867,9 @@ export interface MailCollection extends Collection {
   /** D-406 — a message's place in its thread in this mailbox (`CollectionTable.threadPlace`), which every
    *  `mail.read` result carries. ⛔ Declared and forwarded here for the reason `neighbours` is. */
   threadPlace(record_id: string): { index: number; total: number } | null;
-  /** The messages of these threads received after `since`, the newest first (`CollectionTable.inThreads`). */
-  inThreads(thread_ids: readonly string[], since: number): CollectionRecord[];
+  /** The messages of these threads received after `since`, the newest first: 20 unless `limit` says more
+   *  (`CollectionTable.inThreads`). */
+  inThreads(thread_ids: readonly string[], since: number, limit?: number): CollectionRecord[];
   /** A unique retained message with this normalized RFC Message-ID in this mailbox. */
   findReplyOriginal(messageId: string): CollectionRecord | null;
 
@@ -3251,7 +3252,7 @@ export const createMailCollection = (
     // an empty result, then reported the PROPOSAL as the outcome.
     neighbours: (query: Parameters<typeof table.neighbours>[0]) => table.neighbours(query),
     threadPlace: (record_id: string) => table.threadPlace(record_id),
-    inThreads: (thread_ids: readonly string[], since: number) => table.inThreads(thread_ids, since),
+    inThreads: (thread_ids: readonly string[], since: number, limit?: number) => table.inThreads(thread_ids, since, limit),
     countFrom: (email: string): number => table.countByAddress('from', email),
     newestFrom: (email: string): CollectionRecord | null => table.newestByAddress('from', email),
     wroteTo: (email: string): boolean => {

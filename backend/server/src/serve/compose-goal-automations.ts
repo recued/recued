@@ -7,12 +7,14 @@ import { MIN_CRON_INTERVAL_MS, validateCronInterval } from '@recued/scheduler';
 import { bundledPackName, coreFeaturePackPublishers } from '../bundled-pack-source.js';
 import { liveVendorRegistry } from '../connection-convention-families.js';
 import type { MailCollection } from '../collections/mail/mail-collection.js';
+import { NEW_DISH_ID } from '../ai-automation/record-starts-preview.js';
 import { createDish, updateDish, type DishHandlerDeps } from '../dish-handler.js';
 import { andList } from '../goals/goal-automation-words.js';
 import type { GoalAutomationsDeps } from '../goals/goal-automations.js';
 import type { GoalSuggestHost } from '../goals/goal-suggest.js';
 import type { MarketplaceCatalogue } from '../install-offers/catalogue.js';
-import { matchInstallOffers } from '../install-offers/match.js';
+import { matchInstallOffers, type InstalledState } from '../install-offers/match.js';
+import { offersNamed, packDoes, packsThatDo } from '../install-offers/pack-list.js';
 import { FIRST_CATALOGUE_WAIT_MS } from '../install-offers/source.js';
 import { ownerCheckRecipeSha256 } from '../owner-check-recipe.js';
 import { authoredSlotOf, bundledPackManifestOf, requirementVendor, signInLabel } from '../pack-connection-slots.js';
@@ -115,6 +117,16 @@ export const goalAutomationsOnServer = (from: GoalAutomationsFrom): GoalAutomati
     const known = [...new Set(lacks.flatMap((one) => one ?? []))];
     return lacks.length === 0 || lacks.includes(undefined) ? undefined : { needs: andList(known, 'or'), opens: GOAL_OPENS_CONNECTIONS };
   };
+  const changeOf = (dish_id: string, { settings, on }: Parameters<GoalSuggestHost['change']>[1]): Parameters<typeof updateDish>[2] => {
+    const dish = dishes.store.get(dish_id); const ai = dish?.ai_automation;
+    return {
+      ...(settings !== undefined ? { config_overlay: { ...settings } } : {}),
+      // One that Recued's AI runs is paused on its page, which keeps its cases, and goes on there.
+      ...(on === undefined ? {} : ai?.switched_over !== true ? { enabled: on }
+        : { ai_automation: { ...ai, paused: !on }, expected_ai_automation: ai, ...(on && dish?.enabled === false ? { enabled: true } : {}) }),
+    };
+  };
+  const here = (): InstalledState => ({ packSlugs: new Set(installed().flatMap(({ key, slug }) => [key, slug])), hasRecipe: (recipe_id) => recipeStore.get(recipe_id) !== null });
   const marketplace = async () => (from.suggestsPacks() ? await from.catalogue?.ready(FIRST_CATALOGUE_WAIT_MS) ?? null : null);
 
   return {
@@ -161,8 +173,17 @@ export const goalAutomationsOnServer = (from: GoalAutomationsFrom): GoalAutomati
       packs: {
         toAdd: async (about) => {
           const packs = await marketplace();
-          return packs === null ? undefined : matchInstallOffers(packs, about, { packSlugs: new Set(installed().flatMap(({ key, slug }) => [key, slug])), hasRecipe: (recipe_id) => recipeStore.get(recipe_id) !== null });
+          return packs === null ? undefined : matchInstallOffers(packs, about, here());
         },
+        listed: async (turn_state, wish) => {
+          const packs = await marketplace(); const lines = packs === null ? undefined : await packsThatDo(turn_state, wish);
+          if (packs === null || lines === undefined) return undefined;
+          const state = here();
+          // By the name the marketplace has now, which a task opens it by: the list is as old as this server.
+          return { add: offersNamed(packs, lines, state).map(({ offer, does }) => ({ slug: offer.slug, name: offer.name, does })), have: lines.flatMap((one) => ('slug' in one && state.packSlugs.has(one.slug) ? [one.slug] : [])) };
+        },
+        does: packDoes,
+        here: (slug) => here().packSlugs.has(slug),
         named: async (name) => {
           const wanted = plain(name);
           if (wanted === '') return undefined;
@@ -202,15 +223,7 @@ export const goalAutomationsOnServer = (from: GoalAutomationsFrom): GoalAutomati
       },
       together: (work) => { db.transaction(work).immediate(); },
       make: ({ recipe_id, settings, starts }) => createDish(dishes, { recipe_id, config_overlay: { ...settings }, enabled: true }, { switchOn: starts }).dish.dish_id,
-      change: (dish_id, { settings, on }) => {
-        const dish = dishes.store.get(dish_id); const ai = dish?.ai_automation;
-        updateDish(dishes, dish_id, {
-          ...(settings !== undefined ? { config_overlay: { ...settings } } : {}),
-          // One that Recued's AI runs is paused on its page, which keeps its cases, and goes on there.
-          ...(on === undefined ? {} : ai?.switched_over !== true ? { enabled: on }
-            : { ai_automation: { ...ai, paused: !on }, expected_ai_automation: ai, ...(on && dish?.enabled === false ? { enabled: true } : {}) }),
-        });
-      },
+      change: (dish_id, to) => { updateDish(dishes, dish_id, changeOf(dish_id, to)); },
       times: (dish_id, cron, { schedule_id, on }) => {
         const dish = dishes.store.get(dish_id);
         if (schedules === undefined || dish === null) throw new RpcError('not_found', 'It is not here any more.', 404);
@@ -221,6 +234,17 @@ export const goalAutomationsOnServer = (from: GoalAutomationsFrom): GoalAutomati
         createSchedule({ ...schedules, missingPackDepsForRecipe: missingPacks }, { recipe_id: dish.recipe_id, publisher_id: dish.publisher_id, dish_id, cron_expression: cron, enabled: on });
       },
       prompts: from.prompts,
+      inTheWay: async ({ recipe_id, dish_id, settings, on, times }) => {
+        const change = dish_id === undefined ? { method: 'dishes.create' as const, request: { recipe_id, config_overlay: settings, enabled: true } }
+          : settings === undefined && on === undefined ? undefined
+            : { method: 'dishes.update' as const, request: { dish_id, ...changeOf(dish_id, { ...(settings !== undefined ? { settings } : {}), ...(on !== undefined ? { on } : {}) }) } };
+        const timed = times === undefined ? undefined : times.schedule_id === undefined
+          ? { method: 'schedules.create' as const, request: { recipe_id, dish_id: dish_id ?? NEW_DISH_ID, enabled: times.on } }
+          : { method: 'schedules.update' as const, request: { schedule_id: times.schedule_id, ...(times.on ? { enabled: true } : {}) } };
+        const met = await dishes.conflicts?.ofChanges([change, timed].flatMap((one) => one ?? [])) ?? [];
+        // Of this one: another that the same change moves says it from its own side.
+        return [...new Set(met.filter((one) => one.dish_id === dish_id).flatMap(({ conflicts }) => conflicts.map(({ text }) => text)))];
+      },
     },
   };
 };

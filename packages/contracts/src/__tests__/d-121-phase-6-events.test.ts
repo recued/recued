@@ -108,6 +108,8 @@ describe('D-121 Phase 6 — broadcast event constants', () => {
       // D-419 — a goal was set, looked at, changed, ended or deleted: its id only.
       'goals_changed',
       'housekeeping_cycle',
+      // D-437 — a long import moved on: ids only.
+      'import_changed',
       // D-315 §6 — the owner's mail facts moved (facts / templates).
       'mail_fact',
       'memory',
@@ -158,6 +160,8 @@ describe('D-121 Phase 6 — broadcast event constants', () => {
       // tab was re-selected.
       'records',
       'remerge_prompt',
+      // D-261 — a run approved in advance changed: its id only.
+      'reviewed_run_changed',
       'schedule',
       // D-153 P7 — session lifecycle transition; paired clients
       // refresh their session UI from the bus without polling.

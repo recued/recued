@@ -22,7 +22,6 @@
  *  § A.3.6, § A.3.7. */
 
 import {
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   SALESFORCE_EVENT_FIELDS,
   type ConnectionRecord,
@@ -126,10 +125,8 @@ export class SalesforceEventEngagementReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceEventEngagementSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildEventEngagementSoql(cursor, pageLimit);
+    const soql = buildEventEngagementSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -269,7 +266,6 @@ export class SalesforceEventEngagementReconciler {
 
 export const buildEventEngagementSoql = (
   cursor: number,
-  limit: number,
 ): string => {
   const fields = SALESFORCE_EVENT_FIELDS.join(', ');
   const baseClauses = [`SELECT ${fields}`, `FROM Event`];
@@ -277,7 +273,6 @@ export const buildEventEngagementSoql = (
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

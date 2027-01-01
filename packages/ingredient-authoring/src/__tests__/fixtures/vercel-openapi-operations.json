@@ -12,10 +12,10 @@
     },
     "official_path_count": 315,
     "official_operation_count": 435,
-    "admitted_operation_count": 399,
-    "excluded_operation_count": 36,
-    "unique_admitted_operation_id_count": 399,
-    "unique_admitted_method_path_count": 399,
+    "admitted_operation_count": 395,
+    "excluded_operation_count": 40,
+    "unique_admitted_operation_id_count": 395,
+    "unique_admitted_method_path_count": 395,
     "official_method_counts": {
       "GET": 182,
       "POST": 124,
@@ -26,7 +26,7 @@
     },
     "admitted_method_counts": {
       "GET": 168,
-      "POST": 115,
+      "POST": 111,
       "DELETE": 56,
       "PATCH": 46,
       "PUT": 14
@@ -36,12 +36,12 @@
       "vercel-delivery-runtime": 85,
       "vercel-domains-networking": 67,
       "vercel-data-configuration": 72,
-      "vercel-account-security": 69,
-      "vercel-integrations-observability": 65,
+      "vercel-account-security": 67,
+      "vercel-integrations-observability": 63,
       "vercel-ci": 16
     },
     "pagination_counts": {
-      "none": 371,
+      "none": 367,
       "query_token": 27,
       "offset": 1
     },
@@ -63,7 +63,7 @@
       "getByTeamSlugByProjectSlugByRepositoryNameManifestsByReference",
       "getDeploymentFileContents"
     ],
-    "raw_body_operation_count": 19,
+    "raw_body_operation_count": 18,
     "sensitive_read_operation_count": 34,
     "response_capture_operation_count": 1,
     "buffered_text_operation_count": 0,
@@ -134,6 +134,32 @@
         "documented_response_media": [],
         "category": "unsupported_method",
         "reason": "The composition REST binding admits GET, POST, PUT, PATCH, and DELETE but not HEAD. GET /v8/artifacts/{hash} remains available as the documented companion."
+      },
+      {
+        "operation_id": "createApiKeys",
+        "method": "POST",
+        "path": "/api-keys",
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "credential_issuance",
+        "reason": "The replacement POST /v1/api-keys returns the new key itself in apiKeyString. A step output would put the secret in the run record."
+      },
+      {
+        "operation_id": "createAuthToken",
+        "method": "POST",
+        "path": "/v3/user/tokens",
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "credential_issuance",
+        "reason": "The answer carries the new token itself in bearerToken. A step output would put the login in the run record."
       },
       {
         "operation_id": "createByTeamSlugByProjectSlugByRepositoryNameBlobsUploads",
@@ -211,6 +237,19 @@
         ],
         "category": "deferred_admission",
         "reason": "New upstream firewall-config version DELETE; its api-security tag is unpartitioned. Deferred pending policy curation; D-209 blocker resolution 2026-07-20."
+      },
+      {
+        "operation_id": "exchange-sso-token",
+        "method": "POST",
+        "path": "/v1/integrations/sso/token",
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "credential_issuance",
+        "reason": "The answer carries access_token, id_token and refresh_token. A step output would put the logins in the run record."
       },
       {
         "operation_id": "generateFirewallRule",
@@ -464,6 +503,19 @@
         ],
         "category": "deferred_admission",
         "reason": "New upstream route (PUT /domains/{domain}/records replaces ALL DNS records for a domain — destructive-shaped under a generic verb). Deferred pending policy curation; D-209 blocker resolution 2026-07-20."
+      },
+      {
+        "operation_id": "rotate-installation-credential",
+        "method": "POST",
+        "path": "/v1/installations/{integrationConfigurationId}/credentials/rotate",
+        "documented_request_media": [
+          "application/json"
+        ],
+        "documented_response_media": [
+          "application/json"
+        ],
+        "category": "credential_issuance",
+        "reason": "The answer carries the new access_token of the installation. A step output would put the login in the run record."
       },
       {
         "operation_id": "signKmsToken",
@@ -2968,7 +3020,7 @@
       "operation_id": "createAiGatewayRule",
       "method": "POST",
       "path": "/v1/ai-gateway/rules",
-      "wire_path": "/v1/ai-gateway/rules",
+      "wire_path": "/ai-gateway/rules",
       "tags": [
         "ai-gateway"
       ],
@@ -2996,7 +3048,21 @@
           "fixed": false
         }
       ],
-      "request": null,
+      "request": {
+        "documented_media": [
+          "application/json"
+        ],
+        "selected_media": "application/json",
+        "schema_type": "object",
+        "writable_properties": [
+          "type",
+          "match",
+          "action",
+          "enabled",
+          "description"
+        ],
+        "raw_body": false
+      },
       "documented_response_media": [
         "application/json"
       ],
@@ -3045,7 +3111,7 @@
       "result_path": null,
       "pagination": null,
       "accept": "application/json",
-      "content_type": null,
+      "content_type": "application/json",
       "response_capture": null,
       "static_query": null,
       "risk": "admin",
@@ -3058,7 +3124,7 @@
       "operation_id": "createAiGatewayVirtualModelConfig",
       "method": "POST",
       "path": "/v1/ai-gateway/virtual-model-configs",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs",
+      "wire_path": "/ai-gateway/virtual-model-configs",
       "tags": [
         "api-ai-gateway"
       ],
@@ -3086,7 +3152,36 @@
           "fixed": false
         }
       ],
-      "request": null,
+      "request": {
+        "documented_media": [
+          "application/json"
+        ],
+        "selected_media": "application/json",
+        "schema_type": "object",
+        "writable_properties": [
+          "virtualModelSlug",
+          "modelSlug",
+          "displayName",
+          "description",
+          "status",
+          "models",
+          "providerOrder",
+          "providerOnly",
+          "observabilityTags",
+          "byokCredentialIds",
+          "inferenceRegion",
+          "sort",
+          "has",
+          "caching",
+          "serviceTier",
+          "speed",
+          "zeroDataRetention",
+          "hipaaCompliant",
+          "disallowPromptTraining",
+          "allowFallbackFromFast"
+        ],
+        "raw_body": false
+      },
       "documented_response_media": [
         "application/json"
       ],
@@ -3195,78 +3290,6 @@
           },
           "zeroDataRetention": {
             "type": "boolean"
-          }
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "accept": "application/json",
-      "content_type": null,
-      "response_capture": null,
-      "static_query": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent"
-    },
-    "vercel-account-security.create_auth_token": {
-      "pack": "vercel-account-security",
-      "op": "create_auth_token",
-      "operation_id": "createAuthToken",
-      "method": "POST",
-      "path": "/v3/user/tokens",
-      "wire_path": "/v3/user/tokens",
-      "tags": [
-        "authentication"
-      ],
-      "parameters": [
-        {
-          "name": "teamId",
-          "wire_name": "teamId",
-          "in": "query",
-          "official_type": "string",
-          "admitted_type": "string",
-          "admitted_name": "query.teamId",
-          "required": false,
-          "exposed": true,
-          "fixed": false
-        },
-        {
-          "name": "slug",
-          "wire_name": "slug",
-          "in": "query",
-          "official_type": "string",
-          "admitted_type": "string",
-          "admitted_name": "query.slug",
-          "required": false,
-          "exposed": true,
-          "fixed": false
-        }
-      ],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema_type": "object",
-        "writable_properties": [
-          "name",
-          "expiresAt",
-          "projectId"
-        ],
-        "raw_body": false
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_schema": {
-        "type": "object",
-        "properties": {
-          "bearerToken": {
-            "type": "string"
-          },
-          "token": {
-            "type": "object"
           }
         }
       },
@@ -3795,7 +3818,7 @@
       "operation_id": "deleteAiGatewayRule",
       "method": "DELETE",
       "path": "/v1/ai-gateway/rules",
-      "wire_path": "/v1/ai-gateway/rules",
+      "wire_path": "/ai-gateway/rules",
       "tags": [
         "ai-gateway"
       ],
@@ -3859,7 +3882,7 @@
       "operation_id": "deleteAiGatewayVirtualModelConfig",
       "method": "DELETE",
       "path": "/v1/ai-gateway/virtual-model-configs",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs",
+      "wire_path": "/ai-gateway/virtual-model-configs",
       "tags": [
         "api-ai-gateway"
       ],
@@ -3967,7 +3990,7 @@
       "operation_id": "deleteAiGatewayVirtualModelConfigBySlug",
       "method": "DELETE",
       "path": "/v1/ai-gateway/virtual-model-configs/{vmcSlug}",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs/{{vmc_slug}}",
+      "wire_path": "/ai-gateway/virtual-model-configs/{{vmc_slug}}",
       "tags": [
         "api-ai-gateway"
       ],
@@ -4463,69 +4486,6 @@
       "approval": "always",
       "idempotency": "idempotent"
     },
-    "vercel-account-security.exchange_sso_token": {
-      "pack": "vercel-account-security",
-      "op": "exchange_sso_token",
-      "operation_id": "exchange-sso-token",
-      "method": "POST",
-      "path": "/v1/integrations/sso/token",
-      "wire_path": "/v1/integrations/sso/token",
-      "tags": [
-        "authentication",
-        "marketplace"
-      ],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema_type": null,
-        "writable_properties": [
-          "code",
-          "state",
-          "client_id",
-          "client_secret",
-          "redirect_uri",
-          "grant_type",
-          "refresh_token"
-        ],
-        "raw_body": true
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_schema": {
-        "type": "object",
-        "properties": {
-          "access_token": {
-            "type": "string"
-          },
-          "expires_in": {
-            "type": "number"
-          },
-          "id_token": {
-            "type": "string"
-          },
-          "refresh_token": {
-            "type": "string"
-          },
-          "token_type": {
-            "type": "string"
-          }
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "accept": "application/json",
-      "content_type": "application/json",
-      "response_capture": null,
-      "static_query": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent"
-    },
     "vercel-account-security.get_active_attack_status": {
       "pack": "vercel-account-security",
       "op": "get_active_attack_status",
@@ -4611,7 +4571,7 @@
       "operation_id": "getAiGatewayVirtualModelConfig",
       "method": "GET",
       "path": "/v1/ai-gateway/virtual-model-configs",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs",
+      "wire_path": "/ai-gateway/virtual-model-configs",
       "tags": [
         "api-ai-gateway"
       ],
@@ -4817,7 +4777,7 @@
       "operation_id": "getAiGatewayVirtualModelConfigBySlug",
       "method": "GET",
       "path": "/v1/ai-gateway/virtual-model-configs/{vmcSlug}",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs/{{vmc_slug}}",
+      "wire_path": "/ai-gateway/virtual-model-configs/{{vmc_slug}}",
       "tags": [
         "api-ai-gateway"
       ],
@@ -6285,7 +6245,7 @@
       "operation_id": "listAiGatewayRules",
       "method": "GET",
       "path": "/v1/ai-gateway/rules",
-      "wire_path": "/v1/ai-gateway/rules",
+      "wire_path": "/ai-gateway/rules",
       "tags": [
         "ai-gateway"
       ],
@@ -6322,6 +6282,28 @@
           "required": false,
           "exposed": true,
           "fixed": false
+        },
+        {
+          "name": "limit",
+          "wire_name": "limit",
+          "in": "query",
+          "official_type": "integer",
+          "admitted_type": "number",
+          "admitted_name": "query.limit",
+          "required": false,
+          "exposed": true,
+          "fixed": false
+        },
+        {
+          "name": "cursor",
+          "wire_name": "cursor",
+          "in": "query",
+          "official_type": "string",
+          "admitted_type": "string",
+          "admitted_name": "query.cursor",
+          "required": false,
+          "exposed": true,
+          "fixed": false
         }
       ],
       "request": null,
@@ -6334,6 +6316,9 @@
         "properties": {
           "rules": {
             "type": "array"
+          },
+          "nextCursor": {
+            "type": "string"
           }
         }
       },
@@ -6353,7 +6338,7 @@
       "operation_id": "listAiGatewayVirtualModelConfigs",
       "method": "GET",
       "path": "/v1/ai-gateway/virtual-model-configs/list",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs/list",
+      "wire_path": "/ai-gateway/virtual-model-configs/list",
       "tags": [
         "api-ai-gateway"
       ],
@@ -6409,6 +6394,17 @@
           "official_type": "string",
           "admitted_type": "string",
           "admitted_name": "query.slug",
+          "required": false,
+          "exposed": true,
+          "fixed": false
+        },
+        {
+          "name": "includeArchived",
+          "wire_name": "includeArchived",
+          "in": "query",
+          "official_type": "string",
+          "admitted_type": "string",
+          "admitted_name": "query.includeArchived",
           "required": false,
           "exposed": true,
           "fixed": false
@@ -8024,7 +8020,7 @@
       "operation_id": "updateAiGatewayRule",
       "method": "PATCH",
       "path": "/v1/ai-gateway/rules",
-      "wire_path": "/v1/ai-gateway/rules",
+      "wire_path": "/ai-gateway/rules",
       "tags": [
         "ai-gateway"
       ],
@@ -8052,7 +8048,20 @@
           "fixed": false
         }
       ],
-      "request": null,
+      "request": {
+        "documented_media": [
+          "application/json"
+        ],
+        "selected_media": "application/json",
+        "schema_type": "object",
+        "writable_properties": [
+          "ruleId",
+          "action",
+          "enabled",
+          "description"
+        ],
+        "raw_body": false
+      },
       "documented_response_media": [
         "application/json"
       ],
@@ -8101,7 +8110,7 @@
       "result_path": null,
       "pagination": null,
       "accept": "application/json",
-      "content_type": null,
+      "content_type": "application/json",
       "response_capture": null,
       "static_query": null,
       "risk": "admin",
@@ -8114,7 +8123,7 @@
       "operation_id": "updateAiGatewayVirtualModelConfig",
       "method": "PATCH",
       "path": "/v1/ai-gateway/virtual-model-configs",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs",
+      "wire_path": "/ai-gateway/virtual-model-configs",
       "tags": [
         "api-ai-gateway"
       ],
@@ -8142,7 +8151,37 @@
           "fixed": false
         }
       ],
-      "request": null,
+      "request": {
+        "documented_media": [
+          "application/json"
+        ],
+        "selected_media": "application/json",
+        "schema_type": "object",
+        "writable_properties": [
+          "virtualModelSlug",
+          "modelSlug",
+          "displayName",
+          "description",
+          "status",
+          "models",
+          "providerOrder",
+          "providerOnly",
+          "observabilityTags",
+          "byokCredentialIds",
+          "deleted",
+          "inferenceRegion",
+          "sort",
+          "has",
+          "caching",
+          "serviceTier",
+          "speed",
+          "zeroDataRetention",
+          "hipaaCompliant",
+          "disallowPromptTraining",
+          "allowFallbackFromFast"
+        ],
+        "raw_body": false
+      },
       "documented_response_media": [
         "application/json"
       ],
@@ -8257,7 +8296,7 @@
       "result_path": null,
       "pagination": null,
       "accept": "application/json",
-      "content_type": null,
+      "content_type": "application/json",
       "response_capture": null,
       "static_query": null,
       "risk": "admin",
@@ -8270,7 +8309,7 @@
       "operation_id": "updateAiGatewayVirtualModelConfigBySlug",
       "method": "PATCH",
       "path": "/v1/ai-gateway/virtual-model-configs/{vmcSlug}",
-      "wire_path": "/v1/ai-gateway/virtual-model-configs/{{vmc_slug}}",
+      "wire_path": "/ai-gateway/virtual-model-configs/{{vmc_slug}}",
       "tags": [
         "api-ai-gateway"
       ],
@@ -8309,7 +8348,36 @@
           "fixed": false
         }
       ],
-      "request": null,
+      "request": {
+        "documented_media": [
+          "application/json"
+        ],
+        "selected_media": "application/json",
+        "schema_type": "object",
+        "writable_properties": [
+          "modelSlug",
+          "displayName",
+          "description",
+          "status",
+          "models",
+          "providerOrder",
+          "providerOnly",
+          "observabilityTags",
+          "byokCredentialIds",
+          "deleted",
+          "inferenceRegion",
+          "sort",
+          "has",
+          "caching",
+          "serviceTier",
+          "speed",
+          "zeroDataRetention",
+          "hipaaCompliant",
+          "disallowPromptTraining",
+          "allowFallbackFromFast"
+        ],
+        "raw_body": false
+      },
       "documented_response_media": [
         "application/json"
       ],
@@ -8424,7 +8492,7 @@
       "result_path": null,
       "pagination": null,
       "accept": "application/json",
-      "content_type": null,
+      "content_type": "application/json",
       "response_capture": null,
       "static_query": null,
       "risk": "admin",
@@ -33193,56 +33261,6 @@
       "approval": "never",
       "idempotency": "safe"
     },
-    "vercel-integrations-observability.create_api_keys": {
-      "pack": "vercel-integrations-observability",
-      "op": "create_api_keys",
-      "operation_id": "createApiKeys",
-      "method": "POST",
-      "path": "/api-keys",
-      "wire_path": "/api-keys",
-      "tags": [],
-      "parameters": [],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema_type": "object",
-        "writable_properties": [
-          "purpose",
-          "projectId",
-          "name",
-          "expiresAt",
-          "aiGatewayQuota",
-          "metadata"
-        ],
-        "raw_body": false
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_schema": {
-        "type": "object",
-        "properties": {
-          "apiKeyString": {
-            "type": "string"
-          },
-          "apiKey": {
-            "type": "object"
-          }
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "accept": "application/json",
-      "content_type": "application/json",
-      "response_capture": null,
-      "static_query": null,
-      "risk": "admin",
-      "approval": "always",
-      "idempotency": "non_idempotent"
-    },
     "vercel-integrations-observability.create_configurable_log_drain": {
       "pack": "vercel-integrations-observability",
       "op": "create_configurable_log_drain",
@@ -34665,17 +34683,6 @@
           "official_type": "string",
           "admitted_type": "string",
           "admitted_name": "query.projectIdOrName",
-          "required": false,
-          "exposed": true,
-          "fixed": false
-        },
-        {
-          "name": "includeMetadata",
-          "wire_name": "includeMetadata",
-          "in": "query",
-          "official_type": "boolean",
-          "admitted_type": "boolean",
-          "admitted_name": "query.includeMetadata",
           "required": false,
           "exposed": true,
           "fixed": false
@@ -36606,72 +36613,6 @@
       "response_capture": null,
       "static_query": null,
       "risk": "destructive",
-      "approval": "always",
-      "idempotency": "non_idempotent"
-    },
-    "vercel-integrations-observability.rotate_installation_credential": {
-      "pack": "vercel-integrations-observability",
-      "op": "rotate_installation_credential",
-      "operation_id": "rotate-installation-credential",
-      "method": "POST",
-      "path": "/v1/installations/{integrationConfigurationId}/credentials/rotate",
-      "wire_path": "/v1/installations/{{integration_configuration_id}}/credentials/rotate",
-      "tags": [
-        "marketplace"
-      ],
-      "parameters": [
-        {
-          "name": "integrationConfigurationId",
-          "wire_name": "integrationConfigurationId",
-          "in": "path",
-          "official_type": "string",
-          "admitted_type": "string",
-          "admitted_name": "integration_configuration_id",
-          "required": true,
-          "exposed": true,
-          "fixed": false
-        }
-      ],
-      "request": {
-        "documented_media": [
-          "application/json"
-        ],
-        "selected_media": "application/json",
-        "schema_type": "object",
-        "writable_properties": [
-          "client_secret",
-          "client_id"
-        ],
-        "raw_body": false
-      },
-      "documented_response_media": [
-        "application/json"
-      ],
-      "selected_response_media": "application/json",
-      "response_schema": {
-        "type": "object",
-        "properties": {
-          "access_token": {
-            "type": "string"
-          },
-          "expires_in": {
-            "type": "number"
-          },
-          "scope": {
-            "type": "string"
-          },
-          "token_type": {
-            "type": "string"
-          }
-        }
-      },
-      "result_path": null,
-      "pagination": null,
-      "accept": "application/json",
-      "content_type": "application/json",
-      "response_capture": null,
-      "static_query": null,
-      "risk": "admin",
       "approval": "always",
       "idempotency": "non_idempotent"
     },

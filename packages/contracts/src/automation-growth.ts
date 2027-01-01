@@ -122,6 +122,8 @@ export interface GrowthOpportunity {
   title: string;
   excerpt: string;
   published?: number;
+  /** Counts supplied with this public result. Absence means unknown. */
+  engagement?: Partial<Record<'comments'|'replies'|'points'|'reactions'|'views'|'likes',number>>;
   issue?: GrowthIssue;
   preference?: number;
   thread?: string;
@@ -147,6 +149,9 @@ export interface GrowthCase extends GrowthOpportunity {
   separate?: boolean;
   samePublisher?: string;
   feedback?: { kind:'wrong'|'covered'; article?:string; reason?:GrowthRejection };
+  /** Separate from activity events, which affect ranking and follow-ups. */
+  choices?: {at:number; label:string}[];
+  checks?: string[];
   /** The AI's proposal and its reason. The owner's own choice is `feedback`. An open case on
    * the `none` pile is one the owner brought back. */
   sorted?: GrowthSorting;
@@ -158,7 +163,37 @@ export interface GrowthCase extends GrowthOpportunity {
   dismissed?: number;
   events: { at: number; kind: 'completed' | 'result' | 'follow_up' | 'dismissed' | 'reviewed'; channel?: GrowthChannel; note: string }[];
 }
+/** Owner only. A find counts once on the first source that supplied its selected version. */
+export type GrowthDiscoverySource = GrowthSource | 'discussions';
+export interface GrowthSourceCount {
+  source: GrowthDiscoverySource;
+  requests: number;
+  failed: number;
+  found: number;
+  filtered: number;
+  seen: number;
+  pending: number;
+  qualified: number;
+  added: number;
+  aside: number;
+  /** Only the new cases from this search. Kept is derived from their current work. */
+  ids: string[];
+  kept?: number;
+}
+export interface GrowthFindDetail extends Pick<GrowthOpportunity,'url'|'title'|'excerpt'|'published'|'engagement'|'reasons'> {
+  source: GrowthDiscoverySource;
+  status: 'filtered'|'seen'|'pending'|'qualified';
+  why?: string;
+  id?: string;
+  issue?: Pick<GrowthIssue,'state'|'updated'>;
+}
+export interface GrowthDiscovery {
+  counts: GrowthSourceCount[];
+  /** Only the latest completed search retains individual public results. */
+  items?: GrowthFindDetail[];
+}
 export interface GrowthRun {
+  discovery?: GrowthDiscovery;
   at: number;
   checks: GrowthCheck[];
   scheduled: boolean;
@@ -394,7 +429,38 @@ export type GrowthDecision =
   | { kind:'covered'; id:string; article?:string }
   | { kind:'release'; work:string }
   | { kind:'unblock'|'mute'|'unmute'; value:string };
+/** D-438. A contract sees a projection of an explicitly shared campaign.
+ * Never extend GrowthCase here. Its owner notes, prompts and records are private. */
+export interface GrowthDeskFind {
+  id: string;
+  source: GrowthSource;
+  url: string;
+  title: string;
+  excerpt: string;
+  published?: number;
+  /** Keeping one item reserves the entire visible group. */
+  group: string[];
+}
+export type GrowthDeskAccess = 'read' | 'decide';
+export interface GrowthDeskCampaign { id:string; name:string; access:GrowthDeskAccess }
+export type GrowthDeskReview =
+  | { campaigns:GrowthDeskCampaign[] }
+  | { campaign:string; name:string; access:GrowthDeskAccess; revision:number; finds:GrowthDeskFind[] };
+export interface GrowthDeskDecision { campaign:string; revision:number; id:string; decision:string }
+export interface GrowthDeskGrant { contract_id:string; access:GrowthDeskAccess }
+export interface GrowthSharing {
+  enabled:boolean;
+  contracts:{id:string;name:string}[];
+  grants:GrowthDeskGrant[];
+}
 export interface GrowthView extends GrowthSummary {
+  /** Paired owner only, optional for older servers and unconfigured campaigns. */
+  sharing?: GrowthSharing;
+  /** Separate permission for exactly one saved sample. */
+  companySharing?: GrowthSharing;
+  companies?: import('./growth-companies.js').GrowthCompaniesView;
+  can_propose?: boolean;
+  proposal?: import('./growth-proposal.js').GrowthProposalView;
   /** Absent on servers with a single legacy review. */
   campaign?: string;
   campaigns?: GrowthCampaign[];
@@ -422,6 +488,9 @@ export interface GrowthView extends GrowthSummary {
  * Omission always addresses the original review. "new" is a blank setup,
  * assigned a fresh server ID only on its first successful save. */
 export type GrowthCommand = {campaign?: string} & (
+  | { action:'share'; revision:number; contract_id:string; access:GrowthDeskAccess|'remove'; scope?:'companies' }
+  | { action:'company'; revision:number; change:import('./growth-companies.js').GrowthCompanyChange }
+  | { action:'propose'; revision:number; change:import('./growth-proposal.js').GrowthProposalChange }
   | { action:'research'; revision:number; change:GrowthResearchChange }
   | { action:'standout'; revision:number; change:GrowthStandoutChange }
   | { action:'follow'; revision:number; change:GrowthFollowChange }

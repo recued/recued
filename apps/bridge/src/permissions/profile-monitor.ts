@@ -69,6 +69,8 @@ export interface BridgeCapabilityProfileSnapshot {
   row_checks?: boolean;
   /** 2026-11-21 (D-402, task P) — checks the card a step's element sits in (`within_card`), as a row. */
   card_rows?: boolean;
+  target_checks?: boolean;
+  form_target_checks?: boolean;
   /** 2026-11-21 (D-402, task H) — watches a click or a sent form, and waits for a page to change, up to 30 s. */
   long_waits?: boolean;
   /** 2026-11-20 — a read asked to settle waits for the page to stop changing (`settle_ms`). */
@@ -147,6 +149,8 @@ export const buildCapabilityProfile = async (deps: {
   if (s.structural_reads !== undefined) profile.structural_reads = s.structural_reads;
   if (s.row_checks !== undefined) profile.row_checks = s.row_checks;
   if (s.card_rows !== undefined) profile.card_rows = s.card_rows;
+  if (s.target_checks !== undefined) profile.target_checks = s.target_checks;
+  if (s.form_target_checks !== undefined) profile.form_target_checks = s.form_target_checks;
   if (s.long_waits !== undefined) profile.long_waits = s.long_waits;
   if (s.settled_reads !== undefined) profile.settled_reads = s.settled_reads;
   if (s.settled_table_reads !== undefined) profile.settled_table_reads = s.settled_table_reads;

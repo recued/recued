@@ -103,7 +103,9 @@ const rawContact = (
     hubspot_owner_id: '777',
     associatedcompanyid: 'co-42',
     notes_last_contacted: '1730000000000',
-    hs_lastmodifieddate: '1730294400000',
+    // As a real account answers: the name the other records use is there, and empty.
+    hs_lastmodifieddate: null,
+    lastmodifieddate: '2024-10-30T13:20:00.000Z',
     ...overrides,
   },
 });
@@ -167,7 +169,7 @@ describe('D-129 P3 — searchHubSpotObjects request shape (contacts)', () => {
     expect(calls[0]!.url).toBe('https://api.hubapi.com/crm/v3/objects/contacts/search');
     const body = calls[0]!.body as Record<string, unknown>;
     expect(body.properties).toEqual([...HUBSPOT_CONTACT_PROPERTIES]);
-    expect(body.sorts).toEqual([{ propertyName: 'hs_lastmodifieddate', direction: 'ASCENDING' }]);
+    expect(body.sorts).toEqual([{ propertyName: 'lastmodifieddate', direction: 'ASCENDING' }]);
   });
 });
 
@@ -340,8 +342,8 @@ describe('D-129 P3 — HubSpotContactReconciler.listUpdatedSince', () => {
       new Response(
         JSON.stringify({
           results: [
-            rawContact({ hs_lastmodifieddate: '1730000000000' }, 'a'),
-            rawContact({ hs_lastmodifieddate: '1730100000000' }, 'b'),
+            rawContact({ lastmodifieddate: '1730000000000' }, 'a'),
+            rawContact({ lastmodifieddate: '2024-10-28T07:20:00.000Z' }, 'b'),
           ],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
@@ -365,13 +367,13 @@ describe('D-129 P3 — HubSpotContactReconciler.listUpdatedSince', () => {
     ]);
   });
 
-  it('skips records missing hs_lastmodifieddate (cursor cannot advance for them)', async () => {
+  it('skips records missing their change date (cursor cannot advance for them)', async () => {
     const fetcher = async () =>
       new Response(
         JSON.stringify({
           results: [
-            rawContact({ hs_lastmodifieddate: null }, 'no-mod'),
-            rawContact({ hs_lastmodifieddate: '1730000000000' }, 'good'),
+            rawContact({ lastmodifieddate: null }, 'no-mod'),
+            rawContact({ lastmodifieddate: '1730000000000' }, 'good'),
           ],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },

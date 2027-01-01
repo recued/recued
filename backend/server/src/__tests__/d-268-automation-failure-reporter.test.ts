@@ -16,6 +16,7 @@ import {
   decideAutomationFailure,
   describeAutomationFailureNotice,
   describeFilesUnsavedNotice,
+  failedOverItsFile,
   filesUnsavedOf,
   type AutomationUnitRef,
 } from '../automation-failure-reporter.js';
@@ -266,6 +267,18 @@ describe('D-348 §8.7 — a run that left some of its files unsaved', () => {
 
 /** The owner, of notices titled with a recipe id (`save-mail-attachments failed`), 2026-12-21: *"fix it"*. A notice
  *  names the automation as the app does (`by-recipe.ts`): its recipe's name, after its dish's own name when it has one. */
+describe('D-427 §3.5 — a run that was handed an arriving file', () => {
+  it('may have failed over that file, or over what every file would meet', () => {
+    const judged = (...codes: (string | undefined)[]) => [...new Set(codes.map((code) => failedOverItsFile(code, false)))];
+    expect(judged('RECIPE_GUARD_TRIGGERED', 'RECIPE_FAIL_ON_TRIGGERED')).toEqual(['not_a_failure']);
+    // Dates written another way, a damaged PDF, an AI that is away, one that cannot be used, an error without a code.
+    expect(judged('BAD_INPUT', 'CLI_TOOL_FAILED', 'AI_LLM_UNAVAILABLE', 'FILE_UNAVAILABLE', undefined)).toEqual(['continue']);
+    expect(failedOverItsFile(undefined, true)).toBe('continue');
+    // A sign-in, a program, an account, the recipe itself; and a hand-off, whose own notice carries it on.
+    expect(judged('OAUTH_REVOKED', 'CLI_TOOL_NOT_FOUND', 'CONNECTION_NOT_FOUND', 'RECIPE_NOT_FOUND', 'RECIPE_HAND_OFF')).toEqual([undefined]);
+  });
+});
+
 describe('D-268 — a notice names the automation as the app does', () => {
   it('is the recipe’s name, after the dish’s own name when it has one', () => {
     const recipe = { metadata: { name: 'Watch a repo' } };

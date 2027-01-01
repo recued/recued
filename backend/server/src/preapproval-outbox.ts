@@ -3,11 +3,13 @@ import type { PreapprovalStorage } from './storage/preapproval-storage.js';
 import type { PreapprovalActivations } from './storage/preapproval-activations.js';
 import type { createPreapprovalNotifications } from './preapproval-notifications.js';
 import type { createPreapprovalTelegramDelivery } from './preapproval-telegram-delivery.js';
+import type { createPreapprovalEnds } from './preapproval-ends.js';
 
 export const createPreapprovalOutbox = (deps: {
   storage: PreapprovalStorage; activations: PreapprovalActivations;
   notifications: ReturnType<typeof createPreapprovalNotifications>;
   telegram?: ReturnType<typeof createPreapprovalTelegramDelivery>;
+  ends?: ReturnType<typeof createPreapprovalEnds>;
   maintain?: () => void | Promise<void>;
   onActivationChanged?: () => void | Promise<void>;
   onError?: (error: unknown) => void;
@@ -31,6 +33,7 @@ export const createPreapprovalOutbox = (deps: {
         if (item.kind === 'decision' || item.kind.startsWith('execution_') || item.kind.startsWith('reconciliation:')) {
           await deps.onActivationChanged?.();
         }
+        if (await deps.ends?.tell(item.future_ref) === false) continue;
         repository.finishOutbox(item.event_id, workerId);
       } catch (error) {
         // The lease is retried by the owned scheduler; persistence and owner

@@ -1285,7 +1285,7 @@ export interface ServerPendingAsk {
    *  DISPATCHED and the checkpoint's own note says args are retained
    *  un-redacted; only the reviewed allowlist is ever projected here. */
   details?: readonly ServerPendingAskDetail[];
-  /** The held action's name as the owner knows it — `mail-send` is "Send mail",
+  /** The held action's name as the owner knows it — `mail-send` is "Send an email",
    *  `recued-core/hubspot.deal.update` is "Update deal · HubSpot" — resolved by
    *  the server from the id the ask's text prints. The card's "Action" row shows
    *  it, and the id moves to the card's technical bits. Absent when the server
@@ -1450,6 +1450,8 @@ export interface ServerExecuteResponse {
   }[];
   errors: unknown[];
   duration_ms: number;
+  /** D-437 — the recipe imports: this began its import, or found it under way. What it reads is not in `output`. */
+  import?: import('../imports.js').ImportView;
   /** A compact receipt projected from this response's exact persisted audit
    *  anchor. No receipt row or statistics store is created for this surface. */
   run_facts?: RecipeRunFacts;
@@ -2937,6 +2939,10 @@ export type ServerRpcRegistry = {
     { ask_id: string; value: string; remember?: boolean },
     { given: boolean }
   >;
+  /** "Show hidden values" on an approval's card: its rows once more, a password or a key in them as it is. For this answer alone:
+   *  no ask, run, audit row or log keeps it, and no message says it. Null when nothing can be shown of it any longer.
+   *  Local-UI only, as `notification.giveSecret` is: an AI never asks for it. */
+  'notification.askHiddenValues': RpcMethodSpec<{ ask_id: string }, { details: readonly ServerPendingAskDetail[] | null }>;
 
   // ── Paired-device fleet (for the "new device or replace" UX) ──
   /** List every device (ext instance) ever paired with this server for
@@ -6329,13 +6335,18 @@ export type ServerRpcRegistry = {
    *  is the owner's number today, for one only they can give. `delete` removes it with its readings and its trail. */
   'goals.opportunities': RpcMethodSpec<{ view: 'automation' | 'today' }, import('../goals.js').GoalOpportunities>;
   'goals.list': RpcMethodSpec<Record<string, never>, { goals: import('../goals.js').GoalSummary[] }>;
+  /** D-437 — the owner's long imports, the paired owner's only (`imports.` is MCP-reserved). Running its recipe begins one
+   *  (`execute`). `act` pauses, resumes, begins again, asks the vendor now, cancels, or says yes to saving exactly what the
+   *  review showed. */
+  'imports.list': RpcMethodSpec<import('../imports.js').ImportListRequest, { imports: import('../imports.js').ImportView[] }>;
+  'imports.act': RpcMethodSpec<import('../imports.js').ImportAct, { import: import('../imports.js').ImportView }>;
   'goals.get': RpcMethodSpec<{ goal_id: string }, { page: import('../goals.js').GoalPage }>;
   'goals.trail': RpcMethodSpec<{ goal_id: string; before: string }, { trail: import('../goals.js').GoalEntry[] }>;
   'goals.choices': RpcMethodSpec<Record<string, never>, import('../goals.js').GoalChoices>;
   'goals.try_number': RpcMethodSpec<{ number: import('../goals.js').GoalNumber; target_on: string }, { reading: import('../goals.js').GoalReading }>;
   'goals.save': RpcMethodSpec<{ goal_id: string; revision: number | null; draft: import('../goals.js').GoalDraft; value?: number },
     { goal: import('../goals.js').Goal }>;
-  'goals.start': RpcMethodSpec<{ goal_id: string; revision: number; value?: number }, { goal: import('../goals.js').Goal }>;
+  'goals.start': RpcMethodSpec<{ goal_id: string; revision: number; value?: number; count_from?: string }, { goal: import('../goals.js').Goal }>;
   'goals.end': RpcMethodSpec<{ goal_id: string; revision: number }, { goal: import('../goals.js').Goal }>;
   'goals.delete': RpcMethodSpec<{ goal_id: string }, { deleted: boolean }>;
   'goals.answer': RpcMethodSpec<{ goal_id: string; value: number }, { page: import('../goals.js').GoalPage }>;
@@ -8347,7 +8358,8 @@ export type ServerRpcRegistry = {
   'triggers.list': RpcMethodSpec<void, { triggers: EventTrigger[] }>;
   'triggers.create': RpcMethodSpec<
     {
-      /** View flow only. Recheck the exact upstream run and the link graph before creating the rule. */
+      /** View flow only. Recheck the exact upstream run and the link graph before creating the rule. On a mail fact
+       *  (D-444) there is no run to check: it is the automation in whose flow the start is drawn. */
       after_dish_id?: string;
       recipe_id: string;
       publisher_id: string;
@@ -8365,6 +8377,8 @@ export type ServerRpcRegistry = {
        *  trigger is narrowed to, each compared exactly (`{ "record.origin":
        *  "mail_attachment" }`), as a recipe's own `filter` is. */
       filter?: Record<string, string | number | boolean>;
+      /** D-427 §3.5 — the recipe's file setting the arriving file fills in, on the pattern of a file's arrival only. */
+      fills?: string;
       /** D-319 — the dish this trigger belongs to; it runs with the dish's
        *  settings. Absent ⇒ the recipe's main dish, made (on, with
        *  `config_overlay`) when the recipe has none. */
@@ -8393,6 +8407,8 @@ export type ServerRpcRegistry = {
        *  recipe's own trigger belongs to the dish it was made for. */
       dish_id?: string;
       watch_interval_ms?: number | null;
+      /** D-444 — on a mail fact: every automation in whose flow it is drawn, in place of those kept so far. */
+      after_dish_ids?: string[];
     },
     { trigger: EventTrigger }
   >;
@@ -8990,12 +9006,15 @@ export type ServerRpcRegistry = {
   // standing pre-approval its ask offers (`hold.always_allow`, "Always
   // allow for this scheduled prompt"): its trigger's later runs make
   // that write without asking. Refused where the ask offers none.
+  // `card_plan_ids` (D-433) — the answer is for every line named, as the card
+  // showed them: those of `plan_id`'s card still open, in the card's order.
+  // Without it, a card's line is answered alone. Sent only for a plan with `hold.card`.
   'chat.plan.approve': RpcMethodSpec<
-    { plan_id: string; edited_args?: Record<string, unknown>; always_allow?: boolean },
+    { plan_id: string; edited_args?: Record<string, unknown>; always_allow?: boolean; card_plan_ids?: readonly string[] },
     { plan: ChatPlanProposal }
   >;
   'chat.plan.cancel': RpcMethodSpec<
-    { plan_id: string },
+    { plan_id: string; card_plan_ids?: readonly string[] },
     { plan: ChatPlanProposal }
   >;
   'chat.plan.request_revision': RpcMethodSpec<
@@ -10183,6 +10202,12 @@ export type ServerRpcRegistry = {
     import('../release-update.js').UpdateOperationClosureResponse
   >;
 
+  /** D-446 — what this owner should look at after an update. */
+  'update.points': RpcMethodSpec<void, import('../after-update.js').AfterUpdateList>;
+
+  /** D-446 — the owner has done one of them, or takes that back. Answers with the list as it is then. */
+  'update.point_done': RpcMethodSpec<{ id: string; done: boolean }, import('../after-update.js').AfterUpdateList>;
+
   // ── cli reachability grid (D-182 §7.2) ──────────────────────────
   //
   // Owner-only, reserved out of MCP (`cli.reachability.` in
@@ -10974,6 +10999,8 @@ export const SERVER_RPC_METHODS = [
   'automation.rehearsal.prepare', 'automation.rehearsal.activate', 'automation.rehearsal.delete',
   'automation.trace.search', 'automation.trace.start', 'automation.trace.get', 'automation.trace.clear',
   'automation.deal_pauses.list', 'automation.deal_pauses.start', 'automation.deal_pauses.resume',
+  // D-437 — the owner's long imports. `imports.` is MCP-reserved.
+  'imports.list', 'imports.act',
   // D-419 slice 1 — the owner's goals. `goals.` is MCP-reserved.
   'goals.list', 'goals.opportunities', 'goals.get', 'goals.trail', 'goals.choices', 'goals.try_number', 'goals.save', 'goals.start', 'goals.end',
   'goals.delete', 'goals.answer', 'goals.pause', 'goals.go_on', 'goals.tell', 'goals.remove_result', 'goals.keep_automation',
@@ -11114,6 +11141,7 @@ export const SERVER_RPC_METHODS = [
   'notification.submitAnswer',
   // D-335 slice Z — the secret a browser step waits for, given from its ask's card. Local-UI only.
   'notification.giveSecret',
+  'notification.askHiddenValues',
   // D-145 PA10 follow-on — Settings → Packs install rpc.
   // Per-pair only; namespace excluded from MCP catalog by ratchet
   // (`packs.` in MCP_RESERVED_RPC_PREFIXES) so MCP-channel agents
@@ -11908,6 +11936,8 @@ export const SERVER_RPC_METHODS = [
   'update.rollback',
   'update.operation_status',
   'update.operation_close',
+  'update.points',
+  'update.point_done',
   // D-182 §7.2 — cli reachability grid rpc. Reserved local-UI / owner only —
   // `cli.reachability.` is in `MCP_RESERVED_RPC_PREFIXES` (the MCP ratchet
   // asserts the prefix stays reserved).

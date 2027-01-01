@@ -30,6 +30,7 @@ import {
   type BridgeErrorCode,
   type BridgeFormData,
   type BridgeFormObservation,
+  type BridgeFormGuard,
   type BridgeFormControls,
   type BridgeMediaTranscript,
   type BridgeProtectedKind,
@@ -256,7 +257,9 @@ export interface PageInteractionWorld {
     waitMs?: number | null;
     linked?: boolean;
   }, dispatch: () => PageFieldAnswer | Promise<PageFieldAnswer>) => Promise<PageFieldAnswer>;
-  recuedObserveFormSubmission?: (form: HTMLFormElement, success: 'sent' | 'submitted') => () => PageFormReceipt | undefined;
+  recuedFormAttempts?: WeakMap<HTMLFormElement, string>;
+  recuedFormRefusal?: (target: Element, guard?: BridgeFormGuard) => string | undefined;
+  recuedObserveFormSubmission?: (form: HTMLFormElement, success: 'sent' | 'submitted', guard?: BridgeFormGuard) => () => PageFormReceipt | undefined;
   recuedFormOutcomes?: { next: number; pending: Map<number, { outcome: () => FormSubmissionOutcome | null; release: () => void }> };
   recuedValidation?: {
     observe(root: Node): void;
@@ -294,7 +297,8 @@ export type PageInspectAnswer =
   | { waiting: { url: string; title: string } }
   | { outputs: { url: string; title: string; html: string; truncated: boolean; loading?: boolean; selector_matches?: number; selected_index?: number;
       structure_complete?: boolean; structure_root?: string; structure_scoped?: boolean; document_response_status?: number } }
-  | { outputs: { url: string; title: string; form_data: BridgeFormData; form_controls: BridgeFormControls; control_name?: string } }
+  | { outputs: { url: string; title: string; form_data: BridgeFormData; form_controls: BridgeFormControls; control_name?: string;
+      only_hidden_inputs_omitted?: true } }
   | { form_scope: 'ambiguous' | 'unavailable' }
   | { outputs: { url: string; title: string; transcript: BridgeMediaTranscript } }
   | { transcript_scope: 'ambiguous' | 'unavailable' }
@@ -5400,7 +5404,7 @@ export const inspectPage = (
     }
     return inModal;
   };
-  const captureFormData = (controls: ArrayLike<Element>): BridgeFormData => {
+  const captureFormData = (controls: ArrayLike<Element>, inventory?: BridgeFormControls) => {
     // Constructing FormData on the live form dispatches a bubbling event that
     // can run page code and change the entries. Mirror only native live state
     // into a detached document with no page handlers or custom elements.
@@ -5408,6 +5412,7 @@ export const inspectPage = (
     const mirror = snapshot.createElement('form');
     const copies = snapshot.createDocumentFragment();
     const limit = 256;
+    const hiddenNames = new Set<string>();
     let complete = controls.length <= limit;
     let optionBudget = limit;
     for (let index = 0; index < Math.min(controls.length, limit); index++) {
@@ -5416,7 +5421,14 @@ export const inspectPage = (
       if (!field.matches('input, select, textarea')) { complete = false; continue; }
       if (!field.name || field.localName === 'input' && /^(?:button|image|reset|submit)$/.test(field.type)) continue;
       if (field.localName === 'input' && /^(?:checkbox|radio)$/.test(field.type) && !(field as HTMLInputElement).checked) continue;
-      if (!readableScopedElement(field) || field.name.length > limits.max_value_chars) { complete = false; continue; }
+      if (field.name.length > limits.max_value_chars) { complete = false; continue; }
+      if (field.localName === 'input' && field.type === 'hidden') {
+        // Never read its value. Compare scalar names because FormData replaces
+        // unpaired surrogates, and keep the ordinary full-form read incomplete.
+        hiddenNames.add(field.name.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'));
+        continue;
+      }
+      if (!readableScopedElement(field)) { complete = false; continue; }
 
       let copy: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
       if (field.localName === 'select') {
@@ -5482,7 +5494,11 @@ export const inspectPage = (
       if (entries.length >= limit || chars > limits.max_chars) { complete = false; break; }
       entries.push(entry);
     }
-    return { entries, complete };
+    const hiddenOnly = hiddenNames.size > 0 && complete && inventory?.complete
+      && !inventory.items.some(item => hiddenNames.has(item.name.replace(/[\uD800-\uDFFF]/gu, '\uFFFD')))
+      && !entries.some(entry => hiddenNames.has(entry.name));
+    return { form_data: { entries, complete: complete && !hiddenNames.size },
+      ...(hiddenOnly ? { only_hidden_inputs_omitted: true as const } : {}) };
   };
 
   const inventoryFormControls = (controls: HTMLFormControlsCollection): BridgeFormControls => {
@@ -5521,8 +5537,9 @@ export const inspectPage = (
     const name = root === owner ? null : root.getAttribute('name');
     // FormData keys use scalar strings, which replace any unpaired surrogates.
     const controlName = name && name.length <= limits.max_value_chars ? name.replace(/[\uD800-\uDFFF]/gu, '\uFFFD') : undefined;
-    return { outputs: { url: location.href, title: document.title, form_data: captureFormData(controls),
-      form_controls: inventoryFormControls(controls),
+    const inventory = inventoryFormControls(controls);
+    return { outputs: { url: location.href, title: document.title, ...captureFormData(controls, inventory),
+      form_controls: inventory,
       ...(controlName ? { control_name: controlName } : {}) } };
   }
 
@@ -8141,7 +8158,7 @@ export const inspectPage = (
         if (showSubmission) {
           // This preview covers only the observed control. A scoped form read
           // can also return contributions from other controls of the same name.
-          const capture = captureFormData([field]);
+          const capture = captureFormData([field]).form_data;
           const values = JSON.stringify(capture.entries.map(entry => entry.value));
           if (capture.complete && values.length <= limits.max_value_chars) text += attribute('data-recued-native-form-entries', values);
         }
@@ -10323,7 +10340,21 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
   if (inertOf(element)) return { inert: true };
   // The action preflight prepares the same bounded observer for pointer and
   // keyboard activation. Its listeners live only around the dispatched action.
-  world.recuedObserveFormSubmission = (form, success) => {
+  // Resolve again at activation, including labels and external submitters.
+  // Never put a marker in the page or compare user-entered field values.
+  world.recuedFormRefusal = (target, guard) => {
+    if (!guard?.blocked.length) return;
+    const native = target.closest('button, input, select, textarea, label');
+    const control = (native?.localName === 'label' ? (native as HTMLLabelElement).control : native) as HTMLInputElement | null;
+    const form = control?.form ?? target.closest('form');
+    if (!form) return;
+    const realm = form.ownerDocument.defaultView as (Window & PageInteractionWorld) | null;
+    const previous = realm?.recuedFormAttempts?.get(form);
+    if (previous && guard.blocked.includes(previous)) {
+      return 'This form already had an unverified submission in this turn. The action was not sent. Do not resubmit. Verify the result without writing.';
+    }
+  };
+  world.recuedObserveFormSubmission = (form, success, guard) => {
     const doc = form.ownerDocument;
     const view = doc.defaultView;
     if (!view) return () => undefined;
@@ -10425,6 +10456,10 @@ export const describePageElement = (target: PageInspectScope, expectedUrl?: stri
       // A later handler can still set the flag on the finished submit event.
       rememberCompleted();
       if (event.type === 'submit') {
+        if (guard) {
+          const realm = view as Window & PageInteractionWorld;
+          (realm.recuedFormAttempts ??= new WeakMap()).set(form, guard.attempt);
+        }
         submission = event as SubmitEvent;
         if (++observation.submit_events === 1) requiredControls();
         const ancestor = form.closest<HTMLDialogElement>('dialog');
@@ -11210,7 +11245,7 @@ export const formDataOutcome = (
   options: { pattern?: string; blockedMessage: string },
 ): ActionExecutorOutcome => {
   const outcome = pageReadOutcome(answer, document, options, { url: 'string', title: 'string', form_data: 'object' },
-    { control_name: 'string', form_controls: 'object' });
+    { control_name: 'string', form_controls: 'object', only_hidden_inputs_omitted: 'boolean' });
   if (outcome.status === 'ok' && (!isBridgeFormData(outcome.outputs?.form_data)
     || outcome.outputs?.form_controls !== undefined && !isBridgeFormControls(outcome.outputs.form_controls))) {
     return { status: 'error', error: { code: 'unknown', message: 'bridge: invalid form data evidence' } };

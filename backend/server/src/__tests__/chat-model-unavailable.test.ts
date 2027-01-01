@@ -11,9 +11,9 @@
  *  actually builds, not one shaped here. */
 import { describe, expect, it } from 'vitest';
 import { renderTransparencyTemplate, type IngredientManifest, type WebChatTab, type TransparencyEvent } from '@recued/contracts';
-import { classifyProviderError, createAnthropicAdapter, createOpenAIAdapter, createQuotaTracker, executeLLM } from '@recued/llm';
+import { classifyProviderError, createAnthropicAdapter, createOpenAIAdapter, createQuotaTracker, executeLLM, resetEndpointCapabilities } from '@recued/llm';
 import type { LLMAdapter, LLMConfig } from '@recued/llm';
-import { modelUnavailableMessage, OUTPUT_LIMIT_NO_ANSWER_MESSAGE, runChatTurn } from '../chat-turn-executor.js';
+import { failedReplyMessage, modelUnavailableMessage, OUTPUT_LIMIT_NO_ANSWER_MESSAGE, runChatTurn } from '../chat-turn-executor.js';
 
 const baseInput = {
   session_id: 'retired-model',
@@ -92,15 +92,21 @@ describe('a chat whose model its provider does not have', () => {
       .toMatch(/^Google does not have the model "gemini-2\.5-flash" \(the free pool's "gemini-flash"\)\./);
   });
 
-  it('says a model that spent its whole allowance before answering did that, and where its thinking is set', async () => {
-    // As OpenAI's reasoning models end such a reply, through the real OpenAI adapter.
+  it.each(['default', 'off'] as const)('gives actionable output-limit advice with thinking set to %s', async thinking => {
+    // The provider can report reasoning tokens even after Recued requested thinking off.
+    resetEndpointCapabilities();
     const realFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({
-      model: 'gpt-6-luna', choices: [{ message: { content: '' }, finish_reason: 'length' }],
-      usage: { prompt_tokens: 900, completion_tokens: 4000, total_tokens: 4900, completion_tokens_details: { reasoning_tokens: 4000 } },
-    }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+    const efforts: unknown[] = [];
+    globalThis.fetch = async (_url, init) => {
+      efforts.push(JSON.parse(String(init?.body)).reasoning_effort);
+      return new Response(JSON.stringify({
+        model: 'gpt-6-luna', choices: [{ message: { content: '' }, finish_reason: 'length' }],
+        usage: { prompt_tokens: 900, completion_tokens: 4000, total_tokens: 4900, completion_tokens_details: { reasoning_tokens: 4000 } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
     try {
-      const config: LLMConfig = { slot_1: { provider: 'openai', model: 'gpt-6-luna', api_key: 'k' } };
+      const config: LLMConfig = { slot_1: { provider: 'openai', model: 'gpt-6-luna', api_key: 'k',
+        ...(thinking === 'off' ? { thinking } : {}) } };
       const noTabs = async (): Promise<Set<WebChatTab>> => new Set();
       const quota = createQuotaTracker();
       const events: Array<{ kind?: unknown; reason?: unknown }> = [];
@@ -116,15 +122,21 @@ describe('a chat whose model its provider does not have', () => {
         now: () => 1_000,
       } as never);
       expect(result.assistant_content).toBe(OUTPUT_LIMIT_NO_ANSWER_MESSAGE);
-      expect(result.assistant_content).toContain('turn its thinking off in Settings → AI / Models');
+      expect(result.assistant_content).toContain('try another model in Settings → AI / Models');
+      expect(result.assistant_content).not.toMatch(/thinking/i);
       expect(events).toContainEqual(expect.objectContaining({ kind: 'engine.decoder_unavailable', reason: 'output_limit' }));
-      // The provider billed those tokens; they count against the slot's day like an answer's. 2026-12-19 (D-344 room to
-      //   think): asked once more with room, and 2026-12-25 a last time with thinking off, which this provider spends the
-      //   same way, so three calls' worth.
-      expect(quota.tokensToday('slot_1')).toBe(14_700);
+      // The last fallback asks for thinking off only if it wasn't already off.
+      expect(efforts).toEqual(thinking === 'off' ? ['none', 'none'] : [undefined, undefined, 'none']);
+      expect(quota.tokensToday('slot_1')).toBe(4_900 * efforts.length);
     } finally {
       globalThis.fetch = realFetch;
+      resetEndpointCapabilities();
     }
+  });
+
+  it('keeps the warning to check earlier changes when the model runs out of room after tools ran', () => {
+    const message = failedReplyMessage({ detail: '', decoder_reason: 'output_limit' }, 'changed');
+    expect(message).toContain('check their results before trying again');
   });
 
   it('reports a textless Anthropic refusal once, in the reply and the live notice', async () => {

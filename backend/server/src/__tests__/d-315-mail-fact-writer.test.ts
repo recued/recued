@@ -274,6 +274,30 @@ describe('reading an email again (ruling 13)', () => {
     expect(events).toEqual([expect.objectContaining({ record: expect.objectContaining({ starts_at: '2026-09-28T21:00:00+01:00' }) })]);
   });
 
+  it('puts right a refusal that an older reader took for a yes', () => {
+    const answers: MailTemplateDefinition = {
+      name: 'Approvals', type: 'reservation',
+      entrance: { conditions: [{ field: 'from', op: 'domain_is', value: 'approvals.example' }], variables: ['confirmation_code'] },
+      rules: [
+        { target: { variable: 'kind' }, source: 'body', find: { kind: 'constant', value: 'event' } },
+        { target: { variable: 'confirmation_code' }, source: 'body', find: { kind: 'after_label', label: 'Request:' } },
+        { target: { variable: 'state' }, source: 'body', find: { kind: 'keyword_map', cases: [{ contains: 'Approved', value: 'confirmed' }, { contains: 'Not approved', value: 'cancelled' }] } },
+      ],
+      html: false, ai: { enabled: false },
+    };
+    const template = store.createTemplate({ definition: answers, origin: { kind: 'owner' } });
+    const refusal = email({ from_address: 'no-reply@approvals.example', from_name: 'Approvals', subject: 'A decision', body_text: 'Request: R-1\nStatus: Not approved\n' });
+    writer.write(input('mail:1', { email: refusal, may_trigger: false }));
+    const read = store.factRecordsForEmail(ref('mail:1'))[0]!;
+    store.updateFact({
+      ...read,
+      variables: { ...read.variables, state: 'confirmed' },
+      source_hash: factSourceHash('content-of-mail:1', template, getMailFactBuiltinType('reservation')!, false, 3),
+    });
+    writer.write(input('mail:1', { email: refusal, may_trigger: false, force: true, backfill_template: template.template_id }));
+    expect(store.factRecordsForEmail(ref('mail:1'))[0]?.variables.state).toBe('cancelled');
+  });
+
   it('skips an email it read already with the same content: a restart re-lists it', () => {
     store.createTemplate({ definition: upsTemplate(), origin: { kind: 'owner' } });
     writer.write(input('mail:1'));

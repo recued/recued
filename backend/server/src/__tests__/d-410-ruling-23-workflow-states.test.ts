@@ -497,6 +497,50 @@ describe('D-410 ruling 23, step 23c — the checks', () => {
     expect(states.stalled().map((w) => w.stall.reason)).toEqual(['refused_by_owner']);
   });
 
+  it('what a colleague\'s answer started is over once it went through; a refusal or a failure still says so', async () => {
+    const { workflows } = store();
+    let now = 1_000 * HOUR;
+    const states = createWorkflowStates({ workflows, now: () => now, records: {
+      mailFacts: { read: () => ({ title: 'Answer', closed: false }) },
+      mailFactThings: { getThing: () => ({ variables: {} }), getCustomType: (id) => (id === 'custom_answer' ? { states: [] } : null) },
+    } });
+    const started = (id: string, type = 'custom_answer') => {
+      const wf = workflows.recordWorkflow({ container: 'dish:dsh_order', record: { kind: 'mail_fact', type, id }, at: now });
+      const join = (chain_id: string) => workflows.join({ chain_id, workflow_id: wf.workflow_id, branch_id: chain_id, at: now });
+      return { join, now: () => workflows.get(wf.workflow_id)! };
+    };
+    const answer = started('OR-1');
+    answer.join('order-1');
+    expect(answer.now().state).toBe('moving');
+    await states.knotEnded('order-1', 'done');
+    expect(answer.now()).toMatchObject({ state: 'ended', end: { by: 'knots', at: now } });
+    // The next email about it starts a new branch, and a refusal there is not passed over.
+    now += HOUR;
+    answer.join('order-1b');
+    expect(answer.now().state).toBe('moving');
+    await states.knotEnded('order-1b', 'refused_by_owner');
+    expect(answer.now()).toMatchObject({ state: 'stalled', stall: { reason: 'refused_by_owner' } });
+    const failed = started('OR-2');
+    failed.join('order-2');
+    await states.knotEnded('order-2', 'failed');
+    expect(states.stalled().map(({ stall }) => stall.reason)).toEqual(['refused_by_owner', 'failed']);
+    // A lead has a state, so it stays open as any record does.
+    const lead = started('L-1', 'lead');
+    lead.join('lead-1');
+    await states.knotEnded('lead-1', 'done');
+    expect(lead.now().state).toBe('stalled');
+    // One kept as stalled before this rule ends as the sweep comes by; the lead and the two that went wrong stay.
+    const before = started('OR-3');
+    before.join('order-3');
+    await states.knotEnded('order-3', 'done');
+    workflows.setState(before.now().workflow_id, { state: 'stalled', at: now, stall: { at: now, reason: 'done', chain_id: 'order-3' } });
+    now += 25 * HOUR;
+    expect(states.stalled()).toHaveLength(4);
+    await states.sweep();
+    expect(before.now().state).toBe('ended');
+    expect(states.stalled().map(({ record }) => (record as { id: string }).id).sort()).toEqual(['L-1', 'OR-1', 'OR-2']);
+  });
+
   it('the sweep ends a stalled workflow whose record ended with no event seen; Close refuses one not stalled', async () => {
     const { workflows, work } = store();
     work.writeTask({ id: 'b-1', source_id: 'recued.task', title: 'Rent', done: false } as never);
@@ -749,6 +793,17 @@ describe('D-410 ruling 23, step 23c — each kind\'s final states', () => {
     expect(reads({ title: 'Lamp', closed: false, record: { kind: 'task', id: 't' } })).toEqual({ status: 'final', state: 'done', title: 'Lamp' });
     expect(reads({ title: 'Lamp', closed: false, record: null })).toEqual({ status: 'open', title: 'Lamp' });
     expect(reads(null)).toEqual({ status: 'gone' });
+  });
+
+  it('an email of a kind the owner made with no states never says it is over; with states, or built in, it may', () => {
+    const states: Record<string, string[]> = { custom_answer: [], custom_repair: ['received', 'repaired'] };
+    const reads = (type: string) => readWorkflowRecord({
+      mailFacts: { read: () => ({ title: 'Answer', closed: false }) },
+      mailFactThings: { getThing: () => ({ variables: {} }), getCustomType: (id) => (id in states ? { states: states[id]! } : null) },
+    }, { kind: 'mail_fact', type, id: 'th-1' });
+    expect(reads('custom_answer')).toEqual({ status: 'open', title: 'Answer', one_off: true });
+    expect(reads('custom_repair')).toEqual({ status: 'open', title: 'Answer' });
+    expect(reads('lead')).toEqual({ status: 'open', title: 'Answer' });
   });
 });
 

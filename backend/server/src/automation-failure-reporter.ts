@@ -40,15 +40,19 @@
  *  Spec: D-268. */
 
 import {
+  automationOfReactiveRun,
   classifyAutomationFailure,
   deriveRunYield,
   runFilesUnsaved,
   runYieldIsTotalRefusal,
   type AutomationFailureBasis,
   type RunNeed,
+  type ImportShortfall,
+  type RecipeErrorCode,
 } from '@recued/contracts';
 import type { NotificationBlock, NotificationMessage } from '@recued/notification';
-import type { ExecuteResponse } from './types.js';
+import { presentAutomationFailure } from './automation-failure.js';
+import { executeResponseAuditRunId, type ExecuteRequest, type ExecuteResponse } from './types.js';
 
 /** A continue-on-error loop still completes when every send was paused.
  *  Only an exact, all-paused tally is a skip for the automation's breaker. */
@@ -116,7 +120,7 @@ export const carryOnLink = (run_id: string): string => `#chat/carry-on/${encodeU
 /** D-402 slice E4b — what a hand-off's notice offers: its run carried on in Chat, the owner's
  *  ruling (2026-11-17). Its link holds once the automation has stopped too, since re-arming it
  *  without the way the page now needs would only hand off again. */
-const handOffFix = (code: string | undefined, run_id: string | undefined): AutomationFix | undefined =>
+export const handOffFix = (code: string | undefined, run_id: string | undefined): AutomationFix | undefined =>
   code === 'RECIPE_HAND_OFF' && run_id !== undefined && run_id !== ''
     ? { text: 'Open it to carry on in Chat.', link_url: carryOnLink(run_id), stopped_too: true }
     : undefined;
@@ -152,7 +156,7 @@ export const automationNameOf = (
 /** The one-line reason, trimmed so a phone notification stays readable. A long
  *  provider message is a document and belongs behind the link. */
 const REASON_MAX = 240;
-const trimReason = (message: string): string => {
+export const trimReason = (message: string): string => {
   const flat = message.replace(/\s+/g, ' ').trim();
   if (flat.length <= REASON_MAX) return flat;
   return `${flat.slice(0, REASON_MAX - 1)}…`;
@@ -217,6 +221,7 @@ export const describeAutomationFailureNotice = (input: {
   /** What the run needed and where to fix it (`automationFixFor`), when it named one; for a
    *  hand-off, its run carried on in Chat. */
   readonly fix?: AutomationFix | undefined;
+  readonly already_off?: boolean | undefined;
 }): NotificationMessage => {
   const label = unitLabel(input.unit);
   const reason = trimReason(input.reason);
@@ -236,7 +241,7 @@ export const describeAutomationFailureNotice = (input: {
   }
   return {
     title: `${label} failed`,
-    text: `${reason} ${fix}Recued will stop this automation if it fails ${input.threshold} times.`,
+    text: `${reason} ${fix}${input.already_off === true ? '' : `Recued will stop this automation if it fails ${input.threshold} times.`}`.trim(),
     link_url: input.fix?.link_url ?? automationRuleLink(input.unit),
   };
 };
@@ -262,12 +267,70 @@ export const describeFilesUnsavedNotice = (input: {
   readonly unit: AutomationUnitRef;
   readonly unsaved: number;
   readonly run_id?: string | undefined;
+  readonly already_off?: boolean;
 }): NotificationMessage => ({
   title: `${unitLabel(input.unit)} did not save every file`,
   text: `${input.unsaved === 1 ? 'One file' : `${input.unsaved} files`} could not be saved. `
-    + 'The run says which and why. The automation keeps running.',
+    + `The run says which and why.${input.already_off === true ? '' : ' The automation keeps running.'}`,
   link_url: input.run_id !== undefined && input.run_id !== '' ? runLogLink(input.run_id) : automationRuleLink(input.unit),
 });
+
+/** D-427 §3.5 — the notice for a run that was handed a file and imported less than all of it. No failure, as an import
+ *  records what it can. One per run: the next file is another. It says it all here: the run's page shows a run that worked. */
+export const describeFileShortfallNotice = ({ unit, filename, shortfall: { rows, not_recorded, unreadable, columns_missing }, still_on }: {
+  readonly unit: AutomationUnitRef;
+  readonly filename: unknown;
+  readonly shortfall: ImportShortfall;
+  readonly still_on: boolean;
+}): NotificationMessage => ({
+  title: `${unitLabel(unit)} did not take in all of a file`,
+  text: (typeof filename === 'string' && filename !== '' ? `“${trimReason(filename)}”: ` : '') + trimReason([
+    not_recorded === 0 ? '' : not_recorded === rows ? 'None of its lines was recorded.'
+      : `${not_recorded} of its ${rows} lines ${not_recorded === 1 ? 'was' : 'were'} not recorded.`,
+    unreadable > 0 ? `${unreadable === 1 ? 'One value' : `${unreadable} values`} in it could not be read, and stayed empty.` : '',
+    columns_missing.length > 0 ? `It has no column named ${columns_missing.map((name) => `“${name}”`).join(' or ')}${
+      not_recorded < rows ? `, so ${columns_missing.length === 1 ? 'that value is' : 'those values are'} missing in what was recorded` : ''}.` : '',
+  ].filter((part) => part !== '').join(' ')) + (still_on ? ' The automation keeps running.' : ''),
+  link_url: automationRuleLink(unit),
+});
+
+/** What D-268 stops an automation for at once though it may be this one file: damaged, too big, refused where it goes, or
+ *  written another way than the settings say. */
+const MAY_BE_THE_FILE: ReadonlySet<string | undefined> = new Set<RecipeErrorCode>([
+  'BAD_INPUT', 'TRANSFORM_ERROR', 'TRANSFORM_INVALID_INPUT', 'INGREDIENT_OUTPUT_VALIDATION_FAILED', 'VALUE_TOO_LARGE',
+  'CONTEXT_SIZE_EXCEEDED', 'CLI_TOOL_FAILED', 'AI_MODEL_REFUSED', 'MAIL_SEND_ATTACHMENT_UNRESOLVABLE', 'MAIL_SEND_MESSAGE_REFUSED',
+]);
+
+/** D-427 §3.5, ruled 2026-12-29 — whether a run failed over the arriving file it was handed. The next has another, so it is
+ *  not counted and the start stays on; the owner hears of each, a recipe's own refusal included. `undefined`: every file
+ *  would meet it until the owner acts (a sign-in, a program, a setting), or it is a hand-off, whose notice goes on in Chat. */
+export const failedOverItsFile = (code: string | undefined, total_refusal: boolean): 'not_a_failure' | 'continue' | undefined => {
+  const judged = classifyAutomationFailure({ code, total_refusal });
+  if (judged.kind === 'not_a_failure') return 'not_a_failure';
+  return code !== 'RECIPE_HAND_OFF' && (judged.stop === 'breaker' || judged.basis === 'unclassified' || MAY_BE_THE_FILE.has(code))
+    ? 'continue' : undefined;
+};
+
+/** A file that was not taken in, and the run it was handed to: none when it could not be used at all. */
+export interface FileNotTaken { readonly filename: unknown; readonly reason: string; readonly run_id?: string | undefined }
+
+/** The notice for one of them, or for several that came close together: the first's reason and run stand for all. */
+export const describeFilesNotTakenNotice = (unit: AutomationUnitRef, files: readonly FileNotTaken[], still_on: boolean): NotificationMessage => {
+  const [{ reason, run_id }] = files as [FileNotTaken];
+  const names = files.slice(0, 3).map(({ filename }) => (typeof filename === 'string' && filename !== '' ? `“${trimReason(filename)}”` : 'A file')).join(', ');
+  const which = files.length > 1 ? `${names}${files.length > 3 ? ` and ${files.length - 3} more` : ''}. About the first: `
+    : reason.startsWith(names) ? '' : `${names}: `;
+  return {
+    // Not "take in": it may have, and failed or been stopped at a later step.
+    title: `${unitLabel(unit)} did not finish with ${files.length > 1 ? `${files.length} files` : 'a file'}`,
+    text: `${which}${trimReason(reason)}${still_on ? ' The automation keeps running.' : ''}`,
+    link_url: run_id !== undefined ? runLogLink(run_id) : automationRuleLink(unit),
+  };
+};
+
+/** Why the end of a run changes nothing of its automation: Recued had turned it off over failures, which the owner was told,
+ *  or `otherwise`: they turned it off, or gave it something else to run, or it runs once. */
+export type AlreadyOff = 'over_failures' | 'otherwise';
 
 /** Decide what a just-failed unattended run means. Pure.
  *
@@ -294,6 +357,8 @@ export const decideAutomationFailure = (input: {
   /** D-402 slice E4b — the failing run's id (`ServerExecuteResponse.run_id`, or a thrown failure's),
    *  so a hand-off's notice can carry that run on in Chat. */
   readonly run_id?: string | undefined;
+  /** Amendment 4 — nothing is left to stop, and the caller counts nothing. `otherwise`, the owner still hears of this run. */
+  readonly already_off?: AlreadyOff | undefined;
 }): AutomationFailureReport => {
   const disposition = classifyAutomationFailure({
     code: input.code,
@@ -306,13 +371,14 @@ export const decideAutomationFailure = (input: {
       not_a_failure: true,
     };
   }
+  const off = input.already_off;
   const consecutive_failures = input.prior_consecutive_failures + 1;
-  const disarm = disposition.stop === 'first_failure'
-    || consecutive_failures >= input.threshold;
+  const disarm = off === undefined && (disposition.stop === 'first_failure'
+    || consecutive_failures >= input.threshold);
   // One per episode: the first failure after a success opens it, the disarm
   // closes it. A `first_failure` disposition is both at once and must send ONE
   // notice — the stopped one, which is the more informative of the two.
-  const notify = disarm || consecutive_failures === 1;
+  const notify = off === undefined ? disarm || consecutive_failures === 1 : off === 'otherwise';
   return {
     consecutive_failures,
     disarm,
@@ -327,10 +393,84 @@ export const decideAutomationFailure = (input: {
           stopped: disarm,
           threshold: input.threshold,
           fix: handOffFix(input.code, input.run_id) ?? automationFixFor(input.needs),
+          already_off: off !== undefined,
         }),
       }
       : {}),
   };
+};
+
+/** Amendment 4 (2026-12-29) — the automation that started a run by itself, by the name its starter puts on the source. None
+ *  for a recipe which such a run calls (its caller has gone on or failed by then), nor for an AI automation's run, a goal's
+ *  or a scheduled question's, which keep their own books. */
+export const automationThatStarted = (
+  { recipe_id, execution_source: source }: Pick<ExecuteRequest, 'recipe_id' | 'execution_source'>,
+): Pick<AutomationUnitRef, 'kind' | 'id'> | undefined => {
+  if (source === undefined || recipe_id === undefined || (source as { source_recipe?: string }).source_recipe !== recipe_id) return undefined;
+  if (source.channel === 'schedule') return source.schedule_id === undefined ? undefined : { kind: 'schedule', id: source.schedule_id };
+  const started = automationOfReactiveRun(source);
+  if (started === undefined) return undefined;
+  return 'trigger_id' in started ? { kind: 'trigger', id: started.trigger_id } : { kind: 'auto_run', id: started.dish_id };
+};
+
+/** Amendment 5 (2026-12-29) — whether a run was stopped, by the owner or as the server stops, and did not fail by itself.
+ *  That says nothing of its automation, which stays on: nothing is counted, and nobody is told. */
+export const runWasStopped = ({ success, run_terminated, errors }: Pick<ExecuteResponse, 'success' | 'run_terminated' | 'errors'>): boolean =>
+  !success && (run_terminated === 'killed' || (errors[0] as { code?: string } | undefined)?.code === 'run_killed');
+
+type RunError = { code?: string; message?: string } | undefined;
+/** What is in doubt of a run, if anything is. One that had waited and a restart stopped does not go on then. */
+export const doubtOf = ({ errors }: ExecuteResponse): RunError =>
+  errors.find((error) => (error as RunError)?.code === 'ACTION_DELIVERY_UNCERTAIN') as RunError;
+
+/** What a run that did not succeed says went wrong. One that was stopped seldom says that itself, but may say what is in doubt. */
+export const firstErrorOf = (result: ExecuteResponse): RunError => (runWasStopped(result)
+  ? { code: 'run_killed', message: doubtOf(result)?.message ?? 'The run was stopped before it finished.' } : result.errors[0] as RunError);
+
+/** Amendment 4 — whether a run that had waited came to its end, or was stopped. Not one that waits again, whose mail is paused
+ *  or whose own check found nothing to do. */
+export const waitedRunHasEnded = (result: ExecuteResponse): boolean =>
+  result.awaiting_approval !== true && result.awaiting_peer !== true && result.trigger_skipped !== true
+  && automatedMailSkipReason(result) === undefined;
+
+/** What went wrong in a run that has ended, as `decideAutomationFailure` takes it; `undefined` when nothing did. */
+export const failureOfRun = (result: ExecuteResponse): Pick<Parameters<typeof decideAutomationFailure>[0],
+  'code' | 'reason' | 'needs' | 'run_id'> & { readonly total_refusal: boolean } | undefined => {
+  const total_refusal = result.success && runYieldIsTotalRefusal(deriveRunYield(result.steps));
+  if (result.success && !total_refusal) return undefined;
+  const first = total_refusal ? undefined : firstErrorOf(result);
+  const { userMessage, internalMessage, redacted } = presentAutomationFailure(
+    total_refusal ? 'This run attempted items and every one was refused.' : first?.message ?? 'execution failed');
+  if (redacted) console.error(`[d-268] internal failure of a run that had waited: ${internalMessage}`);
+  return { code: first?.code, total_refusal, reason: userMessage, needs: result.run_needs, run_id: executeResponseAuditRunId(result) };
+};
+
+/** How the owner is told about an automation, with the run it is about where one is known. */
+export type TellOwnerOfAutomation = (notice: NotificationMessage, unit: AutomationUnitRef, run_id?: string) => void;
+
+/** Amendment 4 — what the end of a run that had waited, for the owner's yes or for a peer, means for the schedule or the
+ *  timer that started it: what it would have meant without the wait. The owner is told here; the caller keeps the books. */
+export const settleWaitedRun = (result: ExecuteResponse, { unit, tell, ...books }: {
+  readonly unit: AutomationUnitRef;
+  readonly tell: TellOwnerOfAutomation | undefined;
+} & Pick<Parameters<typeof decideAutomationFailure>[0], 'prior_consecutive_failures' | 'threshold' | 'already_off'>,
+): { readonly consecutive_failures: number; readonly disarm: boolean; readonly error?: string } | undefined => {
+  const say = (notice: NotificationMessage): void => {
+    // Best-effort, as after any other run: the books are kept all the same.
+    try { tell?.(notice, unit, executeResponseAuditRunId(result)); } catch (error) { console.warn('[d-268] could not tell how a run that had waited ended', error); }
+  };
+  const failure = failureOfRun(result);
+  if (failure === undefined) {
+    const unsaved = filesUnsavedOf(result);
+    if (unsaved > 0) {
+      say(describeFilesUnsavedNotice({ unit, unsaved, run_id: executeResponseAuditRunId(result), already_off: books.already_off !== undefined }));
+    }
+    return { consecutive_failures: 0, disarm: false };
+  }
+  const { not_a_failure, notice, consecutive_failures, disarm } = decideAutomationFailure({ unit, ...failure, ...books });
+  if (notice !== undefined) say(notice);
+  // Refused item by item, it completed all the same: its row says nothing of an error, as after any other run.
+  return not_a_failure ? undefined : { consecutive_failures, disarm, ...(failure.total_refusal ? {} : { error: failure.reason }) };
 };
 
 /** Deliver one best-effort notice. Returns false only when the transport itself

@@ -29,7 +29,6 @@
  *  Spec: D-130 § A.3, § Phase 4. */
 
 import {
-  PLATFORM_REFERENCE_BATCH_SIZE,
   SALESFORCE_ACCOUNT_FIELDS,
   SALESFORCE_DEFAULT_RECONCILIATION_CADENCE,
   composePlatformRecordTargetId,
@@ -99,10 +98,8 @@ export class SalesforceAccountReconciler implements VendorReconciler {
   async *listUpdatedSince(
     connection: ConnectionRecord,
     cursor: number,
-    limit: number,
   ): AsyncIterable<SalesforceAccountSlimRecord> {
-    const pageLimit = Math.min(limit, PLATFORM_REFERENCE_BATCH_SIZE);
-    const soql = buildAccountSoql(cursor, pageLimit);
+    const soql = buildAccountSoql(cursor);
     for await (const raw of searchSalesforceObjects(
       connection,
       { soql },
@@ -141,7 +138,7 @@ export class SalesforceAccountReconciler implements VendorReconciler {
  *  The `ORDER BY LastModifiedDate ASC` sort matches the cursor-advance
  *  invariant — the harness records `max(modified_at)` seen so the next
  *  run picks up where this one left off. */
-export const buildAccountSoql = (cursor: number, limit: number): string => {
+export const buildAccountSoql = (cursor: number): string => {
   const fields = SALESFORCE_ACCOUNT_FIELDS.join(', ');
   const baseClauses = [
     `SELECT ${fields}`,
@@ -151,7 +148,6 @@ export const buildAccountSoql = (cursor: number, limit: number): string => {
     baseClauses.push(`WHERE LastModifiedDate >= ${new Date(cursor).toISOString()}`);
   }
   baseClauses.push(`ORDER BY LastModifiedDate ASC`);
-  baseClauses.push(`LIMIT ${limit}`);
   return baseClauses.join(' ');
 };
 

@@ -1,3 +1,4 @@
+import { growthRejections } from './automation-growth.js';
 import { CSV_INSPECT_ARGUMENTS, CSV_RECONCILE_ARGUMENTS, CSV_TRANSFORM_ARGUMENTS, CSV_TRANSFORM_ARGUMENT_VARIANTS } from './csv-toolkit-authoring.js';
 
 /** Explicit schemas can establish static constraints; projected defaults remain hints. */
@@ -18,6 +19,19 @@ export interface KernelArgumentSchema {
 
 /** Only explicit contracts enter validation. Legacy manifest defaults do not. */
 export const typedKernelArguments = (op: string, args: Readonly<Record<string, unknown>> = {}): KernelArgumentSchema | undefined => {
+  if (op === 'core.work-entity.campaign.review') return {
+    type: 'object', additionalProperties: false, required: ['campaign'],
+    properties: { campaign: { type: 'string', description: 'Use list, default or a campaign ID from the shared list.' } },
+  };
+  if (op === 'core.work-entity.campaign.decide') return {
+    type: 'object', additionalProperties: false, required: ['campaign', 'revision', 'id', 'decision'],
+    properties: {
+      campaign: { type: 'string', description: 'Use default or a campaign ID from the shared list.' },
+      revision: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: 'The revision returned with the shared review.' },
+      id: { type: 'string', description: 'The find ID from that review.' },
+      decision: { type: 'string', enum: ['keep', ...Object.keys(growthRejections), 'dismiss'] },
+    },
+  };
   if (op === 'core.webhook.conversation.track') return {
     type: 'object', additionalProperties: false, required: ['event_ref', 'project'],
     properties: {

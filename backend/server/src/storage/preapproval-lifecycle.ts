@@ -10,6 +10,9 @@ const invalidators = new WeakMap<Database.Database, Invalidate>();
 const projecting = new WeakSet<Database.Database>();
 interface IdentityRow extends PreapprovalResourcePin { present: number; qualifying_sequence: number }
 
+/** In the approvals' queue: a run that nobody can tell the end of left its automation off, where it had been on. */
+export const AUTOMATION_LEFT_OFF = 'execution_left_off';
+
 export const initializePreapprovalLifecycle = (db: Database.Database): void => {
   db.exec(`CREATE TABLE IF NOT EXISTS preapproval_resource_identity (
     kind TEXT NOT NULL, key TEXT NOT NULL, incarnation TEXT NOT NULL,

@@ -36,7 +36,8 @@ export interface FormResponseAutomationMatch {
 export interface FormResponseWorkflowTemplateMatch {
   /** The FULL entry, body included: choosing a template clones it. */
   entry: ServerRecipeFullEntry;
-  bundle_key: string;
+  /** The pack it came with; null when it was installed alone. */
+  bundle_key: string | null;
 }
 
 /** `recipe.get`: one recipe WITH its body, or null. */
@@ -145,9 +146,7 @@ export const findFormResponseWorkflowTemplates = async (
   const matches: FormResponseWorkflowTemplateMatch[] = [];
   for (const entry of proven) {
     if (entry === null || !isInstalledFormResponseWorkflowTemplate(entry)) continue;
-    const bundle = entry.recipe.metadata.recipe_bundle;
-    if (bundle === undefined) continue;
-    matches.push({ entry, bundle_key: bundle });
+    matches.push({ entry, bundle_key: entry.recipe.metadata.recipe_bundle ?? null });
   }
   return matches;
 };

@@ -335,6 +335,7 @@ export type OperationPaginationStyle =
   | 'query_token_link'
   | 'offset'
   | 'graphql_relay'
+  | 'last_id'
   | 'single_page';
 export const OPERATION_PAGINATION_STYLES: readonly OperationPaginationStyle[] = [
   'body_cursor',
@@ -344,6 +345,7 @@ export const OPERATION_PAGINATION_STYLES: readonly OperationPaginationStyle[] = 
   'query_token_link',
   'offset',
   'graphql_relay',
+  'last_id',
   'single_page',
 ];
 export const isOperationPaginationStyle = (v: unknown): v is OperationPaginationStyle =>
@@ -503,6 +505,21 @@ export interface GraphqlRelayPaginationSpec {
   end_cursor_field?: string;
 }
 
+/** D-437 §4.7 — a list in the vendor's order of its records' IDs, asked each time for those after the last one. A place in
+ *  it is an ID, so it never expires, a vendor's end to a long list (Shopify's 25,000) is no end to it, and a record changed
+ *  or removed meanwhile moves no other. ⛔ The operation itself must ask for that order. ⛔ Never compare two IDs here: from
+ *  2027 a newer Shopify record can have the lower one, and only Shopify knows which comes after which. */
+export interface LastIdPaginationSpec {
+  style: 'last_id';
+  page_size?: OperationPaginationPageSize;
+  /** Where a record has its ID. */
+  id_from: string;
+  /** What takes the condition: a query or body parameter, or a GraphQL variable. The first page is asked for without it. */
+  after: { placement: OperationPaginationPlacement | 'variable'; param: string; /** With `{id}` in it. */ value: string };
+  /** Saves the empty page that ends the list otherwise. */
+  done_when?: OperationPaginationCondition;
+}
+
 /** D-192 #8g — certify a NON-paginating operation as complete-in-one-call. A
  *  Source list op with no `pagination` honestly mirrors `list_complete:false`
  *  (#8f can't prove a bare first page is the whole set); declaring `single_page`
@@ -526,6 +543,7 @@ export type OperationPaginationSpec =
   | QueryTokenLinkPaginationSpec
   | OffsetPaginationSpec
   | GraphqlRelayPaginationSpec
+  | LastIdPaginationSpec
   | SinglePagePaginationSpec;
 
 /** P0 subset of the D-165 `OperationSpec` (spec § Operations). Carries
@@ -1095,7 +1113,7 @@ export const isApiTransport = (v: unknown): v is ApiTransport =>
  *  query via a reviewed kernel builder selected by THIS declaration — NOT by the
  *  vendor id (so the dialect is decoupled from any one vendor: a 3rd-party CRM whose
  *  search API matches a known dialect declares it and resolves with zero new code).
- *  Two structurally-different dialects ship today:
+ *  The dialects that ship today:
  *    - `'hubspot_search'` — HubSpot CRM Search API v3 shape: `POST …/search` with a
  *      JSON body `{ properties, filterGroups, sorts, limit }` (operator tokens
  *      `EQ`/`CONTAINS_TOKEN`/…). Emitted as connection-api `body.*` wire-key args.
@@ -1105,6 +1123,9 @@ export const isApiTransport = (v: unknown): v is ApiTransport =>
  *      `/persons` / `/organizations` with a bounded set of query params
  *      (`owner_id`, `status`, `updated_since`, cursor, etc.). Emitted as
  *      `query.*` wire-key args.
+ *    - `'zoho_records'` — Zoho CRM's record list, `GET /{module}`: it has to be told
+ *      which fields to return, picks out records by ID only, and sorts by three
+ *      fields. Emitted as `query.fields` / `query.ids` / `query.sort_*`.
  *  A structurally-NOVEL search API needs a new reviewed dialect builder added to the
  *  kernel's closed set (decoupled from the vendor) — the same extension model as
  *  `WebhookExecutionBinding.signature_scheme`. All value escaping / type-checking
@@ -1112,8 +1133,8 @@ export const isApiTransport = (v: unknown): v is ApiTransport =>
  *  Surface-level (every search op on a vendor speaks one dialect), authored once like
  *  `result_path`; absent → a canonical `search` fails closed. Design:
  *  internal design notes. */
-export type SearchStyle = 'hubspot_search' | 'soql' | 'pipedrive_filter';
-export const SEARCH_STYLES: readonly SearchStyle[] = ['hubspot_search', 'soql', 'pipedrive_filter'];
+export type SearchStyle = 'hubspot_search' | 'soql' | 'pipedrive_filter' | 'zoho_records';
+export const SEARCH_STYLES: readonly SearchStyle[] = ['hubspot_search', 'soql', 'pipedrive_filter', 'zoho_records'];
 export const isSearchStyle = (v: unknown): v is SearchStyle =>
   typeof v === 'string' && (SEARCH_STYLES as readonly string[]).includes(v);
 
@@ -1334,7 +1355,9 @@ export interface RestExecutionBinding {
    *  `deal.read`'s canonical property list). The gateway folds each entry
    *  into the connection-api call as `query.<k>`. Authoritative — caller
    *  `args` compose with these but the binding owns the method/path/connection
-   *  triple, so a recipe cannot redirect a read to a write endpoint. */
+   *  triple, so a recipe cannot redirect a read to a write endpoint. A value
+   *  whose `query.<k>` the operation also lists as an argument is only where it
+   *  starts: the caller's goes first, a number only upward (`fixedQuery`). */
   static_query?: Record<string, string>;
   /** D-182 (CRM Tier-P, decision-b) — the `static_query` keys whose value is a
    *  comma-separated LIST that a caller `query.<k>` arg UNIONS with (deduped,
@@ -1343,9 +1366,10 @@ export interface RestExecutionBinding {
    *  vendor's field-select param here (`["properties"]` for HubSpot,
    *  `["fields"]` for Salesforce) so a recipe can request EXTRA / custom vendor
    *  fields on top of the binding's default set — the "pack owns how a
-   *  recipe-named property maps into the request query" half. Every other
-   *  `static_query` key stays authoritative (clobber), so the binding still owns
-   *  the method/path/connection triple and any scoping filter. */
+   *  recipe-named property maps into the request query" half. A `static_query`
+   *  key that is neither here nor a listed argument stays authoritative, so the
+   *  binding still owns the method/path/connection triple and any scoping
+   *  filter. */
   merge_query?: string[];
   /** D-165 RUNTIME — static request headers baked into the binding, folded as
    *  `header.<k>`. The connection adapter injects auth AFTER these, so a

@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import type { RecipeStep } from '@recued/contracts';
 
 import {
-  restartClassificationContext, classifyRestartStop, stepUnderWay, type RestartStepProgress } from '../execute-handler.js';
+  restartClassificationContext, classifyRestartStop, stepUnderWay, stoppedActionReceipt, type RestartStepProgress } from '../execute-handler.js';
 
 const steps = [
   { id: 'remove', ingredient: 'hubspot-catalog', input: { operation: 'deal.delete' } },
@@ -298,5 +298,39 @@ describe('D-201 Slice 10BH — a finished approved loop is kept (the owner\'s ca
       chunkedUploadsByStep: new Map<string, readonly unknown[]>(),
       piiLedgers: () => undefined,
     })).toEqual({ kind: 'in_doubt', step_id: 'notify', value: results, later: [], approved_foreach: true });
+  });
+});
+
+// D-181 § 7c — the owner's Stop, not the server's: the approval's receipt says what became of what was on its way.
+describe('the receipt of an approved action whose run the owner stopped', () => {
+  type Call = Parameters<typeof stoppedActionReceipt>[0][number]['status'];
+  const receipt = (calls: Call[], items?: number) => {
+    const { status, status_message, observed } = stoppedActionReceipt(calls.map((status) => ({ status })), items, {});
+    return [status, status_message, observed];
+  };
+  const UNKNOWN = 'The run was stopped while this was on its way, and Recued cannot tell whether it went through. Check Logs before you try again.';
+  const NOT_SENT = 'It was cancelled in Recued before it finished.';
+
+  it('one action', () => {
+    expect(receipt(['succeeded'])).toEqual(['succeeded', 'It went through. The run was stopped before it finished.', { items: 1, succeeded: 1, failed: 0 }]);
+    expect(receipt(['succeeded'], 1)).toEqual(receipt(['succeeded']));
+    for (const calls of [[], ['cancelled'], ['failed']] as Call[][]) {
+      expect(receipt(calls)).toEqual(['cancelled', NOT_SENT, { items: 1, succeeded: 0, failed: calls[0] === 'failed' ? 1 : 0 }]);
+    }
+    for (const status of ['in_doubt', 'pending', 'running'] as const) expect(receipt([status])).toEqual(['in_doubt', UNKNOWN, { items: 1, succeeded: 0, failed: 0 }]);
+  });
+
+  it('one yes for several', () => {
+    expect(receipt(['succeeded', 'succeeded', 'succeeded'], 3)).toEqual(['succeeded', 'All 3 approved items are done.', { items: 3, succeeded: 3, failed: 0 }]);
+    expect(receipt(['cancelled', 'succeeded', 'succeeded'], 3)).toEqual(['partial', '2 of 3 approved items are done. The run was stopped before it finished.', { items: 3, succeeded: 2, failed: 0 }]);
+    expect(receipt(['failed', 'succeeded'], 3)).toEqual(['partial', '1 of 3 approved items is done. The run was stopped before it finished.', { items: 3, succeeded: 1, failed: 1 }]);
+    // A read that came in several pages: never more than there are items.
+    expect(receipt(['succeeded', 'succeeded', 'succeeded'], 2)).toEqual(['succeeded', 'All 2 approved items are done.', { items: 2, succeeded: 2, failed: 0 }]);
+    expect(receipt(['succeeded'], 3)[1]).toBe('1 of 3 approved items is done. The run was stopped before it finished.');
+    expect(receipt([], 3)).toEqual(['cancelled', NOT_SENT, { items: 3, succeeded: 0, failed: 0 }]);
+    expect(receipt(['pending', 'succeeded'], 3)).toEqual(['in_doubt',
+      'The run was stopped before it finished. Recued cannot tell whether 1 of 3 approved items went through. 1 is done. Check Logs before you try again.',
+      { items: 3, succeeded: 1, failed: 0 }]);
+    expect(receipt(['in_doubt', 'pending'], 3)[1]).toBe('The run was stopped before it finished. Recued cannot tell whether 2 of 3 approved items went through. Check Logs before you try again.');
   });
 });

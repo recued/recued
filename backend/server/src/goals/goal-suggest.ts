@@ -45,6 +45,10 @@ export interface GoalSuggestHost {
   /** The times it runs at: those of a schedule it has, or of a new one, which starts it only where it is on. */
   readonly times: (dish_id: string, cron: string, to: { readonly schedule_id?: string; readonly on: boolean }) => void;
   readonly prompts: () => Pick<PromptSchedules, 'update' | 'control'> | undefined;
+  /** Where it would get in the way of the owner's other automations, each in a sentence, as the app says it before the same
+   *  change is made there (D-432). No `dish_id`: a recipe that is switched on by it. */
+  readonly inTheWay: (one: { readonly recipe_id: string; readonly dish_id?: string; readonly settings?: Readonly<Record<string, unknown>>; readonly on?: boolean;
+    readonly times?: { readonly schedule_id?: string; readonly on: boolean } }) => Promise<readonly string[]>;
 }
 
 export interface GoalSuggestDeps {
@@ -54,7 +58,11 @@ export interface GoalSuggestDeps {
   readonly host: GoalSuggestHost;
   readonly timeZone: () => string;
   readonly now?: () => number;
+  readonly log?: (message: string, detail?: Record<string, unknown>) => void;
 }
+
+/** One with a recipe of its own: any but a prompt they scheduled. */
+type GoalAutomationOwned = Exclude<GoalAutomationFound, { readonly kind: 'prompt' }>;
 
 /** A suggestion as the server settled it, and as its approval holds it. */
 export interface GoalSuggestion {
@@ -76,6 +84,8 @@ const lowerFirst = (text: string): string => `${text.charAt(0).toLowerCase()}${t
 const upperFirst = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 const record = (value: unknown): Record<string, unknown> => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {});
 const quoted = (names: readonly string[]): string => andList(names.map((name) => `“${name}”`));
+
+const row = (label: string, value: string, ai?: true): AiAutomationAskRow => ({ label, value, ...(ai !== undefined ? { ai_written: true } : {}) });
 
 const LONG = 120;
 const SAID = 60;
@@ -249,7 +259,6 @@ export const createGoalSuggestions = (deps: GoalSuggestDeps) => {
     // What its owner reads is all it will be.
     const basis = basisOf(found); const change = { settings, ...(cron !== undefined ? { when: cron } : {}) };
     const was = await automations.sheetOf(found); const will = changes ? await automations.sheetOf(found, change) : was;
-    const row = (label: string, value: string, ai?: true): AiAutomationAskRow => ({ label, value, ...(ai !== undefined ? { ai_written: true } : {}) });
     const does_ = will.does === undefined ? [] : [row('What it does', will.does)];
     const shown = does === 'switch_off' ? [...does_, row('When it runs', `${was.runs} It stops when you say yes.`)] : [
       ...does_,
@@ -263,11 +272,26 @@ export const createGoalSuggestions = (deps: GoalSuggestDeps) => {
       ...(will.asks.length + will.free.length === 0 ? [row('What it changes', 'Nothing')] : []),
       ...(will.ai ? [row('Uses AI', 'At each run')] : []),
     ];
-    const also = alsoServes(goal.goal_id, found);
-    return {
-      does, settings, basis, ...(cron !== undefined ? { when: cron } : {}), ...(on !== undefined ? { on } : {}), state: digest([does, basis, shown]),
-      rows: [...shown, ...(also.length > 0 ? [row('Also serves', also.join('\n'))] : []), row('Why', why, true)],
-    };
+    return { does, settings, basis, ...(cron !== undefined ? { when: cron } : {}), ...(on !== undefined ? { on } : {}), state: digest([does, basis, shown]), rows: shown };
+  };
+
+  /** All the settings it would have. */
+  const whole = (found: GoalAutomationOwned, settings: Readonly<Record<string, unknown>>): Record<string, unknown> =>
+    ({ ...(found.kind === 'dish' ? found.dish.config_overlay : automations.heldBy(found)), ...settings });
+  const scheduleOf = (found: GoalAutomationOwned): string | undefined => automations.schedulesOf(found).find((schedule) => schedule.mode !== 'one_shot')?.schedule_id;
+  /** ⛔ Worked out as it is asked, and no part of its `state`: the check can fail, and another automation can change before
+   *  the owner answers. Neither may stop their yes (D-432: a check that fails holds up no change). */
+  const inTheWay = async (found: GoalAutomationFound, { does, settings, when, on }: Planned): Promise<readonly string[]> => {
+    if (found.kind === 'prompt' || does === 'switch_off') return [];
+    const schedule_id = scheduleOf(found);
+    try {
+      return await host.inTheWay({ recipe_id: recipeIdOf(found)!, ...(found.kind === 'dish' ? { dish_id: found.dish.dish_id } : {}),
+        ...(found.kind === 'recipe' || Object.keys(settings).length > 0 ? { settings: whole(found, settings) } : {}), ...(on !== undefined ? { on } : {}),
+        ...(when !== undefined ? { times: { ...(schedule_id !== undefined ? { schedule_id } : {}), on: on ?? found.on } } : {}) });
+    } catch (error) {
+      deps.log?.('a suggestion could not be compared with the other automations', { automation: found.id, error: error instanceof Error ? error.message : String(error) });
+      return [];
+    }
   };
 
   /** What is asked, in a line of the goal's trail. */
@@ -300,7 +324,9 @@ export const createGoalSuggestions = (deps: GoalSuggestDeps) => {
       if ('problem' in planned) return planned;
       const args: GoalSuggestion = { do: planned.does, automation: found.name, of: found.id, ...(Object.keys(planned.settings).length > 0 ? { settings: planned.settings } : {}),
         ...(planned.when !== undefined ? { when: planned.when } : {}), why, state: planned.state };
-      return { args: { ...args }, rows: planned.rows };
+      const ways = await inTheWay(found, planned); const also = alsoServes(goal_id, found);
+      return { args: { ...args }, rows: [...planned.rows, ...(ways.length > 0 ? [row('Can get in the way', ways.join('\n'))] : []),
+        ...(also.length > 0 ? [row('Also serves', also.join('\n'))] : []), row('Why', why, true)] };
     },
 
     /** What it would reach, what it is about, and how its owner reads it: kept with the goal as it is asked. */
@@ -365,11 +391,11 @@ export const createGoalSuggestions = (deps: GoalSuggestDeps) => {
           host.together(() => {
             still();
             const starts = automations.startsItself(found);
-            const dish_id = found.kind === 'dish' ? found.dish.dish_id : host.make({ recipe_id: found.recipe_id, settings: { ...automations.heldBy(found), ...settings }, starts });
+            const dish_id = found.kind === 'dish' ? found.dish.dish_id : host.make({ recipe_id: found.recipe_id, settings: whole(found, settings), starts });
             if (found.kind === 'dish' && (on !== undefined || Object.keys(settings).length > 0)) {
-              host.change(dish_id, { ...(Object.keys(settings).length > 0 ? { settings: { ...found.dish.config_overlay, ...settings } } : {}), ...(on !== undefined ? { on } : {}) });
+              host.change(dish_id, { ...(Object.keys(settings).length > 0 ? { settings: whole(found, settings) } : {}), ...(on !== undefined ? { on } : {}) });
             }
-            const schedule_id = automations.schedulesOf(found).find((schedule) => schedule.mode !== 'one_shot')?.schedule_id;
+            const schedule_id = scheduleOf(found);
             if (when !== undefined) host.times(dish_id, when, { ...(schedule_id !== undefined ? { schedule_id } : {}), on: on ?? found.on });
             keep({ kind: 'dish', dish_id });
           });

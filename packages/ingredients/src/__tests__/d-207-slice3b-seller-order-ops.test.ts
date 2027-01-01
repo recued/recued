@@ -159,6 +159,19 @@ describe('D-207 slice 3b — F5 at the dispatch layer', () => {
       error_code: null,
     });
   });
+
+  it('names the order by its key or by its public handle, exactly one', async () => {
+    const sellerOrderTransition = mutationDispatcher();
+    const adapter = createKernelAdapter({ sellerOrderTransition });
+    const move = (names: Record<string, unknown>) =>
+      adapter(mkCall('seller-order-transition', { ...names, expected_revision: 3, next_phase: 'complete' }));
+    await move({ order_handle: ' oh_1 ', order_key: '' });
+    expect(sellerOrderTransition).toHaveBeenCalledWith({ order_handle: 'oh_1', expected_revision: 3, next_phase: 'complete', error_code: null });
+    for (const names of [{}, { order_key: '', order_handle: '' }, { order_key: 'ord:a:b', order_handle: 'oh_1' }]) {
+      await expect(move(names)).rejects.toMatchObject({ code: 'BAD_INPUT' });
+    }
+    expect(sellerOrderTransition).toHaveBeenCalledOnce();
+  });
 });
 
 describe('D-207 slice 3b — dispatch hygiene', () => {

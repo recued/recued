@@ -325,8 +325,9 @@ export const prepareConnectionReplacement = async (db: Database.Database, deps: 
     const available = choices(original.to.connection_name, original.from.connection_name);
     const selected = original.packs.map(pack => {
       const current = available.find(item => item.pack_slug === pack.pack_slug && item.slot === pack.slot);
-      if (!current || digest([current.catalogs, current.shared_with, current.before_connections, current.before_default])
-        !== digest([pack.catalogs, pack.shared_with, pack.after_connections, pack.after_default])) replacementConflict('The pack account list or shared sign-in ownership changed after replacement. Review its current setup separately.');
+      // No default is a state like any other: left undefined, the digest threw instead of refusing.
+      if (!current || digest([current.catalogs, current.shared_with, current.before_connections, current.before_default ?? null])
+        !== digest([pack.catalogs, pack.shared_with, pack.after_connections, pack.after_default ?? null])) replacementConflict('The pack account list or shared sign-in ownership changed after replacement. Review its current setup separately.');
       return { ...pack, pack_name: current!.pack_name, before_connections: pack.after_connections, after_connections: pack.before_connections,
         before_default: pack.after_default, after_default: pack.before_default, blockers: current!.blockers };
     });

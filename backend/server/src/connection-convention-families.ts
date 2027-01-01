@@ -118,13 +118,14 @@ export const liveCatalogVendors = (
     // first (order-dependent). Validating the candidate merge drops the LATER
     // conflicting manifest (first-manifest-wins, deterministic in listManifests
     // order) so every vendor's engagement facet stays coherent. Runs only the
-    // engagement invariants (NOT the full `assertConnectionVendorRegistry`, whose
-    // per-entry vendor-id regex rejects the hyphenated ids the decomposer emits);
+    // engagement invariants (the entries' own shape was checked when the pack was decomposed);
     // subsumes the per-manifest self-consistency check (lifted ⊆ candidate). The
     // composition validator flags a SINGLE pack's inconsistency at authoring — this
     // is the merge-time belt-and-braces + the cross-pack case the S1 reviewer flagged.
     if (assertEngagementRegistryInvariants([...thirdParty, ...lifted]).length > 0) continue;
-    thirdParty.push(...lifted);
+    // Several packs of one vendor may declare the same kind (all three of Zoho's have the contact). The first one counts:
+    // twice, a run would refuse its fields as duplicates.
+    thirdParty.push(...lifted.filter((e) => !thirdParty.some((has) => has.scope === e.scope)));
     // Every lifted entity carries the composition's one vendor (`wraps_vendor`).
     byCatalog.set(manifest.slug, lifted[0]!.vendor);
   }

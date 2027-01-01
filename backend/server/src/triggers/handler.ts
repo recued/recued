@@ -11,11 +11,12 @@
  *  installing the recipe). */
 
 import { randomUUID } from 'node:crypto';
-import { isValidPattern, runLinkIssue, runLinkPattern } from '@recued/warehouse-events';
+import { coversStart, isValidPattern, runLinkIssue, runLinkPattern } from '@recued/warehouse-events';
 import {
   compileTriggerSugarEntry,
+  FILE_EVENT_NAME_SHAPE,
   RpcError,
-  isCaseMilestone, validateRecipeEventTriggerEntry,
+  isCaseMilestone, isFileArrivalPattern, isMailFactEventPattern, validateRecipeEventTriggerEntry,
   type CompiledTriggerSubscription,
   type Dish,
   type DishWebhookDoorChange,
@@ -26,6 +27,7 @@ import {
   type ServerRpcRegistry,
   type TriggerSugarOptions,
 } from '@recued/contracts';
+import { arrivalFileNameOf } from '../arrival-file-key.js';
 import type { WsClient } from '../ws-server.js';
 import type { EventBus } from '../events/bus.js';
 import { emitAutomationRule } from '../events/emit-sites.js';
@@ -157,6 +159,12 @@ const optionalFilter = (v: unknown): Record<string, string | number | boolean> |
   return Object.fromEntries(entries) as Record<string, string | number | boolean>;
 };
 
+/** D-427 §3.5 — a trigger that fills in a file setting fires on a file's arrival and nothing else. */
+export const requireFileArrival = (pattern: string): void => {
+  if (isFileArrivalPattern(pattern)) return;
+  throw new RpcError('bad_request', 'Only a file that arrives can fill in a setting: data.file.<folder>.file.created', 400);
+};
+
 const requireNonEmptyString = (v: unknown, field: string): string => {
   if (typeof v !== 'string' || v.length === 0) {
     throw new RpcError('bad_request', `${field} is required`, 400);
@@ -193,6 +201,23 @@ const requireDishBindsRecipe = (
       400,
     );
   }
+};
+
+/** D-444 — the automations in whose flow a start on a mail fact is drawn: known ones, and never its own. */
+const FLOWS_MAX = 20;
+const requireFlows = (deps: TriggersRpcDeps, v: unknown, trigger: Pick<EventTrigger, 'pattern' | 'dish_id'>): string[] => {
+  if (!Array.isArray(v) || v.length > FLOWS_MAX) {
+    throw new RpcError('bad_request', `after_dish_ids must be a list of up to ${FLOWS_MAX} automations`, 400);
+  }
+  const dish_ids = [...new Set(v.map(requireDishId))];
+  if (dish_ids.length > 0 && !isMailFactEventPattern(trigger.pattern)) {
+    throw new RpcError('bad_request', 'Only a start on a mail fact is drawn in another automation’s flow.', 400);
+  }
+  for (const dish_id of dish_ids) {
+    if (dish_id === trigger.dish_id) throw new RpcError('bad_request', 'An automation does not follow itself. Choose another one.', 400);
+    if (deps.dishStore && !deps.dishStore.get(dish_id)) throw new RpcError('not_found', `Dish '${dish_id}' not found`, 404);
+  }
+  return dish_ids;
 };
 
 const requireWatchInterval = (v: unknown): number | null => {
@@ -248,6 +273,7 @@ export const handleTriggersCreate = async (
     fields?: unknown;
     where?: unknown;
     filter?: unknown;
+    fills?: unknown;
     dish_id?: unknown;
     config_overlay?: unknown;
     watch_interval_ms?: unknown;
@@ -266,6 +292,11 @@ export const handleTriggersCreate = async (
   const pattern = shorthand?.pattern ?? requireNonEmptyString(args.pattern, 'pattern');
   requirePatternValid(pattern);
   const filter = shorthand?.filter ?? optionalFilter(args.filter);
+  // D-417 F1 — an example of a name stands for every name of its shape; a shape is its own.
+  const named = filter?.[FILE_EVENT_NAME_SHAPE];
+  if (filter !== undefined && named !== undefined) filter[FILE_EVENT_NAME_SHAPE] = arrivalFileNameOf(named)?.shape ?? named;
+  const fills = args.fills === undefined ? undefined : requireNonEmptyString(args.fills, 'fills');
+  if (fills !== undefined) requireFileArrival(pattern);
   const overlay = optionalOverlay(args.config_overlay);
   const watch_interval_ms = args.watch_interval_ms === undefined
     ? null
@@ -276,6 +307,7 @@ export const handleTriggersCreate = async (
   if (pattern.startsWith('case.') && args.after_dish_id === undefined) {
     throw new RpcError('bad_request', 'Add a case connection from View flow.', 400);
   }
+  let after_dish_ids: string[] | undefined;
   if (args.after_dish_id !== undefined) {
     const from = deps.dishStore?.get(requireDishId(args.after_dish_id));
     const to = deps.dishStore?.get(requireDishId(args.dish_id));
@@ -284,14 +316,25 @@ export const handleTriggersCreate = async (
     }
     if (from.ai_automation?.draft_only || to.ai_automation?.draft_only)
       throw new RpcError('bad_request', 'Draft-only support cannot run linked automations.', 400);
-    const milestone = pattern.split('.')[2];
-    const outcome = pattern.startsWith('case.') && isCaseMilestone(milestone) && from.ai_automation?.switched_over
-      ? { milestone } : pattern === runLinkPattern(from, 'completed') ? 'completed' : 'failed';
-    if (pattern !== runLinkPattern(from, outcome)) {
-      throw new RpcError('bad_request', 'Choose a result of the selected automation.', 400);
+    if (isMailFactEventPattern(pattern)) {
+      // D-444 — the email starts it, not a run: no loop to check, only that the email does not start it twice.
+      after_dish_ids = requireFlows(deps, [from.dish_id], { pattern, dish_id: to.dish_id });
+      const start = { pattern, filter: filter ?? null, fields: shorthand?.fields ?? null };
+      const twice = deps.store.list().find((t) => t.dish_id === to.dish_id && (coversStart(t, start) || coversStart(start, t)));
+      if (twice) {
+        throw new RpcError('conflict', twice.enabled ? 'One of its rules already starts this automation on such an email. A second rule would start it twice.'
+          : 'This automation has a paused rule for such an email. Review that rule instead of adding a second one.', 409);
+      }
+    } else {
+      const milestone = pattern.split('.')[2];
+      const outcome = pattern.startsWith('case.') && isCaseMilestone(milestone) && from.ai_automation?.switched_over
+        ? { milestone } : pattern === runLinkPattern(from, 'completed') ? 'completed' : 'failed';
+      if (pattern !== runLinkPattern(from, outcome)) {
+        throw new RpcError('bad_request', 'Choose a result of the selected automation.', 400);
+      }
+      const issue = runLinkIssue(from, to, outcome, deps.store.list());
+      if (issue) throw new RpcError('conflict', issue, 409);
     }
-    const issue = runLinkIssue(from, to, outcome, deps.store.list());
-    if (issue) throw new RpcError('conflict', issue, 409);
   }
 
   // D-319 — the dish the trigger belongs to, whose settings it runs with.
@@ -303,10 +346,10 @@ export const handleTriggersCreate = async (
       throw new RpcError('bad_request', 'Settings belong to the dish — change them on the dish, not the trigger', 400);
     }
     requireDishBindsRecipe(deps, dish_id, recipe_id);
-    if (enabled) deps.unattendedSettings?.assertStart({ recipe_id, dish_id });
+    if (enabled) deps.unattendedSettings?.assertStart({ recipe_id, dish_id, ...(fills !== undefined ? { fills } : {}) });
   } else if (deps.mainDish) {
     // Before the main dish can be made: a refused trigger makes no dish.
-    if (enabled) deps.unattendedSettings?.assertStart({ recipe_id, config_overlay: overlay });
+    if (enabled) deps.unattendedSettings?.assertStart({ recipe_id, config_overlay: overlay, ...(fills !== undefined ? { fills } : {}) });
     const main = deps.mainDish({ recipe_id, publisher_id, config_overlay: overlay });
     dish_id = main.dish.dish_id;
     // D-209 — a main dish made here can move the recipe's webhook door.
@@ -332,6 +375,8 @@ export const handleTriggersCreate = async (
     created_at: now,
     ...(filter !== undefined ? { filter } : {}),
     ...(shorthand?.fields !== undefined ? { fields: shorthand.fields } : {}),
+    ...(fills !== undefined ? { fills } : {}),
+    ...(after_dish_ids !== undefined ? { after_dish_ids } : {}),
   });
   deps.dispatcher?.rebuild();
   deps.onRulesChanged?.();
@@ -372,6 +417,7 @@ export const handleTriggersUpdate = async (
     dish_id?: unknown;
     config_overlay?: unknown;
     watch_interval_ms?: unknown;
+    after_dish_ids?: unknown;
   },
 ): Promise<{ trigger: EventTrigger }> => {
   const trigger_id = requireNonEmptyString(args.trigger_id, 'trigger_id');
@@ -386,6 +432,7 @@ export const handleTriggersUpdate = async (
     watch_interval_ms?: number | null;
     filter?: Record<string, unknown> | null;
     fields?: string[] | null;
+    after_dish_ids?: string[];
   } = {};
   if (args.enabled !== undefined) patch.enabled = args.enabled === true;
   const shorthand = compileShorthand(args, deps.mailFactTypes !== undefined ? { mailFactTypes: deps.mailFactTypes } : {});
@@ -400,6 +447,7 @@ export const handleTriggersUpdate = async (
     }
     const p = shorthand?.pattern ?? requireNonEmptyString(args.pattern, 'pattern');
     requirePatternValid(p);
+    if (existing?.fills !== undefined) requireFileArrival(p);
     patch.pattern = p;
     // On the owner's own row, a filter compiled for the old pattern never
     // carries over. A recipe's row keeps the reconciler's, as it always has.
@@ -423,6 +471,12 @@ export const handleTriggersUpdate = async (
   if (args.watch_interval_ms !== undefined) {
     patch.watch_interval_ms = requireWatchInterval(args.watch_interval_ms);
   }
+  if (args.after_dish_ids !== undefined) {
+    const existing = deps.store.get(trigger_id);
+    if (!existing) throw new RpcError('not_found', `trigger ${trigger_id} not found`, 404);
+    patch.after_dish_ids = requireFlows(deps, args.after_dish_ids,
+      { pattern: patch.pattern ?? existing.pattern, dish_id: patch.dish_id ?? existing.dish_id });
+  }
   if (patch.pattern !== undefined || patch.dish_id !== undefined) {
     const prior = deps.store.get(trigger_id);
     if ((prior?.pattern.startsWith('case.') || patch.pattern?.startsWith('case.'))
@@ -440,7 +494,8 @@ export const handleTriggersUpdate = async (
           || (before.dish_id && deps.dishStore?.get(before.dish_id)?.ai_automation?.draft_only))
           throw new RpcError('bad_request', 'Draft-only support cannot run linked automations.', 400);
       }
-      deps.unattendedSettings?.assertStart({ recipe_id: before.recipe_id, dish_id: patch.dish_id ?? before.dish_id ?? null });
+      deps.unattendedSettings?.assertStart({ recipe_id: before.recipe_id, dish_id: patch.dish_id ?? before.dish_id ?? null,
+        ...(before.fills !== undefined ? { fills: before.fills } : {}) });
     }
   }
 

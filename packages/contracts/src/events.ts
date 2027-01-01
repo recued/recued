@@ -79,6 +79,7 @@ export type ServerEvent =
        *  granularity for "should I redraw". */
       entity: string;
       op: 'insert' | 'update' | 'delete';
+      /** The record, or `''` when a file import wrote many: one event for the whole file (D-437). */
       id: string;
       cursor: number;
     }
@@ -135,6 +136,22 @@ export type ServerEvent =
        *  reads them again (`goals.list`, `goals.get`). */
       kind: 'goals_changed';
       goal_id: string;
+      cursor: number;
+    }
+  | {
+      /** D-261 — a run that the owner looked at ahead of time changed: it was decided, began, did one of its actions, waits for
+       *  a further answer, ended, or was checked afterwards. Its id only: a page that shows it reads it again
+       *  (`preapproval.get`). Not `contract.preapproval_changed`, which is about what an AI app may do without asking. */
+      kind: 'reviewed_run_changed';
+      proposal_id: string;
+      cursor: number;
+    }
+  | {
+      /** D-437 — a long import moved on, waits, stopped or ended, said at most once a second. Ids only: a page that shows it
+       *  reads it again (`imports.list`). */
+      kind: 'import_changed';
+      import_id: string;
+      recipe_id: string;
       cursor: number;
     }
   | {
@@ -809,6 +826,9 @@ export type ServerEvent =
        *  of its kind (`ChatPlanProposal.hold.group`): the cards of one group are one card. An
        *  older client ignores it and shows each card, any of which answers them all. */
       group?: string;
+      /** D-433 — the card this change is a line of (`ChatPlanProposal.hold.card`). An older client shows each change by
+       *  itself, and its answer is that one's. */
+      card?: string;
       cursor: number;
     }
   | {
@@ -1509,6 +1529,7 @@ export const ALL_BROADCAST_EVENT_KINDS = [
   'exposure_changed',
   'goals_changed',
   'housekeeping_cycle',
+  'import_changed',
   'mail_fact',
   'memory',
   'merge_candidate',
@@ -1530,6 +1551,7 @@ export const ALL_BROADCAST_EVENT_KINDS = [
   'recipe_runnability_changed',
   'records',
   'remerge_prompt',
+  'reviewed_run_changed',
   'schedule',
   'session_lifecycle',
   'supervision',

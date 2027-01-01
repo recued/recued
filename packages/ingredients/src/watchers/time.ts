@@ -23,15 +23,19 @@
  *      authors get 9→17, night-shift authors get 20→8.
  *    - Equal start + end ⇒ zero-length window ⇒ never matches.
  *
- *  No cursor, no state — every tick is a fresh evaluation. Cheap
- *  enough to run unconditionally in a trigger_steps chain as the
- *  "only during business hours" AND-gate.
+ *    - `once_a_day: true`: the recipe runs once on each day the window opens,
+ *      not at every check in it, and later the same day when the computer slept
+ *      through it (`onceADayRuns` in contracts, 2027-01-01).
+ *
+ *  No cursor, no state — every tick is a fresh evaluation; what ran that day is
+ *  the caller's to say (`dayOf`). Cheap enough to run unconditionally in a
+ *  trigger_steps chain as the "only during business hours" AND-gate.
  *
  *  Lives in `@recued/ingredients` (not `backend/server/`) so both the
  *  server's watcher dispatcher and the extension's runtime watcher
  *  dispatcher can share one source of truth — D-115 Phase 6D. */
 
-import { isWithinTimeWindow, wallClockAt } from '@recued/contracts';
+import { isWithinTimeWindow, onceADayRuns, wallClockAt, type TimerDay } from '@recued/contracts';
 
 import { IngredientError } from '../types.js';
 
@@ -39,6 +43,7 @@ export interface TimeWatcherArgs {
   weekdays?: ReadonlyArray<number>;
   start_hour?: number;
   end_hour?: number;
+  once_a_day?: boolean;
 }
 
 export interface TimeWatcherOutput {
@@ -88,15 +93,28 @@ const validate = (args: TimeWatcherArgs): void => {
       { got: args.end_hour },
     );
   }
+  if (args.once_a_day !== undefined && typeof args.once_a_day !== 'boolean') {
+    throw new IngredientError(
+      'TRANSFORM_INVALID_INPUT',
+      'time-watcher: once_a_day must be true or false',
+      { got: args.once_a_day },
+    );
+  }
 };
 
 /** `timeZone`: the IANA zone the window is read in. Absent ⇒ this process's
- *  own zone (a runtime with no declared zone to hand). */
+ *  own zone (a runtime with no declared zone to hand). `dayOf`: what ran since
+ *  the window opened, for `once_a_day`. Absent ⇒ no timer is asking (a run by
+ *  hand, a test of the gate), and the window alone decides. */
 export const evaluateTimeWatcher = (
   args: TimeWatcherArgs,
   now: Date = new Date(),
   timeZone?: string,
+  dayOf?: (opened_at: number) => TimerDay,
 ): TimeWatcherOutput => {
   validate(args);
+  if (args.once_a_day === true && dayOf !== undefined) {
+    return { should_run: onceADayRuns(args, now.getTime(), dayOf, timeZone) };
+  }
   return { should_run: isWithinTimeWindow(args, wallClockAt(now.getTime(), timeZone)) };
 };

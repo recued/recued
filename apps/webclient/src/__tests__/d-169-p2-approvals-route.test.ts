@@ -67,6 +67,8 @@ import {
   ASK_CARD_OPTION_ATTR,
   ASK_CARD_TAKE_OVER_ATTR,
   ASK_CARD_RECORD_LINK_ATTR,
+  ASK_CARD_SHOW_HIDDEN_ATTR,
+  ASK_CARD_SUMMARY_ATTR,
   ASK_CARD_TYPED_FROM_ATTR,
   ASK_CARD_WHY_ATTR,
   APPROVAL_CARD_ACTION_ATTR,
@@ -85,6 +87,7 @@ import {
 import { ASKS_PANEL_STYLES } from '../approvals/asks-panel.js';
 import { APPROVALS_ROUTE_CHROME_STYLES } from '../approvals/decisions-workspace-styles.js';
 import type { AsksListCaller, AsksSubmitAnswerCaller } from '../approvals/asks-panel.js';
+import type { AskHiddenValuesCaller } from '../approvals/hidden-values.js';
 import type {
   PendingChatPlan,
   PendingChatPlanResolution,
@@ -94,7 +97,7 @@ import type {
   AiAutomationAsksApproveResult, AiAutomationTakeOverResult, ServerPendingApproval, ServerPendingAsk,
 } from '@recued/contracts';
 import type { openAskKindApproval } from '../approvals/ask-kind-approval.js';
-import { RpcError } from '@recued/contracts';
+import { HIDDEN_SECRET_VALUE, RpcError } from '@recued/contracts';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -358,6 +361,7 @@ const mountFor = (
       decision: 'approve' | 'reject';
     }) => Promise<unknown>;
     runTakeOverCase?: (args: { case_id: string }) => Promise<AiAutomationTakeOverResult>;
+    runAskHiddenValues?: AskHiddenValuesCaller;
     runApproveAsksOfKind?: (args: { ask_ids: readonly string[] }) => Promise<AiAutomationAsksApproveResult>;
     openAskKindApproval?: typeof openAskKindApproval;
     personWaits?: PersonWaitsCallers;
@@ -408,6 +412,7 @@ const mountFor = (
       ? { runChatPlanResolve: opts.runChatPlanResolve }
       : {}),
     ...(opts.runTakeOverCase ? { runTakeOverCase: opts.runTakeOverCase } : {}),
+    ...(opts.runAskHiddenValues ? { runAskHiddenValues: opts.runAskHiddenValues } : {}),
     ...(opts.runApproveAsksOfKind ? { runApproveAsksOfKind: opts.runApproveAsksOfKind } : {}),
     ...(opts.openAskKindApproval ? { openAskKindApproval: opts.openAskKindApproval } : {}),
     ...(opts.personWaits ? { personWaits: opts.personWaits } : {}),
@@ -2836,6 +2841,29 @@ describe('D-410 ruling 23, step 23f — an ask shown here that left unanswered s
     dismiss.click();
     expect(line.hidden).toBe(true);
     expect(line.children).toHaveLength(0);
+    route.dispose();
+  });
+});
+
+describe('the owner asks what an approval hides (2026-12-28)', () => {
+  it('its card shows it on this page, the others stay covered, and it covers it again', async () => {
+    const hiding = (id: string) => ask(id, { text: `"Set up ${id}" is waiting for your approval.\nThis stays in Recued.\nTechnical: recipe r, step s, action a.`, details: [{ label: 'Password', value: HIDDEN_SECRET_VALUE }] });
+    const runAskHiddenValues = vi.fn(async ({ ask_id }: { ask_id: string }) => ({ details: [{ label: 'Password', value: `sesame-${ask_id}` }] }));
+    const { root, route, runSubmitAnswer } = mountFor({ runApprovalList: vi.fn(async () => ({ approvals: [] })), runApprovalSubscribe: vi.fn(async () => ({ approvals: [], seq: 1 })),
+      runList: vi.fn(async () => ({ asks: [hiding('a1'), hiding('a2')] })), runAskHiddenValues });
+    await route.whenLoaded();
+    const buttons = () => collectByAttr(root, ASK_CARD_SHOW_HIDDEN_ATTR), said = () => JSON.stringify(collectByAttr(root, ASK_CARD_SUMMARY_ATTR).map((rows) => rows.children.map((row) => row.children.map((cell) => cell.textContent))));
+    expect(buttons().map((button) => button.textContent)).toEqual(['Show hidden values', 'Show hidden values']);
+    buttons()[0]!.click();
+    await tick();
+    expect(runAskHiddenValues.mock.calls).toEqual([[{ ask_id: 'a1' }]]);
+    expect(said()).toContain('sesame-a1');
+    expect(said()).not.toContain('sesame-a2');
+    expect(buttons().map((button) => button.textContent)).toEqual(['Hide them again', 'Show hidden values']);
+    buttons()[0]!.click();
+    await tick();
+    expect(said()).not.toContain('sesame-');
+    expect(runSubmitAnswer).not.toHaveBeenCalled();
     route.dispose();
   });
 });

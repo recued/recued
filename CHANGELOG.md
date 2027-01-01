@@ -7,6 +7,354 @@ checkpoint was cut. One entry per published export; the machine-readable
 provenance for each — source commit, tree, payload digest, and what was omitted
 — lives in `.recued-public-export.json`.
 
+## 27.1.1 — 2027-01-01
+
+337 commits since 26.12.28.
+
+Your goals get more to work with: they read what their automations found, count emails, find a pack
+that could help, and can start when an email comes in. An email can also start the next step of an
+automation, and one form sets up answers such as "Approved" by email. Chat asks you once for
+everything that a message changes. If you sell with Recued, a paid order can give access by itself,
+a full refund can end it, and payments through Paddle count as paid. Contacts from HubSpot and
+records from Zoho CRM reach Recued for the first time, and long lists are read to their end. Many
+packs are repaired, because services had withdrawn or moved what the packs ask for, or will do so in
+2027. Passwords and keys no longer stay readable in what Recued keeps. After an update, Recued now
+shows you what there is to do, and only what concerns you.
+
+### Before you update
+
+- **Update Recued first, then your packs.** 38 packs need this version, and an older Recued refuses
+  them. With the new Quote Pipeline, for example, it would stop your quote sign-offs. Among the
+  others are the packs for Shopify, Xero, Zoho CRM, dbt Cloud, Deel and Help Scout, the seller packs
+  for passes and refunds, and Marketing & Audience Growth. After the update, Recued offers you the
+  new versions of your packs and recipes. Many of the repairs below come with them.
+- **Copy passwords and keys that you can only find in Recued.** Some pack actions answer with a
+  password, a key or a token, and Recued kept these readable in chats and in the history of your
+  runs. The new version removes them from old runs, and in chats it hides every one that is more
+  than a day old. If you have saved one nowhere else, copy it before you update. Afterwards it is
+  too late.
+- **A goal now reads what its automations found.** That can come from places where the goal itself
+  may not look, such as a mailbox that you did not tick for it. If the AI that works on a goal
+  should not read an automation's results, take that automation out of the goal before you update.
+- **If you use HubSpot, update before 16 February 2027.** On that day HubSpot switches off the
+  address with which older versions renew the sign-in. An older Recued then loses its connection to
+  HubSpot.
+- **Look at recipes that wait for new or changed HubSpot contacts.** HubSpot's contacts never
+  reached Recued, so these recipes never started. From this version on they do, and some may write
+  to people or change data. Switch off what you don't want before you update. Contacts that are
+  already in HubSpot start nothing until they change.
+
+Afterwards, **Settings → Updates** shows what else to look at, where it concerns what you have set
+up.
+
+### Added
+
+- **After an update, Recued shows what there is to do.** You get one message, and a list at the top
+  of **Settings → Updates** with only the points that concern what you have set up. Each point says
+  what to do and why, names your own recipes, connections or goals, and opens the page where you do
+  it. You tick it off when it is done. If you skip versions, you get their points too.
+- **A goal works with what its automations find.** A goal, an outcome that Recued works toward, knew
+  that its automations had run, but not what they found. Now it reads the results at its next turn.
+  Under "Work on what these find" you can tick an automation: when it finds something new, the goal
+  starts to work, at most once an hour. The ticks are off until you set them.
+- **Tell a goal in Chat where it may look.** Say "look in my mail and my files", and after your yes
+  the goal reads those two and nothing else. Later you can open another place, or close one, in the
+  same way. Until now Recued passed on your words and opened nothing. If you name no place, a new
+  goal reads what its number and its automations use, and your mail. If it has neither, it reads
+  everything that Chat may read, except the web. The approval says what it reads and what not. The
+  goals you have keep their ticks.
+- **A goal can count sales and emails.** A sales goal can count in money, with the new recipe "Sales
+  from quotes won in a period". When you start a goal again, for example for a new year, it asks
+  whether its number goes on from the old first day or starts anew. With "Recued counts emails", a
+  goal counts, for example, how many quotes were answered with a yes, or adds up their amounts, from
+  a day you set. An email that comes in can also start the goal's work, and the goal has then
+  already read it. This works with the kinds of email that you teach Recued to read in **Data → Mail
+  facts**.
+- **Recued finds a pack by what it does.** When you said what you want, goals and Chat looked for a
+  pack by names and tags alone. "Warn me before our supplier contracts renew by themselves" found
+  none, because no pack has those words. In such a case the AI now reads one line about each pack
+  that brings automations, and names up to two that could do it, in whatever language you write. The
+  marketplace does not see what you asked for. A goal first uses what you have. If it needs a new
+  pack, it leaves you a task that opens the pack's page, and goes on once you have added it. The
+  suggestion can be wrong, so read what the pack does before you add it.
+- **An approval names prices that nobody set.** When a customer asks for a price that is written
+  nowhere, an AI can make one up. Now the goal leaves you a task to decide it, and writes the email
+  once you have. If its email still holds an amount that the AI read nowhere, the approval says so
+  right above the email: "Amount to check: $2,300." Nothing is refused, and the yes stays yours. A
+  promise without a number, such as a date, is not checked.
+- **An email can start the next step of an automation.** In "View flow", "+ Add a step" has a new
+  choice, "An email is read". You choose the kind of email, the value that counts, such as a yes,
+  and what comes next: another automation, a notification or a reminder. When you make a template
+  from an example email, you can now also click a number in its subject. Work that an email started
+  no longer stays under "Needs you" after it went through.
+- **One form sets up a one-word answer by email.** You ask somebody to reply with one word, such as
+  "Approved" or "Rejected", and choose what each answer starts. The page "Get a one-word answer by
+  email", under **Automation → Add automation**, sets up the rest, and no AI is needed. The word
+  counts only when it is all that the person wrote, apart from a greeting, their name or a signature
+  that you have seen. When an answer is unclear, Recued shows it to you and asks what it means.
+  Nothing starts until you choose.
+- **A file that arrives can start the recipe that asks for it.** "Import a bank statement", "Import
+  expenses" and other recipes ask for a file, and you had to pick it each time. Under **Automation →
+  Triggers → Add trigger** you can now choose "A file that arrives": in a connected folder, by email
+  or in a messenger. When a recipe does not take a file, Recued tells you which one, and the
+  automation stays on. Before, Recued said nothing, and one such file could switch the automation
+  off.
+- **A paid order can give access by itself.** For each sale you had to start a recipe and copy the
+  order into it. Now a payment through Stripe, Paddle or Lemon Squeezy can start it: "Issue a
+  time-boxed pass for a paid order" for a one-time pass, and "Issue access for a paid order" for the
+  first period of a subscription. Nothing starts until you switch the recipe on. It asks you first,
+  until you allow it in advance, and it tells you why when it can't serve an order. The new recipe
+  "Remind me about paid orders that wait" tells you once a day what is still open. A recipe that
+  needs a mailbox can no longer be switched on without one.
+- **A form can start an order, and a recipe makes the offer.** "Automate this form" now lists the
+  recipes that open an order for a pass or a plan, for Stripe, Paddle and Lemon Squeezy. It also
+  lists other templates that came in a pack, which it never did. The new recipe "Create an offer"
+  makes a draft of what you sell, and you press "Activate". An offer with a repeating price, which
+  Recued used to refuse, can now be made too.
+- **Send any buyer a new access link.** "Message customer" and "Reissue token" now also work for
+  buyers who came through a payment provider, and not only for customers that you added by hand. A
+  link lasts 24 hours instead of one. The customer's page says when Recued emailed them a link.
+- **A full refund or a dispute ends a one-time pass.** Buyers who got their money back kept the
+  access until its time was up. Now the three "Revoke Access" packs, for Stripe, Paddle and Lemon
+  Squeezy, end the access that the order paid for. They ask you first, until you allow it in
+  advance. If another paid pass may still be running, the access stays on and you get a message.
+  Refunds of bank payments through Stripe no longer fail.
+- **Recued copies your records from Zoho CRM.** Recued keeps a copy of your CRM's records for your
+  recipes, but never got any from Zoho. Now it does, and recipes for any CRM can read them, though
+  not change them. A deal in a closing stage that you renamed counts as open, unless the new name
+  says won or lost. This was checked against Zoho's documentation, not yet with a real account.
+- **A recipe can import a list of any length.** This is for recipes that you write yourself and for
+  apps. None of our packs uses it yet. The import reads a service's list part by part to its end,
+  and goes on after a limit, a failure or a restart. Then it shows how many records are new, changed
+  or can't be saved, and asks you once before it saves. The recipe's page shows how far it is. A
+  step that reads a list can also take it in parts, with `from` and `pages`. Importing a large file
+  into Records no longer holds up everything else.
+- **Marketing & Audience Growth finds companies for a campaign.** On a campaign's new Companies page
+  you choose an industry, a place, a size or a technology, and see the exact search and a warning
+  about its cost. It runs through your Apollo connection, and only when you start it. Each company
+  comes with its sources, their dates and the reasons why it fits, and you can look for similar
+  ones. In Setup, Recued suggests two audiences from a description or from one public page, without
+  an AI call. In Review you see what each search found, by source.
+- **Share one campaign with an app.** You can let an app such as Marketing Desk read a campaign's
+  daily review, and let it keep or dismiss finds if you want. You allow this for each campaign and
+  each contract; a contract holds the permissions of one key. You can change or remove it at any
+  time. A list of companies that you saved is shared only if you agree to that separately. The pack
+  has four new recipes for this, such as "Read the shared audience review".
+- **Forms that Recued fills in your browser are checked.** Through the Browser Bridge, Recued can
+  compare a form with what you asked for before it saves, or stop at the draft so that you can look
+  at it. After saving, it can open the record again and check what was kept. It can also check that
+  it is on the right page and record before it clicks. Chat stops before it goes through the same
+  clicks a third time. Some of this needs Browser Bridge 0.0.20, which comes to the Chrome Web Store
+  some days after this release. An older Bridge keeps working as it does now.
+- **Long lists on web pages are read to the end, with fewer AI calls.** Through the Browser Bridge,
+  Recued can follow a list from page to page by itself, check that its filter and order stay the
+  same, and go on after a break where it stopped. It can open each entry for its details. Before it
+  counts, calculates or compares, it checks dates, amounts, options and units. An empty result
+  counts only if it belongs to the search you asked for.
+- **Zendesk and Shopify can give Recued new keys by themselves.** Each has a form for the account's
+  address, a client ID and a secret, and Recued then asks for a new key before the old one ends. New
+  Shopify apps only get keys that last a day, and Zendesk ends its pasted tokens in spring 2027. You
+  can still paste a key, and what is connected goes on until its key ends.
+- **Pictures and files go into Buffer posts.** The new pack "Pictures and Files for Posts - Buffer"
+  has the recipes "Upload a file to Buffer" and "Create a Buffer post with a picture or file". From
+  14 April 2027 Buffer takes only such uploads, and no longer the web address of a picture, a video
+  or a document. "Create a Buffer scheduled post" and "Create a Buffer idea intake" take uploads
+  now.
+- **The monthly receipts packet lists Paddle payments and refunds.** "Collect Receipts — Monthly
+  Packet" reads them from Paddle's emails, without AI.
+- **Search a Weaviate collection without GraphQL.** The new recipe for this is "Search a Weaviate
+  collection".
+- **An approval shows you what it hides.** Approvals cover passwords and keys. "Show hidden values"
+  now shows them to you, also for what an AI does in Recued itself. The secret part of a Slack,
+  Discord or Telegram webhook address is now covered too.
+- **You hear when a run that you approved in advance did not do its job.** The message says what
+  happened. When nobody can tell how a run ended, its automation is off, and you can switch it on
+  again. The page of such a run now follows it by itself; it kept saying "Approved, not run yet"
+  until you pressed Refresh. You can also approve a schedule's next run on the day it is due, which
+  did not work before.
+
+### Changed
+
+- **Chat asks once for everything that a message changes.** Ask for a task, a note and an event in
+  one message, and you get one approval with a Yes and a No on each line. Before, each change waited
+  for your answer to the one before it. On a phone, the approval fills the screen. In a messenger,
+  in an email and on the Approvals page you choose "Yes to all", "No to all" or "One by one". To be
+  asked for each change as before, set `RECUED_CHAT_ONE_CARD=0` for your server.
+- **Actions have names in plain words.** About four in ten pack actions that change something had
+  only a technical name. An approval said "invoice.void", and now it says "Void invoice · QuickBooks
+  Accounting". The history of a run says in words what each call did, and permission tests use the
+  same names as the switches. A question says "permanently removes data" only when the action
+  deletes something.
+- **What is there when you connect a service starts no recipe.** When you connect a CRM or an
+  address book, such as Google or Microsoft Contacts, the records that are already there come in
+  quietly. Recipes start for what is new or changes after that. If a recipe should also work on the
+  older records, run it for them yourself.
+- **A goal asks before it names somebody on the web.** This holds for people it read about, for
+  example in your mail. A goal's question about an email also says who found the address, and its
+  suggestions say which of your automations they would get in the way of. A question that can be
+  about any email no longer names a goal.
+- **More room at Reception, and a reason when somebody can't get in.** Reception holds the pages
+  that your customers and visitors open. A customer with several offers or files is no longer
+  stopped, and a booking link takes 1,000 visits a day. A customer who reaches a limit reads when to
+  come back, and a visitor who can't get in reads why.
+- **Behind a proxy, each visitor is counted on their own.** With Caddy, nginx, Tailscale or a tunnel
+  in front of Recued, all visitors shared the limits of one: of 20 customers who each approved an
+  offer within an hour, 2 could. Now Recued uses the visitor's address that the proxy passes on, if
+  the proxy is on the same computer or in your own network. If it is elsewhere, or is Cloudflare,
+  name it in the new setting `network.trusted_proxies`. This is for limits, blocking and the access
+  log, and gives nobody more rights. A program on your computer that Reception opens also learns who
+  visits.
+- **Packs follow the changes that their services make.** dbt Cloud is reached at your account's own
+  address; enter it before 20 April 2027. Help Scout and incident.io are asked in version 3, and
+  Shopify in version 2026-10. The packs for Aiven, Apollo, Ashby, Close, Contentful, Personio,
+  Plaid, Procore and Pulumi changed in smaller ways. Aiven's event logs are now read without asking
+  you each time. Lemon Squeezy is closing, and its packs and our guide say so.
+- **Our packs search the web last, and link the pages they used.** They take a fact from your own
+  records first, then from a page that you picked, then from an official source. "Company News
+  Monitor" and "News Icebreaker" could take news about another firm for your customer's. Now a
+  headline counts only if it names the customer's firm. "Web Watch & Research" is now "Web Watch"
+  and reads only the pages that you name. "Company news brief" and "Answer with sources" are offered
+  on their own, and stay where you have them.
+
+### Fixed
+
+- **HubSpot's contacts reach Recued.** Recued asked HubSpot for changed contacts by a field that
+  HubSpot leaves empty, so none ever came in, and no recipe heard of one. An account with more than
+  10,000 records of a kind now comes in whole. The preview for merging two HubSpot contacts now says
+  what HubSpot does: the first contact's values stay, and the other's fill the gaps.
+- **CRMs and address books are read to their end.** The copy of your Salesforce records could stop
+  after 200 of them, and long lists in Pipedrive, Google Contacts and Microsoft Contacts were read
+  only in part. A recipe for any CRM got a single Pipedrive record with every field empty, and still
+  succeeded. When you remove a connection together with its data, what came from a pack's CRM now
+  goes too.
+- **Recipes that read a HubSpot deal see its newest activities.** HubSpot lists the oldest first,
+  and 23 recipes read only the first 100 notes, calls, emails, meetings and tasks. Now they read up
+  to 1,000 and begin with the newest. They also read the text in place of a short preview, so an AI
+  gets more of a deal than before. HubSpot gives out the text of emails only with a permission of
+  its own, and the recipes now say how many emails were kept back.
+- **Daily recipes run once a day.** 98 recipes that send a daily message could send it twice each
+  morning, and not at all when your computer slept through those hours. Now they run once, and later
+  the same day if they missed their time. "Today" does so too. In a recipe of your own, set
+  `once_a_day: true` on the step that watches the time. "Convert Videos via FFmpeg" and "Summarize
+  with Local Ollama" repeated the same work every few minutes. They have no timer any more and run
+  when you start them.
+- **Passwords and keys no longer stay readable in what Recued keeps.** 217 pack actions answer with
+  a password, a key, a token or a signing secret. It stayed readable in the history of runs, in
+  finished approvals and in chats. Now Recued hides it there, and the next steps of a recipe still
+  get the real value. In a chat, and for an AI app, a new one can be read for a day, and Chat says
+  what became of one that it hides.
+- **"Not approved" is no longer read as "Approved".** A template that reads an answer from words
+  took the first words on its list that were in the email. So a refusal could count as a yes, and
+  start what you had set up for a yes. Recued now also reads only what the person wrote, not the
+  question that they quote. "Read past mail" puts right what was read wrongly before.
+- **A customer's order or invoice is no longer taken for your own.** A shop's "New order" email, or
+  the copy of an invoice that your accounting app sends you, was read as something that you had
+  bought or had to pay.
+- **A task that you finish in its app is finished in Recued.** Finished tasks from HubSpot, Linear,
+  Microsoft To Do, Todoist, Jira, Salesforce and other apps stayed open in Recued. A due date from
+  Microsoft To Do could also be one evening too early, and is now right.
+- **"Max rows to show" does what it says.** In 46 recipes the pack's own number won: with 100 you
+  still got 20 to 50 rows. In ten more the setting did nothing.
+- **An update keeps each pack's account.** If you have two accounts of one service, updating a main
+  pack could give its account to all packs that belong to it. This was so since 26.11.9. Now each
+  pack keeps its account until you pick another. When you deleted an account and gave its name to an
+  account of another service, packs sent their requests there. Now such an account counts as not set
+  up.
+- **A reached limit is no longer taken for a refused sign-in.** Google, Salesforce and GitHub report
+  both in the same way. So Recued told you to connect again, and a schedule stopped at its first
+  failure. Now Recued waits for as long as the service says. Imports and the copying of your CRM
+  also leave part of a service's daily limit to your other work.
+- **Pack actions that a service refused work again.** 109 requests of the Deel packs had been
+  refused since they were made, because they named a version that Deel does not take there. Fourteen
+  services, among them OpenAI, Plaid, Datadog and Fivetran, had moved 29 requests to another address
+  and withdrawn 76. The moved ones work again. So do the RunPod packs, and recipes for Firecrawl,
+  monday.com, Buffer, Clerk, Railway and E2B. LaunchDarkly gets changes by instruction in the form
+  it asks for. A main pack now also asks for the newer versions of its other packs that its recipes
+  need.
+- **A new Xero app can connect again.** Xero gives new apps narrower permissions, and refused the
+  whole sign-in when a pack asked with an old name. The packs now use the new names, and the
+  connections that you have stay as they are. Tax details of employees in New Zealand can be saved
+  again: the action now has the KiwiSaver status that Xero asks for.
+- **Recued names AI models that still exist.** OpenAI switches off `gpt-4.1-mini`, `gpt-4.1`,
+  `gpt-4o` and `gpt-4o-mini` on 14 January 2027, and `whisper-1` on 26 February 2027. Recued now
+  suggests `gpt-6-luna` and `gpt-transcribe`. "Groq chat completion brief", "Together AI chat
+  completion brief", "OpenRouter chat completion brief" and "Mistral safety and classification
+  brief" asked for models that their services no longer offer, and now have current ones. "Submit an
+  AssemblyAI transcript job" works again with the settings it comes with.
+- **Payments through Stripe and Paddle reach a normal install.** Without a special setting, you
+  could not add webhooks from Stripe, Paddle or Slack at all. Now Recued checks their time against
+  your server's own clock. Keep that clock right, because Paddle allows only five seconds. Recued
+  also refused every real payment through Paddle, for a pass or a plan: the order stayed "awaiting
+  payment", and the buyer got no access. A renewal was refused where the price includes tax. Once
+  you update the seller packs for Paddle, such a payment counts as paid, and Recued can set up
+  Paddle's payment notices by itself.
+- **Buyers of a subscription are emailed their access link.** Recued sent them nothing, and the
+  order still closed as complete. Now the recipe that gives access emails the link, from the address
+  that you choose under "Sender for customer emails" in **Settings → Seller**. If it can't be sent,
+  the order stays open and the run shows you the link. "Reconcile missed subscription grants" also
+  finds buyers whose payment notice never came, and emails them their link. Emails about payments
+  and passes keep their line breaks when you change the text.
+- **A buyer who cancels keeps what they paid for, and can come back.** At Lemon Squeezy, a buyer who
+  cancels now keeps access until the paid period ends. A buyer who cancelled at Paddle or Lemon
+  Squeezy and subscribed again paid and got nothing, and now gets access. When somebody buys a
+  one-time pass again, its time is added to what is left of the first.
+- **"Read only" holds for your customers too.** A pack that you share with customers gave them all
+  its recipes for AIs, whatever access level you had picked. At "Read only" they also saw recipes
+  that change something, and starting one asked you first. Now they get only what the level covers.
+  A pack also remembers the level that you picked.
+- **A calendar that you remove loses its sign-in.** Recued said that it forgets the sign-in, and for
+  a Google or Microsoft calendar it kept it. Now it goes with the calendar, and so does what earlier
+  removals left behind. A mailbox that uses the same sign-in keeps it.
+- **Stopping a run leaves its automation on.** Recued also says whether what the run was doing went
+  through. A schedule that reaches its daily limit of AI calls stays on too. But a run that fails
+  after your yes now counts like any other failed run, so an automation that keeps failing is
+  stopped and you are told.
+- **A run that failed leaves nothing for the next one.** Some recipes keep a note for their next
+  run, such as how far they got. Since June 2026 Recued kept it after a failed run too, so the next
+  run could pass over work that was never done. "Home Assistant camera check" now checks a movement
+  again when its check or alert failed, and "Morning weather brief" reports the new place after you
+  change it.
+- **A goal finds what lies in your files.** A goal that may read your files could be told that a
+  file is not there, and then asked you to send a list that lay in them. Now it searches all of them
+  and opens what it finds.
+- **A goal leaves the task that it speaks of.** A goal's last words could say that it had left you a
+  task when there was none. Recued now points this out to its AI once, which then leaves the task or
+  none.
+- **The history keeps every run that an event or a person started.** When your server has nothing to
+  do, it deletes the records of repeated runs. It deleted some of these runs as well: of three
+  orders paid within five minutes, only the first one's run stayed. Now it merges only the repeats
+  of a timer or a schedule.
+- **Closing the window stops a server that you started by hand.** It went on at full load for more
+  than a minute, and then ended with an error. Now it ends within a second, as with Ctrl+C. A server
+  that you started with `nohup` goes on.
+- **A chat's running note is written by the chat's own model.** Recued keeps a short note of a long
+  chat. Another of your AI models could write it, so the provider of that model got to see what was
+  in the chat, with names and addresses hidden.
+- **Chat has some smaller repairs.** Chat can move a calendar event with either of its two IDs.
+  After an approval, it goes on in the time zone of your message. It no longer says that a running
+  automation is switched off. When an answer reaches the model's length limit, Recued no longer
+  advises you to switch off the model's thinking.
+- **The second recording of a weekly meeting makes its tasks too.** Until now only the first one
+  did.
+- **Names of departments stay readable when names are hidden from an AI.** "Contracts", "Quotes",
+  "Renewals" and others were hidden like the names of people.
+- **A booking change from a page that was open too long shows the times again.** The visitor can
+  then choose a time.
+
+### Removed
+
+- **Some actions and recipes are gone, mostly because their services withdrew them.** The packs
+  "Flink - Aiven" and "Teams, Access Tokens, and API Keys - E2B" are no longer offered. Nor are the
+  recipes "Create a Bitbucket issue intake", "Xero expense claim directory", "Aiven Flink
+  application inventory", "Aiven Flink job inventory", "Together AI image generation brief",
+  "Together AI RAG relevance brief", "Coder AI task inventory" and "E2B team inventory". Bitbucket's
+  issues, Xero's classic expense claims and receipts, LaunchDarkly's users, five Datadog actions and
+  three Vercel actions that answered with a login are no longer in their packs. A pack that you have
+  installed stays until you delete it, and its page now says that it left the marketplace. A recipe
+  that uses an action that is gone names the step and says what to do.
+- **"Real Estate Law Compliance Scan" is no longer offered.** It took laws, dates and duties out of
+  web search results. Delete it if you have it.
+
 ## 26.12.28 — 2026-12-28
 
 171 commits since 26.12.26.

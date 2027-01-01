@@ -963,7 +963,7 @@ describe('buildPreflightAsk', () => {
     expect(one.message.text).not.toBe(two.message.text);
   });
 
-  it('drops the publisher handle from the TITLE and keeps it in the body', () => {
+  it('names the action in words in the TITLE and keeps its id in the body', () => {
     // The title is also the Slack / Telegram / OS notification preview —
     // the one line a reader is guaranteed to see, and the part a phone
     // truncates from the front. `recued-core/` is the same on every
@@ -976,9 +976,8 @@ describe('buildPreflightAsk', () => {
       }),
     });
 
-    expect(ask.message.title).toBe(
-      'Approve: reception-intake.intake.materialize',
-    );
+    // 2026-12-29 — in words, whether or not one of them is sure to be a verb.
+    expect(ask.message.title).toBe('Approve: Intake materialize · Reception Intake');
     // Identity still stated in full, once, where identity belongs.
     expect(ask.message.text).toContain(
       'recued-core/reception-intake.intake.materialize',
@@ -1046,13 +1045,13 @@ describe('buildPreflightAsk', () => {
     expect(title(undefined)).toBe('Approve: Clean up attachments');
   });
 
-  it('a missing or malformed recorded title falls back to the operation', () => {
+  it('a missing or malformed recorded title falls back to the action in words', () => {
     for (const recipe_title of [undefined, '', '   ', 7]) {
       const ask = buildPreflightAsk({
         checkpoint: checkpoint({ preflight_context: { recipe_title } as never }),
         context: askContext({ tool_slug: 'mail-send', risk_tier: 'write' }),
       });
-      expect(ask.message.title).toBe('Approve: mail-send');
+      expect(ask.message.title).toBe('Approve: Send an email');
     }
   });
 
@@ -1124,7 +1123,7 @@ describe('buildPreflightAsk', () => {
     });
 
     expect(ask.message.text).toContain([
-      "'Allow this session' lets core.mail.send run up to 10 more times within 1 hour without asking you, "
+      "'Allow this session' lets “Send an email” run up to 10 more times within 1 hour without asking you, "
         + 'as long as these stay exactly as they are now:',
       // Each field as the card's rows name it.
       '- To: client@example.test',

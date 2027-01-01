@@ -2,7 +2,7 @@
  * performs only synchronous realm-DB work; the engine starts after claimRun. */
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { RpcError, matchesTriggerDispatchFilter, type AutoRunStatusEntry, type Checkpoint, type EventTrigger, type PreparePreapproval } from '@recued/contracts';
+import { RpcError, matchesTriggerDispatchFilter, preapprovalEndReason, type AutoRunStatusEntry, type Checkpoint, type EventTrigger, type PreparePreapproval } from '@recued/contracts';
 import { eventPath, matchesPattern, type WarehouseEvent } from '@recued/warehouse-events';
 import { isScheduleOccurrenceSkipped, nextScheduleMatch, type Schedule } from '@recued/scheduler';
 import type { AutoRunSettingsStore, CircuitBreakerStore } from '../auto-run-scheduler.js';
@@ -14,7 +14,7 @@ import type { PreparedFutureExecution, PreapprovalActivationRecord, PreapprovalT
 import type { PreapprovalTriggerIngress } from './preapproval-trigger-ingress.js';
 import { triggerEventContext } from '../triggers/event-context.js';
 import {
-  advancePreapprovalOccurrence, createPreapprovalOwnedIdentity, initializePreapprovalLifecycle, preapprovalLogicalEnabled,
+  AUTOMATION_LEFT_OFF, advancePreapprovalOccurrence, createPreapprovalOwnedIdentity, initializePreapprovalLifecycle, preapprovalLogicalEnabled,
   projectPreapprovalAutomation, synchronizePreapprovalIdentity,
 } from './preapproval-lifecycle.js';
 
@@ -43,6 +43,10 @@ export interface PreapprovalAutomationDeps {
    *  at 15:00, and the driver fires an approved run when it falls due.
    *  Absent ⇒ the schedule's own zone, else host-local. */
   serverTimeZone?: () => string | undefined;
+  /** What an approved run itself gave as the reason of its failure (`saidOf`, which names nobody an email was for), for its row. */
+  reasonOf?: (futureRef: string) => string | undefined;
+  /** A run's page shows that its automation was left off (`PreapprovalRepository.announce`). */
+  announce?: (futureRef: string) => void;
 }
 
 function stale(): never { throw new RpcError('preapproval_stale', 'The automation changed. Review a new execution.', 409); }
@@ -303,8 +307,10 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
         .run(target.kind, target.key, target.incarnation, occurrenceKey, sequence, payloadHash, futureRef, now());
       return sequence;
     },
-    /** Never restore while any effect may still be running. Uncertain attempts
-     * require provider evidence before a separate retirement can be allowed. */
+    /** Never restore while any effect may still be running.
+     *  ⛔ Nor after an end that nobody can tell: the automation is free again but off, and its row says why, as D-268 leaves any
+     *  other after an unclear result. Until 2027-01-01 it stayed tied to that run for good: the owner could neither turn it on
+     *  again nor approve another run. */
     retire(futureRef: string): boolean {
       return db.transaction(() => {
         const row = db.prepare('SELECT * FROM preapproval_activations WHERE future_ref=? AND retired_at IS NULL')
@@ -312,14 +318,17 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
         if (!row) return true;
         const execution = db.prepare('SELECT state,status_reason,occurrence_key FROM preapproval_executions WHERE future_ref=?')
           .get(futureRef) as { state: string; status_reason: string | null; occurrence_key: string | null } | undefined;
-        if (!execution || ['prepared','active','running','held','in_doubt'].includes(execution.state)) return false;
+        const unclear = execution?.state === 'in_doubt';
+        if (!execution || ['prepared','active','running','held'].includes(execution.state)
+          || unclear && db.prepare("SELECT 1 FROM preapproval_members WHERE future_ref=? AND state='dispatching'").get(futureRef)) return false;
         const current = material(row.target_kind, row.target_key);
         const identity = current ? synchronizePreapprovalIdentity(db, row.target_kind, row.target_key, current.value) : null;
-        const restore = row.owner_mode === 'owner' && row.original_enabled === 1 && !row.owner_changed
+        const goesOn = row.owner_mode === 'owner' && row.original_enabled === 1 && !row.owner_changed
           && execution.status_reason !== 'restored_lineage' && row.target_kind !== 'one_shot'
           && (row.target_kind !== 'next_schedule' || deps.schedules.get(row.target_key)?.mode !== 'one_shot')
           && identity?.incarnation === row.target_incarnation && identity.revision === row.target_revision
           && (row.target_kind !== 'next_auto_run' || !deps.circuits.get(row.target_key)?.auto_disabled);
+        const restore = goesOn && !unclear, turnedOff = goesOn && unclear;
         if (row.due_at !== null && execution.status_reason !== SCHEDULE_REVIEW_SLOT_CHANGED) {
           // A cancelled selected occurrence is also retired. This tombstone
           // skips it without inventing a future last_run_at statistic.
@@ -354,14 +363,19 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
           // ⚠ `cancelled` DELIBERATELY STAYS SILENT. The owner cancelled it; they
           // do not need to be told. Only outcomes they did not choose are reported.
           const ranTerminal = execution.occurrence_key !== null && row.due_at !== null;
+          // 2026-12-31 — a sentence, where the row read "member_failed".
+          const said = deps.reasonOf?.(futureRef);
+          const why = preapprovalEndReason(unclear ? 'preapproval_in_doubt' : execution.status_reason, execution.occurrence_key !== null, said);
           const mailPaused = execution.state === 'failed' && execution.status_reason === 'mail_recipient_paused';
           const missedUnrun = !ranTerminal && row.due_at !== null
             && (execution.state === 'expired' || execution.state === 'invalidated');
           const outcome = ranTerminal ? {
             last_run_at: row.due_at,
             last_status: execution.state === 'succeeded' ? 'success' as const : mailPaused ? 'skipped' as const : 'error' as const,
-            last_error: execution.state === 'succeeded' ? null
-              : mailPaused ? 'Automated email is paused for a recipient in Contacts.' : execution.status_reason ?? execution.state,
+            last_error: execution.state === 'succeeded' ? null : why,
+            // As after any run that worked: the next failure is the first in a row, which the owner hears of (D-268). One that was
+            // refused every item has done nothing, and its row says nothing of it, as after any other such run.
+            ...(execution.state === 'succeeded' && said === undefined ? { consecutive_failures: 0 } : {}),
           } : missedUnrun ? {
             // `skipped`, not `error`: nothing ran and nothing failed. The reason
             // carries the explanation, and the breaker is untouched — this writes
@@ -378,21 +392,35 @@ export const createPreapprovalActivations = (deps: PreapprovalAutomationDeps) =>
             // and it was right — the first draft of this branch set it and that
             // test caught the over-reach.
             last_status: 'skipped' as const,
-            last_error: execution.status_reason ?? execution.state,
+            last_error: why,
           } : {};
           if (row.target_kind === 'next_schedule') {
             const schedule = deps.schedules.get(row.target_key);
             if (schedule) deps.schedules.updateRun(row.target_key, {
               enabled: restore,
               ...outcome,
+              // Counted, so its page says that Recued stopped it, and not "Paused".
+              ...(turnedOff ? { consecutive_failures: (schedule.consecutive_failures ?? 0) + 1 } : {}),
               next_run_at: schedule.mode === 'one_shot' ? null
                 : nextScheduleMatch(schedule, Math.max(now(), row.due_at ?? 0) + 60_000, deps.serverTimeZone?.()),
             });
-          } else if (row.target_kind === 'next_trigger' && current) deps.triggers.update(row.target_key, { enabled: restore });
-          else if (row.target_kind === 'next_auto_run' && current) deps.autoRun.setEnabled(row.target_key, current.recipe_id, restore);
-          else if (row.target_kind === 'one_shot') deps.schedules.updateRun(row.target_key, { enabled: false, next_run_at: null, ...outcome });
+          } else if (row.target_kind === 'next_trigger' && current) {
+            deps.triggers.update(row.target_key, { enabled: restore, ...(turnedOff ? { last_error: why } : {}) });
+          } else if (row.target_kind === 'next_auto_run' && current) {
+            deps.autoRun.setEnabled(row.target_key, current.recipe_id, restore);
+            // Switched off and not tripped: a tripped timer's next run cannot be approved (`validate`).
+            if (turnedOff) deps.circuits.set({ dish_id: row.target_key, recipe_id: current.recipe_id, auto_disabled: false,
+              consecutive_failures: (deps.circuits.get(row.target_key)?.consecutive_failures ?? 0) + 1,
+              last_failure_at: now(), last_failure_reason: why });
+          } else if (row.target_kind === 'one_shot') deps.schedules.updateRun(row.target_key, { enabled: false, next_run_at: null, ...outcome });
         });
         db.prepare('UPDATE preapproval_activations SET retired_at=? WHERE future_ref=? AND retired_at IS NULL').run(now(), futureRef);
+        // The queue tells the owner: also of a run that ended so before 2027-01-01, which nobody was told of.
+        if (turnedOff) {
+          db.prepare(`INSERT OR IGNORE INTO preapproval_outbox(event_id,future_ref,kind,payload_json)
+            VALUES(?,?,?,'{}')`).run(`${futureRef}:${AUTOMATION_LEFT_OFF}`, futureRef, AUTOMATION_LEFT_OFF);
+          deps.announce?.(futureRef);
+        }
         return true;
       }).immediate();
     },

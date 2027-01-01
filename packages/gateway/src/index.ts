@@ -58,6 +58,7 @@ export {
   // D-341 slice B1 — a trigger's standing pre-approval (trigger × recipe version × writes): the
   // host names them from the run and spends a use; the Gateway asks in its ask-branch.
   type TriggerPreapprovalHooks,
+  isInDoubtError,
 } from './commit-gateway.js';
 export { deriveCommitKind } from './commit-kind.js';
 
@@ -129,6 +130,8 @@ export {
   SAGA_TARGET_COLLECTION,
   SAGA_ASK_OPTIONS,
   detectTornSaga,
+  describeCommitCall,
+  describeCommitChange,
   describeCommitOperation,
   buildSagaAsk,
   createSagaAnswerHandler,
@@ -223,13 +226,16 @@ export {
   // D-177 §N.15.9 — a round's gathered approval (Q7): one ask for the held calls of one op.
   PREFLIGHT_GATHERED_HANDLER_KIND,
   buildGatheredPreflightAsk,
+  afterItsOtherAnswer,
   createGatheredPreflightAnswerHandler,
   // D-410 slice 10, part 3 — a held batch, answered Release or Hold.
+  CARD_ONE_BY_ONE_OPTION_ID,
   HELD_BATCH_HOLD_OPTION_ID,
   HELD_BATCH_HOLD_WORDS,
   HELD_BATCH_RELEASE_OPTION_ID,
   HELD_BATCH_WHY,
   PREFLIGHT_HELD_BATCH_OPTIONS,
+  isCardAsk,
   isHeldBatchAsk,
   isPreflightApprovalKind,
   preflightAskHolds,

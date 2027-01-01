@@ -8,7 +8,7 @@ import { createServer as createSecureServer, request as httpsRequest } from 'nod
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PATH_ROLES, type PathResolution, type PathRole } from '@recued/contracts';
-import { createCertChainHolder, type PathListenerStatus, type ReceptionPrograms, type StaffPrograms } from '@recued/server-tls';
+import { createCertChainHolder, type PathListenerStatus, type ProgramVisitor, type ReceptionPrograms, type StaffPrograms } from '@recued/server-tls';
 import { selfSigned } from '../../../../packages/server-tls/src/__tests__/helpers/self-signed.js';
 import {
   DEFAULT_EXPOSURE_STATE,
@@ -20,6 +20,7 @@ import {
   createProductionPathListenerCoordinator,
   type ProductionPathListenerCoordinator,
 } from '../network/path-listener-coordinator.js';
+import { visitorForPrograms, visitorOfSettings } from '../network/visitor.js';
 import { createHostnameRegistryStore } from '../storage/hostname-registry.js';
 import { createReceptionProgramStore } from '../storage/reception-program-store.js';
 
@@ -46,7 +47,7 @@ const program = async (): Promise<{ port: number; seen: IncomingHttpHeaders[] }>
   return { port: (server.address() as AddressInfo).port, seen };
 };
 
-const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms, staff_programs?: StaffPrograms) => {
+const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms, staff_programs?: StaffPrograms, program_visitor?: ProgramVisitor) => {
   const names = createHostnameRegistryStore(new Database(':memory:'));
   let statuses: PathListenerStatus[] = [];
   const coordinator = createProductionPathListenerCoordinator({
@@ -61,6 +62,7 @@ const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms
     named_programs: createNamedPrograms(names),
     ...(reception ? { reception_programs: reception } : {}),
     ...(staff_programs ? { staff_programs } : {}),
+    ...(program_visitor ? { program_visitor } : {}),
     lan_port: 0,
     public_port: 0,
     on_applied: (now) => { statuses = now; },
@@ -78,10 +80,10 @@ const serve = async (publicRoles: PathRole[] = [], reception?: ReceptionPrograms
   return { names, machine, lan: () => of('lan'), door: () => of('public') };
 };
 
-const visit = (port: number, name = NAME, secure = false, path = '/health'): Promise<string> =>
+const visit = (port: number, name = NAME, secure = false, path = '/health', headers: Record<string, string> = {}): Promise<string> =>
   new Promise((resolve, reject) => {
     const req = (secure ? httpsRequest : httpRequest)({
-      host: '127.0.0.1', port, path, agent: false, headers: { host: name },
+      host: '127.0.0.1', port, path, agent: false, headers: { host: name, ...headers },
       ...(secure ? { servername: name, ca: own.cert_pem } : {}),
     }, (res) => {
       let text = '';
@@ -176,6 +178,16 @@ describe('a name that opens another program', () => {
     await machine.rebind();
     expect(await visit(door().port, NAME, true)).toBe('200 the program, /health');
     expect(seen[0]).toMatchObject({ host: NAME, 'x-forwarded-proto': 'https', 'x-forwarded-host': NAME });
+  });
+
+  it('hears who visits as Recued counts them, behind a proxy too', async () => {
+    const { port, seen } = await program();
+    const { names, machine, door } = await serve([], undefined, undefined, visitorForPrograms(visitorOfSettings()));
+    names.upsert(NAMED);
+    names.setProgramPort(NAME, port);
+    await machine.rebind();
+    await visit(door().port, NAME, false, '/', { 'x-forwarded-for': '1.1.1.1, 8.8.8.8, 192.168.1.2' });
+    expect(seen[0]!['x-forwarded-for']).toBe('8.8.8.8');
   });
 
   it('is asked for by visitors from the internet only: the owner\'s own port does not choose by name', async () => {

@@ -55,6 +55,7 @@ export type {
   OperationBoundWebhookResolver,
   ProgressEvent, ProgressCallback,
   CatalogGrantCall, CatalogGrantMintCall, CatalogSessionGrantHooks,
+  ListPositionHost, ListPositionOf,
   OperationRefusal,
 } from './types.js';
 export {
@@ -128,6 +129,7 @@ export {
   normalizeCatalogDispatchInput,
   describeCatalogAuthority,
   runCatalogOperation,
+  readsInParts,
   resolveCatalogRecordsPath,
   // D-410 part 5c, step 3b — a case's booking call, decided by its automation's grid at its case.
   aiAutomationCaseBookingOptions,

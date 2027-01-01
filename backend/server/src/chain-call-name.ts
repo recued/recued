@@ -2,7 +2,7 @@
  *
  *  The same names their approvals use: a chat write as its "Allow in this chat" names it ("Add a
  *  task", `describeTriggerPreapprovalTier1Op`); a recipe's step or a pack action as the approval
- *  card's Action row names it (`heldActionName`: "Send mail" from its manifest, "Update deal ·
+ *  card's Action row names it (`heldActionName`: "Send an email" by its switch, "Update deal ·
  *  HubSpot" composed from a catalog operation's id). Display only: undefined when there is none,
  *  and the page shows the call by its operation then. */
 

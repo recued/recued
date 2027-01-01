@@ -12,6 +12,7 @@ import {
   mailFactStoredText,
   mailTemplateDefinitionOf,
   mailTemplateReads,
+  mailTemplateShapeProblems,
   mailTemplateStarterProblems,
   mailTemplateStarters,
   MAIL_FACT_BUILTIN_TYPES,
@@ -22,7 +23,9 @@ import {
   getMailFactBuiltinType,
   isMailFactBuiltinTypeId,
   isMailFactDataPath,
+  isMailFactEnumValue,
   mailFactDataAt,
+  mailFactEnumValueOf,
   mailTemplateNarrowsPastDomain,
   isMailFactCustomTypeId,
   isMailFactTypeId,
@@ -471,6 +474,56 @@ describe('text read one way (§9)', () => {
     expect(read({ kind: 'keyword_map', cases: [{ contains: 'Delivered', value: 'x' }, { contains: nothing, value: 'y' }] })).toBe(false);
     expect(read({ kind: 'keyword_map', cases: [{ contains: 'Delivered', value: 'x' }] })).toBe(true);
     expect(read({ kind: 'pattern', pattern: `(${nothing})` })).toBe(false);
+  });
+});
+
+describe('one word as the answer, and the owner asked for the rest (D-444 §10)', () => {
+  const KIND: MailFactTypeSpec = {
+    id: 'custom_answers', name: 'Answers', description: '', states: [], notices: [], identity: [['answered_email']],
+    variables: [
+      { name: 'answer', kind: 'enum', values: ['approved', 'rejected', '同意', 'zurückgestellt'], required: true },
+      { name: 'answered_email', kind: 'id', required: false }, { name: 'note', kind: 'text', required: false },
+      { name: 'size', kind: 'enum', values: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], required: false },
+    ],
+  };
+  const answers = (over: Partial<MailTemplateDefinition> = {}, cases = [{ word: 'Approved', value: 'approved' }, { word: 'Rejected', value: 'rejected' }]): MailTemplateDefinition => ({
+    name: 'Answers', type: KIND.id, entrance: { conditions: [{ field: 'from', op: 'is', value: 'ana@company.example' }], variables: [] },
+    rules: [{ target: { variable: 'answer' }, source: 'body', find: { kind: 'word_alone', cases } }], html: false, ai: { enabled: false }, ask_owner: 'answer', ...over,
+  });
+  const problems = (definition: MailTemplateDefinition) => validateMailTemplateDefinition(definition, KIND).join('\n');
+
+  it('takes a list of words, read from the text alone, each with one meaning', () => {
+    expect(problems(answers())).toBe('');
+    expect(problems(answers({}, []))).toMatch(/word_alone needs cases/);
+    expect(problems(answers({}, [{ word: ' ', value: 'approved' }]))).toMatch(/case 1 needs a word/);
+    expect(problems(answers({}, [{ word: 'OK', value: 'approved' }, { word: 'ok ', value: 'rejected' }]))).toMatch(/'ok ' means two values \(approved, rejected\)/);
+    expect(problems(answers({ rules: [{ ...answers().rules[0]!, source: 'subject' }] }))).toMatch(/read from what the sender wrote: source 'body'/);
+    expect(problems(answers({ ask_owner: undefined, repeat: { source: 'body', split: 'Item' } }))).toMatch(/does not go with a repeated block/);
+  });
+
+  it('asks the owner for one of a list that fits on buttons, of an email that made a fact', () => {
+    expect(problems(answers({ ask_owner: 'nothing' }))).toMatch(/ask_owner 'nothing' is not a variable/);
+    expect(problems(answers({ ask_owner: 'note' }))).toMatch(/a variable with a list of at most 7 values/);
+    expect(problems(answers({ ask_owner: 'size' }))).toMatch(/a variable with a list of at most 7 values/);
+    expect(problems(answers({ entrance: { ...answers().entrance, variables: ['answer'] } }))).toMatch(/is an entrance variable/);
+    expect(problems(answers({ repeat: { source: 'body', split: 'Item' } }))).toMatch(/the owner is asked once about one email/);
+  });
+
+  it('keeps both when a definition is stored, and refuses another shape of them', () => {
+    expect(mailTemplateDefinitionOf(answers())).toEqual(answers());
+    expect(mailTemplateShapeProblems(answers())).toEqual([]);
+    expect(mailTemplateShapeProblems({ ...answers(), ask_owner: 1 })).toEqual(['ask_owner must be the name of a variable']);
+    expect(mailTemplateShapeProblems(answers({}, [{ contains: 'x', value: 'y' }] as never))).toEqual(['rules[0].find is not a finder Recued knows, in the shape it takes']);
+    expect(mailTemplateNarrowsPastDomain({
+      entrance: { conditions: [{ field: 'from', op: 'domain_is', value: 'company.example' }], variables: ['answer'] }, rules: answers().rules,
+    })).toBe(true);
+  });
+
+  it('has values in the owner’s own alphabet, as a fact stores them', () => {
+    expect(validateMailFactCustomType(KIND)).toEqual([]);
+    for (const value of ['Approved', 'not now', '9', '_x', 'ａｂｃ', 'x'.repeat(41)]) expect(isMailFactEnumValue(value)).toBe(false);
+    expect(['Approved', 'Not now!', '  Zurückgestellt ', '不同意', 'O.K.', 'Ja, gerne', 'ＯＫ', '42', '!?'].map(mailFactEnumValueOf))
+      .toEqual(['approved', 'not_now', 'zurückgestellt', '不同意', 'o_k', 'ja_gerne', 'ok', null, null]);
   });
 });
 

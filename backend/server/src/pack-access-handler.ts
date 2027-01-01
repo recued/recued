@@ -1,13 +1,14 @@
 /** D-322 §24 — isolated owner diagnostics; no recipe, grant or vendor write. */
 import { createHash } from 'node:crypto';
 import {
-  RpcError, isPackAccessCheck, packAccessDefinition, packAccessInput, validatePackAccessChecks,
+  RpcError, currentConnectionAddress, isPackAccessCheck, packAccessDefinition, packAccessInput, validatePackAccessChecks,
   type BulkPackManifest, type ConnectionAuth, type ConnectionRow, type PackAccessCheck, type PackAccessPlan,
   type PackAccessRequest, type PackAccessResponse, type PackAccessResult, type PackConnectionsView,
 } from '@recued/contracts';
 import { createEnsureFreshAuth, injectConnectionApiAuth } from '@recued/ingredients';
 import { decodeAuthFromStorage, encodeAuthForStorage, type ConnectionRpcDeps } from './connection-handler.js';
 import { persistNativeOAuthRenewal, withCurrentConnectionRenewal } from './native-oauth-renewal.js';
+import { refusesSignIn } from './sign-in-refusal.js';
 
 export interface PackAccessDeps {
   connections: ConnectionRpcDeps;
@@ -44,7 +45,8 @@ const parseRequest = (args: unknown): PackAccessRequest => {
 const sameBase = (configured: unknown, authored: string): boolean => {
   if (typeof configured !== 'string') return false;
   try {
-    const a = new URL(configured); const b = new URL(authored);
+    const a = new URL(currentConnectionAddress('service', configured));
+    const b = new URL(currentConnectionAddress('service', authored));
     return a.protocol === 'https:' && !a.username && !a.password && !a.search && !a.hash
       && !/[\\%]/.test(a.pathname) && a.origin === b.origin
       && a.pathname.replace(/\/$/, '') === b.pathname.replace(/\/$/, '');
@@ -182,14 +184,16 @@ export const createPackAccessHandler = (deps: PackAccessDeps) => {
       : await boundedFetch(authenticated, { method: 'GET', headers });
     if (!response) return result(plan, check, 'unverified', 'auth_unavailable');
     const status = response.status;
+    const denied = await refusesSignIn(response, now());
     void response.body?.cancel().catch(() => {});
-    if (status === 401 || status === 403) return result(plan, check, 'denied', 'access_denied', status);
+    if (denied) return result(plan, check, 'denied', 'access_denied', status);
     if (status === 404) return result(plan, check, 'unverified', 'resource_not_found', status);
     if (!response.ok) return result(plan, check, 'unverified', 'provider_error', status);
     await assertCurrent(request, plan.fingerprint);
     const anonymous = await boundedFetch(unsigned, { method: 'GET', headers: { Accept: 'application/json' } });
+    const protectedRead = await refusesSignIn(anonymous, now());
     void anonymous.body?.cancel().catch(() => {});
-    return [401, 403].includes(anonymous.status)
+    return protectedRead
       ? result(plan, check, 'passed', 'protected_read_passed', status)
       : result(plan, check, 'unverified', 'public_resource', status);
   };
@@ -212,7 +216,7 @@ export const createPackAccessHandler = (deps: PackAccessDeps) => {
     catch { throw new RpcError('bad_request', 'Enter a valid resource ID or supported resource URL.'); }
     const definition = packAccessDefinition(review.manifest!, check)!;
     const path = input === undefined ? definition.path : definition.path.replace('{{' + check.input!.key + '}}', encodeURIComponent(input));
-    const url = new URL(definition.base_url.replace(/\/$/, '') + path);
+    const url = new URL(currentConnectionAddress('service', definition.base_url).replace(/\/$/, '') + path);
     for (const [name, value] of Object.entries(definition.query)) url.searchParams.set(name, value);
     return url;
   };

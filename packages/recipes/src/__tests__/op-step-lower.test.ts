@@ -429,6 +429,7 @@ describe('Tier-P lowering — total knob carry (round-12 T2 Q1)', () => {
           on_timeout: 'reject',
           prompt: 'Transcribe this file?',
           pages: 'all',
+          from: '{{context.import.position}}',
         },
       ]),
       PACKS,
@@ -449,6 +450,7 @@ describe('Tier-P lowering — total knob carry (round-12 T2 Q1)', () => {
       on_timeout: 'reject',
       prompt: 'Transcribe this file?',
       pages: 'all',
+      from: '{{context.import.position}}',
     });
     for (const knob of OP_STEP_PASSTHROUGH_KNOBS) {
       expect(knob in step, `knob '${knob}' must survive the Tier-P lowering`).toBe(true);

@@ -152,6 +152,7 @@ const writeCommit = async (
     status?: 'succeeded' | 'failed' | 'cancelled' | 'in_doubt';
     output?: unknown;
     cached?: true;
+    sent_by?: Commit['sent_by'];
   },
 ): Promise<void> => {
   await commitStore.writePending({
@@ -167,6 +168,7 @@ const writeCommit = async (
     dispatch_depth: 0,
     idempotency_key: `idem-${patch.commit_id}`,
     dispatched_at: patch.dispatched_at,
+    ...(patch.sent_by !== undefined ? { sent_by: patch.sent_by } : {}),
   });
   if (patch.status !== undefined && patch.completed_at !== undefined) {
     await commitStore.recordOutcome(patch.commit_id, {
@@ -736,6 +738,53 @@ describe('D-174 execution.get', () => {
     });
     const out = await handleExecutionGet(deps, { run_id: 'plain-detail' });
     expect(out.run.audit.error_category).toBeUndefined();
+  });
+
+  it('says of each call what it does and which action of its app it was, where that is known', async () => {
+    await append('named-calls', 800, {});
+    await writeCommit('named-calls', { commit_id: 'new', ingredient: 'books', tool: 'books', dispatched_at: 810,
+      sent_by: { step_id: 'end', operation: 'invoice.void' } });
+    await writeCommit('named-calls', { commit_id: 'older', ingredient: 'books', tool: 'books', dispatched_at: 820 });
+    const calls = async (from: typeof deps) => (await handleExecutionGet(from, { run_id: 'named-calls' })).run.gateway.per_call_trace
+      .map(({ commit_id, operation, does }) => ({ commit_id, operation, does }))
+      .sort((a, b) => a.commit_id.localeCompare(b.commit_id));
+    expect(await calls({ ...deps, callOf: (commit: Commit) => commit.sent_by?.operation && `Does ${commit.sent_by.operation}` })).toEqual([
+      { commit_id: 'new', operation: 'invoice.void', does: 'Does invoice.void' }, { commit_id: 'older', operation: undefined, does: undefined },
+    ]);
+    expect((await calls(deps))[0]).toEqual({ commit_id: 'new', operation: 'invoice.void', does: undefined });
+  });
+
+  it('D-181 § 7c — names the last change of a run that was stopped or ran out of time, and of no other', async () => {
+    const reader = { ...deps, changeOf: (commit: Commit) => (commit.tool === 'read' ? null : `${commit.tool} an email`) };
+    const killed = { commit_status: 'killed' } as const;
+    type Call = [tool: string, status: Parameters<typeof writeCommit>[1]['status'] | 'pending', at: number, ended?: number];
+    const usual: Call[] = [['draft', 'succeeded', 810], ['send', 'cancelled', 820], ['read', 'succeeded', 830]];
+    let runs = 0;
+    const lastOf = async (patch: Partial<AuditEntry>, calls: readonly Call[] = usual, from: typeof deps = reader) => {
+      const run_id = `last-${runs += 1}`;
+      await append(run_id, 800, patch);
+      for (const [tool, status, at, ended = at + 5] of calls) {
+        await writeCommit(run_id, { commit_id: `${run_id}-${tool}`, tool, dispatched_at: at,
+          ...(status === 'pending' || status === undefined ? {} : { status, completed_at: ended }) });
+      }
+      return (await handleExecutionGet(from, { run_id })).run.gateway.last_change;
+    };
+    const late = [{ code: 'RECIPE_BUDGET_EXCEEDED', message: 'Too long.' }] as unknown as AuditEntry['errors'];
+    expect(await lastOf(killed)).toEqual({ does: 'send an email', status: 'cancelled' });
+    expect(await lastOf({ commit_status: 'failed', errors: late })).toEqual({ does: 'send an email', status: 'cancelled' });
+    expect(await lastOf({ commit_status: 'failed' })).toBeUndefined();
+    expect(await lastOf({ commit_status: 'succeeded' })).toBeUndefined();
+    expect(await lastOf(killed, usual, deps)).toBeUndefined();
+    expect(await lastOf(killed, [])).toBeUndefined();
+    // One still open goes before a later one. Else it is the last to end; within one millisecond the last to start, then the last saved.
+    for (const open of ['in_doubt', 'pending'] as const) {
+      expect(await lastOf(killed, [['draft', open, 810], ['send', 'succeeded', 820]])).toEqual({ does: 'draft an email', status: open });
+    }
+    for (const [first, second] of [['succeeded', 'cancelled'], ['cancelled', 'succeeded']] as const) {
+      for (const [one, other] of [[[815, 819], [810, 820]], [[810, 820], [820, 820]], [[810, 820], [810, 820]]] as const) {
+        expect((await lastOf(killed, [['draft', first, ...one], ['send', second, ...other]]))!.status).toBe(second);
+      }
+    }
   });
 
   it('returns not_found for an unknown run_id', async () => {

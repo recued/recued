@@ -12,6 +12,12 @@ export const emailSetupTarget = (segments: readonly string[]) => {
   return { job: job as EmailJob, mailbox };
 };
 
+/** D-444 §10 — "Get a one-word answer by email", with the automation whose flow it was opened from. */
+export const oneWordHref = (dish_id?: string): string => serializeShellRoute('automation', 'new', 'answers', dish_id);
+
+export const oneWordTarget = ([start, type, dish_id, ...more]: readonly string[]) =>
+  start === 'new' && type === 'answers' && more.length === 0 ? { dish_id } : undefined;
+
 /** An optional shortcut beside the draft. Never submit text or redirect the conversation. */
 export const emailSetupSuggestion = (draft: string): EmailJob | undefined => {
   if (!/\b(?:automate|automation|automatically|set up|help me|every time|whenever)\b/i.test(draft)) return;

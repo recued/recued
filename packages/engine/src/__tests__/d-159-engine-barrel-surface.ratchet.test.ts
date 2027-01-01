@@ -156,6 +156,8 @@ const EXPECTED_RUNTIME_EXPORTS = [
   // disagree SILENTLY — no ids emitted, indistinguishable from an empty result.
   // The pagination follower consumes the same function.
   'resolveCatalogRecordsPath',
+  // D-437 — whether a pack says how a list goes on, which decides whether the server may ask for a part of it.
+  'readsInParts',
   // D-410 part 5c, step 3b — the mark of a case's booking call its automation's grid decided at its case. The marks are
   // the gate's own objects, so only this maker makes one, and the server's case tool is the one caller: a mark the
   // host built any other way would mean a second, unchecked way past the gate's cell.

@@ -118,6 +118,9 @@ export type RunModalTriggersCreateCaller = (args: {
   publisher_id: string;
   /** A bus pattern — or the shorthand below (D-315 §5.1: "A mail fact"). */
   pattern?: string;
+  /** With `pattern`: what the event must be, and the setting its file fills in (D-427 §3.5). */
+  filter?: Record<string, string>;
+  fills?: string;
   on?: string;
   fields?: string[];
   where?: Record<string, string | number | boolean>;
@@ -153,8 +156,19 @@ export type RunModalMailFactTypesCaller = () => Promise<{
   types: readonly MailFactTypeSpec[];
 }>;
 
-/** What sets the recipe off: an event pattern, or a mail fact (D-315 §5.1). */
-export type RunModalTriggerKind = 'pattern' | 'mail_fact';
+/** What sets the recipe off: a file that arrives (D-427 §3.5), an event pattern, or a mail fact (D-315 §5.1). */
+export type RunModalTriggerKind = 'file' | 'pattern' | 'mail_fact';
+
+/** D-427 §3.5 — the "A file that arrives" form: where (`fileSources`), a name to go by (`''`: every file), and the
+ *  recipe's setting that takes it, asked for when the recipe has more than one. */
+export interface RunModalFileDraft {
+  readonly from: string;
+  readonly named: string;
+  readonly setting: string;
+}
+
+/** D-427 §3.5 — the names of the folders connected to this server. */
+export type RunModalFileFoldersCaller = () => Promise<readonly string[]>;
 
 /** The "A mail fact" form: the kind of email (`''`: any kind that has what it
  *  watches — rulings 42, 43), the values whose change wakes it (none = every
@@ -273,6 +287,9 @@ export interface RunModalState {
   pattern_text: string;
   /** D-315 §5.1 — which kind of trigger the Add form makes. */
   trigger_kind: RunModalTriggerKind;
+  file_start: RunModalFileDraft;
+  /** The connected folders, loaded when the tab opens; null until then, or when they could not be read. */
+  file_folders: readonly string[] | null;
   mail_fact: RunModalMailFactDraft;
   /** The owner's templates, loaded when the mail-fact form opens; null until then. */
   mail_fact_templates: readonly RunModalMailFactTemplate[] | null;
@@ -394,6 +411,8 @@ export interface WireRunModalOptions {
   triggersCreate?: RunModalTriggersCreateCaller;
   triggersUpdate?: RunModalTriggersUpdateCaller;
   triggersDelete?: RunModalTriggersDeleteCaller;
+  /** D-427 §3.5 — the connected folders, for the "A file that arrives" form. Absent ⇒ email and messengers only. */
+  fileFolders?: RunModalFileFoldersCaller;
   /** D-315 §5.1 — the owner's mail templates, for the "A mail fact" form's
    *  "Read by" picker. Absent ⇒ no template narrowing is offered. */
   mailFactTemplates?: RunModalMailFactTemplatesCaller;
@@ -467,6 +486,7 @@ export interface RunModalHandle {
   setTriggerKind(kind: RunModalTriggerKind): void;
   /** D-315 §5.1 — set the "A mail fact" form (merged over what it holds). */
   setMailFact(draft: Partial<RunModalMailFactDraft>): void;
+  setFileStart(draft: Partial<RunModalFileDraft>): void;
   /** Create a trigger from the pattern text. R21. */
   addTrigger(): Promise<void>;
   /** Pause / resume one trigger. R21. */

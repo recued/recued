@@ -1,30 +1,29 @@
 /** Read-only scope changes for the exact packs an install will touch. */
 import { createHash } from 'node:crypto';
-import { declaredConnectionSlots, scopeCoverage, UNECHOED_AUTHORIZATION_SCOPES,
+import { currentConnectionAddress, declaredConnectionSlots, matchesPackService, scopeCoverage, UNECHOED_AUTHORIZATION_SCOPES,
   type BulkPackManifest, type ConnectionView, type PackVendorPermissionReview,
   type PackVendorPermissionConnection } from '@recued/contracts';
 import type { PackInstallRpcDeps } from './pack-install-handler.js';
 import { installedCompositionCatalogs } from './pack-operation-update-diff.js';
 import { getInstalledPack, packIngredientIds } from './pack-inventory.js';
 import { createConnectionCatalogBindingStore } from './storage/connection-catalog-binding-store.js';
+import { setsSharedDefault, sharedHolder, usesSelection } from './pack-install-accounts.js';
 import { oauthScopesCover } from './managed-oauth-service.js';
 
 const hash = (v: unknown): string => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const base = (v: unknown): string | undefined => {
   if (typeof v !== 'string') return undefined;
-  try { const url = new URL(v); if (url.username || url.password) return undefined;
+  try { const url = new URL(currentConnectionAddress('service', v)); if (url.username || url.password) return undefined;
     url.hash = ''; return url.toString().replace(/\/+$/, ''); } catch { return undefined; }
 };
 const authentication = (view: ConnectionView): PackVendorPermissionConnection['authentication'] =>
   view.auth_type === 'oauth2_refresh' ? 'direct_oauth' : view.auth_type === 'managed_oauth' ? 'broker'
     : view.auth_type === undefined ? 'unknown' : 'other';
-const origin = (pack: BulkPackManifest): string | undefined => {
-  try { return new URL(pack.connection_requirements?.[0]?.api_base ?? '').origin; }
-  catch { return undefined; }
-};
+
 const reviewFromConnections = (deps: PackInstallRpcDeps,
   touched: readonly BulkPackManifest[] | null, root: BulkPackManifest,
-  connections: readonly ConnectionView[], accountsResolved: boolean): PackVendorPermissionReview => {
+  connections: readonly ConnectionView[], accountsResolved: boolean,
+  usesSelected: (pack: BulkPackManifest) => boolean): PackVendorPermissionReview => {
   let resolved = touched !== null && accountsResolved;
   const bindings = deps.contractStore ? createConnectionCatalogBindingStore(deps.contractStore).list() : [];
   const changes: PackVendorPermissionReview['changes'] = [];
@@ -80,10 +79,12 @@ const reviewFromConnections = (deps: PackInstallRpcDeps,
       const requirement = pack.connection_requirements?.find(r => r.vendor === slot
         || base(ingredientBases[0]) !== undefined && base(r.api_base) === base(ingredientBases[0]))
         ?? (Object.keys(required).length === 1 ? pack.connection_requirements?.[0] : undefined);
-      const apiBase = requirement?.api_base ?? ingredientBases[0] ?? referencedBases.get(slot);
-      const current = [...new Set(ownBindings.filter(b => b.slot === slot).map(b => b.connection_name))].sort();
+      const authored = requirement?.api_base ?? ingredientBases[0] ?? referencedBases.get(slot);
+      const apiBase = authored && currentConnectionAddress('service', authored);
+      const current = [...new Set(ownBindings.filter(b => b.slot === slot
+        && (deps.isConnectionSetUp?.(b.connection_name, requirement ?? 'api') ?? true)).map(b => b.connection_name))].sort();
       const candidates = connections.filter(view => view.kind === 'api'
-        && (requirement?.per_org ? view.vendor === requirement.vendor : base(apiBase) !== undefined
+        && (requirement ? matchesPackService(requirement, view) : base(apiBase) !== undefined
           ? base(view.base_url) === base(apiBase) : view.name === slot || current.includes(view.name)));
       const projected = candidates.map(view => {
         relevantConnections.add(view);
@@ -97,7 +98,7 @@ const reviewFromConnections = (deps: PackInstallRpcDeps,
       }).sort((a, b) => (a.authentication === 'direct_oauth' ? 0 : a.authentication === 'broker' ? 1 : 2)
         - (b.authentication === 'direct_oauth' ? 0 : b.authentication === 'broker' ? 1 : 2) || a.name.localeCompare(b.name));
       changes.push({ pack_slug: pack.slug, pack_name: pack.name, slot,
-        uses_selected_connection: pack.slug === root.slug || origin(root) !== undefined && origin(root) === origin(pack),
+        uses_selected_connection: usesSelected(pack),
         ...(requirement?.vendor ? { vendor: requirement.vendor } : {}), ...(apiBase ? { api_base: apiBase } : {}),
         ...(before ? { previous_scopes: before, added_scopes: needs.filter(s => !before.includes(s)), removed_scopes: before.filter(s => !needs.includes(s)) } : {}),
         required_scopes: needs, current_connections: current, connections: projected });
@@ -117,19 +118,22 @@ const reviewFromConnections = (deps: PackInstallRpcDeps,
  *  fence. Earlier dependency writes must not invalidate an untouched parent's
  *  review, so the recheck compares that pack's own original state. */
 export const preparePackVendorPermissionReview = async (deps: PackInstallRpcDeps,
-  touched: readonly BulkPackManifest[] | null, root: BulkPackManifest) => {
+  touched: readonly BulkPackManifest[] | null, root: BulkPackManifest,
+  holder = sharedHolder(root, slug => touched?.find(pack => pack.slug === slug))) => {
   if (!deps.getVendorPermissionConnections) return undefined;
   const read = async () => {
     try { return { connections: await deps.getVendorPermissionConnections!(), resolved: true }; }
     catch { return { connections: [] as readonly ConnectionView[], resolved: false }; }
   };
+  const setsDefault = setsSharedDefault(deps, root, holder);
+  const usesSelected = (pack: BulkPackManifest) => usesSelection(deps, root, pack, holder, setsDefault);
   const snapshot = await read();
-  const review = reviewFromConnections(deps, touched, root, snapshot.connections, snapshot.resolved);
+  const review = reviewFromConnections(deps, touched, root, snapshot.connections, snapshot.resolved, usesSelected);
   const expected = new Map((touched ?? [root]).map(pack => [pack.slug,
-    reviewFromConnections(deps, [pack], pack, snapshot.connections, snapshot.resolved).fingerprint]));
+    reviewFromConnections(deps, [pack], pack, snapshot.connections, snapshot.resolved, usesSelected).fingerprint]));
   return { review, checkBeforeWrite: async (pack: BulkPackManifest): Promise<boolean> => {
     const latest = await read();
-    return expected.get(pack.slug) === reviewFromConnections(deps, [pack], pack, latest.connections, latest.resolved).fingerprint;
+    return expected.get(pack.slug) === reviewFromConnections(deps, [pack], pack, latest.connections, latest.resolved, usesSelected).fingerprint;
   } };
 };
 

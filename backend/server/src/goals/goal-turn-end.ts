@@ -7,10 +7,10 @@
  *  answer the model has yet to read: it reads what came, and ends the turn again. */
 
 import {
-  GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_SUGGEST_TOOL, GOAL_TASK_TOOL, type ChatDispatchResult,
+  GOAL_BACK_TOOL, GOAL_EMAIL_TOOL, GOAL_END_TOOL, GOAL_KEEP_TOOL, GOAL_LOOK_UP_TOOL, GOAL_SUGGEST_TOOL, GOAL_TASK_TOOL, type AIOutput, type ChatDispatchResult,
 } from '@recued/contracts';
 
-import { goalNotEnded, goalReadBesideEnd } from './goal-turn-text.js';
+import { GOAL_ENDED_IN_WORDS, goalNotEnded, goalReadBesideEnd } from './goal-turn-text.js';
 
 /** How often in one turn. A model that never gets a call right still ends it. */
 const NOT_ENDED_MAX = 2;
@@ -25,7 +25,7 @@ const hasNews = (call: Call, result: ChatDispatchResult): boolean => result.ok &
 
 /** For one turn; `goalTurn` false, for any turn that is not a goal's, changes nothing. */
 export const createGoalTurnEnd = (goalTurn: boolean) => {
-  let refused = 0;
+  let refused = 0; let gaveTask = false; let askedAgain = false;
   return {
     last: <C extends Call>(calls: readonly C[]): readonly C[] =>
       (goalTurn && calls.some(isEnd) ? [...calls.filter((call) => !isEnd(call)), ...calls.filter(isEnd)] : calls),
@@ -42,10 +42,22 @@ export const createGoalTurnEnd = (goalTurn: boolean) => {
         try {
           const ran = await run(call);
           if (!wentThrough(ran.result)) failed.push(call.tool);
-          else if (hasNews(call, ran.result)) read.push(call.tool);
+          else {
+            gaveTask ||= call.tool === GOAL_TASK_TOOL;
+            if (hasNews(call, ran.result)) read.push(call.tool);
+          }
           return ran;
         } catch (error) { failed.push(call.tool); throw error; }
       };
+    },
+
+    /** What its model is told, once in a turn, when its reply would end the turn in words alone and it gave no task. Live,
+     *  2026-12-28: one had "left you one task", its owner read that on the goal's page, and there was none. ⛔ Nothing here reads
+     *  what the words say: a goal can be in any language. Notes for Chat beside them (`AIOutput.events`) reach no owner either. */
+    inWords: ({ response, tool_calls }: Pick<AIOutput, 'response' | 'tool_calls'>): string | undefined => {
+      if (!goalTurn || gaveTask || askedAgain || tool_calls.length > 0 || response.trim() === '') return undefined;
+      askedAgain = true;
+      return GOAL_ENDED_IN_WORDS;
     },
   };
 };
